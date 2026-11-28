@@ -41,6 +41,6 @@ Everything else is as in 3.53.
 
   Run against the 3.53 class, it fails: the camera never holds.
 - `M9MeterMemoryTest`: 12/12 pass on the host. The settle-then-converge timing test now expects
-  0.9–1.0 s.
+  0.8–0.9 s (24–28 frames).
 - `M9MeterMemory1A` compiles against 3.53 with no new errors.
 - CI requires native libraries identical to a 3.53 rebuild.
