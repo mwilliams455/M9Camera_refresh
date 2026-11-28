@@ -126,6 +126,8 @@ if __name__ == "__main__":
         SUITES.update(M9DisplayEaseTest=5, M9SettleMeterTest=2, M9AeLockAutomaticTest=4, M9AeLockTest=8)
     if (preview_tests / "M9MotionHoldTest.java").is_file():
         SUITES["M9MotionHoldTest"] = 6
+    if (preview_tests / "M9MeterTimingTest.java").is_file():
+        SUITES["M9MeterTimingTest"] = 13
     memory_suite = preview_tests / "M9MeterMemoryTest.java"
     if memory_suite.is_file():
         memory_text = memory_suite.read_text()

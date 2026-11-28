@@ -18,8 +18,9 @@ scope = json.loads((out / 'SOURCE_VERIFICATION.json').read_text())
 integrated = scope['version'] in ('3.45-performance', '3.46-jpegperf', '3.47-jpegperf', '3.48-jpegstore', '3.49-jpegperf',
                                   '3.50-amazesimd', '3.51-centremeter', '3.52-settlemeter',
                                   '3.53-metermemory', '3.54-steadysettle',
-                                  '3.55-quickhold')
-quick355 = scope['version'] == '3.55-quickhold'
+                                  '3.55-quickhold', '3.56-metertiming')
+timing356 = scope['version'] == '3.56-metertiming'
+quick355 = timing356 or scope['version'] == '3.55-quickhold'
 steady354 = quick355 or scope['version'] == '3.54-steadysettle'
 memory353 = steady354 or scope['version'] == '3.53-metermemory'
 settle352 = memory353 or scope['version'] == '3.52-settlemeter'
@@ -29,7 +30,10 @@ jpeg349 = amaze350 or scope['version'] == '3.49-jpegperf'
 jpeg348 = jpeg349 or scope['version'] == '3.48-jpegstore'
 jpeg347 = jpeg348 or scope['version'] == '3.47-jpegperf'
 jpegperf = jpeg347 or scope['version'] == '3.46-jpegperf'
-if quick355:
+if timing356:
+    version, code, filename = '3.56-metertiming', 27356, 'M9Cam_3.56_METERTIMING.apk'
+    stage, parent = patches / 'metertiming356', '3.55-quickhold'
+elif quick355:
     version, code, filename = '3.55-quickhold', 27355, 'M9Cam_3.55_QUICKHOLD.apk'
     stage, parent = patches / 'quickhold355', '3.54-steadysettle'
 elif steady354:
@@ -188,6 +192,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
     if quick355:
         for marker in ('M9QUICKHOLD355', 'steady_aim', 'settled_reading', 'lastEngageReason'):
             assert marker.encode() in dex, marker
+    if timing356:
+        for marker in ('M9METERTIMING356', 'pref_m9_meter_timing', 'meterTiming356', 'M9 meter',
+                       'deadbandHolds', '4:2:1:1'):
+            assert marker.encode() in dex, marker
         assert b'refreshing_while_moving' not in dex, 'the 3.52 motion hold must be gone'
     if jpeg349:
         for marker in ('M9JPEGPERF349_UNSYNCHRONIZED_64K_READER', 'JPEGPERF349_jpeg_encode_thread',
@@ -241,6 +249,8 @@ for profile in ('m9', 'monochrom'):
         assert ('pref_m9_centre_metering' in menu) == (profile == 'm9'), (profile, 'pref_m9_centre_metering')
     if settle352:
         assert ('pref_m9_settle_meter' in menu) == (profile == 'm9'), (profile, 'pref_m9_settle_meter')
+    if timing356:
+        assert ('pref_m9_meter_timing' in menu) == (profile == 'm9'), (profile, 'pref_m9_meter_timing')
     for marker in ('pref_focus_tracking', 'pref_focus_tracking_semantic', 'pref_focus_tracking_predictive',
                    'pref_focus_tracking_identity', 'pref_focus_auto_eye_enabled', 'pref_focus_subject_pet',
                    'pref_export_tracking_trace'):

@@ -101,3 +101,10 @@ speed-based settle is gone. The 3.53 workflow now runs on manual dispatch only.
 3.55 changes only the metering memory's start-up hold (Java). `native_delta.py ... 354 355 none`
 requires every native library to match a 3.54 rebuild. The 3.54 workflow now runs on manual
 dispatch only.
+
+## 3.56 METERTIMING test candidate
+
+`build-m9cam-metertiming356.yml` reconstructs 3.44 through 3.56 with `prepare_356.py <dest>`.
+3.56 changes only Java and resources. `native_delta.py ... 355 356 none` requires every native
+library to match a 3.55 rebuild. The packager checks the 3.56 dex markers and that the
+"M9 meter timing" switch is in the M9 menu only. The 3.55 workflow now runs on manual dispatch only.
