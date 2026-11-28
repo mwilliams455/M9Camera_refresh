@@ -1,0 +1,264 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index fccd75f..76efff4 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,13 +43,13 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27356
++        versionCode 27357
+         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+         ndk {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '3.56-metertiming'
++        versionName '3.57-fastrecover'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -106,7 +106,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_3.56_METERTIMING-${variant.name}.apk"
++            outputFileName = "M9Cam_3.57_FASTRECOVER-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 9889bdb..f3c501e 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -5268,7 +5268,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+      * placement and allocation stay those of the live plan; only the shown/captured energy changes,
+      * shutter time first and any remainder in ISO.
+      */
+-    private M9ExposurePlan1A applyM9MeterTiming356(M9ExposurePlan1A plan) {
++    private M9ExposurePlan1A applyM9MeterTiming356(M9ExposurePlan1A plan, CaptureResult observation) {
+         long nowNs = SystemClock.elapsedRealtimeNanos();
+         boolean active = plan != null
+                 && com.particlesdevs.photoncamera.m9.preview.M9MeterTiming1A.enabled()
+@@ -5280,7 +5280,12 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             return plan;
+         }
+         double pipeline = log2M9Energy353(plan.iso, plan.exposureNs);
+-        double target = m9MeterTiming.update(nowNs, pipeline, plan.userEv);
++        // M9METERTIMING357: only trust the pipeline level for alignment once the phone's AE settled.
++        Integer aeState = observation != null ? observation.get(CaptureResult.CONTROL_AE_STATE) : null;
++        boolean settled = aeState == null || aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED
++                || aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
++                || aeState == CaptureResult.CONTROL_AE_STATE_LOCKED;
++        double target = m9MeterTiming.update(nowNs, pipeline, plan.userEv, settled);
+         if (!Double.isFinite(target) || !Double.isFinite(pipeline)) return plan;
+         double delta = target - pipeline;
+         if (Math.abs(delta) < 1e-4) return plan;
+@@ -5443,7 +5448,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     timestamp!=null?timestamp:-1L,iso,time,boost!=null?boost:100,reference.iso,reference.exposure);
+             if (plan!=null) plan=plan.withAllocationSnapshot2G(IsoExpoSelector.allocationForAeLock1A(reference,plan));
+         } else {
+-            plan=applyM9MeterTiming356(IsoExpoSelector.planM9LiveExposure1A(this,observation));
++            plan=applyM9MeterTiming356(IsoExpoSelector.planM9LiveExposure1A(this,observation),observation);
+         }
+         m9LastLivePlanLog2 = !m9AeLock.isLocked() && plan!=null ? log2M9Energy353(plan.iso,plan.exposureNs) : Double.NaN;
+         syncM9AeLockContext(m9AeLockContext());
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterTiming1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterTiming1A.java
+index ce4cc23..caf1d8e 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterTiming1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterTiming1A.java
+@@ -30,13 +30,23 @@ import org.json.JSONObject;
+  * </ul>
+  * The caller resets this on camera open, lens switch and AE-L release (a fresh reading) and
+  * bypasses it for tap-metering, manual exposure and bracketing.
++ *
++ * <p>M9METERTIMING357 (faster recovery from big changes, e.g. a ceiling light then a dark room):
++ * <ul>
++ *   <li>The learned level offset survives readings the ladder cannot see, so when our reading
++ *   returns it lands on the right exposure instead of on the phone's still-ramping value.</li>
++ *   <li>The offset only aligns while the phone's own AE reports settled; while it is searching
++ *   after a big change its value is not trusted.</li>
++ *   <li>A change of more than {@link #BIG_CHANGE_EV} skips the 4:2:1:1 smoothing (the on-screen
++ *   glide remains), so big jumps settle about as fast as the M9's meter.</li>
++ * </ul>
+  */
+ public final class M9MeterTiming1A {
+     public static final String KEY = "pref_m9_meter_timing";
+-    public static final String REVISION = "M9METERTIMING356";
++    public static final String REVISION = "M9METERTIMING357";
+     static final double TARGET_CODE = 118.0, LADDER_STEP_EV = 0.25, EXTRAPOLATE_EV = 1.0;
+     static final double ALIGN = 0.08, FAST_ALIGN = 0.5, FAST_EV = 1.0;
+-    static final double DEADBAND_EV = 25.0 / 256.0;
++    static final double DEADBAND_EV = 25.0 / 256.0, BIG_CHANGE_EV = 2.0;
+     static final long STALE_PROBE_NS = 1_000_000_000L, FALLBACK_INTERVAL_NS = 250_000_000L;
+     private static final int[] WEIGHTS = {4, 2, 1, 1};
+ 
+@@ -112,6 +122,7 @@ public final class M9MeterTiming1A {
+     private long lastProbeNs = -1L, lastReadingNs = -1L;
+     private String lastSource = "none";
+     private long readings, probeReadings, fallbackReadings, deadbandHolds, resets;
++    private long bigChanges, alignHeldUnsettled;
+ 
+     /** Fresh reading on the next update: camera open, lens switch, AE-L release, bypass. */
+     public synchronized void reset() {
+@@ -129,6 +140,14 @@ public final class M9MeterTiming1A {
+      * @return log2 energy to show and capture
+      */
+     public synchronized double update(long nowNs, double pipelineLog2, double userEv) {
++        return update(nowNs, pipelineLog2, userEv, true);
++    }
++
++    /**
++     * @param pipelineSettled the phone's AE reports converged, so the pipeline value can be trusted
++     *                        for level alignment
++     */
++    public synchronized double update(long nowNs, double pipelineLog2, double userEv, boolean pipelineSettled) {
+         if (!Double.isFinite(pipelineLog2) || !Double.isFinite(userEv)) return pipelineLog2;
+         double base = pipelineLog2 - userEv;
+         lastPipeline = base;
+@@ -139,7 +158,7 @@ public final class M9MeterTiming1A {
+         if (!primed) {
+             // Wake: take the current value at once, as the M9 does before its first calculation.
+             primed = true;
+-            aligned = fresh;
++            aligned = fresh && pipelineSettled;
+             if (fresh) {
+                 offset = base - pLog2;
+                 lastProbeNs = pNs;
+@@ -152,20 +171,23 @@ public final class M9MeterTiming1A {
+             return out + userEv;
+         }
+         double reading;
+-        if (fresh) {
++        if (fresh && !aligned && pipelineSettled) {
++            offset = base - pLog2;
++            aligned = true;
++        }
++        if (fresh && aligned) {
+             lastProbeNs = pNs;
+-            if (!aligned) {
+-                offset = base - pLog2;
+-                aligned = true;
+-            }
+             double error = base - (pLog2 + offset);
+-            offset += (Math.abs(error) > FAST_EV ? FAST_ALIGN : ALIGN) * error;
++            if (pipelineSettled) offset += (Math.abs(error) > FAST_EV ? FAST_ALIGN : ALIGN) * error;
++            else alignHeldUnsettled++;
+             reading = pLog2 + offset;
+             probeReadings++;
+             lastSource = "probe";
+-        } else if (nowNs - lastReadingNs >= FALLBACK_INTERVAL_NS
+-                && (pNs < 0 || nowNs - pNs > STALE_PROBE_NS || !Double.isFinite(pLog2))) {
+-            aligned = false;
++        } else if (fresh || (nowNs - lastReadingNs >= FALLBACK_INTERVAL_NS
++                && (pNs < 0 || nowNs - pNs > STALE_PROBE_NS || !Double.isFinite(pLog2)))) {
++            // Our reading is unavailable (beyond the ladder, no probe yet, or never aligned):
++            // follow the pipeline, but keep the learned offset for when our reading returns.
++            if (fresh) lastProbeNs = pNs;
+             reading = base;
+             fallbackReadings++;
+             lastSource = "pipeline";
+@@ -175,6 +197,13 @@ public final class M9MeterTiming1A {
+         lastReadingNs = nowNs;
+         lastReading = reading;
+         readings++;
++        if (Math.abs(reading - out) > BIG_CHANGE_EV) {
++            // A big change: go there at once; the display still glides over one interval.
++            java.util.Arrays.fill(history, reading);
++            out = reading;
++            bigChanges++;
++            return out + userEv;
++        }
+         System.arraycopy(history, 0, history, 1, history.length - 1);
+         history[0] = reading;
+         double sum = 0, weight = 0;
+@@ -196,8 +225,9 @@ public final class M9MeterTiming1A {
+                     .put("pipelineLog2", round(lastPipeline)).put("offsetEv", round(offset))
+                     .put("readings", readings).put("probeReadings", probeReadings)
+                     .put("fallbackReadings", fallbackReadings).put("deadbandHolds", deadbandHolds)
+-                    .put("resets", resets).put("targetCode", TARGET_CODE)
+-                    .put("deadbandEv", DEADBAND_EV).put("weights", "4:2:1:1");
++                    .put("resets", resets).put("bigChanges", bigChanges)
++                    .put("alignHeldUnsettled", alignHeldUnsettled).put("targetCode", TARGET_CODE)
++                    .put("deadbandEv", DEADBAND_EV).put("bigChangeEv", BIG_CHANGE_EV).put("weights", "4:2:1:1");
+         } catch (JSONException e) {
+             return new JSONObject();
+         }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9MeterTimingTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9MeterTimingTest.java
+index ea04612..eb26636 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9MeterTimingTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9MeterTimingTest.java
+@@ -12,7 +12,11 @@ import org.junit.After;
+ import org.junit.Before;
+ import org.junit.Test;
+ 
+-/** M9METERTIMING356: M9 cadence (4:2:1:1 over the last four readings) on a phone-AE-independent reading. */
++/**
++ * M9METERTIMING356: M9 cadence (4:2:1:1 over the last four readings) on a phone-AE-independent reading.
++ * M9METERTIMING357: big changes recover at M9 speed; the level offset survives ladder fallbacks and
++ * only aligns while the phone's AE is settled.
++ */
+ public class M9MeterTimingTest {
+     private static final long MS = 1_000_000L;
+     private static final double TOL = 1e-9;
+@@ -153,6 +157,52 @@ public class M9MeterTimingTest {
+         assertEquals(12.0, timing.update(now, 12.0, 0.0), TOL);
+     }
+ 
++    @Test
++    public void bigChangesSkipTheSmoothing() {
++        probe(10.0, 10.0);
++        timing.update(now, 10.0, 0.0);
++        probe(13.0, 10.0);
++        assertEquals("a 3-stop change lands at once", 13.0, timing.update(now, 13.0, 0.0), 0.02);
++        probe(13.0, 10.0);
++        assertEquals(13.0, timing.update(now, 13.0, 0.0), 0.02);
++    }
++
++    @Test
++    public void ceilingLightToDarkRoomLandsOnTheRightExposure() {
++        // Bright light: our reading 6.0, the M9 pipeline settled 0.3 EV above it.
++        probe(6.0, 6.0);
++        assertEquals(6.3, timing.update(now, 6.3, 0.0, true), TOL);
++        // Back to the dark room (needs 11.8 + 0.3). The phone's AE ramps slowly and is not settled;
++        // the ladder, still at the phone's dark reference, cannot see that far.
++        double[] ramp = {7.0, 7.5, 8.0};
++        double out = Double.NaN;
++        for (double phone : ramp) {
++            M9MeterTiming1A.observeProbe(now + 220 * MS, Math.pow(2, phone - 0.3), ladder(11.8 - (phone - 0.3)));
++            now += 250 * MS;
++            out = timing.update(now, phone, 0.0, false);
++        }
++        assertTrue("follows the phone while blind: " + out, out > 6.3 && out < 8.1);
++        // The phone is now within the ladder's reach: our reading returns.
++        M9MeterTiming1A.observeProbe(now + 220 * MS, Math.pow(2, 9.2), ladder(11.8 - 9.2));
++        now += 250 * MS;
++        assertEquals("lands on the learned level at once, not on the lagging phone",
++                12.1, timing.update(now, 9.5, 0.0, false), 0.03);
++    }
++
++    @Test
++    public void levelOnlyAlignsWhileThePhoneAeIsSettled() throws Exception {
++        probe(10.0, 10.0);
++        assertEquals(10.0, timing.update(now, 10.0, 0.0, true), TOL);
++        for (int i = 0; i < 20; i++) {
++            probe(10.0, 10.0);
++            assertEquals("searching phone AE is not trusted", 10.0, timing.update(now, 10.8, 0.0, false), TOL);
++        }
++        assertEquals(20, timing.diagnostics().getLong("alignHeldUnsettled"));
++        double last = Double.NaN;
++        for (int i = 0; i < 60; i++) { probe(10.0, 10.0); last = timing.update(now, 10.8, 0.0, true); }
++        assertEquals("once settled it aligns as before", 10.8, last, 0.1);
++    }
++
+     @Test
+     public void settingDefaultsOnAndFollowsTheStoredValue() {
+         assertFalse("no settings context keeps the previous behaviour", M9MeterTiming1A.enabled(null));
+@@ -175,5 +225,7 @@ public class M9MeterTimingTest {
+         assertEquals(1, json.getLong("probeReadings"));
+         assertEquals("4:2:1:1", json.getString("weights"));
+         assertEquals(25.0 / 256.0, json.getDouble("deadbandEv"), TOL);
++        assertEquals(2.0, json.getDouble("bigChangeEv"), TOL);
++        assertEquals(0, json.getLong("bigChanges"));
+     }
+ }
