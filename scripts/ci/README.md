@@ -94,3 +94,10 @@ runs on manual dispatch only.
 3.54 changes only the metering memory's settle test (Java). `native_delta.py ... 353 354 none`
 requires every native library to match a 3.53 rebuild. The packager checks that the
 speed-based settle is gone. The 3.53 workflow now runs on manual dispatch only.
+
+## 3.55 QUICKHOLD test candidate
+
+`build-m9cam-quickhold355.yml` reconstructs 3.44 through 3.55 with `prepare_355.py <dest>`.
+3.55 changes only the metering memory's start-up hold (Java). `native_delta.py ... 354 355 none`
+requires every native library to match a 3.54 rebuild. The 3.54 workflow now runs on manual
+dispatch only.

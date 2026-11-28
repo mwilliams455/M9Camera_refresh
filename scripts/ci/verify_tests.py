@@ -128,7 +128,9 @@ if __name__ == "__main__":
         SUITES["M9MotionHoldTest"] = 6
     memory_suite = preview_tests / "M9MeterMemoryTest.java"
     if memory_suite.is_file():
-        SUITES["M9MeterMemoryTest"] = 12 if "tenHertzHandTremorStillCountsAsSettled" in memory_suite.read_text() else 11
+        memory_text = memory_suite.read_text()
+        SUITES["M9MeterMemoryTest"] = (13 if "wanderingPhoneExposureStillHoldsOnceTheAimIsSteady" in memory_text
+                                       else 12 if "tenHertzHandTremorStillCountsAsSettled" in memory_text else 11)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

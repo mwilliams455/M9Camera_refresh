@@ -17,8 +17,10 @@ certificate = '255cb09eaddd26a9cc680786e4985372cf24d0e54bb120fc44d48f3273ff3956'
 scope = json.loads((out / 'SOURCE_VERIFICATION.json').read_text())
 integrated = scope['version'] in ('3.45-performance', '3.46-jpegperf', '3.47-jpegperf', '3.48-jpegstore', '3.49-jpegperf',
                                   '3.50-amazesimd', '3.51-centremeter', '3.52-settlemeter',
-                                  '3.53-metermemory', '3.54-steadysettle')
-steady354 = scope['version'] == '3.54-steadysettle'
+                                  '3.53-metermemory', '3.54-steadysettle',
+                                  '3.55-quickhold')
+quick355 = scope['version'] == '3.55-quickhold'
+steady354 = quick355 or scope['version'] == '3.54-steadysettle'
 memory353 = steady354 or scope['version'] == '3.53-metermemory'
 settle352 = memory353 or scope['version'] == '3.52-settlemeter'
 centre351 = settle352 or scope['version'] == '3.51-centremeter'
@@ -27,7 +29,10 @@ jpeg349 = amaze350 or scope['version'] == '3.49-jpegperf'
 jpeg348 = jpeg349 or scope['version'] == '3.48-jpegstore'
 jpeg347 = jpeg348 or scope['version'] == '3.47-jpegperf'
 jpegperf = jpeg347 or scope['version'] == '3.46-jpegperf'
-if steady354:
+if quick355:
+    version, code, filename = '3.55-quickhold', 27355, 'M9Cam_3.55_QUICKHOLD.apk'
+    stage, parent = patches / 'quickhold355', '3.54-steadysettle'
+elif steady354:
     version, code, filename = '3.54-steadysettle', 27354, 'M9Cam_3.54_STEADYSETTLE.apk'
     stage, parent = patches / 'steadysettle354', '3.53-metermemory'
 elif memory353:
@@ -174,12 +179,15 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                        'refresh_during_pan', 'AE hold', 'settleAcquireCount'):
             assert marker.encode() in dex, marker
         # The memory's own revision; its settings and plan diagnostics keep M9METERMEMORY353.
-        assert (b'M9STEADYSETTLE354' in dex) == steady354, 'steady-settle revision'
+        assert (b'M9STEADYSETTLE354' in dex) == (version == '3.54-steadysettle'), 'steady-settle revision'
         assert b'M9METERMEMORY353' in dex
     if steady354:
         for marker in ('settledTurnDeg', 'windowTurnDeg'):
             assert marker.encode() in dex, marker
         assert b'settledDegPerSec' not in dex, 'the 3.53 speed-based settle must be gone'
+    if quick355:
+        for marker in ('M9QUICKHOLD355', 'steady_aim', 'settled_reading', 'lastEngageReason'):
+            assert marker.encode() in dex, marker
         assert b'refreshing_while_moving' not in dex, 'the 3.52 motion hold must be gone'
     if jpeg349:
         for marker in ('M9JPEGPERF349_UNSYNCHRONIZED_64K_READER', 'JPEGPERF349_jpeg_encode_thread',
