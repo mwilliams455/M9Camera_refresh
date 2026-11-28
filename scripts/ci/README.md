@@ -87,3 +87,10 @@ now runs on manual dispatch only.
 rebuild at the same path. The packager checks the 3.53 dex markers, that the 3.52 motion hold is
 gone, and that the "Settle, then meter" switch is in the M9 menu only. The 3.52 workflow now
 runs on manual dispatch only.
+
+## 3.54 STEADYSETTLE test candidate
+
+`build-m9cam-steadysettle354.yml` reconstructs 3.44 through 3.54 with `prepare_354.py <dest>`.
+3.54 changes only the metering memory's settle test (Java). `native_delta.py ... 353 354 none`
+requires every native library to match a 3.53 rebuild. The packager checks that the
+speed-based settle is gone. The 3.53 workflow now runs on manual dispatch only.

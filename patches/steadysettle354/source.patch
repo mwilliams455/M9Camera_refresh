@@ -1,0 +1,242 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 1d92180..1f68bc8 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,13 +43,13 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27353
++        versionCode 27354
+         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+         ndk {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '3.53-metermemory'
++        versionName '3.54-steadysettle'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -106,7 +106,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_3.53_METERMEMORY-${variant.name}.apk"
++            outputFileName = "M9Cam_3.54_STEADYSETTLE-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterMemory1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterMemory1A.java
+index 1d1eb43..2a85587 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterMemory1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterMemory1A.java
+@@ -5,6 +5,10 @@ import org.json.JSONObject;
+ 
+ /**
+  * M9METERMEMORY353: meter once the camera is still, then remember that exposure.
++ * M9STEADYSETTLE354: "still" means the aim stayed within {@link #SETTLED_TURN_DEG} for
++ * {@link #SETTLE_NS}. A speed threshold failed on the phone: 8-12 Hz hand tremor keeps the
++ * smoothed gyroscope speed above a few degrees per second even when the view is steady, so 3.53
++ * rarely saw the phone as settled and re-metered only on its long-pan refresh.
+  *
+  * <p>Phases:
+  * <ul>
+@@ -14,7 +18,7 @@ import org.json.JSONObject;
+  *   start-up and lens-switch guard: nothing is held before the first settled reading.</li>
+  *   <li>HELD: the exposure stays put. A pan is a net turn of {@link #PAN_DEG} or more from where
+  *   the exposure was metered, however slowly it happens; small reframing and hand tremor are not.
+- *   The hold continues through a pan and the camera re-meters once the phone settles. A pan
++ *   The hold continues through a pan and the camera re-meters once the aim is steady again. A pan
+  *   longer than {@link #MAX_PAN_HOLD_NS} takes a fresh reading mid-pan. While still, a phone
+  *   reading that differs by {@link #LIGHT_CHANGE_EV} or more for {@link #LIGHT_CHANGE_NS}
+  *   (the light really changed) also re-meters; smaller wobbles are ignored.</li>
+@@ -26,12 +30,12 @@ import org.json.JSONObject;
+  * Pure state machine: the caller engages or releases the actual exposure lock.
+  */
+ public final class M9MeterMemory1A {
+-    public static final String REVISION = "M9METERMEMORY353";
+-    static final double PAN_DEG = 8.0, SETTLED_DEG_S = 4.0;
++    public static final String REVISION = "M9STEADYSETTLE354";
++    static final double PAN_DEG = 8.0, SETTLED_TURN_DEG = 0.75;
+     static final long SETTLE_NS = 300_000_000L, MAX_PAN_HOLD_NS = 2_500_000_000L;
+     static final double LIGHT_CHANGE_EV = 0.5;
+     static final long LIGHT_CHANGE_NS = 700_000_000L;
+-    static final long CONVERGE_WAIT_NS = 1_000_000_000L;
++    static final long CONVERGE_WAIT_NS = 600_000_000L;
+     static final long REHOLD_NS = 150_000_000L, REMETER_TIMEOUT_NS = 1_500_000_000L;
+     static final double STABLE_EV = 0.1;
+     static final long STABLE_NS = 250_000_000L;
+@@ -64,7 +68,13 @@ public final class M9MeterMemory1A {
+ 
+     private Phase phase = Phase.ACQUIRE;
+     private String reason = "idle";
+-    private long slowSinceNs = -1L;
++    // Recent aim (integrated turn) per update, newest at histHead, for the settled test.
++    private static final int HISTORY = 64;
++    private final long[] histNs = new long[HISTORY];
++    private final double[][] histTurn = new double[HISTORY][3];
++    private int histHead = -1, histSize;
++    private double lastWindowDeg;
++    private boolean lastSettled;
+     private boolean haveTurn, anchorSet;
+     private final double[] lastTurn = new double[3], anchorTurn = new double[3];
+     private double stableMin = Double.NaN, stableMax = Double.NaN;
+@@ -99,18 +109,15 @@ public final class M9MeterMemory1A {
+         boolean gyroFresh = f.gyroSampleNs > 0 && f.nowNs - f.gyroSampleNs <= STALE_GYRO_NS
+                 && Double.isFinite(f.speedDegS);
+         if (gyroFresh) {
+-            if (f.speedDegS <= SETTLED_DEG_S) {
+-                if (slowSinceNs < 0) slowSinceNs = f.nowNs;
+-            } else {
+-                slowSinceNs = -1L;
+-            }
+             System.arraycopy(f.turnDeg, 0, lastTurn, 0, 3);
+             haveTurn = true;
++            remember(f.nowNs, f.turnDeg);
+         } else {
+-            slowSinceNs = -1L;
++            histSize = 0;
+             haveTurn = false;
+         }
+-        boolean settled = !gyroFresh || (slowSinceNs >= 0 && f.nowNs - slowSinceNs >= SETTLE_NS);
++        boolean settled = !gyroFresh || steadyAim(f.nowNs);
++        lastSettled = settled;
+ 
+         switch (phase) {
+             case ACQUIRE: {
+@@ -243,10 +250,38 @@ public final class M9MeterMemory1A {
+ 
+     private void restart(String why) {
+         toAcquire(why);
+-        slowSinceNs = -1L;
++        histSize = 0;
+         anchorSet = false;
+     }
+ 
++    private void remember(long nowNs, double[] turn) {
++        histHead = (histHead + 1) % HISTORY;
++        histNs[histHead] = nowNs;
++        System.arraycopy(turn, 0, histTurn[histHead], 0, 3);
++        histSize = Math.min(histSize + 1, HISTORY);
++    }
++
++    /**
++     * Still: every aim in the last {@link #SETTLE_NS} lies within {@link #SETTLED_TURN_DEG} of the
++     * current one, and the history reaches back at least that far. Tremor oscillates within a
++     * fraction of a degree; a pan, even a slow one, moves further.
++     */
++    private boolean steadyAim(long nowNs) {
++        double[] current = histTurn[histHead];
++        double widest = 0.0;
++        boolean covered = false;
++        for (int k = 0; k < histSize; k++) {
++            int i = (histHead - k + HISTORY) % HISTORY;
++            if (nowNs - histNs[i] > SETTLE_NS) {
++                covered = true;
++                break;
++            }
++            widest = Math.max(widest, distance(histTurn[i], current));
++        }
++        lastWindowDeg = widest;
++        return covered && widest <= SETTLED_TURN_DEG;
++    }
++
+     private static double distance(double[] a, double[] b) {
+         double x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
+         return Math.sqrt(x * x + y * y + z * z);
+@@ -258,11 +293,13 @@ public final class M9MeterMemory1A {
+                     .put("lockHeld", lockHeld)
+                     .put("speedDegPerSec", Double.isFinite(lastSpeed) ? Math.round(lastSpeed * 10) / 10.0 : -1)
+                     .put("turnedDeg", Math.round(lastTurnedDeg * 10) / 10.0)
++                    .put("settled", lastSettled)
++                    .put("windowTurnDeg", Math.round(lastWindowDeg * 100) / 100.0)
+                     .put("lightDeltaEv", Double.isFinite(lastLightDeltaEv) ? Math.round(lastLightDeltaEv * 100) / 100.0 : 0)
+                     .put("lastRemeterReason", lastRemeterReason).put("engages", engages)
+                     .put("panRemeters", panRemeters).put("lightRemeters", lightRemeters)
+                     .put("refreshRemeters", refreshRemeters)
+-                    .put("panDeg", PAN_DEG).put("settledDegPerSec", SETTLED_DEG_S)
++                    .put("panDeg", PAN_DEG).put("settledTurnDeg", SETTLED_TURN_DEG)
+                     .put("settleMs", SETTLE_NS / 1_000_000L).put("lightChangeEv", LIGHT_CHANGE_EV)
+                     .put("lightChangeMs", LIGHT_CHANGE_NS / 1_000_000L)
+                     .put("maxPanHoldMs", MAX_PAN_HOLD_NS / 1_000_000L);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9MeterMemoryTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9MeterMemoryTest.java
+index 9c8d1e9..e419b2a 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9MeterMemoryTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9MeterMemoryTest.java
+@@ -16,7 +16,10 @@ import org.json.JSONObject;
+ import org.junit.Before;
+ import org.junit.Test;
+ 
+-/** M9METERMEMORY353: meter when still, hold through reframing and pans, re-meter in one step. */
++/**
++ * M9METERMEMORY353: meter when still, hold through reframing and pans, re-meter in one step.
++ * M9STEADYSETTLE354: "still" is a steady aim, so real 10 Hz hand tremor counts as still.
++ */
+ public class M9MeterMemoryTest {
+     private static final long MS = 1_000_000L;
+     private final M9MeterMemory1A memory = new M9MeterMemory1A();
+@@ -25,6 +28,9 @@ public class M9MeterMemoryTest {
+     private double turn;
+     private double live = 5.0;
+     private boolean gyroAvailable = true;
++    /** Amplitude in degrees of a 10 Hz hand tremor added to the aim. */
++    private double tremorDeg;
++    private double maxSpeedSeen;
+     /** Frame index (from the start of the last run) of every action other than NONE. */
+     private final List<Integer> at = new ArrayList<>();
+ 
+@@ -40,10 +46,13 @@ public class M9MeterMemoryTest {
+     private M9MeterMemory1A.Action frame(double degPerSec) {
+         now += 33 * MS;
+         turn += degPerSec * 0.033;
++        double w = 2 * Math.PI * 10.0, t = now * 1e-9;
++        double speed = Math.abs(degPerSec + tremorDeg * w * Math.cos(w * t));
++        maxSpeedSeen = Math.max(maxSpeedSeen, speed);
+         f.nowNs = now;
+-        f.speedDegS = gyroAvailable ? Math.abs(degPerSec) : Double.NaN;
++        f.speedDegS = gyroAvailable ? speed : Double.NaN;
+         f.gyroSampleNs = gyroAvailable ? now - 2 * MS : -1L;
+-        f.turnDeg[0] = turn;
++        f.turnDeg[0] = turn + tremorDeg * Math.sin(w * t);
+         f.liveLog2 = f.held ? Double.NaN : live;
+         M9MeterMemory1A.Action action = memory.update(f);
+         if (action == ENGAGE) {
+@@ -101,6 +110,19 @@ public class M9MeterMemoryTest {
+         assertTrue("600 ms instead of 250 ms", at.get(0) >= 16 && at.get(0) <= 18);
+     }
+ 
++    @Test
++    public void tenHertzHandTremorStillCountsAsSettled() {
++        tremorDeg = 0.15;
++        assertEquals("start-up holds although tremor peaks above 4 deg/s", Arrays.asList(ENGAGE), run(20, 0));
++        assertTrue(maxSpeedSeen > 8.0);
++        run(30, 20);
++        assertEquals("re-meters soon after a pan stops", Arrays.asList(RELEASE_REMETER), run(20, 0));
++        assertTrue(at.get(0) <= 10);
++        f.settleAcquireCount++;
++        assertEquals(Arrays.asList(ENGAGE), run(10, 0));
++        assertTrue("tremor alone never re-meters", run(150, 0).isEmpty());
++    }
++
+     @Test
+     public void tremorFlicksAndSmallReframingKeepTheExposure() {
+         engageWhileStill();
+@@ -138,7 +160,8 @@ public class M9MeterMemoryTest {
+         f.aeConverged = false;
+         List<M9MeterMemory1A.Action> actions = run(45, 0);
+         assertEquals(Arrays.asList(RELEASE_REMETER), actions);
+-        assertTrue("300 ms settle plus at most 1 s convergence wait", at.get(0) >= 38 && at.get(0) <= 41);
++        assertTrue("steady for 300 ms, then at most 0.6 s waiting for convergence",
++                at.get(0) >= 24 && at.get(0) <= 28);
+     }
+ 
+     @Test
+@@ -229,5 +252,7 @@ public class M9MeterMemoryTest {
+         assertEquals(0, json.getLong("lightRemeters"));
+         assertFalse(json.getBoolean("lockHeld"));
+         assertEquals(8.0, json.getDouble("panDeg"), 0.0);
++        assertEquals(0.75, json.getDouble("settledTurnDeg"), 0.0);
++        assertTrue(json.getBoolean("settled"));
+     }
+ }
