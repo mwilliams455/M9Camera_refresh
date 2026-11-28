@@ -1,0 +1,1070 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 99fc3a3..1d92180 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,13 +43,13 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27352
++        versionCode 27353
+         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+         ndk {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '3.52-settlemeter'
++        versionName '3.53-metermemory'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -106,7 +106,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_3.52_SETTLEMETER-${variant.name}.apk"
++            outputFileName = "M9Cam_3.53_METERMEMORY-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 987e78a..99f4854 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -207,9 +207,12 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     private volatile M9ExposurePlan1A m9ExposurePlan1A;
+     private final com.particlesdevs.photoncamera.m9.M9AeLock1A m9AeLock =
+             new com.particlesdevs.photoncamera.m9.M9AeLock1A();
+-    // M9SETTLEMETER352: holds the displayed exposure while the phone pans.
+-    private final com.particlesdevs.photoncamera.m9.preview.M9MotionHold1A m9MotionHold =
+-            new com.particlesdevs.photoncamera.m9.preview.M9MotionHold1A();
++    // M9METERMEMORY353: meter once the phone is still, hold through pans, re-meter on settle.
++    private final com.particlesdevs.photoncamera.m9.preview.M9MeterMemory1A m9MeterMemory =
++            new com.particlesdevs.photoncamera.m9.preview.M9MeterMemory1A();
++    private final com.particlesdevs.photoncamera.m9.preview.M9MeterMemory1A.Frame m9MeterFrame =
++            new com.particlesdevs.photoncamera.m9.preview.M9MeterMemory1A.Frame();
++    private volatile double m9LastLivePlanLog2 = Double.NaN;
+     private volatile int m9AeLockUiState = -1;
+     private final com.particlesdevs.photoncamera.m9.M9Bracket1A.Series m9Bracket =
+             new com.particlesdevs.photoncamera.m9.M9Bracket1A.Series();
+@@ -5165,6 +5168,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         clearMonoAeLockFields1F(reason);invalidateMonoExposurePlan1A();
+         m9AeLock.clear(); m9ExposurePlan1A=null;
+         com.particlesdevs.photoncamera.m9.preview.M9AutoExposure2D.reset();
++        // M9METERMEMORY353: camera close, lens switch and AE-L release start metering afresh.
++        m9MeterMemory.reset(); m9LastLivePlanLog2=Double.NaN;
++        com.particlesdevs.photoncamera.m9.preview.M9DisplayEase1A.INSTANCE.reset();
+         publishM9AeLockUi();
+         Log.d(TAG,"M9AELOCK1A clear: "+reason);
+     }
+@@ -5176,35 +5182,81 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     }
+ 
+     /**
+-     * M9SETTLEMETER352: while the phone pans, hold the displayed exposure with an automatic
+-     * metering-memory lock (never shown as AE-L); once it settles, release it and re-meter in one
+-     * step. AE-L, tap-metering, manual ISO/shutter and bracketing always take precedence.
++     * M9METERMEMORY353: meter once the phone is still and keep that exposure (an automatic
++     * metering-memory lock, never shown as AE-L). Turning to a new view and stopping, a real
++     * change of light, or a long pan re-meters in one step. AE-L, tap-metering, manual ISO or
++     * shutter and bracketing always take precedence.
+      */
+-    private void updateM9MotionHold352() {
++    private void updateM9MeterMemory353(CaptureResult observation) {
+         long nowNs = SystemClock.elapsedRealtimeNanos();
+-        boolean allowed = com.particlesdevs.photoncamera.m9.preview.M9SettleMeter1A.enabled()
++        com.particlesdevs.photoncamera.m9.preview.M9MeterMemory1A.Frame f = m9MeterFrame;
++        f.nowNs = nowNs;
++        f.allowed = com.particlesdevs.photoncamera.m9.preview.M9SettleMeter1A.enabled()
+                 && !m9AeLock.isUserLocked()
+                 && paramController.getCurrentExposureValue() <= 0
+                 && paramController.getCurrentISOValue() <= 0
+                 && com.particlesdevs.photoncamera.m9.preview.M9TapMeter1A.selection(nowNs) == null
+                 && !isM9BracketActive();
++        f.held = m9AeLock.isAutomaticHold();
+         com.particlesdevs.photoncamera.control.Gyro gyro = PhotonCamera.getGyro();
+-        double speed = gyro != null ? gyro.angularSpeedDegPerSec() : Double.NaN;
+-        long sampleNs = gyro != null ? gyro.angularSampleNs() : -1L;
+-        boolean hold = m9MotionHold.update(nowNs, speed, sampleNs, allowed);
+-        if (hold && !m9AeLock.isLocked()) {
+-            M9ExposurePlan1A displayed = getM9DisplayedExposurePlan1A(nowNs);
+-            if (m9AeLock.engageAutomatic(displayed, m9AeLockContext(), SystemClock.elapsedRealtime())) {
+-                m9ExposurePlan1A = null;
++        f.speedDegS = gyro != null ? gyro.angularSpeedDegPerSec() : Double.NaN;
++        f.gyroSampleNs = gyro != null ? gyro.angularSampleNs() : -1L;
++        if (gyro != null) gyro.turnDegrees(f.turnDeg);
++        f.liveLog2 = f.held ? Double.NaN : m9LastLivePlanLog2;
++        f.referenceLog2 = neutralReferenceLog2M9353(observation);
++        Integer aeState = observation.get(CaptureResult.CONTROL_AE_STATE);
++        f.aeConverged = aeState == null || aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED
++                || aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
++                || aeState == CaptureResult.CONTROL_AE_STATE_LOCKED;
++        f.placementAcquired = com.particlesdevs.photoncamera.m9.preview.M9AutoExposure2D.placementAcquired();
++        f.settleAcquireCount = com.particlesdevs.photoncamera.m9.preview.M9AutoExposure2D.settleAcquireCount();
++        switch (m9MeterMemory.update(f)) {
++            case ENGAGE: {
++                if (m9AeLock.isLocked()) break;
++                M9ExposurePlan1A displayed = getM9DisplayedExposurePlan1A(nowNs);
++                if (displayed != null && m9AeLock.engageAutomatic(displayed, m9AeLockContext(),
++                        SystemClock.elapsedRealtime())) {
++                    m9ExposurePlan1A = null;
++                    m9MeterMemory.onEngaged(nowNs,
++                            log2M9Energy353(displayed.referenceIso, displayed.referenceExposureNs));
++                }
++                break;
+             }
+-        } else if (!hold && m9AeLock.releaseAutomatic()) {
+-            m9ExposurePlan1A = null;
+-            com.particlesdevs.photoncamera.m9.preview.M9AutoExposure2D.settleAfterHold(nowNs);
++            case RELEASE_REMETER:
++                if (m9AeLock.releaseAutomatic()) m9ExposurePlan1A = null;
++                com.particlesdevs.photoncamera.m9.preview.M9AutoExposure2D.settleAfterHold(nowNs);
++                break;
++            case RELEASE:
++                if (m9AeLock.releaseAutomatic()) m9ExposurePlan1A = null;
++                break;
++            default:
++                break;
+         }
+     }
+ 
+-    org.json.JSONObject m9MotionHoldDiagnostics352() {
+-        return m9MotionHold.diagnostics(SystemClock.elapsedRealtimeNanos(), m9AeLock.isAutomaticHold());
++    private static double log2M9Energy353(int iso, long exposureNs) {
++        if (iso <= 0 || exposureNs <= 0L) return Double.NaN;
++        return Math.log(M9ExposurePlan1A.energy(iso, exposureNs)) / Math.log(2.0);
++    }
++
++    /** The phone's current reading through the same neutral allocation every plan uses. */
++    private double neutralReferenceLog2M9353(CaptureResult observation) {
++        Integer iso = observation.get(CaptureResult.SENSOR_SENSITIVITY);
++        Long time = observation.get(CaptureResult.SENSOR_EXPOSURE_TIME);
++        if (iso == null || iso <= 0 || time == null || time <= 0) return Double.NaN;
++        IsoExpoSelector.ExpoPair reference = IsoExpoSelector.neutralReferenceForAeLock1A(this, iso, time,
++                com.particlesdevs.photoncamera.m9.M9AutoIsoRuntime.snapshot());
++        return reference == null ? Double.NaN : log2M9Energy353(reference.iso, reference.exposure);
++    }
++
++    org.json.JSONObject m9MeterMemoryDiagnostics353() {
++        return m9MeterMemory.diagnostics(m9AeLock.isAutomaticHold());
++    }
++
++    /** M9METERMEMORY353: status-line tag while the metering memory holds the exposure. */
++    public String m9AeHoldBadge353() {
++        return com.particlesdevs.photoncamera.m9.preview.M9SettleMeter1A.enabled()
++                && m9AeLock.isAutomaticHold() ? "AE hold" : null;
+     }
+ 
+     public boolean toggleM9AeLock() {
+@@ -5314,7 +5366,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     /** Lock projection replaces re-metering, while each real preview observation stays fresh. */
+     public M9ExposurePlan1A createM9ExposurePlan1A(CaptureResult observation) {
+         if (!isCameraResumed || !paramController.useM9ExposurePlan1A() || observation==null) return null;
+-        updateM9MotionHold352();
++        updateM9MeterMemory353(observation);
+         com.particlesdevs.photoncamera.m9.M9AeLock1A.Context context=m9AeLockContext();
+         long token=syncM9AeLockContext(context);
+         M9ExposurePlan1A plan;
+@@ -5337,6 +5389,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         } else {
+             plan=IsoExpoSelector.planM9LiveExposure1A(this,observation);
+         }
++        m9LastLivePlanLog2 = !m9AeLock.isLocked() && plan!=null ? log2M9Energy353(plan.iso,plan.exposureNs) : Double.NaN;
+         syncM9AeLockContext(m9AeLockContext());
+         return isCameraResumed ? m9AeLock.stamp(plan,context,token) : null;
+     }
+@@ -5747,7 +5800,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+ 
+             final long[] baseFrameNumber = {0};
+             final int[] maxFrameCount = {frameCount};
+-            com.particlesdevs.photoncamera.m9.preview.M9SettleMeter1A.recordShutter(m9MotionHoldDiagnostics352());
++            com.particlesdevs.photoncamera.m9.preview.M9SettleMeter1A.recordShutter(m9MeterMemoryDiagnostics353());
+             com.particlesdevs.photoncamera.m9.preview.M9ShutterTrace1A.begin(m9LivePairPreviewSnapshot1P, mTextureView);
+             final AtomicBoolean m9LivePairWritten1P = new AtomicBoolean(false);
+ 
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/control/Gyro.java b/app/src/main/java/com/particlesdevs/photoncamera/control/Gyro.java
+index 6538830..e5f0f47 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/control/Gyro.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/control/Gyro.java
+@@ -139,6 +139,20 @@ public class Gyro {
+     /** Timestamp of the newest gyroscope sample (elapsed-realtime nanoseconds), or -1. */
+     public long angularSampleNs() { return angularSampleNs; }
+ 
++    // M9METERMEMORY353: net turn since the camera opened, integrated per axis (radians). Hand
++    // tremor oscillates and cancels; a pan accumulates. Gaps longer than 100 ms are skipped.
++    private final Object rotationLock = new Object();
++    private double turnX, turnY, turnZ;
++
++    /** Copies the integrated per-axis turn in degrees into {@code outDeg}. */
++    public void turnDegrees(double[] outDeg) {
++        synchronized (rotationLock) {
++            outDeg[0] = Math.toDegrees(turnX);
++            outDeg[1] = Math.toDegrees(turnY);
++            outDeg[2] = Math.toDegrees(turnZ);
++        }
++    }
++
+     private void trackAngularSpeed(SensorEvent event) {
+         if (event.values == null || event.values.length < 3) return;
+         float wx = event.values[0], wy = event.values[1], wz = event.values[2];
+@@ -147,6 +161,13 @@ public class Gyro {
+         float dt = last > 0 ? Math.max(0f, Math.min(.2f, (event.timestamp - last) * 1e-9f)) : .04f;
+         float alpha = dt / (.04f + dt);
+         angularSpeedRadPerSec = last > 0 ? angularSpeedRadPerSec + alpha * (speed - angularSpeedRadPerSec) : speed;
++        if (last > 0 && dt > 0f && dt <= .1f) {
++            synchronized (rotationLock) {
++                turnX += wx * dt;
++                turnY += wy * dt;
++                turnZ += wz * dt;
++            }
++        }
+         angularSampleNs = event.timestamp;
+     }
+ 
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/M9AeLock1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/M9AeLock1A.java
+index 047fed8..350067c 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/M9AeLock1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/M9AeLock1A.java
+@@ -31,7 +31,7 @@ public final class M9AeLock1A {
+     private Context context;
+     private long generation=1;
+     private M9ExposurePlan1A source;
+-    /** M9SETTLEMETER352: true while the hold was engaged automatically for phone motion. */
++    /** M9SETTLEMETER352/M9METERMEMORY353: true while the hold was engaged automatically (metering memory). */
+     private boolean automatic;
+ 
+     public synchronized long context(Context next) {
+@@ -52,7 +52,7 @@ public final class M9AeLock1A {
+         return false;
+     }
+ 
+-    /** M9SETTLEMETER352: hold the displayed exposure while the phone pans. Never replaces AE-L. */
++    /** M9SETTLEMETER352/M9METERMEMORY353: hold the displayed exposure automatically. Never replaces AE-L. */
+     public synchronized boolean engageAutomatic(M9ExposurePlan1A displayed, Context current, long nowMs) {
+         if (source!=null) return false;
+         if (!engageInternal(displayed,current,nowMs)) return false;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9AutoExposure2D.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9AutoExposure2D.java
+index 031b884..3961e8e 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9AutoExposure2D.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9AutoExposure2D.java
+@@ -73,6 +73,8 @@ public final class M9AutoExposure2D {
+     private static final long SETTLE_ACQUIRE_MAX_AGE_NS=1500000000L;
+     private static boolean settleAcquirePending, settleAcquireApplied;
+     private static long settleAcquireArmNs=-1;
++    // M9METERMEMORY353: counts one-step re-meters so the meter memory knows when to hold again.
++    private static long settleAcquireCount;
+     private static final M9RegionalClipQualification1A regionalClipQualification=new M9RegionalClipQualification1A();
+     private static boolean placementAcquired;
+     private static String historyStatus="";
+@@ -142,6 +144,12 @@ public final class M9AutoExposure2D {
+         settleAcquirePending=true;settleAcquireApplied=false;settleAcquireArmNs=nowNs;
+     }
+ 
++    /** M9METERMEMORY353: number of one-step re-meters applied so far (never reset). */
++    public static synchronized long settleAcquireCount() { return settleAcquireCount; }
++
++    /** M9METERMEMORY353: whether placement has reached its target since the last reset. */
++    public static synchronized boolean placementAcquired() { return placementAcquired; }
++
+     public static synchronized void reset() {
+         settleAcquirePending=false;settleAcquireApplied=false;settleAcquireArmNs=-1;
+         M9TrackedSubjectMeter.clear();
+@@ -701,7 +709,7 @@ public final class M9AutoExposure2D {
+             // which is already bounded by the highlight and headroom limits above.
+             if(settleAcquirePending&&freshSample) {
+                 if(!hardSafetyRelease)result=target;
+-                settleAcquirePending=false;settleAcquireApplied=true;
++                settleAcquirePending=false;settleAcquireApplied=true;settleAcquireCount++;
+             }
+             // M9STEADYGATE351: a single quarter-stop move towards a target at most one
+             // step away must persist for a second; safety releases, highlight
+@@ -915,6 +923,7 @@ public final class M9AutoExposure2D {
+                     .put("settleMeterRevision",M9SettleMeter1A.REVISION)
+                     .put("settleAcquireApplied",settleAcquireApplied)
+                     .put("settleAcquirePending",settleAcquirePending)
++                    .put("settleAcquireCount",settleAcquireCount)
+                     .put("multifieldTopology","4x6_24_regions_rendered_neutral_reference")
+                     .put("multifieldBorrowedArchitecture","M10R_4x6_topology_only_not_numerical_parity")
+                     .put("multifieldProposedBody",proposedBody.json())
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterMemory1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterMemory1A.java
+new file mode 100644
+index 0000000..1d1eb43
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterMemory1A.java
+@@ -0,0 +1,273 @@
++package com.particlesdevs.photoncamera.m9.preview;
++
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/**
++ * M9METERMEMORY353: meter once the camera is still, then remember that exposure.
++ *
++ * <p>Phases:
++ * <ul>
++ *   <li>ACQUIRE: live metering (as before) until the phone's AE has converged, the live exposure
++ *   has stayed within {@link #STABLE_EV} for {@link #STABLE_NS} after M9 placement reached its
++ *   target ({@link #STABLE_UNACQUIRED_NS} without a placement decision) and the phone is still. Then the shown exposure is held. This is also the
++ *   start-up and lens-switch guard: nothing is held before the first settled reading.</li>
++ *   <li>HELD: the exposure stays put. A pan is a net turn of {@link #PAN_DEG} or more from where
++ *   the exposure was metered, however slowly it happens; small reframing and hand tremor are not.
++ *   The hold continues through a pan and the camera re-meters once the phone settles. A pan
++ *   longer than {@link #MAX_PAN_HOLD_NS} takes a fresh reading mid-pan. While still, a phone
++ *   reading that differs by {@link #LIGHT_CHANGE_EV} or more for {@link #LIGHT_CHANGE_NS}
++ *   (the light really changed) also re-meters; smaller wobbles are ignored.</li>
++ *   <li>AWAIT_CONVERGENCE: still held while the phone's AE finishes adjusting after the pan,
++ *   for at most {@link #CONVERGE_WAIT_NS}.</li>
++ *   <li>REMETER: released; the next fresh reading applies its full target in one step, which is
++ *   held again {@link #REHOLD_NS} after it appears.</li>
++ * </ul>
++ * Pure state machine: the caller engages or releases the actual exposure lock.
++ */
++public final class M9MeterMemory1A {
++    public static final String REVISION = "M9METERMEMORY353";
++    static final double PAN_DEG = 8.0, SETTLED_DEG_S = 4.0;
++    static final long SETTLE_NS = 300_000_000L, MAX_PAN_HOLD_NS = 2_500_000_000L;
++    static final double LIGHT_CHANGE_EV = 0.5;
++    static final long LIGHT_CHANGE_NS = 700_000_000L;
++    static final long CONVERGE_WAIT_NS = 1_000_000_000L;
++    static final long REHOLD_NS = 150_000_000L, REMETER_TIMEOUT_NS = 1_500_000_000L;
++    static final double STABLE_EV = 0.1;
++    static final long STABLE_NS = 250_000_000L;
++    /** Without an M9 placement decision (auto lift off or not eligible) wait a little longer. */
++    static final long STABLE_UNACQUIRED_NS = 600_000_000L;
++    static final long STALE_GYRO_NS = 200_000_000L;
++
++    public enum Action { NONE, ENGAGE, RELEASE_REMETER, RELEASE }
++
++    public enum Phase { ACQUIRE, HELD, AWAIT_CONVERGENCE, REMETER }
++
++    /** One preview frame's inputs; reused by the caller. */
++    public static final class Frame {
++        public long nowNs;
++        /** Setting on, no AE-L, tap-metering, manual exposure or bracket. */
++        public boolean allowed;
++        /** The automatic hold is currently engaged on the exposure lock. */
++        public boolean held;
++        public double speedDegS = Double.NaN;
++        public long gyroSampleNs = -1L;
++        /** Integrated per-axis turn in degrees (same origin for every frame). */
++        public final double[] turnDeg = new double[3];
++        /** log2 energy of the latest live plan; NaN while held or unknown. */
++        public double liveLog2 = Double.NaN;
++        /** log2 energy of the phone's current neutral reference; NaN if unknown. */
++        public double referenceLog2 = Double.NaN;
++        public boolean aeConverged, placementAcquired;
++        public long settleAcquireCount;
++    }
++
++    private Phase phase = Phase.ACQUIRE;
++    private String reason = "idle";
++    private long slowSinceNs = -1L;
++    private boolean haveTurn, anchorSet;
++    private final double[] lastTurn = new double[3], anchorTurn = new double[3];
++    private double stableMin = Double.NaN, stableMax = Double.NaN;
++    private long stableSinceNs = -1L;
++    private double heldReferenceLog2 = Double.NaN;
++    private boolean panPending, refreshInProgress;
++    private long panStartNs = -1L, lightSinceNs = -1L;
++    private long awaitSinceNs = -1L;
++    private boolean awaitNeedsConvergence;
++    private long remeterSinceNs = -1L, acquireCountAtRelease, acquiredAtNs = -1L;
++    private double lastSpeed = Double.NaN, lastTurnedDeg, lastLightDeltaEv = Double.NaN;
++    private String lastRemeterReason = "none";
++    private long engages, panRemeters, lightRemeters, refreshRemeters;
++
++    public synchronized Phase phase() { return phase; }
++
++    public synchronized String reason() { return reason; }
++
++    /** Camera closed, AE-L released or the hold was otherwise invalidated: start metering afresh. */
++    public synchronized void reset() {
++        restart("reset");
++    }
++
++    public synchronized Action update(Frame f) {
++        lastSpeed = f.speedDegS;
++        if (!f.allowed) {
++            restart("not_allowed");
++            return f.held ? Action.RELEASE : Action.NONE;
++        }
++        if ((phase == Phase.HELD || phase == Phase.AWAIT_CONVERGENCE) && !f.held) toAcquire("hold_lost");
++
++        boolean gyroFresh = f.gyroSampleNs > 0 && f.nowNs - f.gyroSampleNs <= STALE_GYRO_NS
++                && Double.isFinite(f.speedDegS);
++        if (gyroFresh) {
++            if (f.speedDegS <= SETTLED_DEG_S) {
++                if (slowSinceNs < 0) slowSinceNs = f.nowNs;
++            } else {
++                slowSinceNs = -1L;
++            }
++            System.arraycopy(f.turnDeg, 0, lastTurn, 0, 3);
++            haveTurn = true;
++        } else {
++            slowSinceNs = -1L;
++            haveTurn = false;
++        }
++        boolean settled = !gyroFresh || (slowSinceNs >= 0 && f.nowNs - slowSinceNs >= SETTLE_NS);
++
++        switch (phase) {
++            case ACQUIRE: {
++                observeStability(f.liveLog2, f.nowNs);
++                reason = "metering";
++                long needed = f.placementAcquired ? STABLE_NS : STABLE_UNACQUIRED_NS;
++                if (f.aeConverged && settled && stable(f.nowNs, needed)) return Action.ENGAGE;
++                return Action.NONE;
++            }
++            case REMETER: {
++                reason = "remetering";
++                if (f.settleAcquireCount != acquireCountAtRelease) {
++                    if (acquiredAtNs < 0) acquiredAtNs = f.nowNs;
++                    return f.nowNs - acquiredAtNs >= REHOLD_NS ? Action.ENGAGE : Action.NONE;
++                }
++                if (f.nowNs - remeterSinceNs >= REMETER_TIMEOUT_NS) {
++                    // No fresh probe arrived: fall back to the ordinary settled reading.
++                    toAcquire("remeter_timeout");
++                    observeStability(f.liveLog2, f.nowNs);
++                }
++                return Action.NONE;
++            }
++            case AWAIT_CONVERGENCE:
++                return awaitConvergence(f);
++            case HELD:
++            default: {
++                if (!anchorSet && haveTurn) {
++                    System.arraycopy(lastTurn, 0, anchorTurn, 0, 3);
++                    anchorSet = true;
++                }
++                lastTurnedDeg = haveTurn && anchorSet ? distance(lastTurn, anchorTurn) : 0.0;
++                boolean panning = panPending || lastTurnedDeg >= PAN_DEG;
++                if (panning) {
++                    if (panStartNs < 0) panStartNs = f.nowNs;
++                    lightSinceNs = -1L;
++                    if (settled) return beginRemeter(f, true, "settled_after_pan");
++                    if (f.nowNs - panStartNs >= MAX_PAN_HOLD_NS) return beginRemeter(f, false, "refresh_during_pan");
++                    reason = "holding_pan";
++                    return Action.NONE;
++                }
++                panStartNs = -1L;
++                reason = "memory";
++                double delta = f.referenceLog2 - heldReferenceLog2;
++                lastLightDeltaEv = delta;
++                if (Double.isFinite(delta) && Math.abs(delta) >= LIGHT_CHANGE_EV) {
++                    if (lightSinceNs < 0) lightSinceNs = f.nowNs;
++                    if (f.nowNs - lightSinceNs >= LIGHT_CHANGE_NS) return beginRemeter(f, true, "light_changed");
++                } else {
++                    lightSinceNs = -1L;
++                }
++                return Action.NONE;
++            }
++        }
++    }
++
++    /**
++     * The caller engaged the hold after {@link Action#ENGAGE}.
++     *
++     * @param heldReferenceLog2 log2 energy of the phone reference behind the held exposure
++     */
++    public synchronized void onEngaged(long nowNs, double heldReferenceLog2) {
++        phase = Phase.HELD;
++        reason = "memory";
++        this.heldReferenceLog2 = heldReferenceLog2;
++        anchorSet = haveTurn;
++        if (haveTurn) System.arraycopy(lastTurn, 0, anchorTurn, 0, 3);
++        lightSinceNs = -1L;
++        panPending = refreshInProgress;
++        refreshInProgress = false;
++        panStartNs = panPending ? nowNs : -1L;
++        engages++;
++    }
++
++    private Action beginRemeter(Frame f, boolean needsConvergence, String why) {
++        phase = Phase.AWAIT_CONVERGENCE;
++        awaitSinceNs = f.nowNs;
++        awaitNeedsConvergence = needsConvergence;
++        refreshInProgress = "refresh_during_pan".equals(why);
++        panPending = false;
++        panStartNs = -1L;
++        lightSinceNs = -1L;
++        lastRemeterReason = why;
++        if (refreshInProgress) refreshRemeters++;
++        else if ("light_changed".equals(why)) lightRemeters++;
++        else panRemeters++;
++        return awaitConvergence(f);
++    }
++
++    private Action awaitConvergence(Frame f) {
++        reason = "awaiting_convergence";
++        if (!awaitNeedsConvergence || f.aeConverged || f.nowNs - awaitSinceNs >= CONVERGE_WAIT_NS) {
++            phase = Phase.REMETER;
++            remeterSinceNs = f.nowNs;
++            acquireCountAtRelease = f.settleAcquireCount;
++            acquiredAtNs = -1L;
++            reason = "remetering";
++            return Action.RELEASE_REMETER;
++        }
++        return Action.NONE;
++    }
++
++    private void observeStability(double log2, long nowNs) {
++        if (!Double.isFinite(log2)) {
++            stableMin = stableMax = Double.NaN;
++            stableSinceNs = -1L;
++            return;
++        }
++        if (stableSinceNs < 0 || Math.max(stableMax, log2) - Math.min(stableMin, log2) > STABLE_EV) {
++            stableMin = stableMax = log2;
++            stableSinceNs = nowNs;
++        } else {
++            stableMin = Math.min(stableMin, log2);
++            stableMax = Math.max(stableMax, log2);
++        }
++    }
++
++    private boolean stable(long nowNs, long neededNs) {
++        return stableSinceNs >= 0 && nowNs - stableSinceNs >= neededNs;
++    }
++
++    private void toAcquire(String why) {
++        phase = Phase.ACQUIRE;
++        reason = why;
++        stableMin = stableMax = Double.NaN;
++        stableSinceNs = -1L;
++        panPending = refreshInProgress = false;
++        panStartNs = lightSinceNs = -1L;
++        heldReferenceLog2 = Double.NaN;
++    }
++
++    private void restart(String why) {
++        toAcquire(why);
++        slowSinceNs = -1L;
++        anchorSet = false;
++    }
++
++    private static double distance(double[] a, double[] b) {
++        double x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
++        return Math.sqrt(x * x + y * y + z * z);
++    }
++
++    public synchronized JSONObject diagnostics(boolean lockHeld) {
++        try {
++            return new JSONObject().put("revision", REVISION).put("phase", phase.name()).put("reason", reason)
++                    .put("lockHeld", lockHeld)
++                    .put("speedDegPerSec", Double.isFinite(lastSpeed) ? Math.round(lastSpeed * 10) / 10.0 : -1)
++                    .put("turnedDeg", Math.round(lastTurnedDeg * 10) / 10.0)
++                    .put("lightDeltaEv", Double.isFinite(lastLightDeltaEv) ? Math.round(lastLightDeltaEv * 100) / 100.0 : 0)
++                    .put("lastRemeterReason", lastRemeterReason).put("engages", engages)
++                    .put("panRemeters", panRemeters).put("lightRemeters", lightRemeters)
++                    .put("refreshRemeters", refreshRemeters)
++                    .put("panDeg", PAN_DEG).put("settledDegPerSec", SETTLED_DEG_S)
++                    .put("settleMs", SETTLE_NS / 1_000_000L).put("lightChangeEv", LIGHT_CHANGE_EV)
++                    .put("lightChangeMs", LIGHT_CHANGE_NS / 1_000_000L)
++                    .put("maxPanHoldMs", MAX_PAN_HOLD_NS / 1_000_000L);
++        } catch (JSONException e) {
++            return new JSONObject();
++        }
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MotionHold1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MotionHold1A.java
+deleted file mode 100644
+index a62a91e..0000000
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MotionHold1A.java
++++ /dev/null
+@@ -1,104 +0,0 @@
+-package com.particlesdevs.photoncamera.m9.preview;
+-
+-import org.json.JSONException;
+-import org.json.JSONObject;
+-
+-/**
+- * M9SETTLEMETER352: decides from gyroscope speed whether the displayed exposure should be held.
+- *
+- * Moving: the phone turns faster than {@link #MOVING_DEG_S} for {@link #MOVING_CONFIRM_NS}.
+- * Settled: slower than {@link #SETTLED_DEG_S} continuously for {@link #SETTLE_NS}. Between the
+- * two thresholds the state does not change, so hand tremor neither starts nor ends a hold.
+- * A hold lasting {@link #MAX_HOLD_NS} pauses for {@link #REFRESH_NS} of live metering so a long
+- * walk or pan still follows the light. Missing or stale gyroscope data never holds.
+- * Pure state machine: the caller engages or releases the actual exposure lock.
+- */
+-public final class M9MotionHold1A {
+-    public static final String REVISION = "M9SETTLEMETER352";
+-    static final double MOVING_DEG_S = 12.0, SETTLED_DEG_S = 4.0;
+-    static final long MOVING_CONFIRM_NS = 50_000_000L, SETTLE_NS = 300_000_000L;
+-    static final long MAX_HOLD_NS = 2_500_000_000L, REFRESH_NS = 350_000_000L;
+-    static final long STALE_GYRO_NS = 200_000_000L;
+-
+-    private boolean moving;
+-    private long fastSinceNs = -1, slowSinceNs = -1, holdSinceNs = -1, refreshUntilNs = -1;
+-    private double lastSpeed;
+-    private long lastHoldMs, holds;
+-    private String reason = "idle";
+-
+-    public synchronized void reset() {
+-        moving = false;
+-        fastSinceNs = slowSinceNs = holdSinceNs = refreshUntilNs = -1;
+-        reason = "reset";
+-    }
+-
+-    /**
+-     * @param nowNs        elapsed-realtime clock
+-     * @param speedDegS    smoothed gyroscope speed
+-     * @param gyroSampleNs timestamp of the newest gyroscope sample (same clock), or -1
+-     * @param allowed      the hold may apply (setting on, no AE-L, tap, manual exposure, bracket)
+-     * @return whether the displayed exposure should be held now
+-     */
+-    public synchronized boolean update(long nowNs, double speedDegS, long gyroSampleNs, boolean allowed) {
+-        lastSpeed = speedDegS;
+-        boolean fresh = gyroSampleNs > 0 && nowNs - gyroSampleNs <= STALE_GYRO_NS && Double.isFinite(speedDegS);
+-        if (!allowed || !fresh) {
+-            endHold(nowNs);
+-            moving = false;
+-            fastSinceNs = slowSinceNs = -1;
+-            reason = !allowed ? "not_allowed" : "gyro_unavailable";
+-            return false;
+-        }
+-        if (speedDegS >= MOVING_DEG_S) {
+-            slowSinceNs = -1;
+-            if (fastSinceNs < 0) fastSinceNs = nowNs;
+-            if (!moving && nowNs - fastSinceNs >= MOVING_CONFIRM_NS) moving = true;
+-        } else if (speedDegS <= SETTLED_DEG_S) {
+-            fastSinceNs = -1;
+-            if (slowSinceNs < 0) slowSinceNs = nowNs;
+-            if (moving && nowNs - slowSinceNs >= SETTLE_NS) moving = false;
+-        } else {
+-            fastSinceNs = -1;
+-            slowSinceNs = -1;
+-        }
+-        if (!moving) {
+-            endHold(nowNs);
+-            refreshUntilNs = -1;
+-            reason = "settled";
+-            return false;
+-        }
+-        if (refreshUntilNs >= 0) {
+-            if (nowNs < refreshUntilNs) { reason = "refreshing_while_moving"; return false; }
+-            refreshUntilNs = -1;
+-        }
+-        if (holdSinceNs < 0) { holdSinceNs = nowNs; holds++; }
+-        if (nowNs - holdSinceNs >= MAX_HOLD_NS) {
+-            endHold(nowNs);
+-            refreshUntilNs = nowNs + REFRESH_NS;
+-            reason = "refreshing_while_moving";
+-            return false;
+-        }
+-        reason = "holding_while_moving";
+-        return true;
+-    }
+-
+-    private void endHold(long nowNs) {
+-        if (holdSinceNs >= 0) lastHoldMs = (nowNs - holdSinceNs) / 1_000_000L;
+-        holdSinceNs = -1;
+-    }
+-
+-    public synchronized boolean moving() { return moving; }
+-
+-    public synchronized JSONObject diagnostics(long nowNs, boolean lockHeld) {
+-        try {
+-            return new JSONObject().put("revision", REVISION).put("moving", moving).put("reason", reason)
+-                    .put("lockHeld", lockHeld).put("speedDegPerSec", Math.round(lastSpeed * 10) / 10.0)
+-                    .put("holdElapsedMs", holdSinceNs < 0 ? 0 : (nowNs - holdSinceNs) / 1_000_000L)
+-                    .put("lastHoldMs", lastHoldMs).put("holds", holds)
+-                    .put("movingDegPerSec", MOVING_DEG_S).put("settledDegPerSec", SETTLED_DEG_S)
+-                    .put("settleMs", SETTLE_NS / 1_000_000L).put("maxHoldMs", MAX_HOLD_NS / 1_000_000L);
+-        } catch (JSONException e) {
+-            return new JSONObject();
+-        }
+-    }
+-}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9SettleMeter1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9SettleMeter1A.java
+index 944667d..e393c04 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9SettleMeter1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9SettleMeter1A.java
+@@ -4,15 +4,16 @@ import com.particlesdevs.photoncamera.app.PhotonCamera;
+ import com.particlesdevs.photoncamera.settings.SettingsManager;
+ 
+ /**
+- * M9SETTLEMETER352 setting: "Settle, then meter" (default on).
++ * "Settle, then meter" setting (default on), introduced by M9SETTLEMETER352.
+  *
+- * On: the displayed exposure is held while the phone pans ({@link M9MotionHold1A}), re-metered in
+- * one step once it settles, single quarter-stop flicker is held ({@link M9PlacementSteadyGate1A})
+- * and visible exposure steps glide on screen ({@link M9DisplayEase1A}). Off: continuous metering.
++ * On (M9METERMEMORY353): the camera meters once the phone is still and keeps that exposure
++ * ({@link M9MeterMemory1A}) until the phone turns to a new view and settles, or the light changes
++ * by half a stop; each re-meter is one step that glides on screen ({@link M9DisplayEase1A}), and
++ * single quarter-stop flicker is held ({@link M9PlacementSteadyGate1A}). Off: continuous metering.
+  */
+ public final class M9SettleMeter1A {
+     public static final String KEY = "pref_m9_settle_meter";
+-    public static final String REVISION = "M9SETTLEMETER352";
++    public static final String REVISION = "M9METERMEMORY353";
+     private static volatile String lastShutter = "{}";
+ 
+     private M9SettleMeter1A() {}
+@@ -31,7 +32,7 @@ public final class M9SettleMeter1A {
+         }
+     }
+ 
+-    /** Motion-hold state when the shutter was pressed, for that photo's diagnostics. */
++    /** Metering-memory state when the shutter was pressed, for that photo's diagnostics. */
+     public static void recordShutter(org.json.JSONObject state) {
+         lastShutter = state == null ? "{}" : state.toString();
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java
+index bce966c..ab16d47 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java
+@@ -1202,7 +1202,7 @@ public final class M9R35Renderer {
+             diag.put("jpegOverlapWaitElapsedMs", jpegOverlapWaitElapsedMs346);
+             diag.put("centreMetering351", centreMeteringDiagnostics351(captureRequest, captureResult));
+             try {
+-                diag.put("settleMeter352", new JSONObject(
++                diag.put("meterMemory353", new JSONObject(
+                         com.particlesdevs.photoncamera.m9.preview.M9SettleMeter1A.lastShutter()));
+             } catch (org.json.JSONException ignored) { }
+             diag.put("mediaStoreReserveElapsedMs", mediaStoreReserveElapsedMs349);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/FocusAreaTouchController.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/FocusAreaTouchController.java
+index 263a5cd..3a27d08 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/FocusAreaTouchController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/FocusAreaTouchController.java
+@@ -161,7 +161,9 @@ final class FocusAreaTouchController {
+         String who=overlay.getVisibility()==View.VISIBLE
+                 &&overlay.getContentDescription()!=null?
+                     overlay.getContentDescription().toString():"No subject";
+-        if(badge!=null)badge.update(name+" | "+who+" | "+af);
++        // M9METERMEMORY353: show when the metering memory is holding the exposure.
++        String aeHold=capture==null?null:capture.m9AeHoldBadge353();
++        if(badge!=null)badge.update(name+" | "+who+" | "+af+(aeHold!=null?" | "+aeHold:""));
+     }
+     private boolean semanticEnabled(){
+         if(PhotonCamera.getSettingsManagerStatic()==null)return false;
+diff --git a/app/src/main/res/values/m9_menu.xml b/app/src/main/res/values/m9_menu.xml
+index d2216d5..2e9cfbf 100644
+--- a/app/src/main/res/values/m9_menu.xml
++++ b/app/src/main/res/values/m9_menu.xml
+@@ -31,5 +31,5 @@
+     <string name="m9_centre_metering_title">Centre-weighted metering</string>
+     <string name="m9_centre_metering_summary">Meter the middle of the frame like the M9. Off: the phone\'s whole-frame metering.</string>
+     <string name="m9_settle_meter_title">Settle, then meter</string>
+-    <string name="m9_settle_meter_summary">Hold exposure while the phone pans and re-meter in one smooth step once it settles. Small quarter-stop changes wait until they persist. Off: continuous metering.</string>
++    <string name="m9_settle_meter_summary">Meter once the phone is still and keep that exposure until you turn to a new view or the light changes by half a stop; each change is one smooth step. Off: continuous metering.</string>
+ </resources>
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9MeterMemoryTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9MeterMemoryTest.java
+new file mode 100644
+index 0000000..9c8d1e9
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9MeterMemoryTest.java
+@@ -0,0 +1,233 @@
++package com.particlesdevs.photoncamera.m9.preview;
++
++import static com.particlesdevs.photoncamera.m9.preview.M9MeterMemory1A.Action.ENGAGE;
++import static com.particlesdevs.photoncamera.m9.preview.M9MeterMemory1A.Action.NONE;
++import static com.particlesdevs.photoncamera.m9.preview.M9MeterMemory1A.Action.RELEASE;
++import static com.particlesdevs.photoncamera.m9.preview.M9MeterMemory1A.Action.RELEASE_REMETER;
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertTrue;
++
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.List;
++
++import org.json.JSONObject;
++import org.junit.Before;
++import org.junit.Test;
++
++/** M9METERMEMORY353: meter when still, hold through reframing and pans, re-meter in one step. */
++public class M9MeterMemoryTest {
++    private static final long MS = 1_000_000L;
++    private final M9MeterMemory1A memory = new M9MeterMemory1A();
++    private final M9MeterMemory1A.Frame f = new M9MeterMemory1A.Frame();
++    private long now = 1_000 * MS;
++    private double turn;
++    private double live = 5.0;
++    private boolean gyroAvailable = true;
++    /** Frame index (from the start of the last run) of every action other than NONE. */
++    private final List<Integer> at = new ArrayList<>();
++
++    @Before
++    public void setUp() {
++        f.allowed = true;
++        f.aeConverged = true;
++        f.placementAcquired = true;
++        f.referenceLog2 = 3.0;
++    }
++
++    /** One 33 ms preview frame with the phone turning at {@code degPerSec}; acts like the caller. */
++    private M9MeterMemory1A.Action frame(double degPerSec) {
++        now += 33 * MS;
++        turn += degPerSec * 0.033;
++        f.nowNs = now;
++        f.speedDegS = gyroAvailable ? Math.abs(degPerSec) : Double.NaN;
++        f.gyroSampleNs = gyroAvailable ? now - 2 * MS : -1L;
++        f.turnDeg[0] = turn;
++        f.liveLog2 = f.held ? Double.NaN : live;
++        M9MeterMemory1A.Action action = memory.update(f);
++        if (action == ENGAGE) {
++            f.held = true;
++            memory.onEngaged(now, f.referenceLog2);
++        } else if (action == RELEASE_REMETER || action == RELEASE) {
++            f.held = false;
++        }
++        return action;
++    }
++
++    private List<M9MeterMemory1A.Action> run(int frames, double degPerSec) {
++        List<M9MeterMemory1A.Action> actions = new ArrayList<>();
++        at.clear();
++        for (int i = 0; i < frames; i++) {
++            M9MeterMemory1A.Action action = frame(degPerSec);
++            if (action != NONE) {
++                actions.add(action);
++                at.add(i);
++            }
++        }
++        return actions;
++    }
++
++    private void engageWhileStill() {
++        assertEquals(Arrays.asList(ENGAGE), run(15, 0));
++        assertEquals(M9MeterMemory1A.Phase.HELD, memory.phase());
++    }
++
++    @Test
++    public void startUpHoldsOnlyAfterAConvergedStableStillReading() {
++        f.aeConverged = false;
++        assertTrue(run(30, 0).isEmpty());
++        f.aeConverged = true;
++        for (int i = 0; i < 20; i++) {
++            live = (i % 2 == 0) ? 5.3 : 5.0;
++            assertEquals(NONE, frame(0));
++        }
++        live = 5.0;
++        assertTrue("raising the phone never holds", run(30, 25).isEmpty());
++        List<M9MeterMemory1A.Action> actions = run(15, 0);
++        assertEquals(Arrays.asList(ENGAGE), actions);
++        assertTrue("needs 300 ms settled and 250 ms stable", at.get(0) >= 8);
++        assertTrue(f.held);
++    }
++
++    @Test
++    public void withoutAPlacementDecisionTheReadingMustStayStableLonger() {
++        f.placementAcquired = false;
++        for (int i = 0; i < 4; i++) {
++            live = (i % 2 == 0) ? 5.3 : 5.0;
++            assertEquals(NONE, frame(0));
++        }
++        assertEquals(Arrays.asList(ENGAGE), run(30, 0));
++        assertTrue("600 ms instead of 250 ms", at.get(0) >= 16 && at.get(0) <= 18);
++    }
++
++    @Test
++    public void tremorFlicksAndSmallReframingKeepTheExposure() {
++        engageWhileStill();
++        for (int i = 0; i < 90; i++) assertEquals(NONE, frame(i % 6 < 3 ? 6 : -6));
++        assertTrue(run(5, 30).isEmpty());
++        assertTrue(run(5, -30).isEmpty());
++        assertTrue("a 6 degree reframe is not a new view", run(30, 6).isEmpty());
++        assertTrue(run(30, 0).isEmpty());
++        assertEquals(M9MeterMemory1A.Phase.HELD, memory.phase());
++        assertEquals("memory", memory.reason());
++    }
++
++    @Test
++    public void slowPanHoldsThenReMetersOnceInOneStepWhenSettled() {
++        engageWhileStill();
++        assertTrue("6 deg/s for 2 s is below the old speed trigger but still a pan", run(60, 6).isEmpty());
++        assertEquals("holding_pan", memory.reason());
++        f.aeConverged = false;
++        assertTrue("waits for the phone's exposure to finish adjusting", run(15, 0).isEmpty());
++        assertEquals(M9MeterMemory1A.Phase.AWAIT_CONVERGENCE, memory.phase());
++        f.aeConverged = true;
++        assertEquals(RELEASE_REMETER, frame(0));
++        assertEquals(M9MeterMemory1A.Phase.REMETER, memory.phase());
++        assertTrue("no hold before the one-step reading lands", run(30, 0).isEmpty());
++        f.settleAcquireCount++;
++        assertEquals(Arrays.asList(ENGAGE), run(10, 0));
++        assertTrue("held again 150 ms after the step appears", at.get(0) >= 4);
++        assertTrue("the new view is the new anchor", run(30, 3).isEmpty());
++    }
++
++    @Test
++    public void settlingAfterAPanReMetersEvenIfTheExposureNeverConverges() {
++        engageWhileStill();
++        run(30, 20);
++        f.aeConverged = false;
++        List<M9MeterMemory1A.Action> actions = run(45, 0);
++        assertEquals(Arrays.asList(RELEASE_REMETER), actions);
++        assertTrue("300 ms settle plus at most 1 s convergence wait", at.get(0) >= 38 && at.get(0) <= 41);
++    }
++
++    @Test
++    public void realLightChangesReMeterButWobblesDoNot() {
++        engageWhileStill();
++        f.referenceLog2 = 3.4;
++        assertTrue("0.4 EV is below the half-stop threshold", run(60, 0).isEmpty());
++        for (int i = 0; i < 90; i++) {
++            f.referenceLog2 = (i / 9) % 2 == 0 ? 3.6 : 3.0;
++            assertEquals("hunting that never lasts 0.7 s is ignored", NONE, frame(0));
++        }
++        f.referenceLog2 = 3.6;
++        assertEquals(Arrays.asList(RELEASE_REMETER), run(30, 0));
++        assertTrue(at.get(0) >= 20 && at.get(0) <= 22);
++        f.settleAcquireCount++;
++        assertEquals(Arrays.asList(ENGAGE), run(10, 0));
++        assertTrue("the new light level is remembered", run(60, 0).isEmpty());
++    }
++
++    @Test
++    public void longPanTakesAFreshReadingThenReMetersWhenItStops() {
++        engageWhileStill();
++        f.aeConverged = false;
++        List<M9MeterMemory1A.Action> actions = run(100, 20);
++        assertEquals("a pan beyond 2.5 s refreshes without waiting", Arrays.asList(RELEASE_REMETER), actions);
++        assertTrue(at.get(0) >= 82 && at.get(0) <= 90);
++        f.settleAcquireCount++;
++        assertEquals(Arrays.asList(ENGAGE), run(10, 20));
++        assertTrue("still panning after the refresh: keep holding", run(30, 20).isEmpty());
++        assertEquals("holding_pan", memory.reason());
++        f.aeConverged = true;
++        assertEquals("stopping after a refresh re-meters", Arrays.asList(RELEASE_REMETER), run(15, 0));
++    }
++
++    @Test
++    public void notAllowedOrLostLockStartsMeteringAfresh() {
++        engageWhileStill();
++        f.allowed = false;
++        assertEquals(RELEASE, frame(0));
++        assertEquals(M9MeterMemory1A.Phase.ACQUIRE, memory.phase());
++        assertEquals(NONE, frame(0));
++        f.allowed = true;
++        List<M9MeterMemory1A.Action> actions = run(15, 0);
++        assertEquals(Arrays.asList(ENGAGE), actions);
++        assertTrue(at.get(0) >= 7);
++        f.held = false;
++        assertEquals(NONE, frame(0));
++        assertEquals(M9MeterMemory1A.Phase.ACQUIRE, memory.phase());
++        engageWhileStill();
++        memory.reset();
++        assertEquals(M9MeterMemory1A.Phase.ACQUIRE, memory.phase());
++    }
++
++    @Test
++    public void reMeterWithoutAFreshProbeFallsBackToTheStableReading() {
++        engageWhileStill();
++        run(30, 20);
++        assertEquals(Arrays.asList(RELEASE_REMETER), run(15, 0));
++        int sinceRelease = 14 - at.get(0);
++        assertTrue(run(44 - sinceRelease, 0).isEmpty());
++        assertEquals(M9MeterMemory1A.Phase.REMETER, memory.phase());
++        frame(0);
++        frame(0);
++        assertEquals(M9MeterMemory1A.Phase.ACQUIRE, memory.phase());
++        assertEquals(Arrays.asList(ENGAGE), run(15, 0));
++    }
++
++    @Test
++    public void withoutAGyroscopeTheMemoryStillFollowsRealLightChanges() {
++        gyroAvailable = false;
++        engageWhileStill();
++        assertTrue("turns are invisible without a gyroscope", run(60, 30).isEmpty());
++        f.referenceLog2 = 2.2;
++        assertEquals(Arrays.asList(RELEASE_REMETER), run(30, 0));
++    }
++
++    @Test
++    public void diagnosticsDescribeTheMemory() throws Exception {
++        engageWhileStill();
++        run(30, 20);
++        run(15, 0);
++        JSONObject json = memory.diagnostics(false);
++        assertEquals(M9MeterMemory1A.REVISION, json.getString("revision"));
++        assertEquals("REMETER", json.getString("phase"));
++        assertEquals("settled_after_pan", json.getString("lastRemeterReason"));
++        assertEquals(1, json.getLong("engages"));
++        assertEquals(1, json.getLong("panRemeters"));
++        assertEquals(0, json.getLong("lightRemeters"));
++        assertFalse(json.getBoolean("lockHeld"));
++        assertEquals(8.0, json.getDouble("panDeg"), 0.0);
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9MotionHoldTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9MotionHoldTest.java
+deleted file mode 100644
+index 9e20139..0000000
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9MotionHoldTest.java
++++ /dev/null
+@@ -1,74 +0,0 @@
+-package com.particlesdevs.photoncamera.m9.preview;
+-
+-import org.junit.Test;
+-
+-import static org.junit.Assert.assertEquals;
+-import static org.junit.Assert.assertFalse;
+-import static org.junit.Assert.assertTrue;
+-
+-/** M9SETTLEMETER352: hold while the phone pans, release once it settles. */
+-public class M9MotionHoldTest {
+-    private static final long MS = 1_000_000L;
+-
+-    /** Feeds a constant speed at 30 Hz from {@code fromMs} to {@code toMs}; returns the last decision. */
+-    private static boolean run(M9MotionHold1A hold, double speed, long fromMs, long toMs, boolean allowed) {
+-        boolean out = false;
+-        for (long t = fromMs; t <= toMs; t += 33) out = hold.update(t * MS, speed, t * MS, allowed);
+-        return out;
+-    }
+-
+-    @Test public void deliberatePanHoldsAndSettlingReleasesAfter300ms() {
+-        M9MotionHold1A hold = new M9MotionHold1A();
+-        assertFalse(run(hold, 2, 0, 500, true));
+-        assertTrue(run(hold, 40, 533, 700, true));
+-        // Still: needs 300 ms below the settled threshold.
+-        assertTrue(run(hold, 1, 733, 1000, true));
+-        assertFalse(run(hold, 1, 1033, 1100, true));
+-    }
+-
+-    @Test public void tremorAndBriefSpikesNeverHold() {
+-        M9MotionHold1A hold = new M9MotionHold1A();
+-        assertFalse(run(hold, 8, 0, 3000, true));                 // between thresholds: tremor
+-        assertFalse(hold.update(3033 * MS, 60, 3033 * MS, true)); // one 33 ms spike
+-        assertFalse(hold.update(3066 * MS, 2, 3066 * MS, true));
+-        assertFalse(hold.moving());
+-    }
+-
+-    @Test public void speedsBetweenThresholdsKeepTheCurrentState() {
+-        M9MotionHold1A hold = new M9MotionHold1A();
+-        assertTrue(run(hold, 30, 0, 200, true));
+-        assertTrue(run(hold, 8, 233, 2000, true));                // slow pan continues the hold
+-    }
+-
+-    @Test public void longPanRefreshesExposureEveryTwoAndAHalfSeconds() {
+-        M9MotionHold1A hold = new M9MotionHold1A();
+-        boolean sawRefresh = false, heldAgain = false;
+-        for (long t = 0; t <= 4000; t += 33) {
+-            boolean h = hold.update(t * MS, 30, t * MS, true);
+-            if (t > 2600 && t < 2900 && !h) sawRefresh = true;
+-            if (t > 3000 && h) heldAgain = true;
+-        }
+-        assertTrue(sawRefresh);
+-        assertTrue(heldAgain);
+-    }
+-
+-    @Test public void notAllowedOrStaleGyroReleasesImmediately() {
+-        M9MotionHold1A hold = new M9MotionHold1A();
+-        assertTrue(run(hold, 30, 0, 200, true));
+-        assertFalse(hold.update(233 * MS, 30, 233 * MS, false));   // AE-L, tap or manual exposure
+-        M9MotionHold1A stale = new M9MotionHold1A();
+-        assertTrue(run(stale, 30, 0, 200, true));
+-        assertFalse(stale.update(600 * MS, 30, 200 * MS, true));   // newest gyro sample is 400 ms old
+-        assertFalse(stale.update(633 * MS, Double.NaN, 633 * MS, true));
+-        assertFalse(new M9MotionHold1A().update(0, 50, -1, true));
+-    }
+-
+-    @Test public void diagnosticsDescribeTheHold() throws Exception {
+-        M9MotionHold1A hold = new M9MotionHold1A();
+-        run(hold, 30, 0, 500, true);
+-        org.json.JSONObject d = hold.diagnostics(500 * MS, true);
+-        assertEquals(M9MotionHold1A.REVISION, d.getString("revision"));
+-        assertTrue(d.getBoolean("moving"));
+-        assertTrue(d.getLong("holdElapsedMs") > 0);
+-    }
+-}

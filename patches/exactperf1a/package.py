@@ -16,15 +16,20 @@ sha = lambda data: hashlib.sha256(data).hexdigest()
 certificate = '255cb09eaddd26a9cc680786e4985372cf24d0e54bb120fc44d48f3273ff3956'
 scope = json.loads((out / 'SOURCE_VERIFICATION.json').read_text())
 integrated = scope['version'] in ('3.45-performance', '3.46-jpegperf', '3.47-jpegperf', '3.48-jpegstore', '3.49-jpegperf',
-                                  '3.50-amazesimd', '3.51-centremeter', '3.52-settlemeter')
-settle352 = scope['version'] == '3.52-settlemeter'
+                                  '3.50-amazesimd', '3.51-centremeter', '3.52-settlemeter',
+                                  '3.53-metermemory')
+memory353 = scope['version'] == '3.53-metermemory'
+settle352 = memory353 or scope['version'] == '3.52-settlemeter'
 centre351 = settle352 or scope['version'] == '3.51-centremeter'
 amaze350 = centre351 or scope['version'] == '3.50-amazesimd'
 jpeg349 = amaze350 or scope['version'] == '3.49-jpegperf'
 jpeg348 = jpeg349 or scope['version'] == '3.48-jpegstore'
 jpeg347 = jpeg348 or scope['version'] == '3.47-jpegperf'
 jpegperf = jpeg347 or scope['version'] == '3.46-jpegperf'
-if settle352:
+if memory353:
+    version, code, filename = '3.53-metermemory', 27353, 'M9Cam_3.53_METERMEMORY.apk'
+    stage, parent = patches / 'metermemory353', '3.52-settlemeter'
+elif settle352:
     version, code, filename = '3.52-settlemeter', 27352, 'M9Cam_3.52_SETTLEMETER.apk'
     stage, parent = patches / 'settlemeter352', '3.51-centremeter'
 elif centre351:
@@ -156,8 +161,15 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in ('M9STEADYGATE351', 'M9CENTREMETER351', 'pref_m9_centre_metering', 'centreMetering351'):
             assert marker.encode() in dex, marker
     if settle352:
-        for marker in ('M9SETTLEMETER352', 'pref_m9_settle_meter', 'settleMeter352', 'refreshing_while_moving'):
+        assert b'pref_m9_settle_meter' in dex
+    if settle352 and not memory353:
+        for marker in ('M9SETTLEMETER352', 'settleMeter352', 'refreshing_while_moving'):
             assert marker.encode() in dex, marker
+    if memory353:
+        for marker in ('M9METERMEMORY353', 'meterMemory353', 'settled_after_pan', 'light_changed',
+                       'refresh_during_pan', 'AE hold', 'settleAcquireCount'):
+            assert marker.encode() in dex, marker
+        assert b'refreshing_while_moving' not in dex, 'the 3.52 motion hold must be gone'
     if jpeg349:
         for marker in ('M9JPEGPERF349_UNSYNCHRONIZED_64K_READER', 'JPEGPERF349_jpeg_encode_thread',
                        'mediaStoreReserveElapsedMs', 'indexedByMediaStore'):
