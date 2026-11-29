@@ -34,6 +34,18 @@ bash scripts/ci/test_tracking.sh /tmp/m9-current/PhotonCamera_368
 python3 scripts/ci/verify_tests.py /tmp/m9-current/PhotonCamera_368 --run
 ```
 
+## Releases
+
+`publish-m9cam-release.yml` runs after each successful build of main and publishes its signed
+installer as a GitHub Release tagged `m9cam-<version>` (for example `m9cam-3.68-zoommeta`) at
+the built commit: the APK, `SHA256SUMS.txt` and the packaging, source, test and native
+reports. `publish_release.py` checks the APK against the packaging report first, never
+replaces an existing release, and marks a release latest only when no released version is
+newer. Releases do not expire, unlike the 90-day build artifacts.
+
+To publish an earlier build (including the per-version workflows' installers), run the
+workflow by hand on main with that build's run ID. Both triggers need the workflow on main.
+
 ## 3.42 baseline
 
 Until 3.67 this workflow reconstructed 3.42-facehighlight1b (version code 27342):
