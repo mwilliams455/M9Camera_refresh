@@ -22,7 +22,19 @@ integrated = scope['version'] in ('3.45-performance', '3.46-jpegperf', '3.47-jpe
                                   '3.57-fastrecover', '3.58-monotiming', '3.59-autoisorule',
                                   '3.60-metercleanup', '3.61-digitalzoom', '3.62-zoomhold',
                                   '3.63-zoomwheel', '3.64-wheelpill')
-pill364 = scope['version'] == '3.64-wheelpill'
+
+
+def version_number(name):
+    major, minor = name.split('-', 1)[0].split('.')
+    return int(major) * 100 + int(minor)
+
+
+# 3.65 onwards, packaged by the current-build workflow: every 3.64 gate still applies. The
+# version, parent and stage come from the stage report; the installer is named after the APK.
+later = not integrated and scope['version'] != '3.43-exactperf1a' and version_number(scope['version']) > 364
+integrated = integrated or later
+picker365 = later and version_number(scope['version']) >= 365
+pill364 = later or scope['version'] == '3.64-wheelpill'
 wheel363 = pill364 or scope['version'] == '3.63-zoomwheel'
 hold362 = wheel363 or scope['version'] == '3.62-zoomhold'
 zoom361 = hold362 or scope['version'] == '3.61-digitalzoom'
@@ -42,7 +54,20 @@ jpeg349 = amaze350 or scope['version'] == '3.49-jpegperf'
 jpeg348 = jpeg349 or scope['version'] == '3.48-jpegstore'
 jpeg347 = jpeg348 or scope['version'] == '3.47-jpegperf'
 jpegperf = jpeg347 or scope['version'] == '3.46-jpegperf'
-if pill364:
+if later:
+    version, parent = scope['version'], scope['parent']
+    code = 27000 + version_number(version)
+    prefix = 'M9Cam_' + version.split('-', 1)[0] + '_'
+    assert built.name.startswith(prefix) and built.name.endswith('-debug.apk'), built.name
+    filename = built.name[:-len('-debug.apk')] + '.apk'
+    stage = [d for d in sorted(patches.iterdir()) if (d / 'source-hashes.json').is_file()
+             and json.loads((d / 'source-hashes.json').read_text()) == scope['sourceHashes']]
+    assert len(stage) == 1, f'expected one stage with these source hashes: {[d.name for d in stage]}'
+    stage = stage[0]
+    pins = json.loads((stage / 'source-fingerprints.json').read_text())
+    assert version in pins and parent in pins, (stage.name, sorted(pins))
+    later_stage = stage.name
+elif pill364:
     version, code, filename = '3.64-wheelpill', 27364, 'M9Cam_3.64_WHEELPILL.apk'
     stage, parent = patches / 'wheelpill364', '3.63-zoomwheel'
 elif wheel363:
@@ -248,6 +273,9 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
     if pill364:
         for marker in ('setZoomIndicatorSuppressed', 'isSuppressedByWheel', 'suppressZoomIndicator'):
             assert marker.encode() in dex, marker
+    if picker365:
+        for marker in ('M9CameraPicker', 'M9PickerState', 'M9PickerTones'):
+            assert marker.encode() in dex, marker
     if timing356:
         for marker in ('pref_m9_meter_timing', 'meterTiming356', 'M9 meter', 'deadbandHolds', '4:2:1:1'):
             assert marker.encode() in dex, marker
@@ -303,6 +331,12 @@ def resource_file(name):
                     return entry.split('(file)', 1)[1].split()[0]
     raise AssertionError(f'Resource file not found: {name}')
 
+
+if picker365:
+    # The 3.65 camera picker's sample photo, lettering and overlay views.
+    for name in ('drawable/m9_picker_sample', 'font/m9_instrument', 'id/m9_overlay_renderer', 'id/m9_picker_rail'):
+        assert any(line.split()[2:3] == [name] for line in resource_table
+                   if line.split()[:1] == ['resource']), f'Resource missing: {name}'
 
 menu_files = {}
 for profile in ('m9', 'monochrom'):
@@ -364,6 +398,8 @@ report = dict(status='PASS', version=version, versionCode=code, sha256=sha(final
               applicationDebuggable=False, signatureMatchesPrior=True, sixteenKiBAligned=True,
               bothProfileMenusVerified=True, packagedMenuFiles=menu_files, nativeProvenance='PASS',
               phoneTimingAndVisualValidationPending=True)
+if later:
+    report['stage'] = later_stage
 if integrated:
     report['released344ShaderSha256'] = expected[preview_shader]
 if amaze350:

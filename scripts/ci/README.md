@@ -1,13 +1,45 @@
 # Current M9Cam build and tests
 
-Pull requests targeting main, pushes to main, and manual runs reconstruct
-3.42-facehighlight1b (version code 27342). Run these from the repository
-root using the Android and JDK versions in verify-m9cam-current.yml.
+`verify-m9cam-current.yml` builds the newest version on the branch it runs on:
+the highest `scripts/ci/prepare_NNN.py` (`current_build.py detect`). It runs on
+pushes to main and to `claude/**` branches that touch `patches/`, `scripts/ci/`
+or the workflow, on pull requests into main and by hand. A new version needs its
+patch stage and prepare script, not a new workflow.
+
+Each run:
+
+- reconstructs every source from 3.44 to the newest and checks each stage's
+  fingerprints;
+- rebuilds the 3.44 and 3.64 native libraries at the accepted build path and
+  runs the native parity checks (3.44 kernels, 3.46 scheduling, 3.49 noise
+  cancel, 3.50 vector AMaZE);
+- runs the host Java and tracking policy checks, every selected Android suite
+  (`verify_tests.py`) and CodeQL on the newest source;
+- requires the newest version's native libraries to be identical to 3.64's
+  (`native_delta.py ... 364 NNN none`), then packages and signs the installer
+  from the 3.13 baseline with `patches/exactperf1a/package.py`, which takes the
+  version, parent and stage from the stage report from 3.65 onwards;
+- uploads `M9Cam-<version>-installer` (90 days) and runs the shared-storage
+  test on an emulator with the signed APK.
+
+A version that changes native code fails the 3.64 comparison until its native
+parity work is added here, as 3.46 and 3.50 did.
+
+To reproduce locally (the Android and JDK versions are in the workflow):
+
+```sh
+python3 scripts/ci/current_build.py detect
+python3 scripts/ci/prepare_367.py /tmp/m9-current
+bash scripts/ci/test_tracking.sh /tmp/m9-current/PhotonCamera_367
+python3 scripts/ci/verify_tests.py /tmp/m9-current/PhotonCamera_367 --run
+```
+
+## 3.42 baseline
+
+Until 3.67 this workflow reconstructed 3.42-facehighlight1b (version code 27342):
 
 ```sh
 python3 scripts/ci/prepare_314.py /tmp/m9-342 --adaptive-face-highlight
-bash scripts/ci/test_tracking.sh /tmp/m9-342/PhotonCamera_342
-python3 scripts/ci/verify_tests.py /tmp/m9-342/PhotonCamera_342 --run
 ```
 
 The accepted source descends from 2.95 through the focus and tracking patches.
