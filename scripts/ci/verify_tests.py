@@ -123,7 +123,10 @@ if __name__ == "__main__":
         SUITES.update(M9PlacementSteadyGateTest=6, M9CentreMeteringTest=3)
     preview_tests = args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/preview"
     if (preview_tests / "M9DisplayEaseTest.java").is_file():
-        SUITES.update(M9DisplayEaseTest=5, M9SettleMeterTest=2, M9AeLockAutomaticTest=4, M9AeLockTest=8)
+        SUITES.update(M9DisplayEaseTest=5, M9AeLockTest=8)
+        # 3.52-3.59 only; 3.60 removes "Settle, then meter" and its automatic AE hold.
+        if (preview_tests / "M9SettleMeterTest.java").is_file():
+            SUITES.update(M9SettleMeterTest=2, M9AeLockAutomaticTest=4)
     if (preview_tests / "M9MotionHoldTest.java").is_file():
         SUITES["M9MotionHoldTest"] = 6
     timing_suite = preview_tests / "M9MeterTimingTest.java"

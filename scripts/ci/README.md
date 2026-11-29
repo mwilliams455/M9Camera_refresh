@@ -131,3 +131,13 @@ dispatch only.
 packager checks the 3.59 dex markers and that the "M9 Auto ISO rule" switch is in both profile
 menus. `verify_tests.py` adds `M9AutoIsoRuleTest` (12). The 3.58 workflow now runs on manual
 dispatch only.
+
+## 3.60 METERCLEANUP test candidate
+
+`build-m9cam-metercleanup360.yml` reconstructs 3.44 through 3.60 with `prepare_360.py <dest>`.
+3.60 removes "Settle, then meter" (3.52-3.55), Java and resources only.
+`native_delta.py ... 359 360 none` requires every native library to match a 3.59 rebuild. The
+packager requires the removed markers to be absent from the dex and the switch absent from both
+menus. `verify_tests.py` drops `M9MeterMemoryTest`, `M9SettleMeterTest` and
+`M9AeLockAutomaticTest` when their files are gone. The 3.59 workflow now runs on manual dispatch
+only.

@@ -19,8 +19,11 @@ integrated = scope['version'] in ('3.45-performance', '3.46-jpegperf', '3.47-jpe
                                   '3.50-amazesimd', '3.51-centremeter', '3.52-settlemeter',
                                   '3.53-metermemory', '3.54-steadysettle',
                                   '3.55-quickhold', '3.56-metertiming',
-                                  '3.57-fastrecover', '3.58-monotiming', '3.59-autoisorule')
-autoiso359 = scope['version'] == '3.59-autoisorule'
+                                  '3.57-fastrecover', '3.58-monotiming', '3.59-autoisorule',
+                                  '3.60-metercleanup')
+# 3.60 removes "Settle, then meter" (3.52-3.55); its markers must be gone from then on.
+cleanup360 = scope['version'] == '3.60-metercleanup'
+autoiso359 = cleanup360 or scope['version'] == '3.59-autoisorule'
 mono358 = autoiso359 or scope['version'] == '3.58-monotiming'
 recover357 = mono358 or scope['version'] == '3.57-fastrecover'
 timing356 = recover357 or scope['version'] == '3.56-metertiming'
@@ -34,7 +37,10 @@ jpeg349 = amaze350 or scope['version'] == '3.49-jpegperf'
 jpeg348 = jpeg349 or scope['version'] == '3.48-jpegstore'
 jpeg347 = jpeg348 or scope['version'] == '3.47-jpegperf'
 jpegperf = jpeg347 or scope['version'] == '3.46-jpegperf'
-if autoiso359:
+if cleanup360:
+    version, code, filename = '3.60-metercleanup', 27360, 'M9Cam_3.60_METERCLEANUP.apk'
+    stage, parent = patches / 'metercleanup360', '3.59-autoisorule'
+elif autoiso359:
     version, code, filename = '3.59-autoisorule', 27359, 'M9Cam_3.59_AUTOISORULE.apk'
     stage, parent = patches / 'autoisorule359', '3.58-monotiming'
 elif mono358:
@@ -186,24 +192,31 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
     if centre351:
         for marker in ('M9STEADYGATE351', 'M9CENTREMETER351', 'pref_m9_centre_metering', 'centreMetering351'):
             assert marker.encode() in dex, marker
-    if settle352:
+    if settle352 and not cleanup360:
         assert b'pref_m9_settle_meter' in dex
     if settle352 and not memory353:
         for marker in ('M9SETTLEMETER352', 'settleMeter352', 'refreshing_while_moving'):
             assert marker.encode() in dex, marker
-    if memory353:
+    if memory353 and not cleanup360:
         for marker in ('meterMemory353', 'settled_after_pan', 'light_changed',
                        'refresh_during_pan', 'AE hold', 'settleAcquireCount'):
             assert marker.encode() in dex, marker
         # The memory's own revision; its settings and plan diagnostics keep M9METERMEMORY353.
         assert (b'M9STEADYSETTLE354' in dex) == (version == '3.54-steadysettle'), 'steady-settle revision'
         assert b'M9METERMEMORY353' in dex
-    if steady354:
+    if steady354 and not cleanup360:
         for marker in ('settledTurnDeg', 'windowTurnDeg'):
             assert marker.encode() in dex, marker
         assert b'settledDegPerSec' not in dex, 'the 3.53 speed-based settle must be gone'
-    if quick355:
+    if quick355 and not cleanup360:
         for marker in ('M9QUICKHOLD355', 'steady_aim', 'settled_reading', 'lastEngageReason'):
+            assert marker.encode() in dex, marker
+    if cleanup360:
+        for gone in ('pref_m9_settle_meter', 'M9METERMEMORY353', 'M9SETTLEMETER352', 'M9QUICKHOLD355',
+                     'meterMemory353', 'settled_after_pan', 'refresh_during_pan', 'settleAcquireCount',
+                     'settledTurnDeg', 'steady_aim', 'AE hold'):
+            assert gone.encode() not in dex, f'removed settle-then-meter marker still present: {gone}'
+        for marker in ('M9STEADYGATE351', 'steadyGateEnabled', 'meterTiming356'):
             assert marker.encode() in dex, marker
     if timing356:
         for marker in ('pref_m9_meter_timing', 'meterTiming356', 'M9 meter', 'deadbandHolds', '4:2:1:1'):
@@ -271,14 +284,16 @@ for profile in ('m9', 'monochrom'):
             assert (control in menu) == (profile == 'm9'), (profile, control)
     if centre351:
         assert ('pref_m9_centre_metering' in menu) == (profile == 'm9'), (profile, 'pref_m9_centre_metering')
-    if settle352:
+    if cleanup360:
+        assert 'pref_m9_settle_meter' not in menu, (profile, 'pref_m9_settle_meter removed in 3.60')
+    elif settle352:
         assert ('pref_m9_settle_meter' in menu) == (profile == 'm9'), (profile, 'pref_m9_settle_meter')
     if mono358:
         assert 'pref_m9_meter_timing' in menu, (profile, 'pref_m9_meter_timing in both profiles')
-    if autoiso359:
-        assert 'pref_m9_auto_iso_rule' in menu, (profile, 'pref_m9_auto_iso_rule in both profiles')
     elif timing356:
         assert ('pref_m9_meter_timing' in menu) == (profile == 'm9'), (profile, 'pref_m9_meter_timing')
+    if autoiso359:
+        assert 'pref_m9_auto_iso_rule' in menu, (profile, 'pref_m9_auto_iso_rule in both profiles')
     for marker in ('pref_focus_tracking', 'pref_focus_tracking_semantic', 'pref_focus_tracking_predictive',
                    'pref_focus_tracking_identity', 'pref_focus_auto_eye_enabled', 'pref_focus_subject_pet',
                    'pref_export_tracking_trace'):
