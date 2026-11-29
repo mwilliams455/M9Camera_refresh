@@ -141,3 +141,11 @@ packager requires the removed markers to be absent from the dex and the switch a
 menus. `verify_tests.py` drops `M9MeterMemoryTest`, `M9SettleMeterTest` and
 `M9AeLockAutomaticTest` when their files are gone. The 3.59 workflow now runs on manual dispatch
 only.
+
+## 3.61 DIGITALZOOM test candidate
+
+`build-m9cam-digitalzoom361.yml` reconstructs 3.44 through 3.61 with `prepare_361.py <dest>`.
+3.61 adds digital zoom to the M9 colour and Monochrom profiles (Java and resources only).
+`native_delta.py ... 360 361 none` requires every native library to match a 3.60 rebuild. The
+packager checks the 3.61 dex markers and the "Digital zoom" switch in both profile menus;
+`verify_tests.py` adds `M9ZoomTest` (7). The 3.60 workflow now runs on manual dispatch only.
