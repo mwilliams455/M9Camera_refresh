@@ -39,10 +39,15 @@ def detect():
     print(f'M9_VERSION={dotted(number)}')
 
 
+def stage_version(path):
+    # The folder also holds other reports, such as MODEL_PROVENANCE.json (a list).
+    report = json.loads(path.read_text())
+    return str(report.get('version', '')) if isinstance(report, dict) else ''
+
+
 def outputs(reports, apk_dir):
     version = dotted(newest())
-    stage = [p for p in sorted(Path(reports).glob('*.json'))
-             if str(json.loads(p.read_text()).get('version', '')).startswith(version + '-')]
+    stage = [p for p in sorted(Path(reports).glob('*.json')) if stage_version(p).startswith(version + '-')]
     if len(stage) != 1:
         raise SystemExit(f'expected one {version} stage report in {reports}: {[p.name for p in stage]}')
     apks = sorted(Path(apk_dir).glob(f'M9Cam_{version}_*-debug.apk'))
