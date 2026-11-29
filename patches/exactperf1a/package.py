@@ -34,6 +34,7 @@ def version_number(name):
 later = not integrated and scope['version'] != '3.43-exactperf1a' and version_number(scope['version']) > 364
 integrated = integrated or later
 picker365 = later and version_number(scope['version']) >= 365
+meta368 = later and version_number(scope['version']) >= 368
 pill364 = later or scope['version'] == '3.64-wheelpill'
 wheel363 = pill364 or scope['version'] == '3.63-zoomwheel'
 hold362 = wheel363 or scope['version'] == '3.62-zoomhold'
@@ -275,6 +276,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
             assert marker.encode() in dex, marker
     if picker365:
         for marker in ('M9CameraPicker', 'M9PickerState', 'M9PickerTones'):
+            assert marker.encode() in dex, marker
+    if meta368:
+        # 3.68: zoomed photos record their framing in EXIF and in the colour DNG's DefaultCrop.
+        for marker in ('M9ZoomMetadata368', 'embedDefaultCropInPlace', 'M9DNGCROP368', 'dngCrop368'):
             assert marker.encode() in dex, marker
     if timing356:
         for marker in ('pref_m9_meter_timing', 'meterTiming356', 'M9 meter', 'deadbandHolds', '4:2:1:1'):

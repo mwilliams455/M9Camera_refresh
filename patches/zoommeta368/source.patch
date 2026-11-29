@@ -1,0 +1,507 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index f64563e..7367ea9 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,13 +43,13 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27367
++        versionCode 27368
+         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+         ndk {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '3.67-zoompane'
++        versionName '3.68-zoommeta'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -106,7 +106,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_3.67_ZOOMPANE-${variant.name}.apk"
++            outputFileName = "M9Cam_3.68_ZOOMMETA-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/api/ParseExif.java b/app/src/main/java/com/particlesdevs/photoncamera/api/ParseExif.java
+index af69dfc..9e1939f 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/api/ParseExif.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/api/ParseExif.java
+@@ -147,6 +147,9 @@ public class ParseExif {
+         inter.setAttribute(TAG_EXIF_VERSION, data.EXIF_VERSION);
+         inter.setAttribute(TAG_IMAGE_DESCRIPTION, data.IMAGE_DESCRIPTION);
+         if (data.WHITE_BALANCE != null) inter.setAttribute(TAG_WHITE_BALANCE, data.WHITE_BALANCE);
++        // M9ZOOMMETA368: the framed 35 mm equivalent and any digital zoom; null = not written.
++        if (data.FOCAL_LENGTH_35MM != null) inter.setAttribute(TAG_FOCAL_LENGTH_IN_35MM_FILM, data.FOCAL_LENGTH_35MM);
++        if (data.DIGITAL_ZOOM_RATIO != null) inter.setAttribute(TAG_DIGITAL_ZOOM_RATIO, data.DIGITAL_ZOOM_RATIO);
+         // Rendered still dimensions (set by encoders from the Bitmap; readers
+         // such as gallery details rely on these, notably for HEIC where
+         // structural dimension fallback is unavailable).
+@@ -283,5 +286,9 @@ public class ParseExif {
+         /** Rendered still dimensions in pixels; null = do not write. */
+         public String IMAGE_WIDTH;
+         public String IMAGE_LENGTH;
++        /** M9ZOOMMETA368: 35 mm equivalent of the framed picture in mm; null = do not write. */
++        public String FOCAL_LENGTH_35MM;
++        /** M9ZOOMMETA368: digital zoom as a rational ("208/100"); null = not zoomed, do not write. */
++        public String DIGITAL_ZOOM_RATIO;
+     }
+ }
+\ No newline at end of file
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/M9ZoomMetadata368.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/M9ZoomMetadata368.java
+new file mode 100644
+index 0000000..97038e1
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/M9ZoomMetadata368.java
+@@ -0,0 +1,61 @@
++package com.particlesdevs.photoncamera.m9;
++
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureResult;
++import android.util.SizeF;
++
++import com.particlesdevs.photoncamera.api.ParseExif;
++
++import java.util.Locale;
++
++/**
++ * M9ZOOMMETA368: what a photo's metadata says about its framing.
++ *
++ * <p>EXIF {@code FocalLength} stays the lens's real focal length. {@code FocalLengthIn35mmFilm}
++ * is the framed picture's 35 mm equivalent: the lens's equivalent ({@code 36 mm / sensor width x
++ * focal length}, the figure on the lens buttons and the zoom wheel) times the digital zoom, as
++ * phone cameras record it. {@code DigitalZoomRatio} is written only for a zoomed photo, so an
++ * unzoomed photo carries no zoom tag. Only {@link #applyTo} touches Android types.
++ */
++public final class M9ZoomMetadata368 {
++    public static final String REVISION = "M9ZOOMMETA368";
++    /** Width of the 35 mm frame, as used for the lens buttons' equivalents. */
++    static final double FILM_WIDTH_MM = 36.0;
++
++    private M9ZoomMetadata368() {}
++
++    /**
++     * 35 mm equivalent of the framed picture, rounded to a whole millimetre, or 0 when the lens or
++     * sensor is unknown (EXIF's "unknown").
++     */
++    public static int focalLength35mm(double lensFocalMm, double sensorWidthMm, double digitalZoom) {
++        if (!(lensFocalMm > 0) || !(sensorWidthMm > 0) || !Double.isFinite(lensFocalMm) || !Double.isFinite(sensorWidthMm)) {
++            return 0;
++        }
++        double zoom = M9Zoom1A.zoomed(digitalZoom) ? digitalZoom : 1.0;
++        long mm = Math.round(FILM_WIDTH_MM / sensorWidthMm * lensFocalMm * zoom);
++        return (int) Math.max(0, Math.min(65535, mm));     // EXIF SHORT
++    }
++
++    /** EXIF text for {@link #focalLength35mm}, or null when unknown (the tag is then not written). */
++    public static String focalLength35mmText(double lensFocalMm, double sensorWidthMm, double digitalZoom) {
++        int mm = focalLength35mm(lensFocalMm, sensorWidthMm, digitalZoom);
++        return mm > 0 ? String.valueOf(mm) : null;
++    }
++
++    /** EXIF {@code DigitalZoomRatio} as a rational in hundredths ("208/100"), or null when not zoomed. */
++    public static String digitalZoomRatio(double digitalZoom) {
++        if (!M9Zoom1A.zoomed(digitalZoom)) return null;
++        return String.format(Locale.US, "%d/100", Math.round(digitalZoom * 100));
++    }
++
++    /** Fills the two zoom fields of a still's EXIF from its capture; a missing value leaves them unset. */
++    public static void applyTo(ParseExif.ExifData exif, CaptureResult result,
++                               CameraCharacteristics characteristics, double digitalZoom) {
++        if (exif == null) return;
++        Float focal = result == null ? null : result.get(CaptureResult.LENS_FOCAL_LENGTH);
++        SizeF sensor = characteristics == null ? null : characteristics.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
++        exif.FOCAL_LENGTH_35MM = focalLength35mmText(focal == null ? 0 : focal, sensor == null ? 0 : sensor.getWidth(), digitalZoom);
++        exif.DIGITAL_ZOOM_RATIO = digitalZoomRatio(digitalZoom);
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
+index b791b5b..6d3868a 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
+@@ -632,6 +632,7 @@ public final class M9PrimaryRenderQueue {
+         long dngSaveElapsedMs = -1L;
+         String error = job.renderError;
+         JSONObject dngProfileReport = null;
++        JSONObject dngCropReport368 = null;
+         try (M9CaptureParameters.Scope captureScope = job.captureParameters.open()) {
+             if (job.output.dng) {
+                 long dngStartedNs = System.nanoTime();
+@@ -659,6 +660,28 @@ public final class M9PrimaryRenderQueue {
+                             // embedInPlace restores the staging bytes before rethrowing.
+                             error = appendError(error, "DNG profile export failed: " + profileError);
+                         }
++                        // M9DNGCROP368: a digitally zoomed photo records its centred crop as the
++                        // DNG DefaultCrop, as the Monochrom DNG does. Every RAW pixel stays in the
++                        // file; a failure is reported and the uncropped RAW is published.
++                        final double digitalZoom368 = job.ownedFrame.m9DigitalZoom361;
++                        if (publishable && com.particlesdevs.photoncamera.m9.M9Zoom1A.zoomed(digitalZoom368)) {
++                            dngCropReport368 = new JSONObject().put("revision", "M9DNGCROP368")
++                                    .put("digitalZoom", digitalZoom368);
++                            try {
++                                int[] crop = com.particlesdevs.photoncamera.processing.M9DngProfileWriter
++                                        .embedDefaultCropInPlace(staged, digitalZoom368);
++                                dngCropReport368.put("status", "embedded")
++                                        .put("defaultCrop", new org.json.JSONArray()
++                                                .put(crop[0]).put(crop[1]).put(crop[2]).put(crop[3]));
++                            } catch (com.particlesdevs.photoncamera.processing.M9DngProfileWriter.StagingNotRestoredException cropError) {
++                                publishable = false;
++                                dngCropReport368.put("status", "staging_not_restored").put("reason", cropError.toString());
++                                error = appendError(error, "DNG crop failed and staging could not be restored: " + cropError);
++                            } catch (Throwable cropError) {
++                                Log.w(DNG_TAG, "M9DNGCROP368 crop not recorded; publishing the uncropped RAW", cropError);
++                                dngCropReport368.put("status", "bypassed_uncropped_raw_preserved").put("reason", cropError.toString());
++                            }
++                        }
+                         if (publishable) {
+                             // A completed RAW now owns its path even if storage fails during publication.
+                             Path complete = staged;
+@@ -770,6 +793,7 @@ public final class M9PrimaryRenderQueue {
+                         .put("unfilteredDngRequested", job.output.unfilteredDng)
+                         .put("selectionBoundary", "RAW_enqueue"));
+                 if (dngProfileReport != null) rendererDiagnostics.put("dngProfile1A", dngProfileReport);
++                if (dngCropReport368 != null) rendererDiagnostics.put("dngCrop368", dngCropReport368);
+                 rendererDiagnostics.put("photonBoundary2Q", M9PhotonBoundary2Q.finish(job.ownedFrame, dngSaved));
+                 rendererDiagnostics.put("photonUpstream2R", new JSONObject()
+                         .put("revision", "M9UPSTREAM2R_FIX1")
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java
+index ffc48aa..67a568a 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java
+@@ -684,8 +684,12 @@ public final class M9R35Renderer {
+                 stem + (primaryRoute ? ".jpg" : "_M9.jpg"));
+     }
+ 
+-    private static ParseExif.ExifData m9JpegExif(CaptureResult captureResult, CaptureRequest captureRequest) {
++    private static ParseExif.ExifData m9JpegExif(CaptureResult captureResult, CaptureRequest captureRequest,
++                                                 CameraCharacteristics characteristics, ImageFrame frame) {
+         ParseExif.ExifData exif = ParseExif.parse(captureResult, captureRequest);
++        // M9ZOOMMETA368: framed 35 mm equivalent and digital zoom, matching the cropped JPEG.
++        com.particlesdevs.photoncamera.m9.M9ZoomMetadata368.applyTo(exif, captureResult, characteristics,
++                frame == null ? 1.0 : frame.m9DigitalZoom361);
+         // METADATAFIX1A_PHYSICAL_ISO
+         // Photon's generic ParseExif.parse() multiplies SENSOR_SENSITIVITY by
+         // IsoExpoSelector.getMPY().  That is useful to Photon internally but is not
+@@ -884,7 +888,7 @@ public final class M9R35Renderer {
+             // diagnostics below run here; the bitmap is recycled only after both have finished.
+             if (saveJpeg && exposurePlan1A != null && !m9LiveWysiwyg1ALiveRoute && !SAVE_PARITY_PNG) {
+                 jpgPath = m9JpegPath(dngPath, primaryRoute);
+-                overlapExif346 = m9JpegExif(captureResult, captureRequest);
++                overlapExif346 = m9JpegExif(captureResult, captureRequest, characteristics, frame);
+                 M9RenderCrash1D.stage("pre_encode_trace");
+                 com.particlesdevs.photoncamera.m9.preview.M9ShutterTrace1A.beforeEncode(jpgPath, bitmap, captureResult);
+                 M9RenderCrash1D.stage("jpeg_encode_write");
+@@ -1159,7 +1163,7 @@ public final class M9R35Renderer {
+                 M9RenderCrash1D.stage("jpeg_payload_written");
+                 com.particlesdevs.photoncamera.m9.preview.M9ShutterTrace1A.payloadWritten(jpgPath, pending::readSignature);
+             } else if (saveJpeg) {
+-                exif = m9JpegExif(captureResult, captureRequest);
++                exif = m9JpegExif(captureResult, captureRequest, characteristics, frame);
+                 M9RenderCrash1D.stage("pre_encode_trace");
+                 com.particlesdevs.photoncamera.m9.preview.M9ShutterTrace1A.beforeEncode(jpgPath, bitmap, captureResult);
+                 M9RenderCrash1D.stage("jpeg_encode_write");
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java
+index 68374bf..b2bd09e 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java
+@@ -631,6 +631,9 @@ public final class M9R35Renderer {
+             if (m9PhysicalIso != null && m9PhysicalIso > 0) {
+                 exif.PHOTOGRAPHIC_SENSITIVITY = String.valueOf(Math.min(65535, m9PhysicalIso));
+             }
++            // M9ZOOMMETA368: framed 35 mm equivalent and digital zoom, matching the cropped JPEG.
++            com.particlesdevs.photoncamera.m9.M9ZoomMetadata368.applyTo(exif, captureResult, characteristics,
++                    frame == null ? 1.0 : frame.m9DigitalZoom361);
+             // Thumbnail is a small independent copy; never retain/recycle the primary bitmap in an export worker.
+             MonoDngExport1A.thumbnail(out.monoDngPending1A, bitmap);
+             final boolean jpegRequested1L=com.particlesdevs.photoncamera.settings.PreferenceKeys.isMonoJpegRequested();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfileWriter.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfileWriter.java
+index be66eb4..5b88e17 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfileWriter.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfileWriter.java
+@@ -195,6 +195,75 @@ public final class M9DngProfileWriter {
+         }
+     }
+ 
++    /** DNG DefaultCropOrigin and DefaultCropSize. */
++    static final int DEFAULT_CROP_ORIGIN=50719,DEFAULT_CROP_SIZE=50720,ACTIVE_AREA=50829;
++
++    /**
++     * M9DNGCROP368: record a digital zoom in an unpublished staging DNG as a centred DefaultCrop
++     * ({@code M9Zoom1A.centredCrop}, as the Monochrom DNG does), relative to the ActiveArea when
++     * the DNG has one. Every RAW pixel stays in the file. The same append-only transport as
++     * {@link #embedInPlace}: on any failure the staging file is truncated to its original length
++     * and its header restored; if that fails, {@link StagingNotRestoredException}.
++     *
++     * @return the crop written, {originX, originY, width, height}
++     */
++    public static int[] embedDefaultCropInPlace(Path staged,double digitalZoom) throws Exception {
++        if(!com.particlesdevs.photoncamera.m9.M9Zoom1A.zoomed(digitalZoom)) throw new IOException("Photo is not zoomed");
++        final long originalLength;final byte[] header=new byte[8];
++        try(RandomAccessFile f=new RandomAccessFile(staged.toFile(),"r")) {
++            originalLength=f.length();if(originalLength<8) throw new IOException("Staged DNG too short");
++            f.readFully(header);
++        }
++        try {
++            return appendDefaultCrop(staged,digitalZoom);
++        } catch(Exception|Error failure) {
++            try(RandomAccessFile f=new RandomAccessFile(staged.toFile(),"rw")) {
++                f.setLength(originalLength);f.seek(0);f.write(header);f.getFD().sync();
++            } catch(Exception|Error restoreFailure) {
++                failure.addSuppressed(restoreFailure);
++                throw new StagingNotRestoredException("Staged DNG restoration failed",failure);
++            }
++            throw failure;
++        }
++    }
++
++    private static int[] values(RandomAccessFile f,Entry e,int count) throws IOException {
++        if(e.count!=count||(e.type!=3&&e.type!=4)) throw new IOException("Expected "+count+" integers");
++        ByteBuffer b=wrap(e.read(f));int[] out=new int[count];
++        for(int i=0;i<count;i++) out[i]=e.type==3?b.getShort()&65535:b.getInt();
++        return out;
++    }
++
++    private static int[] appendDefaultCrop(Path file,double digitalZoom) throws Exception {
++        try(RandomAccessFile f=new RandomAccessFile(file.toFile(),"rw")) {
++            long originalLength=f.length();TreeMap<Integer,Entry> tags=readRoot(f);
++            required(tags,50706);
++            if(tags.containsKey(DEFAULT_CROP_ORIGIN)||tags.containsKey(DEFAULT_CROP_SIZE))
++                throw new IOException("Existing DefaultCrop must not be overwritten");
++            int width=integer(f,tags,256),height=integer(f,tags,257);
++            Entry area=tags.get(ACTIVE_AREA);
++            if(area!=null) {
++                int[] a=values(f,area,4);   // top, left, bottom, right
++                if(a[0]<0||a[1]<0||a[2]<=a[0]||a[3]<=a[1]||a[2]>height||a[3]>width) throw new IOException("Invalid ActiveArea");
++                width=a[3]-a[1];height=a[2]-a[0];
++            }
++            int[] crop=com.particlesdevs.photoncamera.m9.M9Zoom1A.centredCrop(width,height,digitalZoom);
++            f.seek(originalLength);
++            add(f,tags,DEFAULT_CROP_ORIGIN,4,2,M9DngProfile.le(8).putInt(crop[0]).putInt(crop[1]).array());
++            add(f,tags,DEFAULT_CROP_SIZE,4,2,M9DngProfile.le(8).putInt(crop[2]).putInt(crop[3]).array());
++            align(f);long root=f.getFilePointer();
++            if(root+6+12L*tags.size()>0xffffffffL) throw new IOException("DNG too large");
++            f.write(M9DngProfile.le(2).putShort((short)tags.size()).array());
++            for(Entry e:tags.values()) f.write(e.entry);f.write(new byte[4]);
++            f.seek(4);f.write(M9DngProfile.le(4).putInt((int)root).array());f.getFD().sync();
++            TreeMap<Integer,Entry> check=readRoot(f);
++            int[] origin=values(f,required(check,DEFAULT_CROP_ORIGIN),2),size=values(f,required(check,DEFAULT_CROP_SIZE),2);
++            if(check.size()!=tags.size()||origin[0]!=crop[0]||origin[1]!=crop[1]||size[0]!=crop[2]||size[1]!=crop[3])
++                throw new IOException("Written DefaultCrop verification failed");
++            return crop;
++        }
++    }
++
+     private static Result append(Path file,M9DngProfile profile,String name) throws Exception {
+             Result result;
+             try(RandomAccessFile f=new RandomAccessFile(file.toFile(),"rw")) {
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/M9ZoomMetadata368Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/M9ZoomMetadata368Test.java
+new file mode 100644
+index 0000000..c2c97e3
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/M9ZoomMetadata368Test.java
+@@ -0,0 +1,44 @@
++package com.particlesdevs.photoncamera.m9;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertNull;
++
++import org.junit.Test;
++
++/** M9ZOOMMETA368: the EXIF a zoomed photo carries. */
++public class M9ZoomMetadata368Test {
++    // A 1x lens whose 35 mm equivalent is 24 mm: 36 / 9.6 mm x 6.4 mm.
++    private static final double FOCAL = 6.4, SENSOR_WIDTH = 9.6;
++
++    @Test
++    public void thirtyFiveMillimetreEquivalentIsTheLensFiguresTimesTheZoom() {
++        assertEquals("unzoomed: the lens button's figure", 24, M9ZoomMetadata368.focalLength35mm(FOCAL, SENSOR_WIDTH, 1));
++        assertEquals("the wheel's 50 mm preset", 50, M9ZoomMetadata368.focalLength35mm(FOCAL, SENSOR_WIDTH, 50.0 / 24));
++        assertEquals(96, M9ZoomMetadata368.focalLength35mm(FOCAL, SENSOR_WIDTH, 4));
++        assertEquals("50", M9ZoomMetadata368.focalLength35mmText(FOCAL, SENSOR_WIDTH, 50.0 / 24));
++    }
++
++    @Test
++    public void unknownLensOrSensorWritesNothing() {
++        assertEquals(0, M9ZoomMetadata368.focalLength35mm(0, SENSOR_WIDTH, 2));
++        assertEquals(0, M9ZoomMetadata368.focalLength35mm(FOCAL, 0, 2));
++        assertEquals(0, M9ZoomMetadata368.focalLength35mm(Double.NaN, SENSOR_WIDTH, 2));
++        assertNull(M9ZoomMetadata368.focalLength35mmText(FOCAL, -1, 2));
++    }
++
++    @Test
++    public void invalidZoomCountsAsUnzoomed() {
++        assertEquals(24, M9ZoomMetadata368.focalLength35mm(FOCAL, SENSOR_WIDTH, Double.NaN));
++        assertEquals(24, M9ZoomMetadata368.focalLength35mm(FOCAL, SENSOR_WIDTH, 0.5));
++        assertEquals("EXIF SHORT", 65535, M9ZoomMetadata368.focalLength35mm(FOCAL, SENSOR_WIDTH * 1e-6, 1));
++    }
++
++    @Test
++    public void digitalZoomRatioOnlyForAZoomedPhoto() {
++        assertNull(M9ZoomMetadata368.digitalZoomRatio(1));
++        assertNull("below M9Zoom1A's crop threshold the JPEG is not cropped", M9ZoomMetadata368.digitalZoomRatio(1.00001));
++        assertNull(M9ZoomMetadata368.digitalZoomRatio(Double.NaN));
++        assertEquals("208/100", M9ZoomMetadata368.digitalZoomRatio(50.0 / 24));
++        assertEquals("400/100", M9ZoomMetadata368.digitalZoomRatio(4));
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/processing/M9DngCrop368Test.java b/app/src/test/java/com/particlesdevs/photoncamera/processing/M9DngCrop368Test.java
+new file mode 100644
+index 0000000..f70e628
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/processing/M9DngCrop368Test.java
+@@ -0,0 +1,151 @@
++package com.particlesdevs.photoncamera.processing;
++
++import org.junit.Rule;
++import org.junit.Test;
++import org.junit.rules.TemporaryFolder;
++
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.HashMap;
++import java.util.Map;
++
++import static org.junit.Assert.assertArrayEquals;
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertTrue;
++import static org.junit.Assert.fail;
++
++/**
++ * M9DNGCROP368: a digitally zoomed colour DNG records its centred crop as DefaultCrop, appended
++ * to the unpublished staging DNG without moving any original byte.
++ */
++public class M9DngCrop368Test {
++    @Rule public TemporaryFolder folder = new TemporaryFolder();
++
++    private Path stage(byte[] dng) throws IOException {
++        Path staged = Files.createTempFile(folder.newFolder().toPath(), "M9_PROFILE_PENDING_", ".dng");
++        Files.write(staged, dng);
++        return staged;
++    }
++
++    /** Root IFD tags of a classic little-endian TIFF: code -> integer values (SHORT/LONG only). */
++    private static Map<Integer, long[]> rootIntegers(byte[] file) {
++        ByteBuffer b = ByteBuffer.wrap(file).order(ByteOrder.LITTLE_ENDIAN);
++        int ifd = b.getInt(4), count = b.getShort(ifd) & 0xffff;
++        Map<Integer, long[]> out = new HashMap<>();
++        for (int i = 0; i < count; i++) {
++            int e = ifd + 2 + 12 * i, code = b.getShort(e) & 0xffff, type = b.getShort(e + 2) & 0xffff, n = b.getInt(e + 4);
++            if ((type != 3 && type != 4) || n > 8) continue;
++            int size = (type == 3 ? 2 : 4) * n, at = size <= 4 ? e + 8 : b.getInt(e + 8);
++            long[] v = new long[n];
++            for (int k = 0; k < n; k++) v[k] = type == 3 ? b.getShort(at + 2 * k) & 0xffff : b.getInt(at + 4 * k) & 0xffffffffL;
++            out.put(code, v);
++        }
++        return out;
++    }
++
++    /** The synthetic RAW16 DNG with an ActiveArea that leaves a border round the image. */
++    private static byte[] withActiveArea(int width, int height, int top, int left, int bottom, int right) throws Exception {
++        byte[] dng = M9DngProfileStagingTest.syntheticDng(width, height, false, 3);
++        Path tmp = Files.createTempFile("m9crop", ".dng");
++        try {
++            Files.write(tmp, dng);
++            // Re-use the writer's own append to add the tag, as the native writer sets it.
++            java.lang.reflect.Method add = M9DngProfileWriter.class.getDeclaredMethod("add",
++                    java.io.RandomAccessFile.class, java.util.TreeMap.class, int.class, int.class, int.class, byte[].class);
++            java.lang.reflect.Method read = M9DngProfileWriter.class.getDeclaredMethod("readRoot", java.io.RandomAccessFile.class);
++            add.setAccessible(true); read.setAccessible(true);
++            try (java.io.RandomAccessFile f = new java.io.RandomAccessFile(tmp.toFile(), "rw")) {
++                @SuppressWarnings("unchecked")
++                java.util.TreeMap<Integer, M9DngProfileWriter.Entry> tags = (java.util.TreeMap<Integer, M9DngProfileWriter.Entry>) read.invoke(null, f);
++                f.seek(f.length());
++                add.invoke(null, f, tags, M9DngProfileWriter.ACTIVE_AREA, 4, 4,
++                        M9DngProfile.le(16).putInt(top).putInt(left).putInt(bottom).putInt(right).array());
++                while ((f.getFilePointer() & 3) != 0) f.write(0);
++                long root = f.getFilePointer();
++                f.write(M9DngProfile.le(2).putShort((short) tags.size()).array());
++                for (M9DngProfileWriter.Entry e : tags.values()) f.write(e.entry);
++                f.write(new byte[4]);
++                f.seek(4); f.write(M9DngProfile.le(4).putInt((int) root).array());
++            }
++            return Files.readAllBytes(tmp);
++        } finally {
++            Files.deleteIfExists(tmp);
++        }
++    }
++
++    @Test public void zoomedDngRecordsACentredCropAndKeepsEveryOriginalByte() throws Exception {
++        byte[] raw = M9DngProfileStagingTest.syntheticDng(400, 300, false, 5);
++        Path staged = stage(raw);
++        int[] crop = M9DngProfileWriter.embedDefaultCropInPlace(staged, 2.0);
++        assertArrayEquals(new int[] {100, 75, 200, 150}, crop);
++        byte[] result = Files.readAllBytes(staged);
++        for (int i = 8; i < raw.length; i++) assertEquals("original byte " + i, raw[i], result[i]);
++        Map<Integer, long[]> tags = rootIntegers(result);
++        assertArrayEquals(new long[] {100, 75}, tags.get(M9DngProfileWriter.DEFAULT_CROP_ORIGIN));
++        assertArrayEquals(new long[] {200, 150}, tags.get(M9DngProfileWriter.DEFAULT_CROP_SIZE));
++        assertArrayEquals("image tags unchanged", new long[] {400}, tags.get(256));
++        assertArrayEquals(new long[] {300}, tags.get(257));
++    }
++
++    @Test public void cropIsRelativeToTheActiveArea() throws Exception {
++        Path staged = stage(withActiveArea(420, 320, 10, 10, 310, 410));
++        int[] crop = M9DngProfileWriter.embedDefaultCropInPlace(staged, 50.0 / 24);
++        assertArrayEquals("centred in the 400 x 300 active area", new int[] {104, 78, 192, 144}, crop);
++        Map<Integer, long[]> tags = rootIntegers(Files.readAllBytes(staged));
++        assertArrayEquals(new long[] {104, 78}, tags.get(M9DngProfileWriter.DEFAULT_CROP_ORIGIN));
++        assertArrayEquals(new long[] {10, 10, 310, 410}, tags.get(M9DngProfileWriter.ACTIVE_AREA));
++    }
++
++    @Test public void cropFollowsTheProfileAppend() throws Exception {
++        byte[] raw = M9DngProfileStagingTest.syntheticDng(64, 48, false, 9);
++        Path staged = stage(raw);
++        java.lang.reflect.Method profile = M9DngProfileStagingTest.class.getDeclaredMethod("profile");
++        profile.setAccessible(true);
++        M9DngProfileWriter.Result embedded = M9DngProfileWriter.embedInPlace(staged, (M9DngProfile) profile.invoke(null), "M9 Probe Standard");
++        byte[] profiled = Files.readAllBytes(staged);
++        int[] crop = M9DngProfileWriter.embedDefaultCropInPlace(staged, 4.0);
++        assertArrayEquals(new int[] {24, 18, 16, 12}, crop);
++        byte[] result = Files.readAllBytes(staged);
++        for (int i = 8; i < profiled.length; i++) assertEquals("profiled byte " + i, profiled[i], result[i]);
++        Map<Integer, long[]> tags = rootIntegers(result);
++        assertTrue("profile tags survive", tags.containsKey(50941));
++        assertArrayEquals(new long[] {16, 12}, tags.get(M9DngProfileWriter.DEFAULT_CROP_SIZE));
++        assertTrue(embedded.addedBytes > 0);
++    }
++
++    @Test public void unzoomedPhotoLeavesTheDngUntouched() throws Exception {
++        byte[] raw = M9DngProfileStagingTest.syntheticDng(40, 30, false, 1);
++        Path staged = stage(raw);
++        for (double zoom : new double[] {1.0, 0.5, Double.NaN}) {
++            try {
++                M9DngProfileWriter.embedDefaultCropInPlace(staged, zoom);
++                fail("not zoomed: " + zoom);
++            } catch (M9DngProfileWriter.StagingNotRestoredException unexpected) {
++                throw unexpected;
++            } catch (IOException expected) {
++                assertTrue(expected.getMessage().contains("not zoomed"));
++            }
++        }
++        assertArrayEquals(raw, Files.readAllBytes(staged));
++    }
++
++    @Test public void anExistingCropIsNeverOverwrittenAndTheFileIsRestored() throws Exception {
++        Path staged = stage(M9DngProfileStagingTest.syntheticDng(80, 60, false, 2));
++        M9DngProfileWriter.embedDefaultCropInPlace(staged, 2.0);
++        byte[] once = Files.readAllBytes(staged);
++        try {
++            M9DngProfileWriter.embedDefaultCropInPlace(staged, 3.0);
++            fail("second crop must be refused");
++        } catch (M9DngProfileWriter.StagingNotRestoredException unexpected) {
++            throw unexpected;
++        } catch (IOException expected) {
++            assertTrue(expected.getMessage().contains("Existing DefaultCrop"));
++        }
++        assertArrayEquals(once, Files.readAllBytes(staged));
++        assertFalse(Files.size(staged) != once.length);
++    }
++}
