@@ -128,7 +128,9 @@ if __name__ == "__main__":
         SUITES["M9MotionHoldTest"] = 6
     timing_suite = preview_tests / "M9MeterTimingTest.java"
     if timing_suite.is_file():
-        SUITES["M9MeterTimingTest"] = 16 if "ceilingLightToDarkRoomLandsOnTheRightExposure" in timing_suite.read_text() else 13
+        timing_text = timing_suite.read_text()
+        SUITES["M9MeterTimingTest"] = (19 if "monochromHasItsOwnProbeAndTheM9Cadence" in timing_text
+                                       else 16 if "ceilingLightToDarkRoomLandsOnTheRightExposure" in timing_text else 13)
     memory_suite = preview_tests / "M9MeterMemoryTest.java"
     if memory_suite.is_file():
         memory_text = memory_suite.read_text()

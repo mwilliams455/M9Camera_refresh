@@ -114,3 +114,11 @@ library to match a 3.55 rebuild. The packager checks the 3.56 dex markers and th
 `build-m9cam-fastrecover357.yml` reconstructs 3.44 through 3.57 with `prepare_357.py <dest>`.
 3.57 changes only the M9 meter timing (Java). `native_delta.py ... 356 357 none` requires every
 native library to match a 3.56 rebuild. The 3.56 workflow now runs on manual dispatch only.
+
+## 3.58 MONOTIMING test candidate
+
+`build-m9cam-monotiming358.yml` reconstructs 3.44 through 3.58 with `prepare_358.py <dest>`.
+3.58 changes only Java and resources. `native_delta.py ... 357 358 none` requires every native
+library to match a 3.57 rebuild. The packager checks the 3.58 dex markers and that the
+"M9 meter timing" switch is now in both profile menus. The 3.57 workflow now runs on manual
+dispatch only.

@@ -19,8 +19,9 @@ integrated = scope['version'] in ('3.45-performance', '3.46-jpegperf', '3.47-jpe
                                   '3.50-amazesimd', '3.51-centremeter', '3.52-settlemeter',
                                   '3.53-metermemory', '3.54-steadysettle',
                                   '3.55-quickhold', '3.56-metertiming',
-                                  '3.57-fastrecover')
-recover357 = scope['version'] == '3.57-fastrecover'
+                                  '3.57-fastrecover', '3.58-monotiming')
+mono358 = scope['version'] == '3.58-monotiming'
+recover357 = mono358 or scope['version'] == '3.57-fastrecover'
 timing356 = recover357 or scope['version'] == '3.56-metertiming'
 quick355 = timing356 or scope['version'] == '3.55-quickhold'
 steady354 = quick355 or scope['version'] == '3.54-steadysettle'
@@ -32,7 +33,10 @@ jpeg349 = amaze350 or scope['version'] == '3.49-jpegperf'
 jpeg348 = jpeg349 or scope['version'] == '3.48-jpegstore'
 jpeg347 = jpeg348 or scope['version'] == '3.47-jpegperf'
 jpegperf = jpeg347 or scope['version'] == '3.46-jpegperf'
-if recover357:
+if mono358:
+    version, code, filename = '3.58-monotiming', 27358, 'M9Cam_3.58_MONOTIMING.apk'
+    stage, parent = patches / 'monotiming358', '3.57-fastrecover'
+elif recover357:
     version, code, filename = '3.57-fastrecover', 27357, 'M9Cam_3.57_FASTRECOVER.apk'
     stage, parent = patches / 'fastrecover357', '3.56-metertiming'
 elif timing356:
@@ -202,9 +206,13 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
             assert marker.encode() in dex, marker
         assert (b'M9METERTIMING356' in dex) == (version == '3.56-metertiming'), 'meter-timing revision'
     if recover357:
-        for marker in ('M9METERTIMING357', 'bigChanges', 'alignHeldUnsettled', 'bigChangeEv'):
+        for marker in ('bigChanges', 'alignHeldUnsettled', 'bigChangeEv'):
             assert marker.encode() in dex, marker
+        assert (b'M9METERTIMING357' in dex) == (version == '3.57-fastrecover'), 'fast-recover revision'
         assert b'refreshing_while_moving' not in dex, 'the 3.52 motion hold must be gone'
+    if mono358:
+        for marker in ('M9METERTIMING358', 'meterTiming358', '+m9_meter_timing'):
+            assert marker.encode() in dex, marker
     if jpeg349:
         for marker in ('M9JPEGPERF349_UNSYNCHRONIZED_64K_READER', 'JPEGPERF349_jpeg_encode_thread',
                        'mediaStoreReserveElapsedMs', 'indexedByMediaStore'):
@@ -257,7 +265,9 @@ for profile in ('m9', 'monochrom'):
         assert ('pref_m9_centre_metering' in menu) == (profile == 'm9'), (profile, 'pref_m9_centre_metering')
     if settle352:
         assert ('pref_m9_settle_meter' in menu) == (profile == 'm9'), (profile, 'pref_m9_settle_meter')
-    if timing356:
+    if mono358:
+        assert 'pref_m9_meter_timing' in menu, (profile, 'pref_m9_meter_timing in both profiles')
+    elif timing356:
         assert ('pref_m9_meter_timing' in menu) == (profile == 'm9'), (profile, 'pref_m9_meter_timing')
     for marker in ('pref_focus_tracking', 'pref_focus_tracking_semantic', 'pref_focus_tracking_predictive',
                    'pref_focus_tracking_identity', 'pref_focus_auto_eye_enabled', 'pref_focus_subject_pet',
