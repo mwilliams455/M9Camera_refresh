@@ -1,0 +1,66 @@
+name: Publish M9Cam installer release
+
+# After a successful build of main, publish its signed installer as a GitHub Release
+# (tag m9cam-<version>), so installers outlive the 90-day artifact retention.
+# By hand: give the ID of an earlier successful build run to publish its installer.
+# Both triggers run from main: GitHub only runs workflow_run and workflow_dispatch
+# workflows that are on the default branch.
+on:
+  workflow_run:
+    workflows: ['M9Cam current build, tests and CodeQL']
+    types: [completed]
+    branches: ['main']
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'ID of a successful build run whose M9Cam-*-installer to publish'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: m9cam-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find the build's installer and commit
+        run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo "run ID must be numeric"; exit 1; }
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID")
+          [ "$(jq -r .conclusion <<<"$run")" = success ] || { echo "run $RUN_ID did not succeed"; exit 1; }
+          # Any build that packaged an installer qualifies, including the older per-version
+          # workflows; publish_release.py checks the APK against its packaging report.
+          echo "M9_SHA=$(jq -r .head_sha <<<"$run")" >> "$GITHUB_ENV"
+          name=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts" --paginate \
+            --jq '.artifacts[] | select(.expired | not) | select(.name | test("^M9Cam-.*-installer$")) | .name')
+          [ "$(wc -l <<<"$name")" = 1 ] && [ -n "$name" ] || { echo "expected one installer artifact: $name"; exit 1; }
+          echo "M9_ARTIFACT=$name" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.M9_ARTIFACT }}
+          path: installer
+          run-id: ${{ env.RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - name: Publish the release
+        run: python3 scripts/ci/publish_release.py installer "$M9_SHA" "$RUN_ID"
