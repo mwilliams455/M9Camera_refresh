@@ -165,3 +165,10 @@ and resources only). `native_delta.py ... 362 363 none` requires every native li
 3.62 rebuild. The packager checks the 3.63 dex markers and both wheel settings in both menus;
 `verify_tests.py` adds `M9ZoomWheelScaleTest` (8). The 3.62 workflow now runs on manual dispatch
 only.
+
+## 3.64 WHEELPILL test candidate
+
+`build-m9cam-wheelpill364.yml` reconstructs 3.44 through 3.64 with `prepare_364.py <dest>`.
+3.64 keeps the total-zoom pill hidden while the zoom wheel is open (Java and resources only).
+`native_delta.py ... 363 364 none` requires every native library to match a 3.63 rebuild. The
+3.63 workflow now runs on manual dispatch only.
