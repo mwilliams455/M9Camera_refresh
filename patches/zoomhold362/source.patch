@@ -1,0 +1,358 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index ea35316..d0acf61 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,13 +43,13 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27361
++        versionCode 27362
+         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+         ndk {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '3.61-digitalzoom'
++        versionName '3.62-zoomhold'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -106,7 +106,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_3.61_DIGITALZOOM-${variant.name}.apk"
++            outputFileName = "M9Cam_3.62_ZOOMHOLD-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/ZoomSliderMapper.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/ZoomSliderMapper.java
+index 19b0c79..6928ca2 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/ZoomSliderMapper.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/ZoomSliderMapper.java
+@@ -35,6 +35,17 @@ public final class ZoomSliderMapper {
+      * @param maxZoom maximum effective zoom of the active lens set
+      * @return the slider progress in {@code [0, max]} for the given zoom
+      */
++    /**
++     * M9ZOOMHOLD362: slider progress after the finger has travelled {@code travelPx} along a bar
++     * {@code lengthPx} long, starting from {@code startProgress}. A full bar's travel spans the whole
++     * range, exactly like dragging the slider thumb.
++     */
++    public static int dragToProgress(float startProgress, float travelPx, float lengthPx, int max) {
++        float start = Math.max(0f, Math.min(max, startProgress));
++        if (max <= 0 || !(lengthPx > 0f) || !Float.isFinite(travelPx)) return Math.round(start);
++        return Math.round(Math.max(0f, Math.min(max, start + travelPx / lengthPx * max)));
++    }
++
+     public static int zoomToProgress(float zoom, int max, float minZoom, float maxZoom) {
+         if (max <= 0 || !(maxZoom > minZoom) || minZoom <= 0f || maxZoom <= 0f) {
+             return 0;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/AuxButtonsLayout.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/AuxButtonsLayout.java
+index 7332b0d..8592179 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/AuxButtonsLayout.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/AuxButtonsLayout.java
+@@ -22,7 +22,9 @@ package com.particlesdevs.photoncamera.ui.camera.views;
+ 
+ import android.content.Context;
+ import android.util.AttributeSet;
++import android.view.MotionEvent;
+ import android.view.View;
++import android.view.ViewParent;
+ import android.widget.Button;
+ import android.widget.LinearLayout;
+ 
+@@ -61,6 +63,24 @@ public class AuxButtonsLayout extends LinearLayout {
+     private boolean verticalOrder;
+     private String activeCameraId;
+ 
++    /**
++     * M9ZOOMHOLD362: press and hold a lens button to open the zoom bar, then keep the finger down
++     * and drag along it to zoom. A normal tap still switches lens; a hold never does.
++     */
++    public interface HoldListener {
++        /** @return false to decline (the zoom bar is unavailable); the press then stays a press. */
++        boolean onHoldStart();
++
++        /** Finger travel since the press began, in screen pixels. */
++        void onHoldDrag(float dxPx, float dyPx);
++
++        void onHoldEnd();
++    }
++
++    private HoldListener holdListener;
++    private boolean holdActive;
++    private float holdDownRawX, holdDownRawY;
++
+ public AuxButtonsLayout(Context context, @Nullable AttributeSet attrs) {
+         super(context, attrs);
+ 
+@@ -121,13 +141,23 @@ public AuxButtonsLayout(Context context, @Nullable AttributeSet attrs) {
+     }
+ 
+     private void setAuxButtons(List<CameraLensData> cameraLensDataList, String activeId) {
+-        removeAllViews();
+-        auxButtonsMap.clear();
+         List<CameraLensData> ordered = cameraLensDataList;
+         if (verticalOrder) {
+             ordered = new ArrayList<>(cameraLensDataList);
+             Collections.reverse(ordered);
+         }
++        // M9ZOOMHOLD362: a lens switch with the same lens set only moves the selection, so a
++        // button being held (zooming across a lens boundary) is not removed mid-gesture.
++        if (sameButtons(ordered)) {
++            for (int i = 0; i < getChildCount(); i++) {
++                View child = getChildAt(i);
++                child.setSelected(activeId.equals(auxButtonsMap.get(child.getId())));
++            }
++            updateVisibility();
++            return;
++        }
++        removeAllViews();
++        auxButtonsMap.clear();
+         for (CameraLensData cameraLensData : ordered) {
+             addNewButton(cameraLensData.getCameraId(), getAuxButtonName(cameraLensData.getZoomFactor()));
+         }
+@@ -135,16 +165,71 @@ public AuxButtonsLayout(Context context, @Nullable AttributeSet attrs) {
+         updateVisibility();
+     }
+ 
++    private boolean sameButtons(List<CameraLensData> ordered) {
++        if (getChildCount() == 0 || getChildCount() != ordered.size()) return false;
++        for (int i = 0; i < ordered.size(); i++) {
++            View child = getChildAt(i);
++            if (!(child instanceof Button)) return false;
++            if (!ordered.get(i).getCameraId().equals(auxButtonsMap.get(child.getId()))) return false;
++            if (!getAuxButtonName(ordered.get(i).getZoomFactor()).contentEquals(((Button) child).getText()))
++                return false;
++        }
++        return true;
++    }
++
+     private void setListenerAndSelected(String activeId) {
+         View.OnClickListener auxButtonListener = this::onAuxButtonClick;
+         for (int i = 0; i < getChildCount(); i++) {
+             View button = getChildAt(i);
+             button.setOnClickListener(auxButtonListener);
++            attachHold(button);
+             if (activeId.equals(auxButtonsMap.get(button.getId())))
+                 button.setSelected(true);
+         }
+     }
+ 
++    /** M9ZOOMHOLD362: the zoom bar owner; buttons created later get the hold as well. */
++    public void setHoldListener(HoldListener listener) {
++        holdListener = listener;
++        for (int i = 0; i < getChildCount(); i++) attachHold(getChildAt(i));
++    }
++
++    private void attachHold(View button) {
++        button.setOnLongClickListener(v -> {
++            if (holdListener == null || auxButtonsModel == null || !auxButtonsModel.isEnabled()) return false;
++            if (!holdListener.onHoldStart()) return false;
++            holdActive = true;
++            ViewParent parent = v.getParent();
++            if (parent != null) parent.requestDisallowInterceptTouchEvent(true);
++            // Handled: the release after a hold never performs the lens-switch click.
++            return true;
++        });
++        button.setOnTouchListener((v, event) -> {
++            switch (event.getActionMasked()) {
++                case MotionEvent.ACTION_DOWN:
++                    holdActive = false;
++                    holdDownRawX = event.getRawX();
++                    holdDownRawY = event.getRawY();
++                    return false;
++                case MotionEvent.ACTION_MOVE:
++                    if (!holdActive) return false;
++                    if (holdListener != null)
++                        holdListener.onHoldDrag(event.getRawX() - holdDownRawX, event.getRawY() - holdDownRawY);
++                    return true;
++                case MotionEvent.ACTION_UP:
++                case MotionEvent.ACTION_CANCEL:
++                    if (holdActive) {
++                        holdActive = false;
++                        if (holdListener != null) holdListener.onHoldEnd();
++                    }
++                    // Let the button clear its pressed state; a performed long click blocks the click.
++                    return false;
++                default:
++                    return holdActive;
++            }
++        });
++    }
++
+     private void updateVisibility() {
+         setVisibility(hiddenBySettings || getChildCount() <= 1 ? View.INVISIBLE : View.VISIBLE);
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/LensZoomBarController.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/LensZoomBarController.java
+index 6999a2f..d4d97d5 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/LensZoomBarController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/LensZoomBarController.java
+@@ -72,6 +72,9 @@ public class LensZoomBarController {
+ 
+     private boolean expanded;
+     private boolean sliderTouched;
++    /** M9ZOOMHOLD362: a lens button is being held; its drag drives the zoom bar. */
++    private boolean holding;
++    private float holdStartProgress;
+     private boolean settingsHidden;
+     /** Tracks the visibility target so repeated layout callbacks don't restart animations. */
+     private boolean barShown = true;
+@@ -135,6 +138,23 @@ public class LensZoomBarController {
+                 scheduleCollapse();
+             }
+         });
++        // M9ZOOMHOLD362: press and hold a lens button to open the zoom bar and drag to zoom.
++        auxButtons.setHoldListener(new AuxButtonsLayout.HoldListener() {
++            @Override
++            public boolean onHoldStart() {
++                return startHold();
++            }
++
++            @Override
++            public void onHoldDrag(float dxPx, float dyPx) {
++                dragHold(dxPx, dyPx);
++            }
++
++            @Override
++            public void onHoldEnd() {
++                endHold();
++            }
++        });
+         // The lens set changes when the facing flips or lenses load; re-evaluate
+         // whether the pill should be shown (single-lens devices hide it when collapsed).
+         auxButtons.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> updateBarVisibility(true));
+@@ -283,6 +303,46 @@ public class LensZoomBarController {
+         scheduleCollapse();
+     }
+ 
++    /**
++     * M9ZOOMHOLD362: a held lens button opens the zoom bar at the current zoom. The bar stays open
++     * while the finger is down; dragging along it zooms exactly as dragging the slider does.
++     */
++    boolean startHold() {
++        if (settingsHidden || CaptureController.isProcessing) return false;
++        if (!(captureController.getMaxZoom() > captureController.getMinZoom())) return false;
++        holding = true;
++        sliderTouched = true;
++        if (!expanded) expand();
++        handler.removeCallbacks(collapseRunnable);
++        holdStartProgress = ZoomSliderMapper.zoomToProgress(captureController.getZoomRatio(), SLIDER_MAX,
++                captureController.getMinZoom(), captureController.getMaxZoom());
++        slider.setValue(holdStartProgress);
++        return true;
++    }
++
++    void dragHold(float dxPx, float dyPx) {
++        if (!holding || CaptureController.isProcessing) return;
++        boolean vertical = currentPosition != null && !POSITION_CENTER.equals(currentPosition);
++        // The vertical slider is the horizontal one rotated, so its length is still its width.
++        float length = slider.getWidth();
++        if (length <= 0f)
++            length = container.getResources().getDimension(R.dimen.lens_zoom_slider_width);
++        int progress = ZoomSliderMapper.dragToProgress(holdStartProgress, vertical ? -dyPx : dxPx, length, SLIDER_MAX);
++        float zoom = ZoomSliderMapper.progressToZoom(progress, SLIDER_MAX,
++                captureController.getMinZoom(), captureController.getMaxZoom());
++        captureController.setZoom(zoom, 0.5f, 0.5f, false);
++        viewModel.setZoomRatio(captureController.getZoomRatio());
++        viewModel.setZoomOffNative(!captureController.isZoomOnNative(captureController.getZoomRatio()));
++        slider.setValue(progress);
++    }
++
++    void endHold() {
++        if (!holding) return;
++        holding = false;
++        sliderTouched = false;
++        scheduleCollapse();
++    }
++
+     /** Called when the bound zoom ratio changes (pinch, slider, lens switch). */
+     public void onZoomChanged(float zoomRatio) {
+         if (expanded && !sliderTouched) {
+@@ -294,9 +354,11 @@ public class LensZoomBarController {
+     /** Called after the lens set or active camera changes (range may have changed). */
+     public void refreshZoomRange() {
+         syncEffectiveLockState();
+-        syncSlider();
++        // M9ZOOMHOLD362: a lens switch during a hold or slider drag must not move the thumb
++        // under the finger or start the collapse timer.
++        if (!sliderTouched) syncSlider();
+         updateBarVisibility(true);
+-        if (expanded) scheduleCollapse();
++        if (expanded && !sliderTouched) scheduleCollapse();
+     }
+ 
+     public void setSettingsHidden(boolean hidden) {
+@@ -311,6 +373,8 @@ public class LensZoomBarController {
+ 
+     public void onPause() {
+         handler.removeCallbacks(collapseRunnable);
++        holding = false;
++        sliderTouched = false;
+         expanded = false;
+         resetSlider();
+         updateBarVisibility(false);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/M9ZoomHoldTest.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/M9ZoomHoldTest.java
+new file mode 100644
+index 0000000..6aab3f1
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/M9ZoomHoldTest.java
+@@ -0,0 +1,56 @@
++package com.particlesdevs.photoncamera.capture;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertNull;
++
++import java.util.Arrays;
++
++import org.junit.Test;
++
++/** M9ZOOMHOLD362: press and hold a lens button, then drag along the zoom bar to zoom. */
++public class M9ZoomHoldTest {
++    private static final int MAX = 1000;
++
++    @Test
++    public void noTravelKeepsTheCurrentZoom() {
++        assertEquals(400, ZoomSliderMapper.dragToProgress(400f, 0f, 300f, MAX));
++    }
++
++    @Test
++    public void dragAlongTheBarMovesLikeTheSliderThumb() {
++        assertEquals("half the bar is half the range", 900, ZoomSliderMapper.dragToProgress(400f, 150f, 300f, MAX));
++        assertEquals(100, ZoomSliderMapper.dragToProgress(400f, -90f, 300f, MAX));
++        assertEquals("clamped at the long end", MAX, ZoomSliderMapper.dragToProgress(400f, 900f, 300f, MAX));
++        assertEquals("clamped at the wide end", 0, ZoomSliderMapper.dragToProgress(400f, -900f, 300f, MAX));
++    }
++
++    @Test
++    public void invalidGeometryNeverJumps() {
++        assertEquals(400, ZoomSliderMapper.dragToProgress(400f, 50f, 0f, MAX));
++        assertEquals(400, ZoomSliderMapper.dragToProgress(400f, Float.NaN, 300f, MAX));
++        assertEquals(MAX, ZoomSliderMapper.dragToProgress(5000f, 0f, 300f, MAX));
++    }
++
++    @Test
++    public void holdingOneXAndDraggingZoomsDigitallyThenSwitchesLens() {
++        ZoomController zoom = new ZoomController();
++        zoom.setDigitalCropEnabled(true);
++        zoom.setLenses(Arrays.asList(
++                new ZoomController.LensEntry("uw", .6f, 4f),
++                new ZoomController.LensEntry("main", 1f, 4f),
++                new ZoomController.LensEntry("tele", 4.1f, 4f)));
++        zoom.setActiveLens("main");
++        float min = zoom.getMinZoom(), max = zoom.getMaxZoom();
++        int start = ZoomSliderMapper.zoomToProgress(1f, MAX, min, max);
++        // A short drag stays on the 1x lens as a digital crop.
++        float twoX = ZoomSliderMapper.progressToZoom(
++                ZoomSliderMapper.dragToProgress(start, 60f, 300f, MAX), MAX, min, max);
++        assertNull(zoom.setTargetZoom(twoX, .5f, .5f, false));
++        assertEquals("main", zoom.getActiveLensId());
++        assertEquals(twoX, zoom.getDigitalZoom(), 1e-4);
++        // Dragging further crosses the 4.1x lens: the same path switches lens.
++        float far = ZoomSliderMapper.progressToZoom(
++                ZoomSliderMapper.dragToProgress(start, 220f, 300f, MAX), MAX, min, max);
++        assertEquals("tele", zoom.setTargetZoom(far, .5f, .5f, false));
++    }
++}

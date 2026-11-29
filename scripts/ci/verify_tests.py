@@ -138,6 +138,8 @@ if __name__ == "__main__":
         SUITES["M9AutoIsoRuleTest"] = 12
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/M9ZoomTest.java").is_file():
         SUITES["M9ZoomTest"] = 7
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/M9ZoomHoldTest.java").is_file():
+        SUITES["M9ZoomHoldTest"] = 4
     memory_suite = preview_tests / "M9MeterMemoryTest.java"
     if memory_suite.is_file():
         memory_text = memory_suite.read_text()

@@ -20,8 +20,9 @@ integrated = scope['version'] in ('3.45-performance', '3.46-jpegperf', '3.47-jpe
                                   '3.53-metermemory', '3.54-steadysettle',
                                   '3.55-quickhold', '3.56-metertiming',
                                   '3.57-fastrecover', '3.58-monotiming', '3.59-autoisorule',
-                                  '3.60-metercleanup', '3.61-digitalzoom')
-zoom361 = scope['version'] == '3.61-digitalzoom'
+                                  '3.60-metercleanup', '3.61-digitalzoom', '3.62-zoomhold')
+hold362 = scope['version'] == '3.62-zoomhold'
+zoom361 = hold362 or scope['version'] == '3.61-digitalzoom'
 # 3.60 removes "Settle, then meter" (3.52-3.55); its markers must be gone from then on.
 cleanup360 = zoom361 or scope['version'] == '3.60-metercleanup'
 autoiso359 = cleanup360 or scope['version'] == '3.59-autoisorule'
@@ -38,7 +39,10 @@ jpeg349 = amaze350 or scope['version'] == '3.49-jpegperf'
 jpeg348 = jpeg349 or scope['version'] == '3.48-jpegstore'
 jpeg347 = jpeg348 or scope['version'] == '3.47-jpegperf'
 jpegperf = jpeg347 or scope['version'] == '3.46-jpegperf'
-if zoom361:
+if hold362:
+    version, code, filename = '3.62-zoomhold', 27362, 'M9Cam_3.62_ZOOMHOLD.apk'
+    stage, parent = patches / 'zoomhold362', '3.61-digitalzoom'
+elif zoom361:
     version, code, filename = '3.61-digitalzoom', 27361, 'M9Cam_3.61_DIGITALZOOM.apk'
     stage, parent = patches / 'digitalzoom361', '3.60-metercleanup'
 elif cleanup360:
@@ -224,6 +228,9 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
             assert marker.encode() in dex, marker
     if zoom361:
         for marker in ('M9ZOOM361', 'pref_m9_digital_zoom', 'digitalZoom361', 'visible_centred_crop'):
+            assert marker.encode() in dex, marker
+    if hold362:
+        for marker in ('dragToProgress', 'setHoldListener', 'onHoldStart', 'onHoldDrag', 'sameButtons'):
             assert marker.encode() in dex, marker
     if timing356:
         for marker in ('pref_m9_meter_timing', 'meterTiming356', 'M9 meter', 'deadbandHolds', '4:2:1:1'):

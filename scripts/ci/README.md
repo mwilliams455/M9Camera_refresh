@@ -149,3 +149,10 @@ only.
 `native_delta.py ... 360 361 none` requires every native library to match a 3.60 rebuild. The
 packager checks the 3.61 dex markers and the "Digital zoom" switch in both profile menus;
 `verify_tests.py` adds `M9ZoomTest` (7). The 3.60 workflow now runs on manual dispatch only.
+
+## 3.62 ZOOMHOLD test candidate
+
+`build-m9cam-zoomhold362.yml` reconstructs 3.44 through 3.62 with `prepare_362.py <dest>`.
+3.62 adds press-and-hold zoom on the lens buttons (Java only). `native_delta.py ... 361 362 none`
+requires every native library to match a 3.61 rebuild. The packager checks the 3.62 dex markers;
+`verify_tests.py` adds `M9ZoomHoldTest` (4). The 3.61 workflow now runs on manual dispatch only.
