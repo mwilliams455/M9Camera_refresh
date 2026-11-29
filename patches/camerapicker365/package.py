@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile, ZIP_STORED
 
 PARENT = '93eb589324ce0be1b61b6d919bd9841164a55f4fac378566fbc0a2750e575590'
+MANUAL_RAIL_PARENT = '0093f2f4cf09b69184cf1932cc7113405895ec9bc187ea8ccd136ed740bccbb3'
 CERT = '255cb09eaddd26a9cc680786e4985372cf24d0e54bb120fc44d48f3273ff3956'
 ART = {'assets/dexopt/baseline.prof', 'assets/dexopt/baseline.profm'}
 
@@ -26,9 +27,13 @@ def signing(name):
 
 def package(args):
     parent, built, tools, out = args.parent, args.built, args.tools, args.output
-    assert digest(parent) == PARENT, 'Unexpected 3.64 installer'
+    if args.manual_rail:
+        parent_hash, version, code, filename = MANUAL_RAIL_PARENT, '3.66-manualrail', 27366, 'M9Cam_3.66_MANUALRAIL.apk'
+    else:
+        parent_hash, version, code, filename = PARENT, '3.65-camerapicker', 27365, 'M9Cam_3.65_CAMERAPICKER.apk'
+    assert digest(parent) == parent_hash, 'Unexpected parent installer'
     out.mkdir(parents=True, exist_ok=True)
-    final = out / 'M9Cam_3.65_CAMERAPICKER.apk'
+    final = out / filename
     with TemporaryDirectory(dir=out) as scratch:
         raw, aligned = (Path(scratch) / name for name in ('raw.apk', 'aligned.apk'))
         with ZipFile(parent) as old, ZipFile(built) as new, ZipFile(raw, 'w') as merged:
@@ -54,7 +59,7 @@ def package(args):
     cert = subprocess.check_output([tools/'apksigner', 'verify', '--verbose', '--print-certs', final], text=True)
     assert 'Signer #1 certificate SHA-256 digest: ' + CERT in cert
     info = subprocess.check_output([tools/'aapt2', 'dump', 'badging', final], text=True)
-    assert "name='com.m9project.m9cam.photon' versionCode='27365' versionName='3.65-camerapicker'" in info
+    assert f"name='com.m9project.m9cam.photon' versionCode='{code}' versionName='{version}'" in info
     assert 'application-debuggable' not in info
     resources = subprocess.check_output([tools/'aapt2', 'dump', 'resources', final], text=True)
     for resource in ('drawable/m9_picker_sample', 'font/m9_instrument', 'id/m9_overlay_renderer', 'id/m9_picker_rail'):
@@ -69,10 +74,11 @@ def package(args):
     (out/'SHA256SUMS.txt').write_text(f'{sha}  {final.name}\n')
     print(json.dumps({'file': final.name, 'sha256': sha, 'bytes': final.stat().st_size,
                       'identicalNativeLibraries': len(libs), 'identicalCameraAssets': len(assets),
-                      'parentSha256': PARENT, 'certificateSha256': CERT}, indent=2))
+                      'parentSha256': parent_hash, 'certificateSha256': CERT}, indent=2))
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--manual-rail', action='store_true', help='Package 3.66 over the signed 3.65 parent')
     for arg in ('parent', 'built', 'tools', 'keystore', 'output'):
         parser.add_argument(arg, type=Path)
     package(parser.parse_args())

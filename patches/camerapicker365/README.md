@@ -16,6 +16,10 @@ python3 patches/camerapicker365/package.py "$PARENT_APK" \
 
 Use the signed 3.64 installer from build run 46268953424 as `PARENT_APK`. The packager verifies its SHA-256 before reusing its native camera libraries. It checks every camera asset, the update signing certificate, Android package and version, and final alignment. Supply the existing test-key password at the prompt or through `M9_SIGNING_PASSWORD`.
 
+## 3.66 manual controls
+
+For the manual ruler fix, run `scripts/ci/prepare_366.py` and build `PhotonCamera_366`. Use the same packaging command with `--manual-rail`, the signed 3.65 parent and the Gradle output `M9Cam_3.66_MANUALRAIL-debug.apk`. The renderer-switch regression exercises all five manual controls and checks the zoom wheel against the open ruler and the closed camera bar.
+
 ## Thumbnail and lettering
 
 The bundled sample is a reduced copy of Rachel Michetti's CC0 photograph of coffee at Pikolo Espresso Bar, from scikit-image v0.20.0 (`skimage/data/coffee.png`). The source documents permission [in the coffee dataset entry](https://github.com/scikit-image/scikit-image/blob/v0.20.0/skimage/data/_fetchers.py). The photo cards illustrate the choices. The live viewfinder uses the active camera renderer. The M9 Instrument font is original lettering for this app.

@@ -35,6 +35,7 @@ PHONE_CASE = "phoneReportMissingAeModeAndStateUsesMeasuredExposureAndAppliesEvOn
 # Robolectric discovery can emit empty XML reports for these unselected suites.
 EMPTY_FIXTURE_REPORTS = {
     "com.particlesdevs.photoncamera.capture.AfContinuityTest",
+    "com.particlesdevs.photoncamera.ui.camera.views.viewfinder.IszSettleCounterTest",
     "com.particlesdevs.photoncamera.ui.camera.views.M9LinearManualLifecycleTest",
 }
 
@@ -145,6 +146,9 @@ if __name__ == "__main__":
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/ui/camera/M9CameraPickerTest.java").is_file():
         SUITES.update({"M9CameraPickerTest": 3, "M9OverlayLayoutTest": 3,
                        "M9OverlayPolicyTest": 7, "MonoImageProfilesTest": 10})
+    switch_tests = args.source / "app/src/test/java/com/particlesdevs/photoncamera/ui/camera/RendererSwitchLifecycleTest.java"
+    if switch_tests.is_file() and "checkManualRail" in switch_tests.read_text():
+        SUITES["RendererSwitchLifecycleTest"] = 6
     memory_suite = preview_tests / "M9MeterMemoryTest.java"
     if memory_suite.is_file():
         memory_text = memory_suite.read_text()
