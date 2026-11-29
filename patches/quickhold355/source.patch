@@ -1,0 +1,191 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 1f68bc8..82fa471 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,13 +43,13 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27354
++        versionCode 27355
+         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+         ndk {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '3.54-steadysettle'
++        versionName '3.55-quickhold'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -106,7 +106,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_3.54_STEADYSETTLE-${variant.name}.apk"
++            outputFileName = "M9Cam_3.55_QUICKHOLD-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterMemory1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterMemory1A.java
+index 2a85587..b728e77 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterMemory1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterMemory1A.java
+@@ -9,6 +9,10 @@ import org.json.JSONObject;
+  * {@link #SETTLE_NS}. A speed threshold failed on the phone: 8-12 Hz hand tremor keeps the
+  * smoothed gyroscope speed above a few degrees per second even when the view is steady, so 3.53
+  * rarely saw the phone as settled and re-metered only on its long-pan refresh.
++ * M9QUICKHOLD355: in a dim room the phone's AE can wander by a third of a stop indefinitely, so
++ * waiting for a tight reading kept 3.54 metering continuously for six seconds after start-up.
++ * Once the aim has been steady for {@link #STEADY_FALLBACK_NS} in ACQUIRE, the shown exposure is
++ * held anyway; the half-stop light-change check corrects a held value that was too far off.
+  *
+  * <p>Phases:
+  * <ul>
+@@ -30,7 +34,7 @@ import org.json.JSONObject;
+  * Pure state machine: the caller engages or releases the actual exposure lock.
+  */
+ public final class M9MeterMemory1A {
+-    public static final String REVISION = "M9STEADYSETTLE354";
++    public static final String REVISION = "M9QUICKHOLD355";
+     static final double PAN_DEG = 8.0, SETTLED_TURN_DEG = 0.75;
+     static final long SETTLE_NS = 300_000_000L, MAX_PAN_HOLD_NS = 2_500_000_000L;
+     static final double LIGHT_CHANGE_EV = 0.5;
+@@ -42,6 +46,8 @@ public final class M9MeterMemory1A {
+     /** Without an M9 placement decision (auto lift off or not eligible) wait a little longer. */
+     static final long STABLE_UNACQUIRED_NS = 600_000_000L;
+     static final long STALE_GYRO_NS = 200_000_000L;
++    /** Hold after this much steady aim in ACQUIRE even if the phone's reading keeps wandering. */
++    static final long STEADY_FALLBACK_NS = 700_000_000L;
+ 
+     public enum Action { NONE, ENGAGE, RELEASE_REMETER, RELEASE }
+ 
+@@ -75,6 +81,8 @@ public final class M9MeterMemory1A {
+     private int histHead = -1, histSize;
+     private double lastWindowDeg;
+     private boolean lastSettled;
++    private long settledSinceNs = -1L, acquireSinceNs = -1L;
++    private String lastEngageReason = "none";
+     private boolean haveTurn, anchorSet;
+     private final double[] lastTurn = new double[3], anchorTurn = new double[3];
+     private double stableMin = Double.NaN, stableMax = Double.NaN;
+@@ -118,20 +126,32 @@ public final class M9MeterMemory1A {
+         }
+         boolean settled = !gyroFresh || steadyAim(f.nowNs);
+         lastSettled = settled;
++        if (!settled) settledSinceNs = -1L;
++        else if (settledSinceNs < 0) settledSinceNs = f.nowNs;
+ 
+         switch (phase) {
+             case ACQUIRE: {
++                if (acquireSinceNs < 0) acquireSinceNs = f.nowNs;
+                 observeStability(f.liveLog2, f.nowNs);
+                 reason = "metering";
+                 long needed = f.placementAcquired ? STABLE_NS : STABLE_UNACQUIRED_NS;
+-                if (f.aeConverged && settled && stable(f.nowNs, needed)) return Action.ENGAGE;
++                if (f.aeConverged && settled && stable(f.nowNs, needed)) {
++                    lastEngageReason = "settled_reading";
++                    return Action.ENGAGE;
++                }
++                if (settled && steadyAimNs(f.nowNs, gyroFresh) >= STEADY_FALLBACK_NS) {
++                    lastEngageReason = "steady_aim";
++                    return Action.ENGAGE;
++                }
+                 return Action.NONE;
+             }
+             case REMETER: {
+                 reason = "remetering";
+                 if (f.settleAcquireCount != acquireCountAtRelease) {
+                     if (acquiredAtNs < 0) acquiredAtNs = f.nowNs;
+-                    return f.nowNs - acquiredAtNs >= REHOLD_NS ? Action.ENGAGE : Action.NONE;
++                    if (f.nowNs - acquiredAtNs < REHOLD_NS) return Action.NONE;
++                    lastEngageReason = "remetered";
++                    return Action.ENGAGE;
+                 }
+                 if (f.nowNs - remeterSinceNs >= REMETER_TIMEOUT_NS) {
+                     // No fresh probe arrived: fall back to the ordinary settled reading.
+@@ -238,8 +258,16 @@ public final class M9MeterMemory1A {
+         return stableSinceNs >= 0 && nowNs - stableSinceNs >= neededNs;
+     }
+ 
++    /** How long the aim has been steady while metering live (settling already took SETTLE_NS). */
++    private long steadyAimNs(long nowNs, boolean gyroFresh) {
++        if (settledSinceNs < 0) return 0L;
++        long since = Math.max(settledSinceNs - (gyroFresh ? SETTLE_NS : 0L), acquireSinceNs);
++        return nowNs - since;
++    }
++
+     private void toAcquire(String why) {
+         phase = Phase.ACQUIRE;
++        acquireSinceNs = -1L;
+         reason = why;
+         stableMin = stableMax = Double.NaN;
+         stableSinceNs = -1L;
+@@ -294,6 +322,7 @@ public final class M9MeterMemory1A {
+                     .put("speedDegPerSec", Double.isFinite(lastSpeed) ? Math.round(lastSpeed * 10) / 10.0 : -1)
+                     .put("turnedDeg", Math.round(lastTurnedDeg * 10) / 10.0)
+                     .put("settled", lastSettled)
++                    .put("lastEngageReason", lastEngageReason)
+                     .put("windowTurnDeg", Math.round(lastWindowDeg * 100) / 100.0)
+                     .put("lightDeltaEv", Double.isFinite(lastLightDeltaEv) ? Math.round(lastLightDeltaEv * 100) / 100.0 : 0)
+                     .put("lastRemeterReason", lastRemeterReason).put("engages", engages)
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9MeterMemoryTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9MeterMemoryTest.java
+index e419b2a..309df18 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9MeterMemoryTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9MeterMemoryTest.java
+@@ -19,6 +19,7 @@ import org.junit.Test;
+ /**
+  * M9METERMEMORY353: meter when still, hold through reframing and pans, re-meter in one step.
+  * M9STEADYSETTLE354: "still" is a steady aim, so real 10 Hz hand tremor counts as still.
++ * M9QUICKHOLD355: a steady aim holds within 0.7 s even if the phone's own reading keeps wandering.
+  */
+ public class M9MeterMemoryTest {
+     private static final long MS = 1_000_000L;
+@@ -83,20 +84,38 @@ public class M9MeterMemoryTest {
+     }
+ 
+     @Test
+-    public void startUpHoldsOnlyAfterAConvergedStableStillReading() {
++    public void startUpHoldsASettledReadingQuicklyButNeverWhileMoving() {
+         f.aeConverged = false;
+-        assertTrue(run(30, 0).isEmpty());
++        assertTrue("half a second of steady aim with an unsettled reading: keep metering", run(15, 0).isEmpty());
+         f.aeConverged = true;
+-        for (int i = 0; i < 20; i++) {
+-            live = (i % 2 == 0) ? 5.3 : 5.0;
+-            assertEquals(NONE, frame(0));
+-        }
+-        live = 5.0;
+-        assertTrue("raising the phone never holds", run(30, 25).isEmpty());
++        assertTrue("raising the phone never holds", run(60, 25).isEmpty());
+         List<M9MeterMemory1A.Action> actions = run(15, 0);
+         assertEquals(Arrays.asList(ENGAGE), actions);
+-        assertTrue("needs 300 ms settled and 250 ms stable", at.get(0) >= 8);
++        assertTrue("needs 300 ms of steady aim and 250 ms of stable reading", at.get(0) >= 8);
+         assertTrue(f.held);
++        assertEquals("settled_reading", memory.diagnostics(true).optString("lastEngageReason"));
++    }
++
++    @Test
++    public void wanderingPhoneExposureStillHoldsOnceTheAimIsSteady() throws Exception {
++        f.aeConverged = false;
++        List<M9MeterMemory1A.Action> actions = new ArrayList<>();
++        int engagedAt = -1;
++        for (int i = 0; i < 40 && engagedAt < 0; i++) {
++            live = (i % 3 == 0) ? 5.3 : 5.0;
++            f.referenceLog2 = (i % 3 == 0) ? 3.3 : 3.0;
++            if (frame(0) == ENGAGE) engagedAt = i;
++        }
++        assertTrue("held after about 0.7 s of steady aim, not before: " + engagedAt, engagedAt >= 20 && engagedAt <= 24);
++        assertEquals("steady_aim", memory.diagnostics(true).getString("lastEngageReason"));
++        for (int i = 0; i < 60; i++) {
++            f.referenceLog2 = (i % 3 == 0) ? 3.3 : 3.0;
++            assertEquals("a third-of-a-stop wander does not re-meter", NONE, frame(0));
++        }
++        f.referenceLog2 = f.referenceLog2 + 0.8;
++        assertEquals("a held value half a stop off is corrected", Arrays.asList(RELEASE_REMETER), run(45, 0));
++        assertTrue("0.7 s of disagreement plus at most 0.6 s for an unsettled phone reading",
++                at.get(0) >= 21 && at.get(0) <= 42);
+     }
+ 
+     @Test

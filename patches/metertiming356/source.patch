@@ -1,0 +1,646 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 82fa471..fccd75f 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,13 +43,13 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27355
++        versionCode 27356
+         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+         ndk {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '3.55-quickhold'
++        versionName '3.56-metertiming'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -106,7 +106,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_3.55_QUICKHOLD-${variant.name}.apk"
++            outputFileName = "M9Cam_3.56_METERTIMING-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 99f4854..9889bdb 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -213,6 +213,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     private final com.particlesdevs.photoncamera.m9.preview.M9MeterMemory1A.Frame m9MeterFrame =
+             new com.particlesdevs.photoncamera.m9.preview.M9MeterMemory1A.Frame();
+     private volatile double m9LastLivePlanLog2 = Double.NaN;
++    // M9METERTIMING356: M9-style continuous metering cadence on our own scene reading.
++    private final com.particlesdevs.photoncamera.m9.preview.M9MeterTiming1A m9MeterTiming =
++            new com.particlesdevs.photoncamera.m9.preview.M9MeterTiming1A();
+     private volatile int m9AeLockUiState = -1;
+     private final com.particlesdevs.photoncamera.m9.M9Bracket1A.Series m9Bracket =
+             new com.particlesdevs.photoncamera.m9.M9Bracket1A.Series();
+@@ -5169,7 +5172,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         m9AeLock.clear(); m9ExposurePlan1A=null;
+         com.particlesdevs.photoncamera.m9.preview.M9AutoExposure2D.reset();
+         // M9METERMEMORY353: camera close, lens switch and AE-L release start metering afresh.
+-        m9MeterMemory.reset(); m9LastLivePlanLog2=Double.NaN;
++        m9MeterMemory.reset(); m9LastLivePlanLog2=Double.NaN; m9MeterTiming.reset();
+         com.particlesdevs.photoncamera.m9.preview.M9DisplayEase1A.INSTANCE.reset();
+         publishM9AeLockUi();
+         Log.d(TAG,"M9AELOCK1A clear: "+reason);
+@@ -5192,6 +5195,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         com.particlesdevs.photoncamera.m9.preview.M9MeterMemory1A.Frame f = m9MeterFrame;
+         f.nowNs = nowNs;
+         f.allowed = com.particlesdevs.photoncamera.m9.preview.M9SettleMeter1A.enabled()
++                && !com.particlesdevs.photoncamera.m9.preview.M9MeterTiming1A.enabled()
+                 && !m9AeLock.isUserLocked()
+                 && paramController.getCurrentExposureValue() <= 0
+                 && paramController.getCurrentISOValue() <= 0
+@@ -5250,11 +5254,63 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     }
+ 
+     org.json.JSONObject m9MeterMemoryDiagnostics353() {
+-        return m9MeterMemory.diagnostics(m9AeLock.isAutomaticHold());
++        org.json.JSONObject json = m9MeterMemory.diagnostics(m9AeLock.isAutomaticHold());
++        try {
++            json.put("meterTiming356", m9MeterTiming.diagnostics()
++                    .put("enabled", com.particlesdevs.photoncamera.m9.preview.M9MeterTiming1A.enabled()));
++        } catch (org.json.JSONException ignored) {
++        }
++        return json;
++    }
++
++    /**
++     * M9METERTIMING356: replace the live plan's exposure with the M9-timed value. The reference,
++     * placement and allocation stay those of the live plan; only the shown/captured energy changes,
++     * shutter time first and any remainder in ISO.
++     */
++    private M9ExposurePlan1A applyM9MeterTiming356(M9ExposurePlan1A plan) {
++        long nowNs = SystemClock.elapsedRealtimeNanos();
++        boolean active = plan != null
++                && com.particlesdevs.photoncamera.m9.preview.M9MeterTiming1A.enabled()
++                && plan.manualIso == 0 && plan.manualExposureNs == 0L
++                && com.particlesdevs.photoncamera.m9.preview.M9TapMeter1A.selection(nowNs) == null
++                && !isM9BracketActive();
++        if (!active) {
++            m9MeterTiming.reset();
++            return plan;
++        }
++        double pipeline = log2M9Energy353(plan.iso, plan.exposureNs);
++        double target = m9MeterTiming.update(nowNs, pipeline, plan.userEv);
++        if (!Double.isFinite(target) || !Double.isFinite(pipeline)) return plan;
++        double delta = target - pipeline;
++        if (Math.abs(delta) < 1e-4) return plan;
++        long minTime = Math.min(plan.exposureNs, IsoExpoSelector.getEXPLOW());
++        long maxTime = Math.max(plan.exposureNs, IsoExpoSelector.getEXPHIGH());
++        long time = Math.max(minTime, Math.min(maxTime, Math.round(plan.exposureNs * Math.pow(2.0, delta))));
++        double rest = delta - Math.log(time / (double) plan.exposureNs) / Math.log(2.0);
++        int iso = plan.iso;
++        if (Math.abs(rest) > 0.01) {
++            int minIso = Math.min(plan.iso, IsoExpoSelector.getISOLOWExt());
++            int maxIso = Math.max(plan.iso, IsoExpoSelector.getISOHIGHExt());
++            iso = (int) Math.max(minIso, Math.min(maxIso, Math.round(plan.iso * Math.pow(2.0, rest))));
++        }
++        if (time == plan.exposureNs && iso == plan.iso) return plan;
++        return new M9ExposurePlan1A(plan.id, plan.createdMs, plan.sensorTimestampNs, plan.cameraId, plan.mode,
++                plan.observedIso, plan.observedExposureNs, plan.referenceIso, plan.referenceExposureNs,
++                iso, time, plan.userEv, plan.autoEv, plan.autoReason,
++                plan.manualExposureNs, plan.manualIso, plan.postRawBoost)
++                .withAutoIsoControls(plan.getAutoIsoControlsIdentity())
++                .withAutoPlacement2D(plan.getAutoPlacementSnapshot2D())
++                .withAllocationSnapshot2G(plan.getAllocationSnapshot2G())
++                .withAeLockState(plan.aeLockGeneration, plan.aeLockSourcePlanId)
++                .withShutterPreviewSnapshot1W(plan.getShutterPreviewSnapshot1W());
+     }
+ 
+     /** M9METERMEMORY353: status-line tag while the metering memory holds the exposure. */
+     public String m9AeHoldBadge353() {
++        if (m9AeLock.isUserLocked()
++                || com.particlesdevs.photoncamera.renderprofile.RenderProfile.isMonochrom()) return null;
++        if (com.particlesdevs.photoncamera.m9.preview.M9MeterTiming1A.enabled()) return "M9 meter";
+         return com.particlesdevs.photoncamera.m9.preview.M9SettleMeter1A.enabled()
+                 && m9AeLock.isAutomaticHold() ? "AE hold" : null;
+     }
+@@ -5387,7 +5443,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     timestamp!=null?timestamp:-1L,iso,time,boost!=null?boost:100,reference.iso,reference.exposure);
+             if (plan!=null) plan=plan.withAllocationSnapshot2G(IsoExpoSelector.allocationForAeLock1A(reference,plan));
+         } else {
+-            plan=IsoExpoSelector.planM9LiveExposure1A(this,observation);
++            plan=applyM9MeterTiming356(IsoExpoSelector.planM9LiveExposure1A(this,observation));
+         }
+         m9LastLivePlanLog2 = !m9AeLock.isLocked() && plan!=null ? log2M9Energy353(plan.iso,plan.exposureNs) : Double.NaN;
+         syncM9AeLockContext(m9AeLockContext());
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9AutoExposure2D.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9AutoExposure2D.java
+index 3961e8e..2298ca7 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9AutoExposure2D.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9AutoExposure2D.java
+@@ -162,6 +162,13 @@ public final class M9AutoExposure2D {
+     }
+     public static synchronized void publish(Sample sample) {
+         latest=sample;meterStatus="gpu_probe_available";
++        // M9METERTIMING356: the same ladder gives a scene reading independent of the phone's AE.
++        if(sample!=null&&sample.stats.length==STEPS) {
++            int[] medians=new int[STEPS];
++            boolean ok=true;
++            for(int i=0;i<STEPS;i++){Stats s=sample.stats[i];if(s==null){ok=false;break;}medians[i]=s.median;}
++            if(ok)M9MeterTiming1A.observeProbe(sample.submittedNs,sample.referenceEnergy,medians);
++        }
+     }
+     public static synchronized void invalidate(String reason) {
+         latest=null;clearReferenceBridge();regionalClipQualification.reset();meterStatus="gpu_probe_disabled:"+reason;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9DisplayEase1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9DisplayEase1A.java
+index acbeb2c..d759f89 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9DisplayEase1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9DisplayEase1A.java
+@@ -12,10 +12,13 @@ public final class M9DisplayEase1A {
+     public static final M9DisplayEase1A INSTANCE = new M9DisplayEase1A();
+     static final double MIN_STEP_EV = .2, MAX_OFFSET_EV = 4;
+     static final long DURATION_NS = 300_000_000L;
++    /** M9METERTIMING356: readings land 4 times a second; glide every change across one interval. */
++    static final double CONTINUOUS_MIN_STEP_EV = .02;
++    static final long CONTINUOUS_DURATION_NS = 250_000_000L;
+ 
+     private boolean havePrevious;
+     private double previousLogEnergy, startOffsetEv;
+-    private long startNs = -1;
++    private long startNs = -1, durationNs = DURATION_NS;
+ 
+     public synchronized void reset() {
+         havePrevious = false;
+@@ -25,10 +28,16 @@ public final class M9DisplayEase1A {
+ 
+     /** Called once per preview result with log2 of the planned ISO x exposure-time energy. */
+     public synchronized void observe(long nowNs, double logEnergy, boolean enabled) {
++        observe(nowNs, logEnergy, enabled, false);
++    }
++
++    /** @param continuous M9 meter timing: glide every change, not only steps of 0.2 EV or more. */
++    public synchronized void observe(long nowNs, double logEnergy, boolean enabled, boolean continuous) {
+         if (!enabled || !Double.isFinite(logEnergy)) { reset(); return; }
+         if (havePrevious) {
+             double delta = logEnergy - previousLogEnergy;
+-            if (Math.abs(delta) >= MIN_STEP_EV) {
++            if (Math.abs(delta) >= (continuous ? CONTINUOUS_MIN_STEP_EV : MIN_STEP_EV)) {
++                durationNs = continuous ? CONTINUOUS_DURATION_NS : DURATION_NS;
+                 // Keep the brightness on screen where it was, then glide from there.
+                 startOffsetEv = Math.max(-MAX_OFFSET_EV, Math.min(MAX_OFFSET_EV, offsetEv(nowNs) - delta));
+                 startNs = nowNs;
+@@ -43,8 +52,8 @@ public final class M9DisplayEase1A {
+         if (startNs < 0) return 0;
+         long elapsed = nowNs - startNs;
+         if (elapsed < 0) return startOffsetEv;
+-        if (elapsed >= DURATION_NS) { startNs = -1; startOffsetEv = 0; return 0; }
+-        return startOffsetEv * (1 - elapsed / (double) DURATION_NS);
++        if (elapsed >= durationNs) { startNs = -1; startOffsetEv = 0; return 0; }
++        return startOffsetEv * (1 - elapsed / (double) durationNs);
+     }
+ 
+     /** Multiplier for the on-screen exposure scale. */
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterTiming1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterTiming1A.java
+new file mode 100644
+index 0000000..ce4cc23
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterTiming1A.java
+@@ -0,0 +1,209 @@
++package com.particlesdevs.photoncamera.m9.preview;
++
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/**
++ * M9METERTIMING356: preview exposure timing modelled on the Leica M9 body controller.
++ *
++ * <p>Firmware 1.216 (BODY, M16C) takes a fresh TTL brightness reading about every 200 ms, stores
++ * every new value without a deadband, and smooths the reported exposure residual over the last
++ * four readings with weights 4:2:1:1 (divided by 8). The second shutter pressure point holds the
++ * last completed reading; waking the meter takes a fresh one. The Leica M10-R additionally
++ * ignores final-brightness changes smaller than 25/256 EV.
++ *
++ * <p>Here:
++ * <ul>
++ *   <li>Our meter: each preview probe renders an 11-step ladder (0 to +2.5 EV in 0.25 EV steps)
++ *   above the phone's reference exposure. The exposure at which the centre-weighted median code
++ *   reaches {@link #TARGET_CODE} is a scene reading that does not move when the phone's own AE
++ *   wanders, because the reference cancels out.</li>
++ *   <li>Same level as before: the result follows our reading immediately, plus an offset that
++ *   aligns slowly ({@link #ALIGN} per reading) with the existing M9 exposure pipeline, quickly
++ *   ({@link #FAST_ALIGN}) when they disagree by more than {@link #FAST_EV}. Only timing changes.</li>
++ *   <li>M9 timing: each reading is smoothed 4:2:1:1 over the last four, then the M10-R deadband
++ *   applies. User EV compensation is added outside the smoothing so it acts at once.</li>
++ *   <li>Without probe readings (EV compensation set, probe stalled) the pipeline value itself is
++ *   smoothed the same way.</li>
++ * </ul>
++ * The caller resets this on camera open, lens switch and AE-L release (a fresh reading) and
++ * bypasses it for tap-metering, manual exposure and bracketing.
++ */
++public final class M9MeterTiming1A {
++    public static final String KEY = "pref_m9_meter_timing";
++    public static final String REVISION = "M9METERTIMING356";
++    static final double TARGET_CODE = 118.0, LADDER_STEP_EV = 0.25, EXTRAPOLATE_EV = 1.0;
++    static final double ALIGN = 0.08, FAST_ALIGN = 0.5, FAST_EV = 1.0;
++    static final double DEADBAND_EV = 25.0 / 256.0;
++    static final long STALE_PROBE_NS = 1_000_000_000L, FALLBACK_INTERVAL_NS = 250_000_000L;
++    private static final int[] WEIGHTS = {4, 2, 1, 1};
++
++    // Probe mailbox: written on the GL thread, read on the camera thread.
++    private static long probeNs = -1L;
++    private static double probeLog2 = Double.NaN;
++
++    public static boolean enabled() {
++        return enabled(PhotonCamera.getSettingsManagerStatic());
++    }
++
++    /** No settings context (host tests, early start-up) keeps the previous behaviour. */
++    static boolean enabled(SettingsManager settings) {
++        if (settings == null) return false;
++        try {
++            return settings.getBoolean(SettingsManager.SCOPE_GLOBAL, KEY, true);
++        } catch (RuntimeException malformed) {
++            return true;
++        }
++    }
++
++    /**
++     * Exposure offset (EV above the probe reference) at which the ladder's centre-weighted median
++     * reaches {@link #TARGET_CODE}; extrapolated up to {@link #EXTRAPOLATE_EV} beyond the ladder,
++     * NaN when it cannot be located.
++     */
++    static double ladderEv(int[] medians) {
++        int n = medians == null ? 0 : medians.length;
++        if (n < 2) return Double.NaN;
++        double t = TARGET_CODE;
++        if (medians[0] >= t) {
++            int d = medians[1] - medians[0];
++            if (d <= 0) return medians[0] == t ? 0.0 : Double.NaN;
++            double ev = (t - medians[0]) / d * LADDER_STEP_EV;
++            return ev < -EXTRAPOLATE_EV ? Double.NaN : ev;
++        }
++        for (int i = 0; i < n - 1; i++) {
++            if (medians[i] < t && medians[i + 1] >= t)
++                return (i + (t - medians[i]) / (double) (medians[i + 1] - medians[i])) * LADDER_STEP_EV;
++        }
++        int d = medians[n - 1] - medians[n - 2];
++        if (d <= 0) return Double.NaN;
++        double top = (n - 1) * LADDER_STEP_EV;
++        double ev = top + (t - medians[n - 1]) / d * LADDER_STEP_EV;
++        return ev > top + EXTRAPOLATE_EV ? Double.NaN : ev;
++    }
++
++    /** log2 of the exposure energy our meter asks for, from one probe ladder. */
++    static double readingLog2(double referenceEnergy, int[] medians) {
++        if (!(referenceEnergy > 0) || !Double.isFinite(referenceEnergy)) return Double.NaN;
++        double ev = ladderEv(medians);
++        return Double.isFinite(ev) ? Math.log(referenceEnergy) / Math.log(2.0) + ev : Double.NaN;
++    }
++
++    /** GL thread: a probe ladder was published. */
++    public static synchronized void observeProbe(long submittedNs, double referenceEnergy, int[] medians) {
++        probeNs = submittedNs;
++        probeLog2 = readingLog2(referenceEnergy, medians);
++    }
++
++    static synchronized void clearProbe() {
++        probeNs = -1L;
++        probeLog2 = Double.NaN;
++    }
++
++    private static synchronized long probeNs() { return probeNs; }
++
++    private static synchronized double probeLog2() { return probeLog2; }
++
++    private boolean primed, aligned;
++    private double offset, out = Double.NaN, lastReading = Double.NaN, lastPipeline = Double.NaN;
++    private final double[] history = new double[WEIGHTS.length];
++    private long lastProbeNs = -1L, lastReadingNs = -1L;
++    private String lastSource = "none";
++    private long readings, probeReadings, fallbackReadings, deadbandHolds, resets;
++
++    /** Fresh reading on the next update: camera open, lens switch, AE-L release, bypass. */
++    public synchronized void reset() {
++        primed = false;
++        aligned = false;
++        out = Double.NaN;
++        lastProbeNs = -1L;
++        lastReadingNs = -1L;
++        resets++;
++    }
++
++    /**
++     * @param pipelineLog2 log2 energy the existing M9 pipeline would show now (includes userEv)
++     * @param userEv       user exposure compensation contained in pipelineLog2
++     * @return log2 energy to show and capture
++     */
++    public synchronized double update(long nowNs, double pipelineLog2, double userEv) {
++        if (!Double.isFinite(pipelineLog2) || !Double.isFinite(userEv)) return pipelineLog2;
++        double base = pipelineLog2 - userEv;
++        lastPipeline = base;
++        long pNs = probeNs();
++        double pLog2 = probeLog2();
++        boolean fresh = pNs > lastProbeNs && pNs <= nowNs && nowNs - pNs <= STALE_PROBE_NS
++                && Double.isFinite(pLog2);
++        if (!primed) {
++            // Wake: take the current value at once, as the M9 does before its first calculation.
++            primed = true;
++            aligned = fresh;
++            if (fresh) {
++                offset = base - pLog2;
++                lastProbeNs = pNs;
++            }
++            java.util.Arrays.fill(history, base);
++            out = base;
++            lastReading = base;
++            lastReadingNs = nowNs;
++            lastSource = "wake";
++            return out + userEv;
++        }
++        double reading;
++        if (fresh) {
++            lastProbeNs = pNs;
++            if (!aligned) {
++                offset = base - pLog2;
++                aligned = true;
++            }
++            double error = base - (pLog2 + offset);
++            offset += (Math.abs(error) > FAST_EV ? FAST_ALIGN : ALIGN) * error;
++            reading = pLog2 + offset;
++            probeReadings++;
++            lastSource = "probe";
++        } else if (nowNs - lastReadingNs >= FALLBACK_INTERVAL_NS
++                && (pNs < 0 || nowNs - pNs > STALE_PROBE_NS || !Double.isFinite(pLog2))) {
++            aligned = false;
++            reading = base;
++            fallbackReadings++;
++            lastSource = "pipeline";
++        } else {
++            return out + userEv;
++        }
++        lastReadingNs = nowNs;
++        lastReading = reading;
++        readings++;
++        System.arraycopy(history, 0, history, 1, history.length - 1);
++        history[0] = reading;
++        double sum = 0, weight = 0;
++        for (int i = 0; i < WEIGHTS.length; i++) {
++            sum += WEIGHTS[i] * history[i];
++            weight += WEIGHTS[i];
++        }
++        double smoothed = sum / weight;
++        if (Math.abs(smoothed - out) >= DEADBAND_EV) out = smoothed;
++        else deadbandHolds++;
++        return out + userEv;
++    }
++
++    public synchronized JSONObject diagnostics() {
++        try {
++            return new JSONObject().put("revision", REVISION).put("primed", primed).put("aligned", aligned)
++                    .put("source", lastSource)
++                    .put("outputLog2", round(out)).put("lastReadingLog2", round(lastReading))
++                    .put("pipelineLog2", round(lastPipeline)).put("offsetEv", round(offset))
++                    .put("readings", readings).put("probeReadings", probeReadings)
++                    .put("fallbackReadings", fallbackReadings).put("deadbandHolds", deadbandHolds)
++                    .put("resets", resets).put("targetCode", TARGET_CODE)
++                    .put("deadbandEv", DEADBAND_EV).put("weights", "4:2:1:1");
++        } catch (JSONException e) {
++            return new JSONObject();
++        }
++    }
++
++    private static double round(double v) {
++        return Double.isFinite(v) ? Math.round(v * 1000) / 1000.0 : -999;
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
+index 52adaf8..bb6fe00 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
+@@ -1291,7 +1291,9 @@ public class CameraFragment extends Fragment {
+                         android.os.SystemClock.elapsedRealtimeNanos(),
+                         framePlan1W != null ? Math.log(M9ExposurePlan1A.energy(framePlan1W.iso,
+                                 framePlan1W.exposureNs)) / Math.log(2.0) : Double.NaN,
+-                        com.particlesdevs.photoncamera.m9.preview.M9SettleMeter1A.enabled());
++                        com.particlesdevs.photoncamera.m9.preview.M9SettleMeter1A.enabled()
++                                || com.particlesdevs.photoncamera.m9.preview.M9MeterTiming1A.enabled(),
++                        com.particlesdevs.photoncamera.m9.preview.M9MeterTiming1A.enabled());
+                 textureView.setM9FrameState1W(new M9PreviewFrameState1W(
+                         framePlan1W, timestamp1W != null ? timestamp1W : -1L,
+                         com.particlesdevs.photoncamera.m9.M9SubjectMotionAnalyzer.getLatestLumaElapsedRealtimeNs1P(),
+diff --git a/app/src/main/res/values/m9_menu.xml b/app/src/main/res/values/m9_menu.xml
+index 2e9cfbf..3114ff2 100644
+--- a/app/src/main/res/values/m9_menu.xml
++++ b/app/src/main/res/values/m9_menu.xml
+@@ -30,6 +30,8 @@
+     <string name="m9_tungsten_guard_summary">Reduce yellow and green casts in warm light.</string>
+     <string name="m9_centre_metering_title">Centre-weighted metering</string>
+     <string name="m9_centre_metering_summary">Meter the middle of the frame like the M9. Off: the phone\'s whole-frame metering.</string>
++    <string name="m9_meter_timing_title">M9 meter timing</string>
++    <string name="m9_meter_timing_summary">Meter continuously like the M9: a fresh reading four times a second, smoothed over the last four and ignoring changes under 0.1 EV. AE-L holds the reading. Overrides Settle, then meter. Off: behaviour of 3.55.</string>
+     <string name="m9_settle_meter_title">Settle, then meter</string>
+     <string name="m9_settle_meter_summary">Meter once the phone is still and keep that exposure until you turn to a new view or the light changes by half a stop; each change is one smooth step. Off: continuous metering.</string>
+ </resources>
+diff --git a/app/src/main/res/xml/preferences_m9.xml b/app/src/main/res/xml/preferences_m9.xml
+index 05a0c7b..56b09ef 100644
+--- a/app/src/main/res/xml/preferences_m9.xml
++++ b/app/src/main/res/xml/preferences_m9.xml
+@@ -59,6 +59,13 @@
+             android:icon="@drawable/ic_focus" />
+         <ListPreference android:key="@string/pref_expocompensation_seekbar_key" android:layout="@layout/preference_with_margin" android:title="@string/expocompensation" android:dialogTitle="@string/m9_ev_dialog" android:entries="@array/m9_ev_entries" android:entryValues="@array/m9_ev_values" android:defaultValue="0.0" app:useSimpleSummaryProvider="true" android:icon="@drawable/ic_saturation" />
+         <Preference android:key="m9_ev_info" android:layout="@layout/preference_with_margin" android:selectable="false" android:summary="@string/m9_ev_info" />
++        <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference
++            android:key="pref_m9_meter_timing"
++            android:title="@string/m9_meter_timing_title"
++            android:summary="@string/m9_meter_timing_summary"
++            android:defaultValue="true"
++            android:layout="@layout/preference_with_margin"
++            android:icon="@drawable/ic_exposure" />
+         <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference
+             android:key="pref_m9_settle_meter"
+             android:title="@string/m9_settle_meter_title"
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9MeterTimingTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9MeterTimingTest.java
+new file mode 100644
+index 0000000..ea04612
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9MeterTimingTest.java
+@@ -0,0 +1,179 @@
++package com.particlesdevs.photoncamera.m9.preview;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertTrue;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
++
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import org.json.JSONObject;
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Test;
++
++/** M9METERTIMING356: M9 cadence (4:2:1:1 over the last four readings) on a phone-AE-independent reading. */
++public class M9MeterTimingTest {
++    private static final long MS = 1_000_000L;
++    private static final double TOL = 1e-9;
++    private final M9MeterTiming1A timing = new M9MeterTiming1A();
++    private long now = 10_000 * MS;
++
++    @Before
++    public void setUp() { M9MeterTiming1A.clearProbe(); }
++
++    @After
++    public void tearDown() { M9MeterTiming1A.clearProbe(); }
++
++    /** A ladder whose median crosses the target code at {@code evAtTarget} above the reference. */
++    private static int[] ladder(double evAtTarget) {
++        int[] m = new int[11];
++        for (int i = 0; i < 11; i++) {
++            double ev = i * 0.25;
++            m[i] = (int) Math.max(0, Math.min(255, Math.round(M9MeterTiming1A.TARGET_CODE + (ev - evAtTarget) * 80)));
++        }
++        return m;
++    }
++
++    /** Publish one probe for a scene whose metered exposure is {@code sceneLog2}, seen through a phone reference. */
++    private void probe(double sceneLog2, double phoneRefLog2) {
++        now += 250 * MS;
++        M9MeterTiming1A.observeProbe(now - 30 * MS, Math.pow(2, phoneRefLog2), ladder(sceneLog2 - phoneRefLog2));
++    }
++
++    @Test
++    public void ladderReadingIgnoresWherePhoneAePutTheReference() {
++        double a = M9MeterTiming1A.readingLog2(Math.pow(2, 10.0), ladder(0.8));
++        double b = M9MeterTiming1A.readingLog2(Math.pow(2, 10.3), ladder(0.5));
++        double c = M9MeterTiming1A.readingLog2(Math.pow(2, 9.6), ladder(1.2));
++        assertEquals(10.8, a, 0.02);
++        assertEquals(a, b, 0.02);
++        assertEquals(a, c, 0.02);
++    }
++
++    @Test
++    public void ladderExtrapolatesOneStopAndRejectsBeyond() {
++        assertEquals(-0.5, M9MeterTiming1A.ladderEv(ladder(-0.5)), 0.02);
++        assertEquals(3.0, M9MeterTiming1A.ladderEv(ladder(3.0)), 0.02);
++        assertTrue(Double.isNaN(M9MeterTiming1A.ladderEv(ladder(-1.6))));
++        assertTrue(Double.isNaN(M9MeterTiming1A.ladderEv(new int[11])));
++        assertTrue(Double.isNaN(M9MeterTiming1A.readingLog2(0, ladder(0.5))));
++    }
++
++    @Test
++    public void wakeTakesTheCurrentValueAtOnce() {
++        probe(10.5, 10.0);
++        assertEquals(11.0, timing.update(now, 11.0, 0.0), TOL);
++    }
++
++    @Test
++    public void phoneAeWanderDoesNotMoveThePicture() {
++        probe(10.5, 10.0);
++        double first = timing.update(now, 10.5, 0.0);
++        for (int i = 0; i < 60; i++) {
++            double wander = (i % 2 == 0) ? 0.3 : -0.3;
++            probe(10.5, 10.0 + wander);
++            assertEquals("frame " + i, first, timing.update(now, 10.5 + wander, 0.0), TOL);
++        }
++    }
++
++    @Test
++    public void sceneChangeFollowsTheM9WeightsAtOnce() {
++        probe(10.0, 10.0);
++        timing.update(now, 10.0, 0.0);
++        double[] expected = {10.5, 10.75, 10.875, 11.0};
++        for (double want : expected) {
++            probe(11.0, 10.0);
++            assertEquals(want, timing.update(now, 11.0, 0.0), 0.02);
++        }
++    }
++
++    @Test
++    public void betweenReadingsTheExposureStaysPut() {
++        probe(10.0, 10.0);
++        timing.update(now, 10.0, 0.0);
++        probe(11.0, 10.0);
++        double shown = timing.update(now, 10.0, 0.0);
++        for (int i = 0; i < 6; i++) {
++            now += 33 * MS;
++            assertEquals(shown, timing.update(now, 10.0 + 0.05 * i, 0.0), TOL);
++        }
++    }
++
++    @Test
++    public void levelAlignsSlowlyWithTheM9PipelineAndFastWhenFarOff() {
++        probe(10.0, 10.0);
++        timing.update(now, 10.0, 0.0);
++        double after4 = Double.NaN;
++        for (int i = 0; i < 4; i++) { probe(10.0, 10.0); after4 = timing.update(now, 10.5, 0.0); }
++        assertTrue("a half-stop placement change is not followed at once: " + after4, after4 < 10.25);
++        double last = Double.NaN;
++        for (int i = 0; i < 60; i++) { probe(10.0, 10.0); last = timing.update(now, 10.5, 0.0); }
++        assertEquals(10.5, last, 0.1);
++        double safety = Double.NaN;
++        for (int i = 0; i < 3; i++) { probe(10.0, 10.0); safety = timing.update(now, 8.5, 0.0); }
++        assertTrue("a highlight-safety pull-down of 2 EV catches up quickly: " + safety, safety < 9.6);
++    }
++
++    @Test
++    public void changesSmallerThanTheM10rDeadbandAreIgnored() {
++        probe(10.0, 10.0);
++        double first = timing.update(now, 10.0, 0.0);
++        probe(10.15, 10.0);
++        assertEquals("0.075 EV after weighting stays", first, timing.update(now, 10.15, 0.0), TOL);
++        probe(10.15, 10.0);
++        assertEquals(10.1125, timing.update(now, 10.15, 0.0), 0.01);
++    }
++
++    @Test
++    public void exposureCompensationActsImmediately() {
++        probe(10.0, 10.0);
++        assertEquals(10.0, timing.update(now, 10.0, 0.0), TOL);
++        now += 33 * MS;
++        assertEquals(11.0, timing.update(now, 11.0, 1.0), TOL);
++    }
++
++    @Test
++    public void withoutProbeReadingsThePipelineIsSmoothedTheSameWay() {
++        assertEquals(10.0, timing.update(now, 10.0, 0.0), TOL);
++        now += 260 * MS;
++        assertEquals(10.5, timing.update(now, 11.0, 0.0), 0.01);
++        now += 260 * MS;
++        assertEquals(10.75, timing.update(now, 11.0, 0.0), 0.01);
++        now += 100 * MS;
++        assertEquals("waits for the next 250 ms reading", 10.75, timing.update(now, 11.0, 0.0), TOL);
++    }
++
++    @Test
++    public void resetTakesAFreshReading() {
++        probe(10.0, 10.0);
++        timing.update(now, 10.0, 0.0);
++        timing.reset();
++        probe(12.0, 11.0);
++        assertEquals(12.0, timing.update(now, 12.0, 0.0), TOL);
++    }
++
++    @Test
++    public void settingDefaultsOnAndFollowsTheStoredValue() {
++        assertFalse("no settings context keeps the previous behaviour", M9MeterTiming1A.enabled(null));
++        SettingsManager settings = mock(SettingsManager.class);
++        when(settings.getBoolean(SettingsManager.SCOPE_GLOBAL, M9MeterTiming1A.KEY, true)).thenReturn(true);
++        assertTrue(M9MeterTiming1A.enabled(settings));
++        when(settings.getBoolean(SettingsManager.SCOPE_GLOBAL, M9MeterTiming1A.KEY, true)).thenReturn(false);
++        assertFalse(M9MeterTiming1A.enabled(settings));
++    }
++
++    @Test
++    public void diagnosticsDescribeTheMeter() throws Exception {
++        probe(10.0, 10.0);
++        timing.update(now, 10.0, 0.0);
++        probe(11.0, 10.0);
++        timing.update(now, 10.0, 0.0);
++        JSONObject json = timing.diagnostics();
++        assertEquals(M9MeterTiming1A.REVISION, json.getString("revision"));
++        assertEquals("probe", json.getString("source"));
++        assertEquals(1, json.getLong("probeReadings"));
++        assertEquals("4:2:1:1", json.getString("weights"));
++        assertEquals(25.0 / 256.0, json.getDouble("deadbandEv"), TOL);
++    }
++}

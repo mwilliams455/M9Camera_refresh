@@ -103,9 +103,44 @@ if __name__ == "__main__":
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/util/TrackingTraceExportTest.java").is_file():
         SUITES["TrackingTraceExportTest"] = 4
         SUITES["TrackingTraceSettingsTest"] = 2
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9ShadingParallel1ATest.java").is_file():
+        SUITES["M9ShadingParallel1ATest"] = 4
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/processing/M9DngProfileStagingTest.java").is_file():
+        SUITES["M9DngProfileStagingTest"] = 3
     meter_suite = args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9TrackedSubjectMeterTest.java"
     if meter_suite.is_file():
         SUITES["M9TrackedSubjectMeterTest"] = 9 if "twoIndependentBrightFaceFramesProtectHighlightsOnce" in meter_suite.read_text() else 5
+    if (args.source / "app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9DngPublication.java").is_file():
+        SUITES.update(M9LensFalloffTest=3, M9TungstenGuardTest=3, M9ShootingProfilesTest=17, M9BracketTest=13)
+    render_tests = args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render"
+    if (render_tests / "M9EdgePlacementGateScanTest.java").is_file():
+        SUITES.update(M9EdgePlacementGateScanTest=2, M9LensFalloffBandsTest=2)
+    if (render_tests / "M9Jpeg347Test.java").is_file():
+        SUITES["M9Jpeg347Test"] = 6
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9JpegSignatureReaderTest.java").is_file():
+        SUITES["M9JpegSignatureReaderTest"] = 4
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9PlacementSteadyGateTest.java").is_file():
+        SUITES.update(M9PlacementSteadyGateTest=6, M9CentreMeteringTest=3)
+    preview_tests = args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/preview"
+    if (preview_tests / "M9DisplayEaseTest.java").is_file():
+        SUITES.update(M9DisplayEaseTest=5, M9AeLockTest=8)
+        # 3.52-3.59 only; 3.60 removes "Settle, then meter" and its automatic AE hold.
+        if (preview_tests / "M9SettleMeterTest.java").is_file():
+            SUITES.update(M9SettleMeterTest=2, M9AeLockAutomaticTest=4)
+    if (preview_tests / "M9MotionHoldTest.java").is_file():
+        SUITES["M9MotionHoldTest"] = 6
+    timing_suite = preview_tests / "M9MeterTimingTest.java"
+    if timing_suite.is_file():
+        timing_text = timing_suite.read_text()
+        SUITES["M9MeterTimingTest"] = (19 if "monochromHasItsOwnProbeAndTheM9Cadence" in timing_text
+                                       else 16 if "ceilingLightToDarkRoomLandsOnTheRightExposure" in timing_text else 13)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/M9AutoIsoRuleTest.java").is_file():
+        SUITES["M9AutoIsoRuleTest"] = 12
+    memory_suite = preview_tests / "M9MeterMemoryTest.java"
+    if memory_suite.is_file():
+        memory_text = memory_suite.read_text()
+        SUITES["M9MeterMemoryTest"] = (13 if "wanderingPhoneExposureStillHoldsOnceTheAimIsSteady" in memory_text
+                                       else 12 if "tenHertzHandTremorStillCountsAsSettled" in memory_text else 11)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

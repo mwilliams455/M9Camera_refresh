@@ -29,3 +29,115 @@ from the signed 3.13 APK (SHA-256
 The adjacent manifest pins all 37 native libraries and 301 assets. Packaging
 verifies every entry and the signed output. All packaging inputs are available
 independently of previous Actions runs.
+
+## 3.43 EXACTPERF1A candidate
+
+`build-m9cam-exactperf1a.yml` reconstructs the performance-only 3.43 candidate with
+`prepare_314.py <dest> --exact-perf`, rebuilds the 3.42 parent's native libraries for the
+provenance gate, runs the native parity suite and regression tests, and packages the
+installer. See patches/exactperf1a/README.md. The workflow above still builds 3.42.
+It now runs on manual dispatch only.
+
+## 3.46 JPEGPERF candidate
+
+`build-m9cam-jpegperf346.yml` reconstructs 3.44, 3.45 and the 3.46 candidate with
+`prepare_346.py <dest>`. It rebuilds the 3.44 native libraries for the 3.13 provenance gate
+and the 3.45 native libraries for the 3.46 delta gate. Then it runs both native parity
+suites and the regression tests, and packages the installer. See
+patches/jpegperf346/README.md.
+
+## 3.49 JPEGPERF candidate
+
+`build-m9cam-jpegperf349.yml` reconstructs 3.44 through 3.49 with `prepare_349.py <dest>`.
+It rebuilds the 3.44 native libraries for the 3.13 provenance gate and the 3.48 libraries
+for the delta gate. It runs the 3.46 and 3.49 parity suites and the 3.47 allocation probe,
+then the regression tests. It packages the installer and runs the shared-storage suite on an
+Android 15 emulator. The 3.46 workflow now runs on manual dispatch only.
+See patches/jpegperf349/README.md.
+
+## 3.50 AMAZESIMD test candidate
+
+`build-m9cam-amazesimd350.yml` reconstructs 3.44 through 3.50 with `prepare_350.py <dest>`.
+It adds `patches/amazesimd350/host/simd_parity350.py`, which checks that the arm64 vector
+AMaZE (under qemu, built with GCC and clang) equals AMaZE's SSE2 path bit for bit, and that
+the scalar fallback equals 3.49. The packager checks that only the arm64 `libm9color.so`
+carries the vector path. The 3.49 workflow now runs on manual dispatch only.
+
+## 3.51 CENTREMETER test candidate
+
+`build-m9cam-centremeter351.yml` reconstructs 3.44 through 3.51 with `prepare_351.py <dest>`.
+3.51 changes only Java and resources. `native_delta.py ... 350 351 none` therefore requires
+every native library to match a 3.50 rebuild at the same path. The packager checks that the
+centre-metering switch is in the M9 menu only. The 3.50 workflow now runs on manual
+dispatch only.
+
+## 3.52 SETTLEMETER test candidate
+
+`build-m9cam-settlemeter352.yml` reconstructs 3.44 through 3.52 with `prepare_352.py <dest>`.
+3.52 changes only Java and resources. `native_delta.py ... 351 352 none` therefore requires
+every native library to match a 3.51 rebuild at the same path. The packager checks the dex
+markers and that the "Settle, then meter" switch is in the M9 menu only. The 3.51 workflow
+now runs on manual dispatch only.
+
+## 3.53 METERMEMORY test candidate
+
+`build-m9cam-metermemory353.yml` reconstructs 3.44 through 3.53 with `prepare_353.py <dest>`.
+3.53 changes only Java and resources, and deletes the 3.52 motion-hold class and its test.
+`native_delta.py ... 352 353 none` therefore requires every native library to match a 3.52
+rebuild at the same path. The packager checks the 3.53 dex markers, that the 3.52 motion hold is
+gone, and that the "Settle, then meter" switch is in the M9 menu only. The 3.52 workflow now
+runs on manual dispatch only.
+
+## 3.54 STEADYSETTLE test candidate
+
+`build-m9cam-steadysettle354.yml` reconstructs 3.44 through 3.54 with `prepare_354.py <dest>`.
+3.54 changes only the metering memory's settle test (Java). `native_delta.py ... 353 354 none`
+requires every native library to match a 3.53 rebuild. The packager checks that the
+speed-based settle is gone. The 3.53 workflow now runs on manual dispatch only.
+
+## 3.55 QUICKHOLD test candidate
+
+`build-m9cam-quickhold355.yml` reconstructs 3.44 through 3.55 with `prepare_355.py <dest>`.
+3.55 changes only the metering memory's start-up hold (Java). `native_delta.py ... 354 355 none`
+requires every native library to match a 3.54 rebuild. The 3.54 workflow now runs on manual
+dispatch only.
+
+## 3.56 METERTIMING test candidate
+
+`build-m9cam-metertiming356.yml` reconstructs 3.44 through 3.56 with `prepare_356.py <dest>`.
+3.56 changes only Java and resources. `native_delta.py ... 355 356 none` requires every native
+library to match a 3.55 rebuild. The packager checks the 3.56 dex markers and that the
+"M9 meter timing" switch is in the M9 menu only. The 3.55 workflow now runs on manual dispatch only.
+
+## 3.57 FASTRECOVER test candidate
+
+`build-m9cam-fastrecover357.yml` reconstructs 3.44 through 3.57 with `prepare_357.py <dest>`.
+3.57 changes only the M9 meter timing (Java). `native_delta.py ... 356 357 none` requires every
+native library to match a 3.56 rebuild. The 3.56 workflow now runs on manual dispatch only.
+
+## 3.58 MONOTIMING test candidate
+
+`build-m9cam-monotiming358.yml` reconstructs 3.44 through 3.58 with `prepare_358.py <dest>`.
+3.58 changes only Java and resources. `native_delta.py ... 357 358 none` requires every native
+library to match a 3.57 rebuild. The packager checks the 3.58 dex markers and that the
+"M9 meter timing" switch is now in both profile menus. The 3.57 workflow now runs on manual
+dispatch only.
+
+## 3.59 AUTOISORULE test candidate
+
+`build-m9cam-autoisorule359.yml` reconstructs 3.44 through 3.59 with `prepare_359.py <dest>`.
+3.59 changes only Java and resources (the M9 Auto ISO rule for both profiles).
+`native_delta.py ... 358 359 none` requires every native library to match a 3.58 rebuild. The
+packager checks the 3.59 dex markers and that the "M9 Auto ISO rule" switch is in both profile
+menus. `verify_tests.py` adds `M9AutoIsoRuleTest` (12). The 3.58 workflow now runs on manual
+dispatch only.
+
+## 3.60 METERCLEANUP test candidate
+
+`build-m9cam-metercleanup360.yml` reconstructs 3.44 through 3.60 with `prepare_360.py <dest>`.
+3.60 removes "Settle, then meter" (3.52-3.55), Java and resources only.
+`native_delta.py ... 359 360 none` requires every native library to match a 3.59 rebuild. The
+packager requires the removed markers to be absent from the dex and the switch absent from both
+menus. `verify_tests.py` drops `M9MeterMemoryTest`, `M9SettleMeterTest` and
+`M9AeLockAutomaticTest` when their files are gone. The 3.59 workflow now runs on manual dispatch
+only.
