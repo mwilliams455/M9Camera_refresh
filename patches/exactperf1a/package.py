@@ -19,8 +19,9 @@ integrated = scope['version'] in ('3.45-performance', '3.46-jpegperf', '3.47-jpe
                                   '3.50-amazesimd', '3.51-centremeter', '3.52-settlemeter',
                                   '3.53-metermemory', '3.54-steadysettle',
                                   '3.55-quickhold', '3.56-metertiming',
-                                  '3.57-fastrecover', '3.58-monotiming')
-mono358 = scope['version'] == '3.58-monotiming'
+                                  '3.57-fastrecover', '3.58-monotiming', '3.59-autoisorule')
+autoiso359 = scope['version'] == '3.59-autoisorule'
+mono358 = autoiso359 or scope['version'] == '3.58-monotiming'
 recover357 = mono358 or scope['version'] == '3.57-fastrecover'
 timing356 = recover357 or scope['version'] == '3.56-metertiming'
 quick355 = timing356 or scope['version'] == '3.55-quickhold'
@@ -33,7 +34,10 @@ jpeg349 = amaze350 or scope['version'] == '3.49-jpegperf'
 jpeg348 = jpeg349 or scope['version'] == '3.48-jpegstore'
 jpeg347 = jpeg348 or scope['version'] == '3.47-jpegperf'
 jpegperf = jpeg347 or scope['version'] == '3.46-jpegperf'
-if mono358:
+if autoiso359:
+    version, code, filename = '3.59-autoisorule', 27359, 'M9Cam_3.59_AUTOISORULE.apk'
+    stage, parent = patches / 'autoisorule359', '3.58-monotiming'
+elif mono358:
     version, code, filename = '3.58-monotiming', 27358, 'M9Cam_3.58_MONOTIMING.apk'
     stage, parent = patches / 'monotiming358', '3.57-fastrecover'
 elif recover357:
@@ -213,6 +217,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
     if mono358:
         for marker in ('M9METERTIMING358', 'meterTiming358', '+m9_meter_timing'):
             assert marker.encode() in dex, marker
+    if autoiso359:
+        for marker in ('M9AUTOISORULE359', 'pref_m9_auto_iso_rule', 'm9_auto_iso_rule:', 'autoIsoRule359',
+                       'iso_raised_for_slowest_speed', 'slowest_speed_exceeded_at_iso_max', 'm9AutoIsoRule359'):
+            assert marker.encode() in dex, marker
     if jpeg349:
         for marker in ('M9JPEGPERF349_UNSYNCHRONIZED_64K_READER', 'JPEGPERF349_jpeg_encode_thread',
                        'mediaStoreReserveElapsedMs', 'indexedByMediaStore'):
@@ -267,6 +275,8 @@ for profile in ('m9', 'monochrom'):
         assert ('pref_m9_settle_meter' in menu) == (profile == 'm9'), (profile, 'pref_m9_settle_meter')
     if mono358:
         assert 'pref_m9_meter_timing' in menu, (profile, 'pref_m9_meter_timing in both profiles')
+    if autoiso359:
+        assert 'pref_m9_auto_iso_rule' in menu, (profile, 'pref_m9_auto_iso_rule in both profiles')
     elif timing356:
         assert ('pref_m9_meter_timing' in menu) == (profile == 'm9'), (profile, 'pref_m9_meter_timing')
     for marker in ('pref_focus_tracking', 'pref_focus_tracking_semantic', 'pref_focus_tracking_predictive',

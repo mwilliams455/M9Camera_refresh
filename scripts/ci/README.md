@@ -122,3 +122,12 @@ native library to match a 3.56 rebuild. The 3.56 workflow now runs on manual dis
 library to match a 3.57 rebuild. The packager checks the 3.58 dex markers and that the
 "M9 meter timing" switch is now in both profile menus. The 3.57 workflow now runs on manual
 dispatch only.
+
+## 3.59 AUTOISORULE test candidate
+
+`build-m9cam-autoisorule359.yml` reconstructs 3.44 through 3.59 with `prepare_359.py <dest>`.
+3.59 changes only Java and resources (the M9 Auto ISO rule for both profiles).
+`native_delta.py ... 358 359 none` requires every native library to match a 3.58 rebuild. The
+packager checks the 3.59 dex markers and that the "M9 Auto ISO rule" switch is in both profile
+menus. `verify_tests.py` adds `M9AutoIsoRuleTest` (12). The 3.58 workflow now runs on manual
+dispatch only.
