@@ -142,6 +142,9 @@ if __name__ == "__main__":
         SUITES["M9ZoomHoldTest"] = 4
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/M9ZoomWheelScaleTest.java").is_file():
         SUITES["M9ZoomWheelScaleTest"] = 8
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/ui/camera/M9CameraPickerTest.java").is_file():
+        SUITES.update({"M9CameraPickerTest": 3, "M9OverlayLayoutTest": 3,
+                       "M9OverlayPolicyTest": 7, "MonoImageProfilesTest": 10})
     memory_suite = preview_tests / "M9MeterMemoryTest.java"
     if memory_suite.is_file():
         memory_text = memory_suite.read_text()
