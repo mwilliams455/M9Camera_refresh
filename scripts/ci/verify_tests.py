@@ -136,6 +136,12 @@ if __name__ == "__main__":
                                        else 16 if "ceilingLightToDarkRoomLandsOnTheRightExposure" in timing_text else 13)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/M9AutoIsoRuleTest.java").is_file():
         SUITES["M9AutoIsoRuleTest"] = 12
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/M9ZoomTest.java").is_file():
+        SUITES["M9ZoomTest"] = 7
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/M9ZoomHoldTest.java").is_file():
+        SUITES["M9ZoomHoldTest"] = 4
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/M9ZoomWheelScaleTest.java").is_file():
+        SUITES["M9ZoomWheelScaleTest"] = 8
     memory_suite = preview_tests / "M9MeterMemoryTest.java"
     if memory_suite.is_file():
         memory_text = memory_suite.read_text()

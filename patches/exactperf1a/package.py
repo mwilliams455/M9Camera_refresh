@@ -20,9 +20,14 @@ integrated = scope['version'] in ('3.45-performance', '3.46-jpegperf', '3.47-jpe
                                   '3.53-metermemory', '3.54-steadysettle',
                                   '3.55-quickhold', '3.56-metertiming',
                                   '3.57-fastrecover', '3.58-monotiming', '3.59-autoisorule',
-                                  '3.60-metercleanup')
+                                  '3.60-metercleanup', '3.61-digitalzoom', '3.62-zoomhold',
+                                  '3.63-zoomwheel', '3.64-wheelpill')
+pill364 = scope['version'] == '3.64-wheelpill'
+wheel363 = pill364 or scope['version'] == '3.63-zoomwheel'
+hold362 = wheel363 or scope['version'] == '3.62-zoomhold'
+zoom361 = hold362 or scope['version'] == '3.61-digitalzoom'
 # 3.60 removes "Settle, then meter" (3.52-3.55); its markers must be gone from then on.
-cleanup360 = scope['version'] == '3.60-metercleanup'
+cleanup360 = zoom361 or scope['version'] == '3.60-metercleanup'
 autoiso359 = cleanup360 or scope['version'] == '3.59-autoisorule'
 mono358 = autoiso359 or scope['version'] == '3.58-monotiming'
 recover357 = mono358 or scope['version'] == '3.57-fastrecover'
@@ -37,7 +42,19 @@ jpeg349 = amaze350 or scope['version'] == '3.49-jpegperf'
 jpeg348 = jpeg349 or scope['version'] == '3.48-jpegstore'
 jpeg347 = jpeg348 or scope['version'] == '3.47-jpegperf'
 jpegperf = jpeg347 or scope['version'] == '3.46-jpegperf'
-if cleanup360:
+if pill364:
+    version, code, filename = '3.64-wheelpill', 27364, 'M9Cam_3.64_WHEELPILL.apk'
+    stage, parent = patches / 'wheelpill364', '3.63-zoomwheel'
+elif wheel363:
+    version, code, filename = '3.63-zoomwheel', 27363, 'M9Cam_3.63_ZOOMWHEEL.apk'
+    stage, parent = patches / 'zoomwheel363', '3.62-zoomhold'
+elif hold362:
+    version, code, filename = '3.62-zoomhold', 27362, 'M9Cam_3.62_ZOOMHOLD.apk'
+    stage, parent = patches / 'zoomhold362', '3.61-digitalzoom'
+elif zoom361:
+    version, code, filename = '3.61-digitalzoom', 27361, 'M9Cam_3.61_DIGITALZOOM.apk'
+    stage, parent = patches / 'digitalzoom361', '3.60-metercleanup'
+elif cleanup360:
     version, code, filename = '3.60-metercleanup', 27360, 'M9Cam_3.60_METERCLEANUP.apk'
     stage, parent = patches / 'metercleanup360', '3.59-autoisorule'
 elif autoiso359:
@@ -218,6 +235,19 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
             assert gone.encode() not in dex, f'removed settle-then-meter marker still present: {gone}'
         for marker in ('M9STEADYGATE351', 'steadyGateEnabled', 'meterTiming356'):
             assert marker.encode() in dex, marker
+    if zoom361:
+        for marker in ('M9ZOOM361', 'pref_m9_digital_zoom', 'digitalZoom361', 'visible_centred_crop'):
+            assert marker.encode() in dex, marker
+    if hold362:
+        for marker in ('dragToProgress', 'setHoldListener', 'onHoldStart', 'onHoldDrag', 'sameButtons'):
+            assert marker.encode() in dex, marker
+    if wheel363:
+        for marker in ('M9ZoomWheelView', 'M9ZoomWheelScale', 'pref_m9_zoom_wheel', 'pref_m9_zoom_wheel_labels',
+                       'zoomToPreset', 'm9-zoom-preset', 'setDigitalPreset'):
+            assert marker.encode() in dex, marker
+    if pill364:
+        for marker in ('setZoomIndicatorSuppressed', 'isSuppressedByWheel', 'suppressZoomIndicator'):
+            assert marker.encode() in dex, marker
     if timing356:
         for marker in ('pref_m9_meter_timing', 'meterTiming356', 'M9 meter', 'deadbandHolds', '4:2:1:1'):
             assert marker.encode() in dex, marker
@@ -294,6 +324,11 @@ for profile in ('m9', 'monochrom'):
         assert ('pref_m9_meter_timing' in menu) == (profile == 'm9'), (profile, 'pref_m9_meter_timing')
     if autoiso359:
         assert 'pref_m9_auto_iso_rule' in menu, (profile, 'pref_m9_auto_iso_rule in both profiles')
+    if zoom361:
+        assert 'pref_m9_digital_zoom' in menu, (profile, 'pref_m9_digital_zoom in both profiles')
+    if wheel363:
+        for control in ('pref_m9_zoom_wheel', 'pref_m9_zoom_wheel_labels'):
+            assert control in menu, (profile, control + ' in both profiles')
     for marker in ('pref_focus_tracking', 'pref_focus_tracking_semantic', 'pref_focus_tracking_predictive',
                    'pref_focus_tracking_identity', 'pref_focus_auto_eye_enabled', 'pref_focus_subject_pet',
                    'pref_export_tracking_trace'):
