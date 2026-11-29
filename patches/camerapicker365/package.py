@@ -1,4 +1,4 @@
-"""Package the 3.65 UI build with the verified native camera libraries from 3.64."""
+"""Package a camera UI build with the verified native libraries from its signed parent."""
 import argparse
 import copy
 import hashlib
@@ -11,6 +11,7 @@ from zipfile import ZipFile, ZIP_STORED
 
 PARENT = '93eb589324ce0be1b61b6d919bd9841164a55f4fac378566fbc0a2750e575590'
 MANUAL_RAIL_PARENT = '0093f2f4cf09b69184cf1932cc7113405895ec9bc187ea8ccd136ed740bccbb3'
+ZOOM_PANE_PARENT = 'cbc89bb1ebe2a48c29b499a04063631fe072a05b0f42caa4bdd373595c486fbb'
 CERT = '255cb09eaddd26a9cc680786e4985372cf24d0e54bb120fc44d48f3273ff3956'
 ART = {'assets/dexopt/baseline.prof', 'assets/dexopt/baseline.profm'}
 
@@ -27,7 +28,9 @@ def signing(name):
 
 def package(args):
     parent, built, tools, out = args.parent, args.built, args.tools, args.output
-    if args.manual_rail:
+    if args.zoom_pane:
+        parent_hash, version, code, filename = ZOOM_PANE_PARENT, '3.67-zoompane', 27367, 'M9Cam_3.67_ZOOMPANE.apk'
+    elif args.manual_rail:
         parent_hash, version, code, filename = MANUAL_RAIL_PARENT, '3.66-manualrail', 27366, 'M9Cam_3.66_MANUALRAIL.apk'
     else:
         parent_hash, version, code, filename = PARENT, '3.65-camerapicker', 27365, 'M9Cam_3.65_CAMERAPICKER.apk'
@@ -78,7 +81,9 @@ def package(args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--manual-rail', action='store_true', help='Package 3.66 over the signed 3.65 parent')
+    stage = parser.add_mutually_exclusive_group()
+    stage.add_argument('--zoom-pane', action='store_true', help='Package 3.67 over the signed 3.66 parent')
+    stage.add_argument('--manual-rail', action='store_true', help='Package 3.66 over the signed 3.65 parent')
     for arg in ('parent', 'built', 'tools', 'keystore', 'output'):
         parser.add_argument(arg, type=Path)
     package(parser.parse_args())

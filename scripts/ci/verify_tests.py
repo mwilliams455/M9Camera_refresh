@@ -149,6 +149,8 @@ if __name__ == "__main__":
     switch_tests = args.source / "app/src/test/java/com/particlesdevs/photoncamera/ui/camera/RendererSwitchLifecycleTest.java"
     if switch_tests.is_file() and "checkManualRail" in switch_tests.read_text():
         SUITES["RendererSwitchLifecycleTest"] = 6
+    if switch_tests.is_file() and "checkZoomPane" in switch_tests.read_text():
+        SUITES["MonoProfilesUiTest"] = 2
     memory_suite = preview_tests / "M9MeterMemoryTest.java"
     if memory_suite.is_file():
         memory_text = memory_suite.read_text()

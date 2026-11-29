@@ -1,0 +1,786 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 18f513e..f64563e 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,13 +43,13 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27366
++        versionCode 27367
+         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+         ndk {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '3.66-manualrail'
++        versionName '3.67-zoompane'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -106,7 +106,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_3.66_MANUALRAIL-${variant.name}.apk"
++            outputFileName = "M9Cam_3.67_ZOOMPANE-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/control/Swipe.java b/app/src/main/java/com/particlesdevs/photoncamera/control/Swipe.java
+index e6b847a..7f1d7ba 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/control/Swipe.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/control/Swipe.java
+@@ -24,6 +24,7 @@ public class Swipe {
+     private final CameraFragment cameraFragment;
+     private final CaptureController captureController;
+     private GestureDetector gestureDetector;
++    private boolean multiTouchGesture;
+     private ScaleGestureDetector scaleDetector;
+     private ManualModeConsole manualModeConsole;
+     private CameraFragmentViewModel cameraFragmentViewModel;
+@@ -121,9 +122,7 @@ public class Swipe {
+         scaleDetector = new ScaleGestureDetector(cameraFragment.getContext(), new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+             @Override
+             public boolean onScale(ScaleGestureDetector detector) {
+-                // Ignore pinch while a burst/processing is active or the manual
+-                // panel is open, to avoid fighting the manual controls.
+-                if (manualModeConsole.isPanelVisible() || CaptureController.isProcessing) {
++                if (CaptureController.isProcessing) {
+                     return true;
+                 }
+                 float current = captureController.getZoomRatio();
+@@ -141,9 +140,18 @@ public class Swipe {
+             }
+         });
+         View.OnTouchListener touchListener = (view, motionEvent) -> {
+-            boolean handled = gestureDetector.onTouchEvent(motionEvent);
+-            // Feed the same events to the scale detector so pinch-to-zoom works
+-            // alongside tap-to-focus / swipe.
++            int action = motionEvent.getActionMasked();
++            if (action == MotionEvent.ACTION_DOWN) multiTouchGesture = false;
++            if (!multiTouchGesture && action == MotionEvent.ACTION_POINTER_DOWN) {
++                // A pinch owns the rest of this touch stream, including its final finger lift.
++                // Cancel a pending one-finger tap or fling before it can close the manual panel.
++                multiTouchGesture = true;
++                MotionEvent cancel = MotionEvent.obtain(motionEvent);
++                cancel.setAction(MotionEvent.ACTION_CANCEL);
++                gestureDetector.onTouchEvent(cancel);
++                cancel.recycle();
++            }
++            boolean handled = multiTouchGesture || gestureDetector.onTouchEvent(motionEvent);
+             if (scaleDetector != null) {
+                 scaleDetector.onTouchEvent(motionEvent);
+                 handled |= scaleDetector.isInProgress();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
+index 2aae89e..65d7c72 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
+@@ -202,6 +202,12 @@ public class CameraFragment extends Fragment {
+     public Swipe mSwipe;
+     private LensZoomBarController lensZoomBarController;
+ 
++    private boolean zoomShortcutSwitch;
++
++    void onLensShortcut() {
++        zoomShortcutSwitch = lensZoomBarController != null && lensZoomBarController.isExpanded();
++    }
++
+     void collapseZoomForPicker() {
+         if (lensZoomBarController != null) lensZoomBarController.dismissAdjustment();
+     }
+@@ -423,7 +429,7 @@ public class CameraFragment extends Fragment {
+                 cameraFragmentBinding.zoomLockPill,
+                 cameraFragmentBinding.zoomLockButton,
+                 captureController,
+-                cameraFragmentViewModel);
++                cameraFragmentViewModel, this::updateBackIntercept);
+         lensZoomBarController.init();
+         // Preview surface geometry: frame-sized by default, full-bleed with
+         // mirrored edge-blur bands when the option is on.
+@@ -651,6 +657,7 @@ public class CameraFragment extends Fragment {
+ //        stopBackgroundThread();
+         cameraFragmentViewModel.onPause();
+         mCameraUIEventsListener.onPause();
++        zoomShortcutSwitch = false;
+         if (lensZoomBarController != null) lensZoomBarController.onPause();
+         auxButtonsViewModel.setAuxButtonListener(null);
+         // The players are created asynchronously in onResume, so they may still
+@@ -1019,6 +1026,8 @@ public class CameraFragment extends Fragment {
+     private static final int BACK_TARGET_SETTINGS_BAR = 1;
+     private static final int BACK_TARGET_MANUAL_PANEL = 2;
+ 
++    private static final int BACK_TARGET_ZOOM = 3;
++
+     private int backProgressTarget = BACK_TARGET_NONE;
+ 
+     private final OnBackPressedCallback cameraBackCallback = new OnBackPressedCallback(false) {
+@@ -1026,7 +1035,9 @@ public class CameraFragment extends Fragment {
+         public void handleOnBackStarted(@NonNull BackEventCompat backEvent) {
+             // API 34+: remember which surface the gesture started on.
+             backProgressTarget = BACK_TARGET_NONE;
+-            if (cameraFragmentViewModel != null && cameraFragmentViewModel.isSettingsBarVisible()) {
++            if (lensZoomBarController != null && lensZoomBarController.isExpanded()) {
++                backProgressTarget = BACK_TARGET_ZOOM;
++            } else if (cameraFragmentViewModel != null && cameraFragmentViewModel.isSettingsBarVisible()) {
+                 backProgressTarget = BACK_TARGET_SETTINGS_BAR;
+             } else if (manualModeConsole != null && manualModeConsole.isPanelVisible()) {
+                 backProgressTarget = BACK_TARGET_MANUAL_PANEL;
+@@ -1078,7 +1089,13 @@ public class CameraFragment extends Fragment {
+ 
+         @Override
+         public void handleOnBackPressed() {
++            boolean dismissZoom = backProgressTarget == BACK_TARGET_ZOOM
++                    || (lensZoomBarController != null && lensZoomBarController.isExpanded());
+             backProgressTarget = BACK_TARGET_NONE;
++            if (dismissZoom) {
++                if (lensZoomBarController != null) lensZoomBarController.dismissAdjustment();
++                return;
++            }
+             if (cameraFragmentViewModel != null && cameraFragmentViewModel.isSettingsBarVisible()) {
+                 cameraFragmentViewModel.setSettingsBarVisible(false);
+             }
+@@ -1103,7 +1120,8 @@ public class CameraFragment extends Fragment {
+ 
+     /** Enabled-state mirrors any open in-fragment surface, so back-to-home keeps the system animation when idle. */
+     private void updateBackIntercept() {
+-        boolean intercept = (cameraFragmentViewModel != null && cameraFragmentViewModel.isSettingsBarVisible())
++        boolean intercept = (lensZoomBarController != null && lensZoomBarController.isExpanded())
++                || (cameraFragmentViewModel != null && cameraFragmentViewModel.isSettingsBarVisible())
+                 || (manualModeConsole != null && manualModeConsole.isPanelVisible());
+         cameraBackCallback.setEnabled(intercept);
+     }
+@@ -2338,8 +2356,11 @@ public class CameraFragment extends Fragment {
+             // Authoritative per-open refresh: mode-switch restarts bypass
+             // onOpenCamera, so the pill/zoom model is rebuilt here too.
+             refreshLensPillAndZoomModel();
++            boolean zoomSwitch = captureController != null && captureController.isZoomDrivenLensSwitch();
++            boolean preserveManual = zoomSwitch || zoomShortcutSwitch;
++            zoomShortcutSwitch = false;
+             if (captureController != null) {
+-                if (captureController.isZoomDrivenLensSwitch()) {
++                if (zoomSwitch) {
+                     // The zoom target changed because a lens switch occurred. Preserve
+                     // the effective zoom so the new lens continues where the user left
+                     // off, re-expressing any crop on the new sensor.
+@@ -2356,7 +2377,8 @@ public class CameraFragment extends Fragment {
+             Boolean flashAvailable = characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+             mCameraUIView.showFlashButton(flashAvailable != null && flashAvailable);
+             manualModeConsole.setPreserveManualWb(PreferenceKeys.isPreserveManualWbOn());
+-            manualModeConsole.init(activity, characteristics);
++            if (preserveManual) manualModeConsole.rebindForZoom(activity, characteristics);
++            else manualModeConsole.init(activity, characteristics);
+             captureController.setManualModeConsole(manualModeConsole);
+             manualModeConsole.onResume();
+         }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraUIController.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraUIController.java
+index 2aaef07..6827276 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraUIController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraUIController.java
+@@ -200,6 +200,7 @@ final class CameraUIController implements CameraUIEventsListener,
+             cameraFragment.captureController.zoomToLogicalMember(id);
+             return;
+         }
++        cameraFragment.onLensShortcut();
+         setID(id);
+         this.restartCamera();
+ 
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/AuxButtonsLayout.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/AuxButtonsLayout.java
+index fe70efe..e266014 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/AuxButtonsLayout.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/AuxButtonsLayout.java
+@@ -61,6 +61,7 @@ public class AuxButtonsLayout extends LinearLayout {
+     private AuxButtonsModel auxButtonsModel;
+     private boolean hiddenBySettings;
+     private boolean verticalOrder;
++    private boolean zoomPaneOpen;
+     private String activeCameraId;
+ 
+     /**
+@@ -284,8 +285,16 @@ public AuxButtonsLayout(Context context, @Nullable AttributeSet attrs) {
+         });
+     }
+ 
++    void setZoomPaneOpen(boolean open) {
++        zoomPaneOpen = open;
++        // Keep the same buttons and active touch target during a lens-button hold.
++        buttonParams.weight = open ? 1f : 0f;
++        requestLayout();
++        updateVisibility();
++    }
++
+     private void updateVisibility() {
+-        setVisibility(hiddenBySettings || getChildCount() <= 1 ? View.INVISIBLE : View.VISIBLE);
++        setVisibility(hiddenBySettings || (!zoomPaneOpen && getChildCount() <= 1) ? View.INVISIBLE : View.VISIBLE);
+     }
+ 
+     public void setAuxButtonsHidden(boolean hidden) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/LensZoomBarController.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/LensZoomBarController.java
+index 6fb0180..aeac5fb 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/LensZoomBarController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/LensZoomBarController.java
+@@ -68,8 +68,10 @@ public class LensZoomBarController {
+     private final CaptureController captureController;
+     private final CameraFragmentViewModel viewModel;
+     private final Handler handler = new Handler(Looper.getMainLooper());
+-    private final Runnable collapseRunnable = this::collapse;
++    private final Runnable collapseRunnable = this::dismissAdjustment;
+ 
++    private final Runnable onPaneChanged;
++    private ConstraintLayout.LayoutParams shootingBar, shootingLock, shootingSlider;
+     private boolean expanded;
+     private boolean sliderTouched;
+     /** M9ZOOMHOLD362: a lens button is being held; its drag drives the zoom bar. */
+@@ -87,7 +89,8 @@ public class LensZoomBarController {
+ 
+     public LensZoomBarController(ConstraintLayout container, LinearLayout bar, AuxButtonsLayout auxButtons,
+                                  View sliderContainer, Slider slider, View lockPill, ImageButton lockButton,
+-                                 CaptureController captureController, CameraFragmentViewModel viewModel) {
++                                 CaptureController captureController, CameraFragmentViewModel viewModel, Runnable onPaneChanged) {
++        this.onPaneChanged = onPaneChanged;
+         this.container = container;
+         this.bar = bar;
+         this.auxButtons = auxButtons;
+@@ -173,6 +176,7 @@ public class LensZoomBarController {
+             viewModel.setZoomRatio(now);
+             viewModel.setZoomOffNative(!captureController.isZoomOnNative(now));
+             if (wheel != null) wheel.setZoom(now);
++            if (expanded) scheduleCollapse();
+         });
+     }
+ 
+@@ -188,12 +192,12 @@ public class LensZoomBarController {
+         wheel = new M9ZoomWheelView(container.getContext());
+         wheel.setId(View.generateViewId());
+         wheel.setVisibility(View.GONE);
+-        container.addView(wheel, new ConstraintLayout.LayoutParams(0, Math.round(200 * density)));
++        container.addView(wheel, new ConstraintLayout.LayoutParams(0, Math.round(112 * density)));
+         ConstraintSet set = new ConstraintSet();
+         set.clone(container);
+         set.connect(wheel.getId(), ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START);
+         set.connect(wheel.getId(), ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END);
+-        set.connect(wheel.getId(), ConstraintSet.BOTTOM, zoomAnchor(), ConstraintSet.TOP, Math.round(4 * density));
++        set.connect(wheel.getId(), ConstraintSet.BOTTOM, R.id.m9_picker_rail, ConstraintSet.TOP);
+         set.applyTo(container);
+         wheel.setListener(new M9ZoomWheelView.Listener() {
+             @Override
+@@ -251,21 +255,12 @@ public class LensZoomBarController {
+                 .setInterpolator(Motion.emphasized(wheel.getContext())).start();
+     }
+ 
+-    private void hideWheel(boolean animate) {
++    private void hideWheel() {
+         suppressZoomIndicator(false);
+         if (wheel == null || !wheelShown) return;
+         wheelShown = false;
+         wheel.animate().cancel();
+-        if (!animate) {
+-            wheel.setVisibility(View.GONE);
+-            return;
+-        }
+-        wheel.animate().alpha(0f)
+-                .setDuration(Motion.durationShort2(wheel.getContext()))
+-                .setInterpolator(Motion.emphasizedDecelerate(wheel.getContext()))
+-                .withEndAction(() -> {
+-                    if (!wheelShown) wheel.setVisibility(View.GONE);
+-                }).start();
++        wheel.setVisibility(View.GONE);
+     }
+ 
+     /** M9ZOOMWHEELPILL364: the wheel's readout replaces the zoom indicator while it is open. */
+@@ -545,8 +540,7 @@ public class LensZoomBarController {
+         settingsHidden = hidden;
+         if (hidden) {
+             handler.removeCallbacks(collapseRunnable);
+-            expanded = false;
+-            resetSlider();
++            dismissAdjustment();
+         }
+         updateBarVisibility(true);
+     }
+@@ -557,13 +551,13 @@ public class LensZoomBarController {
+         handler.removeCallbacks(collapseRunnable);
+         holding = false;
+         sliderTouched = false;
+-        expanded = false;
++        setExpanded(false);
+         resetSlider();
+         updateBarVisibility(false);
+     }
+ 
+     private void resetSlider() {
+-        hideWheel(false);
++        hideWheel();
+         sliderContainer.animate().cancel();
+         sliderContainer.setAlpha(1f);
+         sliderContainer.setTranslationY(0f);
+@@ -571,7 +565,7 @@ public class LensZoomBarController {
+     }
+ 
+     private void expand() {
+-        expanded = true;
++        setExpanded(true);
+         if (wheelMode()) {
+             showWheel();
+             updateBarVisibility(true);
+@@ -590,20 +584,43 @@ public class LensZoomBarController {
+         scheduleCollapse();
+     }
+ 
+-    private void collapse() {
+-        expanded = false;
+-        hideWheel(true);
+-        sliderContainer.animate().alpha(0f).translationY(translationPx())
+-                .setDuration(Motion.durationShort2(sliderContainer.getContext()))
+-                .setInterpolator(Motion.emphasizedDecelerate(sliderContainer.getContext()))
+-                .withEndAction(() -> {
+-                    if (!expanded) {
+-                        sliderContainer.setVisibility(View.GONE);
+-                        sliderContainer.setAlpha(1f);
+-                        sliderContainer.setTranslationY(0f);
+-                    }
+-                }).start();
+-        updateBarVisibility(true);
++    public boolean isExpanded() { return expanded; }
++
++    private void setExpanded(boolean open) {
++        if (expanded == open) return;
++        expanded = open;
++        // Hide the drawer's container. The camera console still owns the selected control,
++        // its value, and its own visibility, including changes during a lens switch.
++        int chrome = open ? View.GONE : View.VISIBLE;
++        container.findViewById(R.id.knobViewContainer).setVisibility(chrome);
++        container.findViewById(R.id.m9_controls).setVisibility(chrome);
++        container.findViewById(R.id.m9_overlay_renderer).setVisibility(chrome);
++        // Reserve the space below the shutter so it remains stationary and tappable.
++        container.findViewById(R.id.m9_overlay_modes).setVisibility(open ? View.INVISIBLE : View.VISIBLE);
++        auxButtons.setZoomPaneOpen(open);
++        if (open) {
++            shootingBar = (ConstraintLayout.LayoutParams) bar.getLayoutParams();
++            shootingLock = (ConstraintLayout.LayoutParams) lockPill.getLayoutParams();
++            shootingSlider = (ConstraintLayout.LayoutParams) sliderContainer.getLayoutParams();
++            ConstraintLayout.LayoutParams lenses = new ConstraintLayout.LayoutParams(shootingBar);
++            lenses.endToStart = lockPill.getId();
++            bar.setLayoutParams(lenses);
++            ConstraintLayout.LayoutParams lock = new ConstraintLayout.LayoutParams(shootingLock);
++            lock.startToStart = ConstraintSet.UNSET;
++            lock.endToEnd = ConstraintSet.PARENT_ID;
++            lock.bottomToTop = R.id.layout_bottombar;
++            lock.bottomMargin = shootingBar.bottomMargin;
++            lock.setMarginEnd(shootingBar.getMarginStart());
++            lockPill.setLayoutParams(lock);
++            ConstraintLayout.LayoutParams fallback = new ConstraintLayout.LayoutParams(shootingSlider);
++            fallback.bottomToTop = R.id.m9_picker_rail;
++            sliderContainer.setLayoutParams(fallback);
++        } else {
++            bar.setLayoutParams(shootingBar);
++            lockPill.setLayoutParams(shootingLock);
++            sliderContainer.setLayoutParams(shootingSlider);
++        }
++        onPaneChanged.run();
+     }
+ 
+     private float translationPx() {
+@@ -612,7 +629,7 @@ public class LensZoomBarController {
+ 
+     private void scheduleCollapse() {
+         handler.removeCallbacks(collapseRunnable);
+-        handler.postDelayed(collapseRunnable, COLLAPSE_DELAY_MS);
++        if (expanded && !holding && !sliderTouched) handler.postDelayed(collapseRunnable, COLLAPSE_DELAY_MS);
+     }
+ 
+     private void syncSlider() {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/M9ZoomWheelView.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/M9ZoomWheelView.java
+index 9f71eea..7ab51e8 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/M9ZoomWheelView.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/M9ZoomWheelView.java
+@@ -4,13 +4,9 @@ import android.annotation.SuppressLint;
+ import android.content.Context;
+ import android.graphics.Canvas;
+ import android.graphics.Color;
+-import android.graphics.LinearGradient;
+ import android.graphics.Paint;
+ import android.graphics.Path;
+-import android.graphics.PorterDuff;
+-import android.graphics.PorterDuffXfermode;
+ import android.graphics.RectF;
+-import android.graphics.Shader;
+ import android.graphics.Typeface;
+ import android.view.HapticFeedbackConstants;
+ import android.view.MotionEvent;
+@@ -36,18 +32,17 @@ public class M9ZoomWheelView extends View {
+ 
+     private static final int ENGRAVE = Color.rgb(236, 232, 222);
+     private static final int INDEX = Color.rgb(216, 50, 44);
+-    private static final int BAND = Color.argb(158, 8, 8, 9);
++    private static final int BAND = Color.argb(207, 10, 10, 11);
+     private static final int BEYOND = Color.argb(115, 0, 0, 0);
+ 
+     private final float dp;
+     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+     private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+     private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+-    private final Paint fade = new Paint();
+     private final Path path = new Path();
+     private final RectF outer = new RectF(), inner = new RectF();
+     private final Typeface engraved = Typeface.create("sans-serif-condensed", Typeface.BOLD);
+-    private final Typeface ui = Typeface.create("sans-serif-medium", Typeface.NORMAL);
++    private final Typeface readout;
+ 
+     private M9ZoomWheelScale scale;
+     private double zoom = 1;
+@@ -61,8 +56,7 @@ public class M9ZoomWheelView extends View {
+         stroke.setStyle(Paint.Style.STROKE);
+         stroke.setStrokeCap(Paint.Cap.BUTT);
+         text.setTextAlign(Paint.Align.CENTER);
+-        fade.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_IN));
+-        setLayerType(LAYER_TYPE_HARDWARE, null);
++        readout = getResources().getFont(com.particlesdevs.photoncamera.R.font.m9_instrument);
+         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
+         setHapticFeedbackEnabled(true);
+     }
+@@ -73,6 +67,7 @@ public class M9ZoomWheelView extends View {
+ 
+     public void setScale(M9ZoomWheelScale s) {
+         scale = s;
++        if (s != null) setContentDescription(s.readout(zoom));
+         invalidate();
+     }
+ 
+@@ -98,24 +93,16 @@ public class M9ZoomWheelView extends View {
+     }
+ 
+     private float top() {
+-        return 78 * dp;
+-    }
+-
+-    @Override
+-    protected void onSizeChanged(int w, int h, int ow, int oh) {
+-        fade.setShader(new LinearGradient(0, 0, w, 0,
+-                new int[]{0x00000000, 0xFF000000, 0xFF000000, 0x00000000},
+-                new float[]{0f, 0.12f, 0.88f, 1f}, Shader.TileMode.CLAMP));
++        return 8 * dp;
+     }
+ 
+     @Override
+     protected void onDraw(Canvas canvas) {
+         if (scale == null || getWidth() == 0) return;
+         final float w = getWidth(), h = getHeight();
+-        final float r = radiusPx(), band = 58 * dp, top = top(), cx = w / 2f, cy = top + r;
++        final float r = radiusPx(), band = Math.min(h + dp, r - dp), top = top(), cx = w / 2f, cy = top + r;
+         final double now = scale.clamp(zoom);
+         final double span = Math.asin(Math.min(1.0, (w / 2f + 30 * dp) / r));
+-        int layer = canvas.saveLayer(0, 0, w, h, null);
+ 
+         // Ring band, with the part beyond the ends of travel shaded.
+         drawBandSector(canvas, cx, cy, r, band, -span, span, BAND);
+@@ -138,7 +125,12 @@ public class M9ZoomWheelView extends View {
+             radial(canvas, cx, cy, a, r - 3 * dp, r - 10 * dp);
+         }
+ 
+-        // Labelled marks, engraved along the ring.
++        String selected = scale.readout(now);
++        text.setTypeface(readout);
++        text.setTextSize(22 * dp);
++        float readoutHalfWidth = text.measureText(selected) / 2f;
++
++        // Keep the active value legible between detents as the other labels pass it.
+         for (M9ZoomWheelScale.Mark m : scale.marks()) {
+             double a = Math.toRadians(M9ZoomWheelScale.angleDeg(m.zoom, now));
+             if (Math.abs(a) > span) continue;
+@@ -147,15 +139,17 @@ public class M9ZoomWheelView extends View {
+             stroke.setStrokeWidth((strong ? 2f : 1.5f) * dp);
+             radial(canvas, cx, cy, a, r - 3 * dp, r - (strong ? 18 : 15) * dp);
+             if (m.text.isEmpty() && m.kind != M9ZoomWheelScale.KIND_LENS) continue;
++            float lr = r - 35 * dp;
++            text.setTypeface(engraved);
++            text.setTextSize((strong ? 15 : 13) * dp);
++            float labelHalfWidth = Math.max(text.measureText(m.text), text.measureText(m.sub)) / 2f;
++            if (Math.abs(Math.sin(a) * lr) < readoutHalfWidth + labelHalfWidth + 5 * dp) continue;
+             canvas.save();
+-            float lr = r - 31 * dp;
+             canvas.translate(cx + (float) Math.sin(a) * lr, cy - (float) Math.cos(a) * lr);
+             canvas.rotate((float) Math.toDegrees(a));
+-            int alpha = Math.abs(a) < 0.035 ? 90 : 255;      // under the index the readout says it
++            int alpha = 205;
+             text.setColor(ENGRAVE);
+             text.setAlpha(alpha);
+-            text.setTypeface(engraved);
+-            text.setTextSize((strong ? 15 : 13) * dp);
+             canvas.drawText(m.text, 0, -(text.ascent() + text.descent()) / 2f, text);
+             if (m.kind == M9ZoomWheelScale.KIND_LENS) {
+                 fill.setColor(ENGRAVE);
+@@ -175,30 +169,18 @@ public class M9ZoomWheelView extends View {
+         stroke.setStrokeWidth(2.2f * dp);
+         canvas.drawLine(cx, top - 4 * dp, cx, top + 20 * dp, stroke);
+         path.reset();
+-        path.moveTo(cx - 5 * dp, top - 11 * dp);
+-        path.lineTo(cx + 5 * dp, top - 11 * dp);
++        path.moveTo(cx - 5 * dp, top - 7 * dp);
++        path.lineTo(cx + 5 * dp, top - 7 * dp);
+         path.lineTo(cx, top - 4 * dp);
+         path.close();
+         fill.setColor(INDEX);
+         fill.setAlpha(255);
+         canvas.drawPath(path, fill);
+ 
+-        // Readout above the index.
+-        text.setColor(ENGRAVE);
+-        text.setAlpha(255);
+-        text.setShadowLayer(8 * dp, 0, 0, Color.argb(190, 0, 0, 0));
+-        text.setTypeface(engraved);
+-        text.setTextSize(26 * dp);
+-        canvas.drawText(scale.readout(now), cx, top - 38 * dp, text);
+-        text.setTypeface(ui);
+-        text.setTextSize(11.5f * dp);
+-        text.setAlpha(230);
+-        canvas.drawText(scale.detail(now), cx, top - 20 * dp, text);
+-        text.clearShadowLayer();
+-
+-        // Soft fade at both sides.
+-        canvas.drawRect(0, 0, w, h, fade);
+-        canvas.restoreToCount(layer);
++        text.setColor(Color.WHITE);
++        text.setTypeface(readout);
++        text.setTextSize(22 * dp);
++        canvas.drawText(selected, cx, top + 45 * dp, text);
+     }
+ 
+     private void drawBandSector(Canvas canvas, float cx, float cy, float r, float band,
+@@ -223,7 +205,7 @@ public class M9ZoomWheelView extends View {
+     private boolean onRing(float x, float y) {
+         float r = radiusPx(), cx = getWidth() / 2f, cy = top() + r;
+         double d = Math.hypot(x - cx, y - cy);
+-        return d <= r + 12 * dp && d >= r - 70 * dp;
++        return d <= r + 12 * dp && y <= getHeight();
+     }
+ 
+     @SuppressLint("ClickableViewAccessibility")
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/RendererSwitchLifecycleTest.java b/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/RendererSwitchLifecycleTest.java
+index 69f7efe..7854b67 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/RendererSwitchLifecycleTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/RendererSwitchLifecycleTest.java
+@@ -24,6 +24,7 @@ import java.util.ArrayList;
+ import java.util.function.Consumer;
+ import android.hardware.camera2.CameraCharacteristics;
+ import android.util.Range;
++import android.view.MotionEvent;
+ import android.view.View;
+ import android.view.ViewGroup;
+ import com.particlesdevs.photoncamera.m9.M9ZoomWheelScale;
+@@ -109,7 +110,7 @@ public class RendererSwitchLifecycleTest {
+         View ruler = root.findViewById(R.id.knobView);
+         View shutter = root.findViewById(R.id.shutter_button);
+         settle(root);
+-        checkZoomAbove(fragment, rail);
++        checkZoomPane(fragment, rail, null);
+         settle(root);
+         assertTrue(buttons.getChildCount() >= 2);
+         assertEquals(View.VISIBLE, lenses.getVisibility());
+@@ -131,18 +132,21 @@ public class RendererSwitchLifecycleTest {
+             ruler.getLocationInWindow(rulerPosition);
+             rail.getLocationInWindow(railPosition);
+             assertEquals(railPosition[1], rulerPosition[1] + ruler.getHeight(), 1);
+-            if (id == R.id.m9_overlay_ev) checkZoomAbove(fragment, ruler);
++            if (id == R.id.m9_overlay_ev) {
++                assertTrue(ruler.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null));
++                checkZoomPane(fragment, rail, device);
++            }
+             shutter.getLocationInWindow(after);
+             assertArrayEquals(shutterPosition, after);
+         }
+         root.findViewById(R.id.m9_overlay_wb).performClick();
+         settle(root);
+         assertEquals(View.GONE, ruler.getVisibility());
+-        checkZoomAbove(fragment, rail);
++
+         assertEquals(cameraY, camera.getY(), .5f);
+     }
+ 
+-    private static void checkZoomAbove(CameraFragment fragment, View anchor) {
++    private static void checkZoomPane(CameraFragment fragment, View rail, CameraCharacteristics device) {
+         LensZoomBarController zoom;
+         try {
+             java.lang.reflect.Field field = CameraFragment.class.getDeclaredField("lensZoomBarController");
+@@ -151,8 +155,33 @@ public class RendererSwitchLifecycleTest {
+         } catch (ReflectiveOperationException e) {
+             throw new AssertionError(e);
+         }
+-        zoom.onPinchGesture();
+-        settle(fragment.requireView());
++        View root = fragment.requireView();
++        View shutter = root.findViewById(R.id.shutter_button);
++        View ruler = root.findViewById(R.id.knobView);
++        int[] shutterBefore = new int[2];
++        shutter.getLocationInWindow(shutterBefore);
++        int initialRulerState = ruler.getVisibility();
++        double ev = fragment.getManualModeConsole().getManualParamModel().getCurrentEvValue();
++        View button = ((ViewGroup) root.findViewById(R.id.aux_buttons_container)).getChildAt(0);
++        if (device == null) {
++            assertTrue(button.performLongClick());
++            Shadows.shadowOf(Looper.getMainLooper()).idleFor(2500, TimeUnit.MILLISECONDS);
++        } else {
++            assertTrue(ev > 0);
++            pinch(root.findViewById(R.id.textureHolder));
++            verify(fragment.captureController, atLeastOnce()).setZoom(anyFloat(), eq(.5f), eq(.5f));
++        }
++        settle(root);
++        assertTrue(zoom.isExpanded());
++        for (int id : new int[]{R.id.m9_controls, R.id.knobViewContainer, R.id.m9_overlay_renderer})
++            assertEquals(View.GONE, root.findViewById(id).getVisibility());
++        assertEquals(View.INVISIBLE, root.findViewById(R.id.m9_overlay_modes).getVisibility());
++        assertTrue(button.isShown());
++        assertTrue(shutter.isShown());
++        assertTrue(shutter.isEnabled());
++        int[] shutterAfter = new int[2];
++        shutter.getLocationInWindow(shutterAfter);
++        assertArrayEquals(shutterBefore, shutterAfter);
+         ViewGroup container = fragment.requireView().findViewById(R.id.camera_container);
+         M9ZoomWheelView wheel = null;
+         for (int i = 0; i < container.getChildCount(); i++) {
+@@ -163,11 +192,72 @@ public class RendererSwitchLifecycleTest {
+         assertEquals(View.VISIBLE, wheel.getVisibility());
+         int[] wheelAt = new int[2], anchorAt = new int[2];
+         wheel.getLocationInWindow(wheelAt);
+-        anchor.getLocationInWindow(anchorAt);
++        rail.getLocationInWindow(anchorAt);
+         assertTrue(wheel.getHeight() > 0);
+-        int gap = Math.round(4 * wheel.getResources().getDisplayMetrics().density);
+-        assertEquals(anchorAt[1] - gap, wheelAt[1] + wheel.getHeight(), 1);
+-        zoom.dismissAdjustment();
++        assertEquals(anchorAt[1], wheelAt[1] + wheel.getHeight(), 1);
++        if (device == null) {
++            android.view.MotionEvent up = android.view.MotionEvent.obtain(0, 0, android.view.MotionEvent.ACTION_UP, 5, 5, 0);
++            button.dispatchTouchEvent(up);
++            up.recycle();
++            Shadows.shadowOf(Looper.getMainLooper()).idleFor(2100, TimeUnit.MILLISECONDS);
++        } else {
++            fragment.getManualModeConsole().rebindForZoom(fragment.requireActivity(), device);
++            when(fragment.captureController.getZoomRatio()).thenReturn(2f);
++            zoom.onZoomChanged(2f);
++            assertEquals(wheel.getScale().readout(2), wheel.getContentDescription());
++            fragment.requireActivity().getOnBackPressedDispatcher().onBackPressed();
++        }
++        settle(root);
++        assertFalse(zoom.isExpanded());
++        assertEquals(View.GONE, wheel.getVisibility());
++        for (int id : new int[]{R.id.m9_controls, R.id.knobViewContainer, R.id.m9_overlay_renderer, R.id.m9_overlay_modes})
++            assertEquals(View.VISIBLE, root.findViewById(id).getVisibility());
++        assertEquals(initialRulerState, ruler.getVisibility());
++        assertEquals(ev, fragment.getManualModeConsole().getManualParamModel().getCurrentEvValue(), .001);
++        shutter.getLocationInWindow(shutterAfter);
++        assertArrayEquals(shutterBefore, shutterAfter);
++        if (device != null) {
++            SettingsManager prefs = PhotonCamera.getSettingsManagerStatic();
++            String key = com.particlesdevs.photoncamera.m9.M9Zoom1A.WHEEL_KEY;
++            prefs.set(SettingsManager.SCOPE_GLOBAL, key, false);
++            try {
++                zoom.onPinchGesture();
++                settle(root);
++                assertEquals(View.VISIBLE, root.findViewById(R.id.zoom_slider_container).getVisibility());
++                assertEquals(View.GONE, root.findViewById(R.id.m9_controls).getVisibility());
++                assertEquals(View.GONE, wheel.getVisibility());
++                zoom.dismissAdjustment();
++                assertEquals(ev, fragment.getManualModeConsole().getManualParamModel().getCurrentEvValue(), .001);
++            } finally {
++                prefs.set(SettingsManager.SCOPE_GLOBAL, key, true);
++            }
++        }
++    }
++
++    private static void pinch(View finder) {
++        int[] actions = {MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT),
++                MotionEvent.ACTION_MOVE, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_MOVE,
++                MotionEvent.ACTION_POINTER_UP | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT), MotionEvent.ACTION_UP};
++        float[] spans = {100, 100, 180, 260, 320, 320, 320};
++        MotionEvent.PointerProperties[] fingers = {new MotionEvent.PointerProperties(), new MotionEvent.PointerProperties()};
++        MotionEvent.PointerCoords[] points = {new MotionEvent.PointerCoords(), new MotionEvent.PointerCoords()};
++        for (int i = 0; i < fingers.length; i++) {
++            fingers[i].id = i;
++            fingers[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
++            points[i].y = 180;
++            points[i].pressure = 1;
++            points[i].size = 1;
++        }
++        long start = android.os.SystemClock.uptimeMillis();
++        for (int i = 0; i < actions.length; i++) {
++            points[0].x = 300 - spans[i] / 2;
++            points[1].x = 300 + spans[i] / 2;
++            int count = (i == 0 || i == actions.length - 1) ? 1 : 2;
++            MotionEvent event = MotionEvent.obtain(start, start + i * 20, actions[i], count, fingers, points,
++                    0, 0, 1, 1, 0, 0, android.view.InputDevice.SOURCE_TOUCHSCREEN, 0);
++            finder.dispatchTouchEvent(event);
++            event.recycle();
++        }
+     }
+ 
+     private static void settle(View root) {
+diff --git a/circularbarlib/src/main/java/com/particlesdevs/photoncamera/circularbarlib/api/ManualModeConsole.java b/circularbarlib/src/main/java/com/particlesdevs/photoncamera/circularbarlib/api/ManualModeConsole.java
+index c80bf4d..32a3e94 100644
+--- a/circularbarlib/src/main/java/com/particlesdevs/photoncamera/circularbarlib/api/ManualModeConsole.java
++++ b/circularbarlib/src/main/java/com/particlesdevs/photoncamera/circularbarlib/api/ManualModeConsole.java
+@@ -11,6 +11,8 @@ public interface ManualModeConsole {
+ 
+     void init(Activity activity, CameraCharacteristics cameraCharacteristics);
+ 
++    void rebindForZoom(Activity activity, CameraCharacteristics cameraCharacteristics);
++
+     void onResume();
+ 
+     void onPause();
+diff --git a/circularbarlib/src/main/java/com/particlesdevs/photoncamera/circularbarlib/console/ManualModeConsoleImpl.java b/circularbarlib/src/main/java/com/particlesdevs/photoncamera/circularbarlib/console/ManualModeConsoleImpl.java
+index b2716c8..cd11097 100644
+--- a/circularbarlib/src/main/java/com/particlesdevs/photoncamera/circularbarlib/console/ManualModeConsoleImpl.java
++++ b/circularbarlib/src/main/java/com/particlesdevs/photoncamera/circularbarlib/console/ManualModeConsoleImpl.java
+@@ -100,6 +100,28 @@ public class ManualModeConsoleImpl implements ManualModeConsole {
+         setAutoText();
+     }
+ 
++    @Override
++    public void rebindForZoom(Activity activity, CameraCharacteristics characteristics) {
++        if (isoModel == null) {
++            init(activity, characteristics);
++            return;
++        }
++        int active = selectedViewId;
++        int secondary = manualModeModel.getSecondaryTextViewId();
++        KnobItemInfo iso = isoModel.getCurrentInfo(), shutter = expoTimeModel.getCurrentInfo();
++        KnobItemInfo focus = mfModel.getCurrentInfo(), wb = wbModel.getCurrentInfo();
++        viewObserver.disableOrientationListener();
++        init(activity, characteristics); // EV is restored by syncEvFromPreferences().
++        isoModel.restoreAfterLensChange(iso);
++        expoTimeModel.restoreAfterLensChange(shutter);
++        mfModel.restoreAfterLensChange(focus);
++        wbModel.restoreAfterLensChange(wb);
++        if (active != -1 && isPanelVisible()) {
++            if (secondary != -1 && secondary != active) activity.findViewById(secondary).performClick();
++            activity.findViewById(active).performClick();
++        }
++    }
++
+     @Override
+     public void onResume() {
+         if (viewObserver != null) {
+diff --git a/circularbarlib/src/main/java/com/particlesdevs/photoncamera/circularbarlib/control/models/ManualModel.java b/circularbarlib/src/main/java/com/particlesdevs/photoncamera/circularbarlib/control/models/ManualModel.java
+index 0830aed..330bca9 100644
+--- a/circularbarlib/src/main/java/com/particlesdevs/photoncamera/circularbarlib/control/models/ManualModel.java
++++ b/circularbarlib/src/main/java/com/particlesdevs/photoncamera/circularbarlib/control/models/ManualModel.java
+@@ -121,6 +121,18 @@ public abstract class ManualModel<T extends Comparable<? super T>> implements Kn
+         applySelection(knobItemInfo, knobItemInfo2);
+     }
+ 
++    /** Reapply a manual value on a new lens, using the closest supported stop when necessary. */
++    public void restoreAfterLensChange(KnobItemInfo previous) {
++        if (previous == null || previous.tick == 0) return;
++        KnobItemInfo closest = null;
++        for (KnobItemInfo item : knobInfoList) {
++            if (item.tick == 0) continue;
++            if (closest == null || Math.abs(item.value - previous.value) < Math.abs(closest.value - previous.value))
++                closest = item;
++        }
++        applySelection(null, closest != null ? closest : autoModel);
++    }
++
+     public void resetModel() {
+         vibrator.vibrate(tick);
+         resetModelSilently();

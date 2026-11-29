@@ -20,6 +20,10 @@ Use the signed 3.64 installer from build run 46268953424 as `PARENT_APK`. The pa
 
 For the manual ruler fix, run `scripts/ci/prepare_366.py` and build `PhotonCamera_366`. Use the same packaging command with `--manual-rail`, the signed 3.65 parent and the Gradle output `M9Cam_3.66_MANUALRAIL-debug.apk`. The renderer-switch regression exercises all five manual controls and checks the zoom wheel against the open ruler and the closed camera bar.
 
+## 3.67 zoom pane
+
+Run `scripts/ci/prepare_367.py` and build `PhotonCamera_367`. Package with `--zoom-pane`, the signed 3.66 installer, and the Gradle output `M9Cam_3.67_ZOOMPANE-debug.apk`. Pinching the viewfinder or holding a lens shortcut temporarily replaces the manual controls with the zoom wheel. Back or two seconds of inactivity restores the shooting controls.
+
 ## Thumbnail and lettering
 
 The bundled sample is a reduced copy of Rachel Michetti's CC0 photograph of coffee at Pikolo Espresso Bar, from scikit-image v0.20.0 (`skimage/data/coffee.png`). The source documents permission [in the coffee dataset entry](https://github.com/scikit-image/scikit-image/blob/v0.20.0/skimage/data/_fetchers.py). The photo cards illustrate the choices. The live viewfinder uses the active camera renderer. The M9 Instrument font is original lettering for this app.
