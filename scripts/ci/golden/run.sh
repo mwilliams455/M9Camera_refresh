@@ -18,18 +18,29 @@ mkdir -p "$test_dir"
 cp "$here/M9GoldenRenderTest.java" "$test_dir/"
 
 xml="$tree/app/build/test-results/testDebugUnitTest/TEST-com.particlesdevs.photoncamera.golden.M9GoldenRenderTest.xml"
+# Robolectric downloads its Android runtime from Maven Central the first time it runs. Later
+# attempts fetch it from Google's mirror of Maven Central instead.
+mirror=-Drobolectric.dependency.repo.url=https://maven-central.storage-download.googleapis.com/maven2
+tool_options=${JAVA_TOOL_OPTIONS:-}
 for attempt in 1 2 3; do
     rm -f "$xml"
-    # Retry only when the build itself failed (e.g. Maven Central rate limits): a report means
-    # the check ran, and its verdict stands.
+    # Retry only when the check could not run: the build failed (e.g. Maven Central rate limits)
+    # or Robolectric could not download its Android runtime. Otherwise the report's verdict stands.
     if (cd "$tree" && M9_GOLDEN_NATIVES="$natives" LD_LIBRARY_PATH="$natives${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
             M9_GOLDEN_EXPECTED="$here/expected.json" M9_GOLDEN_RECORD="$report/actual.json" \
-            M9_GOLDEN_PREVIEW="$report/preview" \
+            M9_GOLDEN_PREVIEW="$report/preview" JAVA_TOOL_OPTIONS="$tool_options" \
             bash gradlew :app:testDebugUnitTest --tests '*M9GoldenRenderTest' --no-daemon --max-workers=2); then
         break
     fi
-    [ -f "$xml" ] && break
-    [ "$attempt" = 3 ] && { echo "golden render check could not be built"; exit 1; }
+    if [ -f "$xml" ] && ! grep -q 'Failed to fetch maven artifact' "$xml"; then
+        break
+    fi
+    if [ "$attempt" = 3 ]; then
+        echo "golden render check could not be built, or Robolectric could not download its Android runtime"
+        exit 1
+    fi
+    echo "golden render check did not run (attempt $attempt); retrying in 60 s with Google's Maven Central mirror"
+    tool_options="${JAVA_TOOL_OPTIONS:+$JAVA_TOOL_OPTIONS }$mirror"
     sleep 60
 done
 cp "$xml" "$report/"

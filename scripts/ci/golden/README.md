@@ -44,13 +44,16 @@ The test also checks the harness itself:
   test's Java bitmaps, in Android's RGBA byte layout.
 - `run.sh` builds the native libraries, copies the test into the source tree, runs it with
   Robolectric and Gradle, and fails unless it ran and passed. The report, the hashes it
-  produced (`actual.json`) and small previews (PPM) go to the report directory.
+  produced (`actual.json`) and small previews (PPM) go to the report directory. If the check
+  could not run, because the build failed or Robolectric could not download its Android
+  runtime, it tries twice more, fetching from Google's mirror of Maven Central. A check that
+  ran keeps its verdict.
 
 Robolectric supplies the Android framework, and Mockito fakes the Camera2 metadata the cores
 read.
 
-The hashes are the same with Java 17 and Java 21, and with OpenCV built in a different
-directory. They are not the phone's pixels: the phone uses ARM code paths, and it uses the
+The hashes are the same with Java 17 and Java 21, with OpenCV built in a different
+directory, and on Ubuntu 24.04 (GCC 13.3) and Ubuntu 26.04 (GCC 15.2) runners. They are not the phone's pixels: the phone uses ARM code paths, and it uses the
 accepted 3.13 binaries of `monocolor` and `m9sharpness`, while this check builds them from
 source. What the check proves is that the same code gives the same pixels from one version
 to the next.
