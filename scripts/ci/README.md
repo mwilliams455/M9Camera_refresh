@@ -27,6 +27,14 @@ Monochrom production cores and requires every output pixel to match
 `scripts/ci/golden/expected.json` (`scripts/ci/golden/README.md`). It runs in parallel with the
 build; if it fails, the workflow fails and no release is published.
 
+Both jobs put Robolectric's Android runtimes (android-all-instrumented for Android 15 and 9) in
+`~/.m2/repository` before any test runs: from the Actions cache, or fetched once by
+`fetch_robolectric_runtimes.py` from Maven Central or Google's mirror of it and kept only if
+they match the SHA-512 pinned in that script. Robolectric then never downloads them itself;
+when it did, a failed download from Maven Central failed every test class on that Android
+version without running it. A Robolectric upgrade that names new runtimes needs them added to
+the script.
+
 A version that changes native code fails the 3.64 comparison until its native
 parity work is added here, as 3.46 and 3.50 did.
 
@@ -34,6 +42,7 @@ To reproduce locally (the Android and JDK versions are in the workflow):
 
 ```sh
 python3 scripts/ci/current_build.py detect
+python3 scripts/ci/fetch_robolectric_runtimes.py
 python3 scripts/ci/prepare_370.py /tmp/m9-current
 bash scripts/ci/test_tracking.sh /tmp/m9-current/PhotonCamera_370
 python3 scripts/ci/verify_tests.py /tmp/m9-current/PhotonCamera_370 --run
