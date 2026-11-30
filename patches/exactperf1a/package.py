@@ -35,6 +35,7 @@ later = not integrated and scope['version'] != '3.43-exactperf1a' and version_nu
 integrated = integrated or later
 picker365 = later and version_number(scope['version']) >= 365
 meta368 = later and version_number(scope['version']) >= 368
+registry370 = later and version_number(scope['version']) >= 370
 pill364 = later or scope['version'] == '3.64-wheelpill'
 wheel363 = pill364 or scope['version'] == '3.63-zoomwheel'
 hold362 = wheel363 or scope['version'] == '3.62-zoomhold'
@@ -280,6 +281,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
     if meta368:
         # 3.68: zoomed photos record their framing in EXIF and in the colour DNG's DefaultCrop.
         for marker in ('M9ZoomMetadata368', 'embedDefaultCropInPlace', 'M9DNGCROP368', 'dngCrop368'):
+            assert marker.encode() in dex, marker
+    if registry370:
+        # 3.70: the cameras are defined in one registry (M9 and Monochrom so far).
+        for marker in ('CameraPorts', 'CameraPort', 'CAMREGISTRY370'):
             assert marker.encode() in dex, marker
     if timing356:
         for marker in ('pref_m9_meter_timing', 'meterTiming356', 'M9 meter', 'deadbandHolds', '4:2:1:1'):

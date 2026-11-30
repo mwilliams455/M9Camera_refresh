@@ -148,6 +148,8 @@ if __name__ == "__main__":
                        "M9OverlayPolicyTest": 7, "MonoImageProfilesTest": 10})
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/M9ZoomMetadata368Test.java").is_file():
         SUITES.update({"M9ZoomMetadata368Test": 4, "M9DngCrop368Test": 5})
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/renderprofile/CameraPortsTest.java").is_file():
+        SUITES["CameraPortsTest"] = 4
     switch_tests = args.source / "app/src/test/java/com/particlesdevs/photoncamera/ui/camera/RendererSwitchLifecycleTest.java"
     if switch_tests.is_file() and "checkManualRail" in switch_tests.read_text():
         SUITES["RendererSwitchLifecycleTest"] = 6

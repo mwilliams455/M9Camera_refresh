@@ -34,9 +34,9 @@ To reproduce locally (the Android and JDK versions are in the workflow):
 
 ```sh
 python3 scripts/ci/current_build.py detect
-python3 scripts/ci/prepare_368.py /tmp/m9-current
-bash scripts/ci/test_tracking.sh /tmp/m9-current/PhotonCamera_368
-python3 scripts/ci/verify_tests.py /tmp/m9-current/PhotonCamera_368 --run
+python3 scripts/ci/prepare_370.py /tmp/m9-current
+bash scripts/ci/test_tracking.sh /tmp/m9-current/PhotonCamera_370
+python3 scripts/ci/verify_tests.py /tmp/m9-current/PhotonCamera_370 --run
 ```
 
 ## Releases
