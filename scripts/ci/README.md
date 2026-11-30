@@ -27,7 +27,11 @@ Monochrom production cores and requires every output pixel to match
 `scripts/ci/golden/expected.json` (`scripts/ci/golden/README.md`). It runs in parallel with the
 build; if it fails, the workflow fails and no release is published.
 
-Both jobs put Robolectric's Android runtimes (android-all-instrumented for Android 15 and 9) in
+Maven Central rate-limits GitHub's hosted runners (HTTP 429), so both Gradle jobs install
+`gradle/maven-central-mirror.gradle` as a Gradle init script first: every Maven Central
+repository in the build is resolved from Google's mirror of Maven Central instead.
+
+Both jobs also put Robolectric's Android runtimes (android-all-instrumented for Android 15 and 9) in
 `~/.m2/repository` before any test runs: from the Actions cache, or fetched once by
 `fetch_robolectric_runtimes.py` from Maven Central or Google's mirror of it and kept only if
 they match the SHA-512 pinned in that script. Robolectric then never downloads them itself;
@@ -42,6 +46,7 @@ To reproduce locally (the Android and JDK versions are in the workflow):
 
 ```sh
 python3 scripts/ci/current_build.py detect
+install -D -m 644 scripts/ci/gradle/maven-central-mirror.gradle ~/.gradle/init.d/maven-central-mirror.gradle  # optional
 python3 scripts/ci/fetch_robolectric_runtimes.py
 python3 scripts/ci/prepare_370.py /tmp/m9-current
 bash scripts/ci/test_tracking.sh /tmp/m9-current/PhotonCamera_370
