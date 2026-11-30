@@ -19,7 +19,7 @@ Both originals are mirrored by Red Dot Forum:
 ## Reproduce the decrypted M9 image
 
 The two updates share an encrypted body, which yields the XOR key
-(`.github/workflows/m9-sharpness-gateb-forensics.yml` does the same):
+(the archived `.github/workflow-archive/m9-sharpness-gateb-forensics.yml` does the same):
 
 ```sh
 python3 tools/recover_m9_key_from_shared_body.py m9-1_216.upd Mm-1_022.upm \
