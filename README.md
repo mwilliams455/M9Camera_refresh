@@ -33,6 +33,10 @@ sources and a chain of patch stages:
 - `.github/workflows/publish-m9cam-release.yml` publishes each successful `main` build as a release
   tagged `m9cam-<version>`.
 
+A golden render check also runs: fixed RAW scenes go through the M9 colour and Monochrom
+renderers, and every output pixel must match pinned values, so a change that alters either
+look is caught (`scripts/ci/golden/README.md`).
+
 A new version needs only its patch stage and `prepare_NNN.py`; CI picks it up. Older workflows are
 kept, unused, in `.github/workflow-archive/`.
 

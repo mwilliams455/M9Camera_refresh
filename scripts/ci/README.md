@@ -22,6 +22,11 @@ Each run:
 - uploads `M9Cam-<version>-installer` (90 days) and runs the shared-storage
   test on an emulator with the signed APK.
 
+The `golden-render` job renders fixed synthetic RAW scenes through the M9 colour and
+Monochrom production cores and requires every output pixel to match
+`scripts/ci/golden/expected.json` (`scripts/ci/golden/README.md`). It runs in parallel with the
+build; if it fails, the workflow fails and no release is published.
+
 A version that changes native code fails the 3.64 comparison until its native
 parity work is added here, as 3.46 and 3.50 did.
 

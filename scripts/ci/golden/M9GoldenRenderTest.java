@@ -1,0 +1,457 @@
+package com.particlesdevs.photoncamera.golden;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+import android.app.Application;
+import android.graphics.Bitmap;
+import android.graphics.Rect;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CaptureResult;
+import android.hardware.camera2.params.ColorSpaceTransform;
+import android.hardware.camera2.params.LensShadingMap;
+import android.util.Rational;
+import android.util.Size;
+
+import com.particlesdevs.photoncamera.app.PhotonCamera;
+import com.particlesdevs.photoncamera.settings.PreferenceKeys;
+import com.particlesdevs.photoncamera.settings.SettingsManager;
+
+import org.json.JSONObject;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
+import org.robolectric.annotation.Config;
+
+import java.io.File;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.TreeMap;
+import java.util.TreeSet;
+
+/**
+ * M9GOLDENRENDER369: golden-image check for the M9 colour and Monochrom looks.
+ *
+ * <p>Deterministic synthetic RAW scenes go through each renderer's production still core
+ * ({@code renderNativeSourceProduction1P}, the call the capture path makes) with the real native
+ * colour libraries and OpenCV built for the host. The SHA-256 of every output pixel is compared
+ * with pinned values, so any change to how either camera renders shows up bit for bit.
+ *
+ * <p>Runs only when {@code M9_GOLDEN_NATIVES} names a directory that is also on
+ * {@code LD_LIBRARY_PATH} with libm9color.so, libmonocolor.so, libm9sharpness.so and
+ * libopencv_java4.so
+ * (scripts/ci/golden/build_natives.sh). {@code M9_GOLDEN_EXPECTED} is the pinned JSON to
+ * compare with; {@code M9_GOLDEN_RECORD} is where to write the hashes this run produced.
+ */
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 35, application = Application.class)
+public class M9GoldenRenderTest {
+    static final String REVISION = "M9GOLDENRENDER369";
+    static final int W = 4096, H = 3072;
+    static final int BLACK = 64, WHITE = 1023;
+    static final int RGGB = 0;
+    static final float[] NEUTRAL = {0.52f, 1.0f, 0.61f};
+
+    // Frozen Xiaomi 15 Ultra main-camera characterization (M9R35Renderer TARGETINPUT15_*).
+    static final double[] CAL = {1.03125, 0, 0, 0, 1, 0, 0, 0, 1.015625};
+    static final double[] CM1 = {0.8359375, -0.171875, -0.1328125, -0.46875, 1.3984375, 0.046875,
+            -0.0859375, 0.3359375, 0.40625};
+    static final double[] CM2 = {1.28125, -0.484375, -0.2265625, -0.5859375, 1.59375, 0.140625,
+            -0.046875, 0.1796875, 0.703125};
+    static final double[] FM = {0.63496098, 0.10974634, 0.21949268, 0.21875, 0.7578125, 0.0234375,
+            -0.03891038, -0.45136038, 1.31517075};
+
+    /** One render case: a scene, a camera and the capture conditions. */
+    static final class Case {
+        final String name, renderer, scene;
+        final int rotation;
+        final double zoom;
+        final boolean plan;
+        Case(String name, String renderer, String scene, int rotation, double zoom) {
+            this(name, renderer, scene, rotation, zoom, false);
+        }
+        Case(String name, String renderer, String scene, int rotation, double zoom, boolean plan) {
+            this.name = name; this.renderer = renderer; this.scene = scene;
+            this.rotation = rotation; this.zoom = zoom; this.plan = plan;
+        }
+    }
+
+    static final String COLOUR = "com.particlesdevs.photoncamera.m9.render.M9R35Renderer";
+    static final String MONO = "com.particlesdevs.photoncamera.monochrom.render.M9R35Renderer";
+
+    static List<Case> cases() {
+        List<Case> out = new ArrayList<>();
+        for (String scene : new String[] {"patches", "ramp", "lowlight", "highcontrast", "midtones"}) {
+            out.add(new Case("m9/" + scene, COLOUR, scene, 0, 1.0));
+            out.add(new Case("monochrom/" + scene, MONO, scene, 0, 1.0));
+        }
+        out.add(new Case("m9/patches-portrait", COLOUR, "patches", 90, 1.0));
+        out.add(new Case("m9/patches-zoom2", COLOUR, "patches", 0, 2.0));
+        out.add(new Case("monochrom/patches-zoom2", MONO, "patches", 0, 2.0));
+        // Automatic modes carry an M9 exposure plan; the colour core then meters to its intent.
+        // In a scene without highlights the meter, not the highlight guard, sets the exposure.
+        out.add(new Case("m9/midtones-plan", COLOUR, "midtones", 0, 1.0, true));
+        return out;
+    }
+
+    private Object previousApp, previousKeys;
+
+    /** The renderers read assets (the M9 firmware curves) through PhotonCamera's resources. */
+    @Before
+    public void installApplication() throws Exception {
+        Field f = PhotonCamera.class.getDeclaredField("sPhotonCamera");
+        f.setAccessible(true);
+        previousApp = f.get(null);
+        PhotonCamera app = mock(PhotonCamera.class);
+        android.content.res.Resources resources = RuntimeEnvironment.getApplication().getResources();
+        when(app.getResources()).thenReturn(resources);
+        when(app.getAssets()).thenReturn(resources.getAssets());
+        f.set(null, app);
+        // Settings at their first-run state: every look setting takes the code's default.
+        Field keys = PreferenceKeys.class.getDeclaredField("preferenceKeys");
+        keys.setAccessible(true);
+        previousKeys = keys.get(null);
+        SettingsManager manager = new SettingsManager(RuntimeEnvironment.getApplication());
+        PreferenceKeys.initialise(manager);
+        manager.getDefaultPreferences().edit().clear().commit();
+    }
+
+    @After
+    public void restoreApplication() throws Exception {
+        Field f = PhotonCamera.class.getDeclaredField("sPhotonCamera");
+        f.setAccessible(true);
+        f.set(null, previousApp);
+        Field keys = PreferenceKeys.class.getDeclaredField("preferenceKeys");
+        keys.setAccessible(true);
+        keys.set(null, previousKeys);
+    }
+
+    @Test
+    public void bothCamerasRenderTheGoldenScenesBitForBit() throws Exception {
+        String natives = System.getenv("M9_GOLDEN_NATIVES");
+        assumeTrue("M9_GOLDEN_NATIVES not set; golden render skipped", natives != null
+                && new File(natives, "libm9color.so").isFile()
+                && new File(natives, "libmonocolor.so").isFile()
+                && new File(natives, "libm9sharpness.so").isFile()
+                && new File(natives, "libopencv_java4.so").isFile());
+        assertTrue("OpenCV did not load", org.opencv.android.OpenCVLoader.initLocal());
+        System.out.println(REVISION + " java " + System.getProperty("java.version") + " " + System.getProperty("java.vendor")
+                + ", OpenCV " + org.opencv.core.Core.VERSION + ", " + Runtime.getRuntime().availableProcessors() + " CPUs");
+
+        Map<String, String> actual = new TreeMap<>();
+        Map<String, String> sizes = new TreeMap<>();
+        for (Case c : cases()) {
+            Bitmap bitmap = render(c, scene(c.scene, -1));
+            actual.put(c.name, hash(bitmap));
+            preview(c.name, bitmap);
+            assertPlausible(c.name, bitmap);
+            sizes.put(c.name, bitmap.getWidth() + "x" + bitmap.getHeight());
+            bitmap.recycle();
+            System.out.println(REVISION + " " + c.name + " " + sizes.get(c.name) + " " + actual.get(c.name));
+        }
+
+        // The exposure-plan path is exercised: its render-intent scale changes the picture.
+        assertNotEquals("exposure plan had no effect", actual.get("m9/midtones"), actual.get("m9/midtones-plan"));
+
+        // The same input renders identically twice, for each camera.
+        for (Case c : new Case[] {cases().get(0), cases().get(1)}) {
+            Bitmap again = render(c, scene(c.scene, -1));
+            assertEquals("repeat render differs: " + c.name, actual.get(c.name), hash(again));
+            again.recycle();
+        }
+        // A single flipped bit in the RAW changes the output: the check is sensitive.
+        for (Case c : new Case[] {cases().get(0), cases().get(1)}) {
+            Bitmap flipped = render(c, scene(c.scene, (H / 2) * W + W / 2));
+            assertNotEquals("one-bit RAW change not detected: " + c.name, actual.get(c.name), hash(flipped));
+            flipped.recycle();
+        }
+
+        JSONObject record = new JSONObject().put("revision", REVISION).put("width", W).put("height", H)
+                .put("java", System.getProperty("java.version")).put("opencv", org.opencv.core.Core.VERSION);
+        JSONObject hashes = new JSONObject();
+        for (Map.Entry<String, String> e : actual.entrySet()) hashes.put(e.getKey(), e.getValue());
+        record.put("sha256", hashes);
+        JSONObject dims = new JSONObject();
+        for (Map.Entry<String, String> e : sizes.entrySet()) dims.put(e.getKey(), e.getValue());
+        record.put("outputSize", dims);
+        String recordPath = System.getenv("M9_GOLDEN_RECORD");
+        if (recordPath != null) Files.write(new File(recordPath).toPath(), (record.toString(2) + "\n").getBytes(StandardCharsets.UTF_8));
+
+        String expectedPath = System.getenv("M9_GOLDEN_EXPECTED");
+        if (expectedPath != null) {
+            JSONObject pinned = new JSONObject(new String(Files.readAllBytes(new File(expectedPath).toPath()), StandardCharsets.UTF_8))
+                    .getJSONObject("sha256");
+            List<String> problems = new ArrayList<>();
+            TreeSet<String> names = new TreeSet<>(actual.keySet());
+            java.util.Iterator<String> it = pinned.keys();
+            while (it.hasNext()) names.add(it.next());
+            for (String name : names) {
+                String want = pinned.optString(name, null), got = actual.get(name);
+                if (want == null) problems.add(name + ": not pinned (got " + got + ")");
+                else if (got == null) problems.add(name + ": pinned but not rendered");
+                else if (!want.equals(got)) problems.add(name + ": expected " + want + ", got " + got);
+            }
+            assertTrue("Golden render changed:\n" + String.join("\n", problems), problems.isEmpty());
+        }
+    }
+
+    // ---------------------------------------------------------------- rendering
+
+    static Bitmap render(Case c, ByteBuffer raw) throws Exception {
+        Class<?> renderer = Class.forName(c.renderer);
+        float[] black = {BLACK, BLACK, BLACK, BLACK};
+        CameraCharacteristics chars = characteristics();
+        CaptureResult result = captureResult();
+        Object core;
+        if (c.renderer.equals(COLOUR)) {
+            Method m = method(renderer, "renderNativeSourceProduction1P", 13);
+            core = m.invoke(null, raw, W, H, black, WHITE, NEUTRAL.clone(), c.rotation, 0.0,
+                    chars, result, RGGB, c.plan ? exposurePlan() : null, c.zoom);
+        } else {
+            Method m = method(renderer, "renderNativeSourceProduction1P", 12);
+            core = m.invoke(null, raw, W, H, black, WHITE, NEUTRAL.clone(), c.rotation, 0.0,
+                    chars, result, RGGB, c.zoom);
+        }
+        Field f = core.getClass().getDeclaredField("bitmap");
+        f.setAccessible(true);
+        return (Bitmap) f.get(core);
+    }
+
+    /**
+     * A Photo-mode plan whose reference exposure is a third of a stop above the frame's
+     * (ISO 200 at 1/100 s planned, ISO 200 at 1/125 s captured), so the render-intent scale is 0.8.
+     */
+    static com.particlesdevs.photoncamera.m9.M9ExposurePlan1A exposurePlan() {
+        return new com.particlesdevs.photoncamera.m9.M9ExposurePlan1A(1, 0, 0, "0", "PHOTO",
+                200, 8_000_000L, 200, 10_000_000L, 200, 8_000_000L, 0.0, 0.0, "golden", 0L, 0, 100);
+    }
+
+    static Method method(Class<?> owner, String name, int params) {
+        for (Method m : owner.getDeclaredMethods()) {
+            if (m.getName().equals(name) && m.getParameterCount() == params) {
+                m.setAccessible(true);
+                return m;
+            }
+        }
+        throw new AssertionError("renderer entry point not found: " + owner.getName() + "." + name + "/" + params);
+    }
+
+    /** Never pin a broken render: the image must have real content, not be blank or flat. */
+    static void assertPlausible(String name, Bitmap b) {
+        int w = b.getWidth(), h = b.getHeight();
+        int[] row = new int[w];
+        long n = 0;
+        double sum = 0;
+        int lo = 255, hi = 0;
+        for (int y = 0; y < h; y += 16) {
+            b.getPixels(row, 0, w, 0, y, w, 1);
+            for (int x = 0; x < w; x += 16) {
+                int v = row[x];
+                int luma = (299 * ((v >> 16) & 255) + 587 * ((v >> 8) & 255) + 114 * (v & 255)) / 1000;
+                sum += luma; n++;
+                lo = Math.min(lo, luma); hi = Math.max(hi, luma);
+            }
+        }
+        double mean = sum / n;
+        assertTrue(name + ": implausible render, mean " + mean + ", range " + lo + ".." + hi,
+                mean > 4 && mean < 251 && hi - lo > 24);
+    }
+
+    /** Optional 1/8-size preview (binary PPM) of a render, when M9_GOLDEN_PREVIEW names a directory. */
+    static void preview(String name, Bitmap b) throws Exception {
+        String dir = System.getenv("M9_GOLDEN_PREVIEW");
+        if (dir == null) return;
+        int w = b.getWidth() / 8, h = b.getHeight() / 8;
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        out.write(("P6\n" + w + " " + h + "\n255\n").getBytes(StandardCharsets.US_ASCII));
+        int[] row = new int[b.getWidth()];
+        for (int y = 0; y < h; y++) {
+            b.getPixels(row, 0, b.getWidth(), 0, y * 8, b.getWidth(), 1);
+            for (int x = 0; x < w; x++) {
+                int v = row[x * 8];
+                out.write((v >> 16) & 255); out.write((v >> 8) & 255); out.write(v & 255);
+            }
+        }
+        File file = new File(dir, name.replace('/', '_') + ".ppm");
+        file.getParentFile().mkdirs();
+        Files.write(file.toPath(), out.toByteArray());
+    }
+
+    static String hash(Bitmap b) throws Exception {
+        MessageDigest sha = MessageDigest.getInstance("SHA-256");
+        int w = b.getWidth(), h = b.getHeight();
+        sha.update(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putInt(w).putInt(h).array());
+        int[] row = new int[w];
+        ByteBuffer bytes = ByteBuffer.allocate(w * 4).order(ByteOrder.LITTLE_ENDIAN);
+        for (int y = 0; y < h; y++) {
+            b.getPixels(row, 0, w, 0, y, w, 1);
+            bytes.clear();
+            bytes.asIntBuffer().put(row);
+            sha.update(bytes.array());
+        }
+        StringBuilder s = new StringBuilder();
+        for (byte x : sha.digest()) s.append(String.format("%02x", x));
+        return s.toString();
+    }
+
+    // ---------------------------------------------------------------- camera metadata
+
+    static ColorSpaceTransform transform(double[] m) {
+        Rational[] r = new Rational[9];
+        for (int i = 0; i < 9; i++) r[i] = new Rational((int) Math.round(m[i] * 1_000_000), 1_000_000);
+        return new ColorSpaceTransform(r);
+    }
+
+    static CameraCharacteristics characteristics() {
+        Map<CameraCharacteristics.Key<?>, Object> v = new LinkedHashMap<>();
+        v.put(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE, new Size(W, H));
+        v.put(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE, new Rect(0, 0, W, H));
+        v.put(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE, new Rect(0, 0, W, H));
+        v.put(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT, RGGB);
+        v.put(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL, WHITE);
+        v.put(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1, transform(CM1));
+        v.put(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2, transform(CM2));
+        v.put(CameraCharacteristics.SENSOR_FORWARD_MATRIX1, transform(FM));
+        v.put(CameraCharacteristics.SENSOR_FORWARD_MATRIX2, transform(FM));
+        v.put(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM1, transform(CAL));
+        v.put(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM2, transform(CAL));
+        v.put(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1, CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1_STANDARD_A);
+        v.put(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2, (byte) CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1_D65);
+        CameraCharacteristics chars = mock(CameraCharacteristics.class);
+        when(chars.get(any())).thenAnswer(inv -> v.get(inv.getArgument(0)));
+        return chars;
+    }
+
+    static CaptureResult captureResult() throws Exception {
+        Map<CaptureResult.Key<?>, Object> v = new LinkedHashMap<>();
+        v.put(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT, new Rational[] {
+                new Rational(5200, 10000), new Rational(1, 1), new Rational(6100, 10000)});
+        v.put(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP, shadingMap());
+        v.put(CaptureResult.SENSOR_SENSITIVITY, 200);
+        v.put(CaptureResult.SENSOR_EXPOSURE_TIME, 8_000_000L);
+        CaptureResult result = mock(CaptureResult.class);
+        when(result.get(any())).thenAnswer(inv -> v.get(inv.getArgument(0)));
+        return result;
+    }
+
+    static final int SHADING_ROWS = 13, SHADING_COLS = 17;
+
+    /** Radial lens-shading gain (1 at the centre, about 2.2 in the corners), per Bayer channel. */
+    static float shadingGain(double nx, double ny, int channel) {
+        double r2 = nx * nx + ny * ny;                   // 0 at centre, 2 in the corners
+        double strength = channel == 0 ? 0.62 : channel == 3 ? 0.66 : 0.58;
+        return (float) (1.0 + strength * r2 + 0.04 * r2 * r2);
+    }
+
+    static LensShadingMap shadingMap() throws Exception {
+        float[] g = new float[SHADING_ROWS * SHADING_COLS * 4];
+        for (int y = 0; y < SHADING_ROWS; y++) {
+            for (int x = 0; x < SHADING_COLS; x++) {
+                double nx = 2.0 * x / (SHADING_COLS - 1) - 1, ny = 2.0 * y / (SHADING_ROWS - 1) - 1;
+                for (int c = 0; c < 4; c++) g[(y * SHADING_COLS + x) * 4 + c] = shadingGain(nx, ny, c);
+            }
+        }
+        Constructor<LensShadingMap> k = LensShadingMap.class.getDeclaredConstructor(float[].class, int.class, int.class);
+        k.setAccessible(true);
+        return k.newInstance(g, SHADING_ROWS, SHADING_COLS);
+    }
+
+    // ---------------------------------------------------------------- synthetic RAW scenes
+
+    /** White-balanced linear RGB (0..1 of the usable range) of a scene point. */
+    interface Scene { double[] rgb(double x, double y); }
+
+    static final double[][] PATCHES = {
+            {0.18, 0.12, 0.09}, {0.62, 0.45, 0.36}, {0.17, 0.22, 0.34}, {0.13, 0.17, 0.08}, {0.30, 0.28, 0.48}, {0.25, 0.52, 0.48},
+            {0.68, 0.33, 0.07}, {0.12, 0.14, 0.42}, {0.56, 0.17, 0.18}, {0.13, 0.07, 0.17}, {0.44, 0.58, 0.10}, {0.80, 0.55, 0.06},
+            {0.06, 0.07, 0.31}, {0.14, 0.36, 0.11}, {0.45, 0.06, 0.07}, {0.88, 0.75, 0.04}, {0.53, 0.18, 0.37}, {0.05, 0.29, 0.43},
+            {0.92, 0.92, 0.90}, {0.59, 0.59, 0.59}, {0.36, 0.36, 0.36}, {0.19, 0.19, 0.19}, {0.09, 0.09, 0.09}, {0.03, 0.03, 0.03}};
+
+    static Scene sceneFor(String name) {
+        switch (name) {
+            case "patches":
+                return (x, y) -> {
+                    int col = Math.min(5, (int) (x * 6)), row = Math.min(3, (int) (y * 4));
+                    double fx = x * 6 - col, fy = y * 4 - row;
+                    if (fx < 0.08 || fx > 0.92 || fy < 0.08 || fy > 0.92) return new double[] {0.02, 0.02, 0.02};
+                    return PATCHES[row * 6 + col];
+                };
+            case "ramp":
+                return (x, y) -> {
+                    double e = Math.pow(2.0, 12.0 * x - 10.0);      // 10 stops below to 2 over clip
+                    double hue = 2 * Math.PI * y;
+                    return new double[] {e * (0.6 + 0.4 * Math.cos(hue)), e * (0.6 + 0.4 * Math.cos(hue - 2.1)),
+                            e * (0.6 + 0.4 * Math.cos(hue + 2.1))};
+                };
+            case "lowlight":
+                return (x, y) -> {
+                    double v = 0.012 + 0.010 * Math.sin(9 * x) * Math.cos(7 * y);
+                    return new double[] {v * 1.2, v, v * 0.7};
+                };
+            case "highcontrast":
+                return (x, y) -> {
+                    double dx = x - 0.72, dy = y - 0.18;
+                    if (dx * dx + dy * dy < 0.0025) return new double[] {4, 4, 4};        // clipped sun
+                    if (y < 0.55) return new double[] {0.55 + 0.3 * y, 0.70 + 0.2 * y, 0.95};   // sky
+                    double t = 0.03 + 0.04 * Math.sin(40 * x) * Math.sin(25 * y);        // dark foreground
+                    return new double[] {t * 1.1, t, t * 0.8};
+                };
+            case "midtones":
+                return (x, y) -> {
+                    double t = 0.08 + 0.02 * Math.sin(11 * x + 3 * y) * Math.cos(7 * y);   // no highlights
+                    return new double[] {t * (1.05 + 0.15 * x), t, t * (0.95 + 0.15 * y)};
+                };
+            default:
+                throw new IllegalArgumentException(name);
+        }
+    }
+
+    /**
+     * RAW16 RGGB frame of a scene: camera RGB times the lens falloff that the shading map undoes,
+     * plus seeded noise, quantised between the black and white levels. {@code flip} >= 0 flips
+     * the lowest bit of that one pixel.
+     */
+    static ByteBuffer scene(String name, int flip) {
+        Scene s = sceneFor(name);
+        Random noise = new Random(0x9C3D_0000L + name.hashCode());
+        ByteBuffer raw = ByteBuffer.allocateDirect(W * H * 2).order(ByteOrder.LITTLE_ENDIAN);
+        double range = WHITE - BLACK;
+        double noiseSigma = name.equals("lowlight") ? 0.012 : 0.004;
+        for (int y = 0; y < H; y++) {
+            double ny = 2.0 * y / (H - 1) - 1;
+            for (int x = 0; x < W; x++) {
+                double nx = 2.0 * x / (W - 1) - 1;
+                int channel = (y & 1) * 2 + (x & 1);            // 0 R, 1 Gr, 2 Gb, 3 B
+                double[] rgb = s.rgb((double) x / W, (double) y / H);
+                // Scene colours are white-balanced; the sensor sees them through the illuminant,
+                // so a grey reads the as-shot neutral (R 0.52, G 1, B 0.61) before white balance.
+                double v = channel == 0 ? rgb[0] * NEUTRAL[0] : channel == 3 ? rgb[2] * NEUTRAL[2] : rgb[1];
+                v = v / shadingGain(nx, ny, channel) + noiseSigma * noise.nextGaussian();
+                int q = (int) Math.round(BLACK + Math.max(0, Math.min(1, v)) * range);
+                if (y * W + x == flip) q ^= 1;
+                raw.putShort((short) q);
+            }
+        }
+        raw.rewind();
+        return raw;
+    }
+}

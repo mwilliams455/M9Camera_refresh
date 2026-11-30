@@ -1,0 +1,77 @@
+# Golden render check (M9GOLDENRENDER369)
+
+This check proves that a change to the app leaves the M9 colour and Monochrom looks exactly as
+they were. It renders fixed synthetic RAW scenes through both cameras' production still cores
+and compares the SHA-256 of every output pixel with `expected.json`. Any change to how either
+camera renders, however small, fails the check. Output that does not change passes, whatever
+code moved.
+
+The `golden-render` job of `verify-m9cam-current.yml` runs it on the newest version of every
+branch, in parallel with the build. If it fails, the workflow fails and no release is published.
+
+## What it renders
+
+`M9GoldenRenderTest` runs both cameras on 4096 x 3072 RGGB RAW frames with radial lens
+falloff, a matching lens-shading map, seeded noise and the frozen Xiaomi 15 Ultra
+characterisation. Scenes:
+
+- **patches:** a 24-patch colour chart.
+- **ramp:** a 12-stop exposure ramp across every hue, clipping at the top.
+- **lowlight:** a dim, noisy scene.
+- **highcontrast:** a bright sky with a clipped sun over a dark foreground.
+- **midtones:** a dim scene without highlights.
+
+The test also covers portrait orientation, 2x digital zoom (both cameras) and an M9 exposure
+plan (automatic modes). It calls each renderer's `renderNativeSourceProduction1P`, the call the
+capture path makes, by reflection, so the app itself contains no test hooks. Look settings are
+at their first-run defaults.
+
+The test also checks the harness itself:
+
+- each camera renders the same input identically twice;
+- a single flipped RAW bit changes the output;
+- the exposure plan changes the mid-tone render;
+- no render is blank or flat, so a broken render is never pinned.
+
+## How it runs on a desktop machine
+
+- `build_opencv.sh` builds OpenCV 4.13.0 (the version the app bundles) for Linux: core,
+  imgproc and the Java bindings. SIMD is fixed at the SSE2 baseline with no runtime dispatch,
+  and IPP and OpenCL are off. CI caches the result.
+- `build_natives.sh` builds `m9color`, `monocolor` and `m9sharpness` from the version's own
+  source, with the app's photographic compiler flags at the x86-64 baseline.
+- `bitmap_host.cpp` and `host-include/android/bitmap.h` provide Android's bitmap API over the
+  test's Java bitmaps, in Android's RGBA byte layout.
+- `run.sh` builds the native libraries, copies the test into the source tree, runs it with
+  Robolectric and Gradle, and fails unless it ran and passed. The report, the hashes it
+  produced (`actual.json`) and small previews (PPM) go to the report directory.
+
+Robolectric supplies the Android framework, and Mockito fakes the Camera2 metadata the cores
+read.
+
+The hashes are the same with Java 17 and Java 21, and with OpenCV built in a different
+directory. They are not the phone's pixels: the phone uses ARM code paths, and it uses the
+accepted 3.13 binaries of `monocolor` and `m9sharpness`, while this check builds them from
+source. What the check proves is that the same code gives the same pixels from one version
+to the next.
+
+## Running it locally
+
+Needs a full JDK (with AWT, for OpenCV's JNI detection), ant, cmake, g++ and the Android SDK:
+
+```sh
+bash scripts/ci/golden/build_opencv.sh ~/.cache/m9-golden-opencv
+python3 scripts/ci/prepare_368.py /tmp/m9
+bash scripts/ci/golden/run.sh /tmp/m9/PhotonCamera_368 ~/.cache/m9-golden-opencv/libopencv_java4130.so /tmp/golden-report
+```
+
+## When the look changes on purpose
+
+Re-pin only for a deliberate change to how M9 colour or Monochrom render:
+
+1. Run the check.
+2. Look at the previews in the report.
+3. Copy the new hashes from `actual.json` into `expected.json`.
+4. Say in the commit which renders changed and why.
+
+A refactor such as the camera registry must pass without re-pinning.
