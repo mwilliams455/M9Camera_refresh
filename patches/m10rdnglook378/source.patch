@@ -1,0 +1,879 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index d865a237e75bf6db918bc0beec2b258dc0163e3a..ae45c3920f95f57f1daa909e45c1ca87d63542be 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27377
++        versionCode 27378
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '3.77-m10r-tracking'
++        versionName '3.78-m10r-dng-look'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_3.77_M10RTracking-${variant.name}.apk"
++            outputFileName = "M9Cam_3.78_M10RDngLook-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDngPreviewSampler.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDngPreviewSampler.java
+index b150824d9e6fe88c7d43fc78c239b9646c6659a8..b4753161107d24fa79b28782357340586cf30e69 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDngPreviewSampler.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDngPreviewSampler.java
+@@ -10,16 +10,22 @@ final class M10RDngPreviewSampler {
+     private final int[] channels;
+     private final double[] black, phaseScale=new double[4];
+     private final Shading shading;
+-    private final int left,top,right,bottom;
++    private final int left,top,right,bottom,width,height;
+
+     M10RDngPreviewSampler(M10RDngProjection projection, ShortBuffer raw, int[] channels,
+                           double[] black, int white, double maxGain, Shading shading) {
++        this(projection,projection.width,projection.height,raw,channels,black,white,maxGain,shading);
++    }
++
++    M10RDngPreviewSampler(M10RDngProjection projection, int width, int height, ShortBuffer raw, int[] channels,
++                          double[] black, int white, double maxGain, Shading shading) {
++        this.width=width; this.height=height;
+         this.projection=projection;
+         this.raw=raw;
+         this.channels=channels;
+         this.black=black;
+         this.shading=shading;
+-        int[] bounds=projection.mapping.bounds();
++        int[] bounds=projection==null ? new int[]{0,0,width,height} : projection.mapping.bounds();
+         left=(bounds[0]+1)&~1; top=(bounds[1]+1)&~1;
+         right=(bounds[2]-2)&~1; bottom=(bounds[3]-2)&~1;
+         if (right<left || bottom<top) throw new IllegalArgumentException("no_complete_bayer_cell");
+@@ -29,14 +35,15 @@ final class M10RDngPreviewSampler {
+     void band(int w,int h,int y0,int rows,short[] rgb) {
+         double[] cell=new double[4];
+         for (int dy=0;dy<rows;dy++) for (int x=0;x<w;x++) {
+-            var p=projection.at((x+0.5)/w,(y0+dy+0.5)/h);
+-            int bx=Math.max(left,Math.min(right,((int)p.x())&~1));
+-            int by=Math.max(top,Math.min(bottom,((int)p.y())&~1));
++            double u=(x+.5)/w, v=(y0+dy+.5)/h;
++            var p=projection==null ? null : projection.at(u,v);
++            int bx=Math.max(left,Math.min(right,((int)(p==null ? u*width : p.x()))&~1));
++            int by=Math.max(top,Math.min(bottom,((int)(p==null ? v*height : p.y()))&~1));
+             for (int i=0;i<4;i++) {
+                 int sx=bx+(i&1), sy=by+(i>>1), channel=channels[i];
+                 double gain=shading==null?1:shading.gain(sx,sy,channel);
+                 if (!(Double.isFinite(gain) && gain>=1)) gain=1;
+-                int value=raw.get(sy*projection.width+sx)&65535;
++                int value=raw.get(sy*width+sx)&65535;
+                 cell[channel]=Math.max(0,Math.min(65535,(value-black[i])*phaseScale[i]*gain));
+             }
+             int j=3*(dy*w+x);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+index dacc706eb600af83a7fa42cfc6e78fbd23e4645d..1ab4c32e21f851b1641a90f0fa067ecf8ef159bd 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -1,6 +1,7 @@
+ package com.particlesdevs.photoncamera.m10r;
+
+ import android.graphics.Bitmap;
++import com.particlesdevs.photoncamera.processing.M10RDngLook;
+ import android.graphics.Matrix;
+ import android.graphics.Point;
+ import android.graphics.Rect;
+@@ -153,10 +154,12 @@ public final class M10RNativeRenderer {
+         public final Bitmap bitmap;
+         public final JSONObject diagnostics;
+         public final M10RPhotoDngProfile dngProfile;
++        public final M10RDngLook dngLook;
+
+-        Result(Bitmap bitmap, JSONObject diagnostics) { this(bitmap, diagnostics, null); }
++        Result(Bitmap bitmap, JSONObject diagnostics) { this(bitmap, diagnostics, null, null); }
+
+-        Result(Bitmap bitmap, JSONObject diagnostics, M10RPhotoDngProfile dngProfile) {
++        Result(Bitmap bitmap, JSONObject diagnostics, M10RPhotoDngProfile dngProfile, M10RDngLook dngLook) {
++            this.dngLook=dngLook;
+             this.dngProfile = dngProfile;
+             this.bitmap = bitmap;
+             this.diagnostics = diagnostics;
+@@ -289,7 +292,8 @@ public final class M10RNativeRenderer {
+         PreparedColour colour = preparePhotographColour(frame, characteristics, captureResult, captureRequest, d, timing);
+         d.put("dngPreparationTiming", timing.finish().json("physical_RAW_and_source_white"));
+         d.put("status", "dng_profile_prepared");
+-        return new Result(null, d, colour.source.dngProfile);
++        return new Result(null, d, colour.source.dngProfile, dngLook(colour,
++                M10RContrast4B.fromRequest(captureRequest), M10RJpegSettings.fromRequest(captureRequest)));
+     }
+
+     public static Result render(ImageFrame frame,
+@@ -1217,7 +1221,7 @@ public final class M10RNativeRenderer {
+                     .put("excludes", "JPEG_DNG_save_sidecar_IO_and_finally_cleanup"));
+             d.put("renderElapsedMs", (System.nanoTime() - startNs) / 1_000_000.0);
+             d.put("rendererTimingPublicationMs", d.getDouble("renderElapsedMs") - renderTiming3E.elapsedNs / 1_000_000.0);
+-            return new Result(bitmap, d, source.dngProfile);
++            return new Result(bitmap, d, source.dngProfile, dngLook(colour,contrast4B,jpeg));
+         } catch (Throwable t) {
+             if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
+             if (t instanceof Exception) throw (Exception)t;
+@@ -2316,6 +2320,25 @@ public final class M10RNativeRenderer {
+         return v;
+     }
+
++    private static final double[] PROPHOTO_TO_XYZ_D50={
++            .7976749,.1351917,.0313534, .2880402,.7118741,.0000857, 0,0,.8252100};
++
++    private static M10RDngLook dngLook(PreparedColour colour, M10RContrast4B.Level contrast,
++            M10RJpegSettings settings) {
++        if (settings.fileFormat == M10RFileFormat.JPG) return null;
++        // DNG readers already applied the physical profile and as-shot WB to reach D50.
++        // Remove that transform from the JPEG input matrix before sampling the same kernel.
++        double[] fromProPhoto=matMul(colour.copyDisplaySourceToTargetCamera(),
++                matMul(inverse3(toDouble(colour.source.sensorToXyzD50)),PROPHOTO_TO_XYZ_D50));
++        M10RRenderedColor1A.Result display=perspectiveColour(colour);
++        int[] ca9=colour.copyCa9();
++        M10RSaturation saturation=settings.effectiveSaturation();
++        return new M10RDngLook(contrast.displayName+" "+saturation.preferenceValue, (rgb,argb) ->
++                renderReferenceTile(rgb,argb.length,1,fromProPhoto,ca9,display.targetToWorking,
++                        display.workingToOutput,M10RContrast4B.nativeToneTable(contrast),M10RToneDg1A.nativeDgTable(),
++                        argb,new long[32],BuildConfig.M10R_COLOR_ORDER1A && display.applied,saturation));
++    }
++
+     static M10RRenderedColor1A.Result perspectiveColour(PreparedColour colour) {
+         return RENDERED_COLOR.select(BuildConfig.M10R_RENDERED_COLOR1A, colour.copyCa9(),
+                 colour.copyTargetToWorking(), colour.copyWorkingToOutput());
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPerspectiveDng.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPerspectiveDng.java
+index a05adbda522dfb1b589eb8c4d8385066ad1dc967..8c46ebf4445cf4b110b3a7c3e62448da260bf957 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPerspectiveDng.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPerspectiveDng.java
+@@ -22,11 +22,14 @@ public final class M10RPerspectiveDng {
+     private M10RDngProjection projection;
+     private byte[] xml;
+     private final int rotation;
++    private int rawWidth,rawHeight;
+     private String status="pending", previewStatus="no_colour_profile";
+     private boolean written;
+     private PerspectiveDngFile.Preview preview;
+     private java.util.function.Supplier<PerspectiveDngFile.Preview> previewSource;
+
++    public M10RPerspectiveDng(int rotation) { this.rotation=rotation; }
++
+     public M10RPerspectiveDng(ImageFrame frame, M10RPerspectiveFrame exposure, int rotation) {
+         this.rotation=rotation;
+         try {
+@@ -44,13 +47,16 @@ public final class M10RPerspectiveDng {
+
+     void bindColour(ImageFrame raw, CameraCharacteristics c, CaptureResult r, CaptureRequest request,
+                     M10RNativeRenderer.PreparedColour colour) {
+-        if (xml!=null) previewSource=() -> render(raw,c,r,request,colour);
++        rawWidth=raw.width; rawHeight=raw.height;
++        previewSource=() -> render(raw,c,r,request,colour);
+     }
+
+-    public void preparePreview() {
+-        if (previewSource==null) return;
++    public void preparePreview() { preparePreview(null); }
++
++    public void preparePreview(Bitmap finished) {
++        if (finished==null && previewSource==null) return;
+         try {
+-            preview=previewSource.get();
++            preview=finished==null ? previewSource.get() : reviewFromBitmap(finished);
+             previewStatus="prepared";
+         } catch (IllegalArgumentException e) {
+             previewStatus=e.getMessage();
+@@ -61,23 +67,40 @@ public final class M10RPerspectiveDng {
+     }
+
+     public boolean write(WritableByteChannel out, ByteBuffer encoded) throws IOException {
+-        if (xml==null) return false;
+-        written=PerspectiveDngFile.write(out,encoded,projection.width,projection.height,xml,preview);
++        if (xml==null && preview==null) return false;
++        int width=projection==null ? rawWidth : projection.width;
++        int height=projection==null ? rawHeight : projection.height;
++        written=PerspectiveDngFile.write(out,encoded,width,height,xml,preview);
+         status=written?"edit_embedded":"unsupported_raw_directory";
+         return written;
+     }
+
+     public JSONObject diagnostic(boolean saved) throws JSONException {
+         JSONObject j=new JSONObject().put("status",saved?status:"dng_save_failed")
+-                .put("editEmbedded",saved && written).put("rawPixelsTransformed",false)
++                .put("editEmbedded",saved && written && xml!=null).put("rawPixelsTransformed",false)
+                 .put("previewEmbedded",saved && written && preview!=null)
+                 .put("previewStatus",saved && written && preview!=null ? "embedded" : previewStatus);
+-        if (saved && written) j.put("normalizedRawCorners",new JSONArray(projection.normalizedCorners()))
++        if (saved && written && xml!=null) j.put("normalizedRawCorners",new JSONArray(projection.normalizedCorners()))
+                 .put("sourceRawDomain",projection.mapping.rawDomain()).put("applyAutomatically",true);
+         if (saved && written && preview!=null) j.put("previewWidth",preview.width()).put("previewHeight",preview.height());
+         return j;
+     }
+
++    private static PerspectiveDngFile.Preview reviewFromBitmap(Bitmap finished) {
++        double scale=Math.min(1,1440./Math.max(finished.getWidth(),finished.getHeight()));
++        int w=Math.max(1,(int)Math.round(finished.getWidth()*scale));
++        int h=Math.max(1,(int)Math.round(finished.getHeight()*scale));
++        Bitmap small=Bitmap.createScaledBitmap(finished,w,h,true);
++        try { return encodeReview(small); }
++        finally { if(small!=finished) small.recycle(); }
++    }
++
++    private static PerspectiveDngFile.Preview encodeReview(Bitmap bitmap) {
++        ByteArrayOutputStream out=new ByteArrayOutputStream();
++        if (!bitmap.compress(Bitmap.CompressFormat.JPEG,95,out)) throw new IllegalStateException("preview_encode_failed");
++        return new PerspectiveDngFile.Preview(out.toByteArray(),bitmap.getWidth(),bitmap.getHeight());
++    }
++
+     private PerspectiveDngFile.Preview render(ImageFrame raw, CameraCharacteristics c, CaptureResult r,
+             CaptureRequest request, M10RNativeRenderer.PreparedColour colour) {
+         raw.requireM10rRaw16();
+@@ -98,15 +121,20 @@ public final class M10RPerspectiveDng {
+         var display=M10RNativeRenderer.perspectiveColour(colour);
+         int[] tone=M10RContrast4B.nativeToneTable(M10RContrast4B.fromRequest(request)), dg=M10RToneDg1A.nativeDgTable();
+         M10RJpegSettings jpeg=M10RJpegSettings.fromRequest(request);
+-        var mapping=projection.mapping;
+-        // Width/height are exact multiples of the 3:2 unit, also on portrait-native sensors.
+-        int unit=Math.min(320,Math.max(mapping.width(),mapping.height())/3);
+-        boolean wide=mapping.width()>=mapping.height();
+-        int w=unit*(wide?3:2), h=unit*(wide?2:3);
++        int w,h;
++        if (projection==null) {
++            double scale=Math.min(1,960./Math.max(raw.width,raw.height));
++            w=Math.max(1,(int)Math.round(raw.width*scale)); h=Math.max(1,(int)Math.round(raw.height*scale));
++        } else {
++            var mapping=projection.mapping;
++            int unit=Math.min(320,Math.max(mapping.width(),mapping.height())/3);
++            boolean wide=mapping.width()>=mapping.height();
++            w=unit*(wide?3:2); h=unit*(wide?2:3);
++        }
+         ByteBuffer bytes=raw.buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN);
+         bytes.position(0);
+         final float[] factors=gains;
+-        var sampler=new M10RDngPreviewSampler(projection,bytes.asShortBuffer(),channels,black,white,maxGain,
++        var sampler=new M10RDngPreviewSampler(projection,raw.width,raw.height,bytes.asShortBuffer(),channels,black,white,maxGain,
+                 factors==null ? null : (sx,sy,ch)->M10RNativeRenderer.bilinearGain(factors,
+                         lsc.getColumnCount(),lsc.getRowCount(),ch,sx/(double)Math.max(1,raw.width-1),
+                         sy/(double)Math.max(1,raw.height-1)));
+@@ -132,9 +160,7 @@ public final class M10RPerspectiveDng {
+                 turn.postRotate(rotation);
+                 upright=Bitmap.createBitmap(image,0,0,w,h,turn,false);
+             }
+-            ByteArrayOutputStream out=new ByteArrayOutputStream();
+-            if (!upright.compress(Bitmap.CompressFormat.JPEG,88,out)) throw new IllegalStateException("preview_encode_failed");
+-            return new PerspectiveDngFile.Preview(out.toByteArray(),upright.getWidth(),upright.getHeight());
++            return encodeReview(upright);
+         } finally {
+             if (upright!=image) upright.recycle();
+             image.recycle();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/PerspectiveDngFile.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/PerspectiveDngFile.java
+index 7d24d8a02852edea3fc01443b35d99327b4736cd..125640874eb64396c5cff7e9994e975027973190 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/PerspectiveDngFile.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/PerspectiveDngFile.java
+@@ -12,6 +12,7 @@ import java.nio.charset.StandardCharsets;
+ public final class PerspectiveDngFile {
+     private static final int SUB_IFDS = 330, XMP = 700, PREVIEW_APP = 50966;
+     private static final byte[] APP = "M10RCam Perspective\0".getBytes(StandardCharsets.US_ASCII);
++    private static final byte[] COLOUR_APP="M9Cam M10-R Colour\0".getBytes(StandardCharsets.US_ASCII);
+     private static final int MAX_PREVIEW = 4 * 1024 * 1024;
+     private static final int PREVIEW_TAGS = 14;
+
+@@ -81,7 +82,7 @@ public final class PerspectiveDngFile {
+     private static Parts prepare(ByteBuffer encoded, int width, int height, byte[] xml, Preview preview) {
+         ByteBuffer b = encoded.slice();
+         b.order(order(b));
+-        if (u16(b, 2) != 42 || xml == null || xml.length <= 4 || xml.length > 32768)
++        if (u16(b, 2) != 42 || (xml==null ? preview==null : (xml.length<=4 || xml.length>32768)))
+             throw new IllegalArgumentException("unsupported_dng");
+         int first = b.getInt(4);
+         if (first < 8 || first > b.limit() - 2) throw new IllegalArgumentException("invalid_raw_directory");
+@@ -100,18 +101,19 @@ public final class PerspectiveDngFile {
+                 throw new IllegalArgumentException("different_active_area");
+         }
+
+-        int root = align(b.remaining()), extra = preview == null ? 1 : 2;
++        int root=align(b.remaining()), extra=(xml==null?0:1)+(preview==null?0:1);
++        byte[] app=xml==null ? COLOUR_APP : APP;
+         int sub = align((long)root + directorySize(n + extra));
+         int xmlAt = preview == null ? sub : align((long)sub + directorySize(PREVIEW_TAGS));
+-        int bitsAt = align((long)xmlAt + xml.length);
++        int bitsAt = align((long)xmlAt + (xml==null?0:xml.length));
+         int appAt = bitsAt + 6;
+-        int jpegAt = align((long)appAt + APP.length);
++        int jpegAt = align((long)appAt + app.length);
+         int end = preview == null ? bitsAt : align((long)jpegAt + preview.jpeg.length);
+         int bodyEnd = b.remaining();
+         ByteBuffer tail = ByteBuffer.allocate(end - bodyEnd).order(b.order());
+         tail.position(root-bodyEnd);
+         tail.putShort((short)(n+extra));
+-        boolean needSub = preview != null, needXmp = true;
++        boolean needSub = preview != null, needXmp = xml!=null;
+         int last = -1;
+         for (int i=0; i<=n; i++) {
+             int pos = 2 + 12*i, tag = i == n ? 65536 : u16(dir,pos);
+@@ -137,16 +139,17 @@ public final class PerspectiveDngFile {
+             put(tail,278,4,1,preview.height);
+             put(tail,279,4,1,preview.jpeg.length);
+             put(tail,284,3,1,1);
+-            put(tail,PREVIEW_APP,2,APP.length,appAt);
++            put(tail,PREVIEW_APP,2,app.length,appAt);
+             put(tail,50970,4,1,2);                       // sRGB
+             tail.putInt(0);
+             tail.position(bitsAt-bodyEnd);
+-            tail.putShort((short)8).putShort((short)8).putShort((short)8).put(APP);
++            tail.putShort((short)8).putShort((short)8).putShort((short)8).put(app);
+             tail.position(jpegAt-bodyEnd);
+             tail.put(preview.jpeg);
+         }
+         tail.position(xmlAt-bodyEnd);
+-        tail.put(xml).rewind();
++        if(xml!=null) tail.put(xml);
++        tail.rewind();
+         ByteBuffer header = ByteBuffer.allocate(8).order(b.order());
+         header.put(section(b,0,4)).putInt(root).flip();
+         return new Parts(header,section(b,8,bodyEnd-8),tail);
+@@ -185,12 +188,15 @@ public final class PerspectiveDngFile {
+             if (u16(h,2)!=42) return null;
+             ByteBuffer root = readDirectory(file,h.getInt(4),o);
+             int sub = scalar(root,SUB_IFDS);
+-            if (sub < 8 || entry(root,XMP)<0) return null;
++            if (sub < 8) return null;
+             ByteBuffer small = readDirectory(file,sub,o);
+             if (scalar(small,254)!=1 || scalar(small,259)!=7 || scalar(small,274)!=1) return null;
+             int name = entry(small,PREVIEW_APP);
+-            if (name<0 || u16(small,name+2)!=2 || small.getInt(name+4)!=APP.length) return null;
+-            if (!java.util.Arrays.equals(APP,read(file,small.getInt(name+8),APP.length,o).array())) return null;
++            if (name<0 || u16(small,name+2)!=2) return null;
++            int size=small.getInt(name+4);
++            if(size!=APP.length && size!=COLOUR_APP.length) return null;
++            byte[] marker=read(file,small.getInt(name+8),size,o).array();
++            if(!java.util.Arrays.equals(marker,APP) && !java.util.Arrays.equals(marker,COLOUR_APP)) return null;
+             int length = scalar(small,279);
+             if (length<4 || length>MAX_PREVIEW || scalar(small,273)<8) return null;
+             return read(file,scalar(small,273),length,o).array();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java
+index f7641dfb5225ee1931f2f2b938b8896e3f07867b..edfc396190e46b42902ca2c76f11ae07f12c7550 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java
+@@ -37,10 +37,11 @@ public final class M10RSaveJob {
+         try {
+             M9PrimaryRenderQueue.executeCameraRender(() -> {
+                 Bitmap bitmap = null;
+-                boolean jpgSaved = false, dngSaved = false, galleryNotified = true;
++                boolean jpgSaved = false, dngSaved = false, lookSaved = false, galleryNotified = true;
+                 try (ProfileCapture.Scope ignored = snapshot.open()) {
+-                    if (settings.perspective == M10RJpegSettings.Perspective.JPEG && guide != null)
+-                        frame.perspectiveDng = new M10RPerspectiveDng(frame, guide, rotation);
++                    if (output.dng)
++                        frame.perspectiveDng = settings.perspective == M10RJpegSettings.Perspective.JPEG && guide != null
++                                ? new M10RPerspectiveDng(frame, guide, rotation) : new M10RPerspectiveDng(rotation);
+                     var rendered = output.jpeg ? M10RNativeRenderer.render(frame, camera, result, request, rotation)
+                             : M10RNativeRenderer.prepareDng(frame, camera, result, request);
+                     bitmap = rendered.bitmap;
+@@ -53,16 +54,17 @@ public final class M10RSaveJob {
+                         } catch (Exception failure) { Log.e("M10RSave", "JPEG publication failed", failure); }
+                     }
+                     if (output.dng) {
+-                        Path path = saveRaw(rawPath, frame, camera, result, request, rotation, rendered.dngProfile);
++                        var raw = saveRaw(rawPath, frame, camera, result, request, rotation, rendered, bitmap);
++                        lookSaved = raw.profiled();
+                         dngSaved = true;
+-                        galleryNotified &= announceSaved(events, path, false);
++                        galleryNotified &= announceSaved(events, raw.path(), false);
+                     }
+                 } catch (Exception | LinkageError | OutOfMemoryError failure) {
+                     Log.e("M10RSave", "M10-R photograph failed", failure);
+                 } finally {
+                     if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
+                     try { frame.close(); }
+-                    finally { ticket.complete(jpgSaved, dngSaved, dngSaved, false, galleryNotified); }
++                    finally { ticket.complete(jpgSaved, dngSaved, lookSaved, false, galleryNotified); }
+                 }
+             });
+             if (snapshot.drive != null) { snapshot.drive.cameraAvailable(); snapshot.drive.captured(); }
+@@ -112,8 +114,11 @@ public final class M10RSaveJob {
+         }
+     }
+
+-    private static Path saveRaw(Path target, ImageFrame frame, CameraCharacteristics camera, CaptureResult result,
+-            CaptureRequest request, int rotation, M10RPhotoDngProfile profile) throws IOException {
++    private record SavedRaw(Path path, boolean profiled) {}
++
++    private static SavedRaw saveRaw(Path target, ImageFrame frame, CameraCharacteristics camera, CaptureResult result,
++            CaptureRequest request, int rotation, M10RNativeRenderer.Result rendered, Bitmap finished) throws IOException {
++        M10RPhotoDngProfile profile=rendered.dngProfile;
+         if (profile == null || !profile.matches(frame.timestamp,result.get(CaptureResult.SENSOR_TIMESTAMP),result.getFrameNumber()))
+             throw new IOException("M10-R RAW calibration does not match the exposure");
+         frame.requireM10rRaw16();
+@@ -124,7 +129,7 @@ public final class M10RSaveJob {
+         p.cfaPattern = camera.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT).byteValue();
+         p.cameraRotation = rotation;
+         profile.apply(p);
+-        if (frame.perspectiveDng != null) frame.perspectiveDng.preparePreview();
++        if (frame.perspectiveDng != null) frame.perspectiveDng.preparePreview(finished);
+         Path staging = M9DngPublication.createStagingFile(target);
+         try {
+             var creator = new DngCreator();
+@@ -133,7 +138,17 @@ public final class M10RSaveJob {
+                 creator.setCompression(false);
+                 creator.writeBuffer(out, frame.buffer.duplicate(), frame.width, frame.height, frame.perspectiveDng);
+             } finally { creator.close(); }
+-            return M9DngPublication.publishStagedDng(staging, target);
++            boolean profiled=false;
++            try {
++                if(rendered.dngLook == null) throw new IOException("Missing M10-R DNG look");
++                rendered.dngLook.writeTo(staging);
++                profiled=true;
++            } catch (M9DngProfileWriter.StagingNotRestoredException corrupt) {
++                throw corrupt;
++            } catch (Exception | OutOfMemoryError | LinkageError failure) {
++                Log.e("M10RSave","Saving the recoverable sensor RAW after profile export failed",failure);
++            }
++            return new SavedRaw(M9DngPublication.publishStagedDng(staging, target),profiled);
+         } catch (IOException | RuntimeException | Error failure) {
+             Files.deleteIfExists(staging);
+             throw failure;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/M10RDngLook.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/M10RDngLook.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b2a5fc193251bc74de88ca4e093d362f6123509b
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/M10RDngLook.java
+@@ -0,0 +1,115 @@
++package com.particlesdevs.photoncamera.processing;
++
++import java.nio.ByteBuffer;
++import java.nio.file.Path;
++
++import static com.particlesdevs.photoncamera.processing.M9DngProfile.*;
++
++/** Samples the shutter-selected JPEG colour pipeline in the DNG profile connection space. */
++public final class M10RDngLook {
++    public interface Renderer {
++        void render(short[] proPhotoRgb, int[] argb);
++    }
++
++    static final int HUES=90, SATURATIONS=33, VALUES=65, KNOTS=65;
++    private final Renderer renderer;
++    private final String settings;
++
++    public M10RDngLook(String settings, Renderer renderer) {
++        this.settings=settings;
++        this.renderer=renderer;
++    }
++
++    public void writeTo(Path staging) throws Exception {
++        var tables=sample(renderer);
++        String name="M10-R Colour "+settings+" "+sha(tables.look()).substring(0,12);
++        M9DngProfileWriter.embedM10rInPlace(staging,tables,name);
++    }
++
++    private static final class Tone {
++        final byte[] bytes;
++        final double[] inverseX=new double[16385], inverseY=new double[16385];
++
++        Tone(int[] neutrals) {
++            double[] x=new double[KNOTS], desired=new double[KNOTS];
++            for(int i=0;i<KNOTS;i++) {
++                x[i]=decode((double)i/(KNOTS-1));
++                int p=neutrals[i];
++                // D50 relative luminance from the target's encoded sRGB neutral.
++                desired[i]=.2225*decode(((p>>16)&255)/255.)+.7169*decode(((p>>8)&255)/255.)
++                        +.0606*decode((p&255)/255.);
++            }
++            desired[0]=0; desired[KNOTS-1]=1;
++            double[] y=fitTone(x,desired);
++            ByteBuffer curve=le(8*KNOTS);
++            for(int i=0;i<KNOTS;i++) {
++                x[i]=(float)x[i]; y[i]=(float)clip(y[i]);
++                curve.putFloat((float)x[i]).putFloat((float)y[i]);
++            }
++            bytes=curve.array();
++            Spline fitted=new Spline(x,y);
++            for(int i=0;i<inverseX.length;i++) {
++                inverseX[i]=decode((double)i/(inverseX.length-1));
++                inverseY[i]=clip(fitted.at(inverseX[i]));
++                if(i>0) inverseY[i]=Math.max(inverseY[i-1],inverseY[i]);
++            }
++        }
++        double undo(double v) { return inverse(v,inverseY,inverseX); }
++    }
++
++    private static short raw(double v) { return (short)Math.round(65535*clip(v)); }
++
++    static M9DngProfileWriter.Tables sample(Renderer renderer) {
++        int count=KNOTS+HUES*SATURATIONS*VALUES;
++        short[] input=new short[3*count];
++        int[] output=new int[count];
++        for(int i=0;i<KNOTS;i++) {
++            short v=raw(decode((double)i/(KNOTS-1)));
++            input[3*i]=input[3*i+1]=input[3*i+2]=v;
++        }
++        int k=3*KNOTS;
++        for(int v=0;v<VALUES;v++) {
++            double value=decode((double)Math.max(1,v)/(VALUES-1));
++            for(int h=0;h<HUES;h++) {
++                double hue=h*6./HUES, r=triangle(hue),g=triangle(hue+4),b=triangle(hue+2);
++                for(int s=0;s<SATURATIONS;s++) {
++                    double sat=(double)s/(SATURATIONS-1);
++                    input[k++]=raw(value*(1-sat+sat*r));
++                    input[k++]=raw(value*(1-sat+sat*g));
++                    input[k++]=raw(value*(1-sat+sat*b));
++                }
++            }
++        }
++        renderer.render(input,output);
++        Tone tone=new Tone(output);
++        double[] linear=new double[256];
++        for(int i=0;i<linear.length;i++) linear[i]=decode(i/255.);
++        ByteBuffer data=le(HUES*SATURATIONS*VALUES*12);
++        k=KNOTS;
++        for(int v=0;v<VALUES;v++) {
++            double encodedValue=(double)Math.max(1,v)/(VALUES-1);
++            for(int h=0;h<HUES;h++) for(int s=0;s<SATURATIONS;s++) {
++                int pixel=output[k++];
++                if(s==0) { data.putFloat(0).putFloat(1).putFloat(1);continue; }
++                double r=linear[(pixel>>16)&255],g=linear[(pixel>>8)&255],b=linear[pixel&255];
++                double pr=clip(SRGB_PP[0]*r+SRGB_PP[1]*g+SRGB_PP[2]*b);
++                double pg=clip(SRGB_PP[3]*r+SRGB_PP[4]*g+SRGB_PP[5]*b);
++                double pb=clip(SRGB_PP[6]*r+SRGB_PP[7]*g+SRGB_PP[8]*b);
++                double lo=Math.min(pr,Math.min(pg,pb)), hi=Math.max(pr,Math.max(pg,pb));
++                // The DNG reference tone maps the extrema, interpolating the middle channel.
++                // Its inverse therefore preserves hue. Remove it before fitting HSV scales.
++                double dark=tone.undo(lo), bright=tone.undo(hi), delta=hi-lo, hue=0;
++                if(delta>1e-12) {
++                    if(hi==pr) hue=(pg-pb)/delta;
++                    else if(hi==pg) hue=2+(pb-pr)/delta;
++                    else hue=4+(pr-pg)/delta;
++                }
++                double sat=bright>1e-12?(bright-dark)/bright:0;
++                double shift=sat>1e-9?mod6(hue-6.*h/HUES+3)-3:0;
++                data.putFloat((float)(60*shift)).putFloat((float)(sat*(SATURATIONS-1)/s))
++                    .putFloat((float)(encode(bright)/encodedValue));
++            }
++        }
++        return new M9DngProfileWriter.Tables(HUES,SATURATIONS,VALUES,data.array(),tone.bytes);
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfile.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfile.java
+index 57999dd3584b71b0c5b2efea15b48c2d76a39026..dfb6fbdca7b4db4d31411b6e1953fa3e82d1e540 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfile.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfile.java
+@@ -18,7 +18,7 @@ public final class M9DngProfile {
+         1.0000931767609489,1.579227539207758e-5,7.925465633029314e-6,
+         -3.769477054823951e-5,.9999936112160234,-3.192011719311565e-6,
+         0,0,.9998985904066523};
+-    private static final double[] SRGB_PP = {
++    static final double[] SRGB_PP = {
+         .5292993150422636,.33005076065375855,.14064992430397805,
+         .0984128566140505,.8734844959421335,.028102647443815888,
+         .016846442855411464,.11768270512665131,.8654708520179372};
+@@ -132,8 +132,8 @@ public final class M9DngProfile {
+     static double clip(double x) { return Math.max(0,Math.min(1,x)); }
+     static double encode(double x) { x=Math.max(x,0);return x<=.0031308?12.92*x:1.055*Math.pow(x,1/2.4)-.055; }
+     static double decode(double x) { x=Math.max(x,0);return x<=.04045?x/12.92:Math.pow((x+.055)/1.055,2.4); }
+-    private static double mod6(double x) { return x-6*Math.floor(x/6); }
+-    private static double triangle(double x) { return clip(Math.abs(mod6(x)-3)-1); }
++    static double mod6(double x) { return x-6*Math.floor(x/6); }
++    static double triangle(double x) { return clip(Math.abs(mod6(x)-3)-1); }
+     static ByteBuffer le(int length) { return ByteBuffer.allocate(length).order(ByteOrder.LITTLE_ENDIAN); }
+     static String sha(byte[] data) {
+         try { return hex(MessageDigest.getInstance("SHA-256").digest(data)); }
+@@ -149,7 +149,7 @@ public final class M9DngProfile {
+         for(int r=0;r<3;r++) for(int c=0;c<3;c++) for(int k=0;k<3;k++) out[r*3+c]+=a[r*3+k]*b[k*3+c];
+         return out;
+     }
+-    private static double inverse(double value,double[] y,double[] x) {
++    static double inverse(double value,double[] y,double[] x) {
+         int l=0,r=y.length-1;
+         while(l<r) { int mid=(l+r)>>>1;if(y[mid]<value) l=mid+1;else r=mid; }
+         if(l==0) return x[0];
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfileWriter.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfileWriter.java
+index 5b88e17a998a9f406177b2a186511a8270bd2301..56ab6b9d969a4c1716eddcafe135f2954e9201c2 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfileWriter.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfileWriter.java
+@@ -29,6 +29,12 @@ public final class M9DngProfileWriter {
+         public final long addedBytes;
+         Result(String name,String digest,long addedBytes) { this.name=name;this.digest=digest;this.addedBytes=addedBytes; }
+     }
++    public record Tables(int hues, int saturations, int values, byte[] look, byte[] tone) {
++        static Tables m9(M9DngProfile p) {
++            return new Tables(M9DngProfile.H,M9DngProfile.S,M9DngProfile.V,p.look,p.tone);
++        }
++    }
++
+     static final class Entry {
+         final int type,count;final byte[] entry;final long offset;
+         Entry(byte[] entry,long length) throws IOException {
+@@ -98,7 +104,7 @@ public final class M9DngProfileWriter {
+      * table dimensions/data/encoding, baseline offset, black policy, float32 curve.
+      * MD5 is the format's profile identifier, not a security primitive.
+      */
+-    static String fingerprint(RandomAccessFile f,Map<Integer,Entry> tags,M9DngProfile profile,String name,double offset) throws Exception {
++    static String fingerprint(RandomAccessFile f,Map<Integer,Entry> tags,Tables profile,String name,double offset) throws Exception {
+         MessageDigest md5=MessageDigest.getInstance("MD5");
+         for(int i=0;i<2;i++) {
+             Entry cm=tags.get(50721+i);if(cm==null) { if(i==0) throw new IOException("Missing physical ColorMatrix1");break; }
+@@ -109,7 +115,7 @@ public final class M9DngProfileWriter {
+         md5.update(name.getBytes(StandardCharsets.UTF_8));
+         // No profile calibration signature, copyright, HSM or reduction matrices are added.
+         md5.update(M9DngProfile.le(4).putInt(1).array());
+-        md5.update(M9DngProfile.le(12).putInt(M9DngProfile.H).putInt(M9DngProfile.S).putInt(M9DngProfile.V).array());
++        md5.update(M9DngProfile.le(12).putInt(profile.hues).putInt(profile.saturations).putInt(profile.values).array());
+         md5.update(profile.look);md5.update(M9DngProfile.le(4).putInt(1).array());
+         if(offset!=0) md5.update(M9DngProfile.le(8).putDouble(offset).array());
+         md5.update(M9DngProfile.le(4).putInt(1).array());md5.update(profile.tone);
+@@ -153,7 +159,7 @@ public final class M9DngProfileWriter {
+             // Stage another app-owned DNG on the same volume so atomic commit remains possible.
+             temp=Files.createTempFile(path.toAbsolutePath().getParent(),"M9_PROFILE_PENDING_",".dng");
+             Files.copy(path,temp,StandardCopyOption.REPLACE_EXISTING);
+-            Result result=append(temp,profile,name);
++            Result result=append(temp,Tables.m9(profile),name,false);
+             // Never publish a partial profile. Unsupported atomic replacement leaves original intact.
+             Files.move(temp,path,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
+             temp=null;return result;
+@@ -176,6 +182,18 @@ public final class M9DngProfileWriter {
+      * {@link StagingNotRestoredException} is thrown and the staging file must be discarded.
+      */
+     public static Result embedInPlace(Path staged,M9DngProfile profile,String name) throws Exception {
++        return embedTables(staged,Tables.m9(profile),name,false);
++    }
++
++    public static Result embedM10rInPlace(Path staged,Tables profile,String name) throws Exception {
++        if (profile.hues<1 || profile.saturations<2 || profile.values<1
++                || 12L*profile.hues*profile.saturations*profile.values!=profile.look.length
++                || profile.tone.length<16 || profile.tone.length%8!=0)
++            throw new IOException("Invalid M10-R profile dimensions");
++        return embedTables(staged,profile,name,true);
++    }
++
++    private static Result embedTables(Path staged,Tables profile,String name,boolean m10r) throws Exception {
+         if(name==null||!name.matches("[A-Za-z0-9 _.-]{1,120}")) throw new IOException("Invalid profile name");
+         final long originalLength;final byte[] header=new byte[8];
+         try(RandomAccessFile f=new RandomAccessFile(staged.toFile(),"r")) {
+@@ -183,7 +201,7 @@ public final class M9DngProfileWriter {
+             f.readFully(header);
+         }
+         try {
+-            return append(staged,profile,name);
++            return append(staged,profile,name,m10r);
+         } catch(Exception|Error failure) {
+             try(RandomAccessFile f=new RandomAccessFile(staged.toFile(),"rw")) {
+                 f.setLength(originalLength);f.seek(0);f.write(header);f.getFD().sync();
+@@ -264,38 +282,68 @@ public final class M9DngProfileWriter {
+         }
+     }
+
+-    private static Result append(Path file,M9DngProfile profile,String name) throws Exception {
++    // Both packets are emitted by this app. Keep the original DSA description and its crop
++    // sequence verbatim, and add the Adobe processing instructions for the same RDF subject.
++    private static byte[] mergeReviewXmp(byte[] original,byte[] profile) throws IOException {
++        String first=new String(original,StandardCharsets.UTF_8);
++        String edit=new String(profile,StandardCharsets.UTF_8);
++        int at=first.indexOf("</rdf:RDF>"), start=edit.indexOf("<rdf:Description ");
++        int end=edit.indexOf("</rdf:RDF>");
++        if(at<0 || start<0 || end<=start || first.contains("xmlns:crs="))
++            throw new IOException("Unexpected existing M10-R XMP");
++        String description=edit.substring(start,end);
++        if(first.contains("xmpDSA:ApplyAutomatically=")) description=description.replace(" crs:HasCrop=\"False\"","");
++        return (first.substring(0,at)+description+first.substring(at)).getBytes(StandardCharsets.UTF_8);
++    }
++
++    private static Result append(Path file,Tables profile,String name,boolean m10r) throws Exception {
+             Result result;
+             try(RandomAccessFile f=new RandomAccessFile(file.toFile(),"rw")) {
+                 long originalLength=f.length();TreeMap<Integer,Entry> tags=readRoot(f);
+                 if(integer(f,tags,258)!=16||integer(f,tags,259)!=1||integer(f,tags,262)!=32803
+                         ||integer(f,tags,277)!=1) throw new IOException("Expected uncompressed RAW16 Bayer DNG");
+                 required(tags,50706);required(tags,50708);required(tags,50728);
+-                for(int code:PROFILE_TAGS) if(tags.containsKey(code)) throw new IOException("Existing profile/XMP must not be overwritten");
++                for(int code:PROFILE_TAGS) if(tags.containsKey(code) && !(m10r && code==700)) throw new IOException("Existing profile/XMP must not be overwritten");
+                 for(int code:new int[]{330,50725,50726,50931,50932,50937,50938,50939,50942,51022})
+-                    if(tags.containsKey(code)) throw new IOException("Unsupported existing profile structure "+code);
+-                double baseline=rationals(f,required(tags,50730),1)[0];
+-                if(baseline!=-.5) throw new IOException("Unexpected camera baseline exposure");
+-                String digest=fingerprint(f,tags,profile,name,.5);
++                    if(tags.containsKey(code) && !(m10r && code==330)) throw new IOException("Unsupported existing profile structure "+code);
++                // The M9 native writer uses -0.5 EV. The M10-R native writer uses the
++                // DNG default of zero. Cancel the file's actual baseline for the sampled look.
++                double baseline=tags.containsKey(50730)?rationals(f,tags.get(50730),1)[0]:0;
++                if(!m10r && baseline!=-.5) throw new IOException("Unexpected camera baseline exposure");
++                double offset=-baseline;
++                String digest=fingerprint(f,tags,profile,name,offset);
++                byte[] packet=xmp(name,digest);
++                if (m10r && tags.containsKey(700)) packet=mergeReviewXmp(tags.get(700).read(f),packet);
++                byte[] originalVersion=tags.get(50706).read(f);
+                 f.seek(originalLength);
+-                add(f,tags,50706,1,4,new byte[]{1,4,0,0});add(f,tags,50707,1,4,new byte[]{1,4,0,0});
++                if(!m10r || originalVersion.length!=4 || (originalVersion[0]&255)==1 && (originalVersion[1]&255)<4)
++                    add(f,tags,50706,1,4,new byte[]{1,4,0,0});
++                if(!m10r) add(f,tags,50707,1,4,new byte[]{1,4,0,0});
+                 byte[] ascii=(name+'\0').getBytes(StandardCharsets.US_ASCII);
+                 add(f,tags,50934,2,ascii.length,ascii);add(f,tags,50936,2,ascii.length,ascii);
+                 add(f,tags,50940,11,profile.tone.length/4,profile.tone);
+                 add(f,tags,50941,4,1,M9DngProfile.le(4).putInt(1).array());
+-                add(f,tags,50981,4,3,M9DngProfile.le(12).putInt(M9DngProfile.H).putInt(M9DngProfile.S).putInt(M9DngProfile.V).array());
++                add(f,tags,50981,4,3,M9DngProfile.le(12).putInt(profile.hues).putInt(profile.saturations).putInt(profile.values).array());
+                 add(f,tags,50982,11,profile.look.length/4,profile.look);
+                 add(f,tags,51108,4,1,M9DngProfile.le(4).putInt(1).array());
+-                add(f,tags,51109,10,1,M9DngProfile.le(8).putInt(1).putInt(2).array());
++                long tailBeforeOffset=f.getFilePointer();
++                if(!m10r) add(f,tags,51109,10,1,M9DngProfile.le(8).putInt(1).putInt(2).array());
++                else if(offset!=0) {
++                    // Negate the exact stored rational, retaining the profile fingerprint's value.
++                    ByteBuffer ev=wrap(tags.get(50730).read(f));
++                    int num=Math.negateExact(ev.getInt()), den=ev.getInt();
++                    f.seek(tailBeforeOffset);
++                    add(f,tags,51109,10,1,M9DngProfile.le(8).putInt(num).putInt(den).array());
++                }
+                 add(f,tags,51110,4,1,M9DngProfile.le(4).putInt(1).array());
+-                byte[] packet=xmp(name,digest);add(f,tags,700,1,packet.length,packet);
++                add(f,tags,700,1,packet.length,packet);
+                 align(f);long root=f.getFilePointer();
+                 if(root+6+12L*tags.size()>0xffffffffL) throw new IOException("DNG too large");
+                 f.write(M9DngProfile.le(2).putShort((short)tags.size()).array());
+                 for(Entry e:tags.values()) f.write(e.entry);f.write(new byte[4]);
+                 f.seek(4);f.write(M9DngProfile.le(4).putInt((int)root).array());f.getFD().sync();
+                 TreeMap<Integer,Entry> check=readRoot(f);
+-                if(check.size()!=tags.size()||!fingerprint(f,check,profile,name,.5).equals(digest))
++                if(check.size()!=tags.size()||!fingerprint(f,check,profile,name,offset).equals(digest))
+                     throw new IOException("Written profile verification failed");
+                 result=new Result(name,digest,f.length()-originalLength);
+             }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRawSaveTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRawSaveTest.java
+index eb74a81d5e498bcbdf5fed39028e4c519014103c..8d10939c6a80d73e9f0f889b0fffa0500f6803d0 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRawSaveTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRawSaveTest.java
+@@ -5,6 +5,7 @@ import android.content.ContentResolver;
+ import android.content.ContentValues;
+ import android.content.Context;
+ import android.graphics.Bitmap;
++import com.particlesdevs.photoncamera.processing.M10RDngLook;
+ import android.hardware.camera2.CameraCharacteristics;
+ import android.hardware.camera2.CaptureRequest;
+ import android.hardware.camera2.CaptureResult;
+@@ -178,7 +179,7 @@ public class M10RRawSaveTest {
+                 .notifyImageSavedStatus(true, jpeg, true);
+         var colour = M10RNativeRenderer.prepareDng(frame, camera, result, request);
+         var bitmap = Bitmap.createBitmap(32, 24, Bitmap.Config.ARGB_8888);
+-        var render = new M10RNativeRenderer.Result(bitmap, colour.diagnostics, colour.dngProfile);
++        var render = new M10RNativeRenderer.Result(bitmap, colour.diagnostics, colour.dngProfile, mock(M10RDngLook.class));
+         if (wrongFrame) when(result.get(CaptureResult.SENSOR_TIMESTAMP)).thenReturn(TIMESTAMP + 1);
+         try (var app = mockStatic(PhotonCamera.class); var renderer = mockStatic(M10RNativeRenderer.class);
+              var exif = mockStatic(ParseExif.class); var descriptors = mockConstruction(ExifInterface.class)) {
+@@ -196,7 +197,7 @@ public class M10RRawSaveTest {
+
+     private M9SaveStatus.Snapshot save(Path target) {
+         try (var queue = mockStatic(M9PrimaryRenderQueue.class); var feedback = mockStatic(M9SaveFeedback.class);
+-             var parameters = mockConstruction(Parameters.class)) {
++             var parameters = mockConstruction(Parameters.class); var profiles = mockConstruction(M10RDngLook.class)) {
+             queue.when(() -> M9PrimaryRenderQueue.executeCameraRender(any())).thenAnswer(task -> {
+                 task.<Runnable>getArgument(0).run();
+                 return null;
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/processing/M10RDngLookTest.java b/app/src/test/java/com/particlesdevs/photoncamera/processing/M10RDngLookTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..603603cbb651c0b5fa3d6ab0d7efa582760b4022
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/processing/M10RDngLookTest.java
+@@ -0,0 +1,95 @@
++package com.particlesdevs.photoncamera.processing;
++
++import com.particlesdevs.photoncamera.m10r.PerspectiveDngFile;
++import java.io.ByteArrayOutputStream;
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.nio.channels.Channels;
++import java.nio.channels.FileChannel;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.Arrays;
++import org.junit.Rule;
++import org.junit.Test;
++import org.junit.rules.TemporaryFolder;
++import static org.junit.Assert.*;
++
++public class M10RDngLookTest {
++    @Rule public TemporaryFolder folder=new TemporaryFolder();
++
++    private static int entry(ByteBuffer data,int tag) {
++        int first=data.getInt(4), count=data.getShort(first)&65535;
++        for(int i=0;i<count;i++) {
++            int p=first+2+i*12;
++            if((data.getShort(p)&65535)==tag) return p;
++        }
++        return -1;
++    }
++
++    private static M10RDngLook testLook(double power) {
++        return new M10RDngLook("Standard test",(rgb,out)->{
++            for(int i=0;i<out.length;i++) {
++                int pixel=0xff000000;
++                for(int c=0;c<3;c++) pixel|=((int)Math.round(255*Math.pow((rgb[3*i+c]&65535)/65535.,power)))<<(16-c*8);
++                out[i]=pixel;
++            }
++        });
++    }
++
++    @Test public void toneAndLookSelectTheCaptureTransformAndKeepTheRaw() throws Exception {
++        byte[] raw=M9DngProfileStagingTest.syntheticDng(24,16,false,18);
++        Path path=folder.newFile().toPath();
++        byte[][] curves=new byte[2][];
++        for(int i=0;i<2;i++) {
++            Files.write(path,raw);
++            testLook(i==0?.42:.57).writeTo(path);
++            byte[] bytes=Files.readAllBytes(path);
++            assertArrayEquals(Arrays.copyOfRange(raw,8,raw.length),Arrays.copyOfRange(bytes,8,raw.length));
++            ByteBuffer b=ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
++            int e=entry(b,50940), start=b.getInt(e+8);
++            curves[i]=Arrays.copyOfRange(bytes,start,start+b.getInt(e+4)*4);
++            int nameEntry=entry(b,50936), nameStart=b.getInt(nameEntry+8);
++            String name=new String(bytes,nameStart,b.getInt(nameEntry+4)-1,StandardCharsets.US_ASCII);
++            String xml=packet(b);
++            assertTrue(name.startsWith("M10-R Colour "));
++            assertTrue(xml.contains("crs:CameraProfile=\""+name+"\""));
++            assertTrue(xml.contains("crs:CameraProfileDigest="));
++            assertTrue(xml.contains("crs:WhiteBalance=\"As Shot\""));
++            assertTrue(entry(b,50982)>0); assertTrue(entry(b,50934)>0);
++        }
++        assertFalse(Arrays.equals(curves[0],curves[1]));
++    }
++
++    private static String packet(ByteBuffer b) {
++        int e=entry(b,700);
++        return new String(b.array(),b.getInt(e+8),b.getInt(e+4),StandardCharsets.UTF_8);
++    }
++
++    @Test public void profileAndUprightReviewSurviveWithOrWithoutPerspective() throws Exception {
++        byte[] raw=M9DngProfileStagingTest.syntheticDng(24,16,false,24);
++        byte[] preview={(byte)255,(byte)216,1,2,(byte)255,(byte)217};
++        String dsa="<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\" xmlns:xmpDSA=\"http://leica-camera.com/digital-shift-assistant/1.0/\" xmpDSA:ApplyAutomatically=\"True\"/></rdf:RDF></x:xmpmeta>";
++        for(boolean perspective:new boolean[]{false,true}) {
++            var encoded=new ByteArrayOutputStream();
++            assertTrue(PerspectiveDngFile.write(Channels.newChannel(encoded),ByteBuffer.wrap(raw),24,16,
++                    perspective?dsa.getBytes(StandardCharsets.UTF_8):null,new PerspectiveDngFile.Preview(preview,12,8)));
++            Path path=folder.newFile().toPath();Files.write(path,encoded.toByteArray());
++            testLook(.45).writeTo(path);
++            try(FileChannel in=FileChannel.open(path)) { assertArrayEquals(preview,PerspectiveDngFile.readReview(in)); }
++            String xml=packet(ByteBuffer.wrap(Files.readAllBytes(path)).order(ByteOrder.LITTLE_ENDIAN));
++            assertEquals(perspective,xml.contains("xmpDSA:ApplyAutomatically=\"True\""));
++            assertTrue(xml.contains("CameraProfileDigest")); assertEquals(!perspective,xml.contains("crs:HasCrop=\"False\""));
++            javax.xml.parsers.DocumentBuilderFactory.newInstance().newDocumentBuilder()
++                    .parse(new java.io.ByteArrayInputStream(xml.getBytes(StandardCharsets.UTF_8)));
++        }
++    }
++
++    @Test public void failedProfileAppendRestoresTheRecoverableSensorFile() throws Exception {
++        byte[] raw=M9DngProfileStagingTest.syntheticDng(24,16,true,35);
++        Path path=folder.newFile().toPath();Files.write(path,raw);
++        try { testLook(.46).writeTo(path);fail("Profile collision must be reported"); }
++        catch(java.io.IOException expected) { assertTrue(expected.getMessage().contains("profile")); }
++        assertArrayEquals(raw,Files.readAllBytes(path));
++    }
++}
