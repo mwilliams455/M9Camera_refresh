@@ -187,10 +187,28 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
     profile_assets = {'assets/dexopt/baseline.prof', 'assets/dexopt/baseline.profm'}
     actual_assets = {n for n in new_names if n.startswith('assets/') and not n.endswith('/')}
     required_assets = asset_names | extra_assets | scene_assets | species_assets
+    port_natives = set()
+    if version_number(scope['version']) >= 373:
+        # Verify the isolated M10-R port additions while retaining every existing camera/model gate.
+        port_stage = json.loads((patches / 'm10rcamera373/source-hashes.json').read_text())
+        for path, pins in port_stage.items():
+            if path.startswith('app/src/main/assets/') and pins['before'] is None:
+                name = path.removeprefix('app/src/main/')
+                assert sha(new.read(name)) == pins['after'], name
+                required_assets.add(name)
+        port_natives = {f'lib/{abi}/libm10r{name}.so'
+                        for abi in ('arm64-v8a', 'armeabi-v7a')
+                        for name in ('amaze','colour3h','colour3i','exposureprep','firmwareshadow',
+                                     'jpeg170','perspective175','saturation159','tungsten3j')}
+        assert port_natives <= new_names, sorted(port_natives - new_names)
+        for abi in ('arm64-v8a', 'armeabi-v7a'):
+            for library, symbol in (('jpeg170', b'M10RNativeRenderer_nativeProcessTile'),
+                                    ('amaze', b'M10RAmaze'), ('perspective175', b'M10RPerspectiveJpeg')):
+                assert symbol in new.read(f'lib/{abi}/libm10r{library}.so'), (abi, library, symbol)
     unexpected, missing = actual_assets - required_assets - profile_assets, required_assets - actual_assets
     assert not unexpected and not missing, f'Asset set changed: unexpected={sorted(unexpected)} missing={sorted(missing)}'
     packaged_profile_assets = sorted(actual_assets & profile_assets)
-    assert {n for n in new_names if n.startswith('lib/') and n.endswith('.so')} <= native_names
+    assert {n for n in new_names if n.startswith('lib/') and n.endswith('.so')} <= (native_names | port_natives)
     for info in new.infolist():
         name = info.filename
         if signing(name):

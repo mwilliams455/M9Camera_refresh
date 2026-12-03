@@ -1,0 +1,581 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 922c94277b6847d2b50eb1f654306ffe88690162..d865a237e75bf6db918bc0beec2b258dc0163e3a 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27376
++        versionCode 27377
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '3.76-m10r-raw-save'
++        versionName '3.77-m10r-tracking'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_3.76_M10RRawSave-${variant.name}.apk"
++            outputFileName = "M9Cam_3.77_M10RTracking-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 054bfa63e31e9a05d6b35758840daf56af46ddb4..513dccdf913a6b7667c5d01fdac8c28bfedb816e 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -847,6 +847,13 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 updatePerspectivePreview(session, result);
+                 var c = mCameraCharacteristicsMap.get(physicalID);
+                 var physical = com.particlesdevs.photoncamera.m9.render.M9PhysicalCaptureResult1A.resolve(result, PhotonCamera.getSettings().mCameraID);
++                // The sharp preview and AF use the same configured output. Tracking needs
++                // only its camera identity and timestamp, including during colour/AE warm-up.
++                Long timestamp = physical == null ? null : physical.get(CaptureResult.SENSOR_TIMESTAMP);
++                if (timestamp == null) timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP);
++                if (mTextureView != null && configuredTrackingCamera != null && timestamp != null && timestamp > 0) {
++                    mTextureView.observeM10RTrackingFrame(configuredSessionGeneration, configuredTrackingCamera, timestamp);
++                }
+                 if (session == mCaptureSession && c != null && physical != null) {
+                     M10RHostPreview.observe(session, physicalID, c, physical, (long)paramController.getCurrentExposureValue(),
+                             (int)paramController.getCurrentISOValue(), paramController.getM9UserEv1A());
+@@ -3309,6 +3316,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             final int m9AuditSessionType = resolveVideoSessionType();
+             final int m9AuditOutputCount = outputConfigurations.size();
+             final String m9AuditStreamId = streamPhysicalId;
++            final String hostCameraId = PhotonCamera.getSettings().mCameraID;
++            final String trackingCameraId = Objects.equals(streamPhysicalId,
++                    com.particlesdevs.photoncamera.m9.render.M9PhysicalCaptureResult1A.requestedPhysicalCameraId(hostCameraId))
++                    ? hostCameraId : null;
+             final String configuredOutput = Build.VERSION.SDK_INT >= 28 && !Objects.equals(streamPhysicalId, logicalID)
+                     ? streamPhysicalId : null;
+             final String[] m9AuditSessionSubmission = {sessionParams == null
+@@ -3327,6 +3338,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     captureRecoveryPending = false;
+                     mCaptureSession = cameraCaptureSession;
+                     configuredPhysicalOutput = configuredOutput;
++                    configuredTrackingCamera = trackingCameraId;
+                     physicalSession = cameraCaptureSession;
+                     if (sessionAttempt != null && isCurrentStill(sessionAttempt)) {
+                         sessionAttempt.session = cameraCaptureSession;
+@@ -8226,6 +8238,7 @@ private com.particlesdevs.photoncamera.renderprofile.ProfileCapture.Snapshot mon
+     private volatile M10RPerspectiveFrame perspectivePreview, presentedGuide;
+     private volatile CameraCaptureSession perspectiveSession, physicalSession;
+     private volatile String configuredPhysicalOutput;
++    private volatile String configuredTrackingCamera;
+     private long nextPerspectiveNs;
+
+     // The Camera2 SurfaceTexture is configured with this transposed buffer size.
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/control/tracking/TrackingGeometry.java b/app/src/main/java/com/particlesdevs/photoncamera/control/tracking/TrackingGeometry.java
+index ab5c3658bf5d7889712bde9b7b7e8cce4b191236..4aed16ffdac590c344a08cfb171e85bccbd53b57 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/control/tracking/TrackingGeometry.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/control/tracking/TrackingGeometry.java
+@@ -19,7 +19,7 @@ public final class TrackingGeometry {
+         this.w = w; this.h = h; this.cos = cos; this.sin = sin; this.mirror = mirror;
+         this.frameTime = frameTime; this.published = published;
+     }
+-    public static TrackingGeometry publish(Object renderer, String camera, String mode, int width, int height,
++    public static synchronized TrackingGeometry publish(Object renderer, String camera, String mode, int width, int height,
+             int[] viewport, float[] rotation, boolean mirror, long timestamp, long now) {
+         TrackingGeometry geometry = new TrackingGeometry(renderer, camera, mode, width, height, viewport[0],
+                 height - viewport[1] - viewport[3], viewport[2], viewport[3],
+@@ -27,6 +27,10 @@ public final class TrackingGeometry {
+         latest = geometry;
+         return geometry;
+     }
++    /** A retiring preview must never clear a frame from its replacement. */
++    public static synchronized void clear(Object owner) {
++        if (latest != null && latest.renderer == owner) latest = null;
++    }
+     public static TrackingGeometry current(long now) {
+         TrackingGeometry g = latest;
+         return g != null && g.frameTime > 0 && now >= g.published && now - g.published < 500_000_000L ? g : null;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/GLPreview.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/GLPreview.java
+index 7867996ec7843f6517501d04ab066b622ad32639..d955fe2c625904995d6cd3fdb9d4850610634c15 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/GLPreview.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/GLPreview.java
+@@ -50,6 +50,10 @@ public class GLPreview extends GLSurfaceView {
+         init();
+     }
+
++    public void observeM10RTrackingFrame(int session, String camera, long timestamp) {
++        if (mRenderer instanceof M10RViewfinder port) port.observeTrackingFrame(session, camera, timestamp);
++    }
++
+     public void setFocusMagnifier(FocusMagnifier window) {
+         if (mRenderer instanceof M10RViewfinder port) port.setFocusMagnifier(window);
+     }
+@@ -132,6 +136,7 @@ public class GLPreview extends GLSurfaceView {
+         // SurfaceTexture can no longer receive frames.
+         surfaceAlive = false;
+         super.surfaceDestroyed(holder);
++        if (mRenderer instanceof M10RViewfinder port) port.clearTrackingStream();
+     }
+
+     public void surfaceChanged(SurfaceHolder holder, int format, int w, int h) {
+@@ -160,6 +165,7 @@ public class GLPreview extends GLSurfaceView {
+         fireOnSurfaceTextureDestroyed(getSurfaceTexture());
+         // mRenderer.onPause();
+         super.onPause();
++        if (mRenderer instanceof M10RViewfinder port) port.clearTrackingStream();
+     }
+
+     @Override
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/M10RViewfinder.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/M10RViewfinder.java
+index 42c3197bda95c56cf2462aa1bf976adc92c78df2..7e9cd5dd68e5a413f54a915f7810b6c68d23a260 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/M10RViewfinder.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/M10RViewfinder.java
+@@ -22,6 +22,7 @@ import androidx.core.content.ContextCompat;
+ import com.particlesdevs.photoncamera.R;
+ import com.particlesdevs.photoncamera.app.PhotonCamera;
+ import com.particlesdevs.photoncamera.capture.CaptureController;
++import com.particlesdevs.photoncamera.control.tracking.TrackingGeometry;
+ import com.particlesdevs.photoncamera.m10r.M10RIntegralMask;
+ import com.particlesdevs.photoncamera.m10r.M10RLiveMeterState;
+ import com.particlesdevs.photoncamera.circularbarlib.api.ManualModeConsole;
+@@ -65,6 +66,36 @@ public final class M10RViewfinder extends MainRenderer implements GLSurfaceView.
+     private final FloatBuffer pTexCoord;
+     private final float[] mTexRotateMatrix = new float[] { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+
++    // The stream is also the identity of its published geometry. It holds no Camera2 or UI objects.
++    private static final class TrackingStream {
++        final int session;
++        final String camera;
++        final long firstTimestamp;
++
++        TrackingStream(int session, String camera, long firstTimestamp) {
++            this.session = session;
++            this.camera = camera;
++            this.firstTimestamp = firstTimestamp;
++        }
++    }
++    private TrackingStream trackingStream;
++    private final int[] trackingViewport = new int[4];
++    private final float[] drawRotation = new float[16];
++    private long latchedTimestamp;
++    private long latchedAt;
++
++    synchronized void observeTrackingFrame(int session, String camera, long timestamp) {
++        if (trackingStream == null || trackingStream.session != session || !trackingStream.camera.equals(camera)) {
++            clearTrackingStream();
++            trackingStream = new TrackingStream(session, camera, timestamp);
++        }
++    }
++
++    synchronized void clearTrackingStream() {
++        if (trackingStream != null) TrackingGeometry.clear(trackingStream);
++        trackingStream = null;
++    }
++
+     private SurfaceTexture mSTexture;
+
+     private boolean mGLInit = false;
+@@ -196,7 +227,8 @@ public final class M10RViewfinder extends MainRenderer implements GLSurfaceView.
+      * counter. Tracking stops on its own at the threshold; a stuck flag with
+      * no frames is inert. Safe to call from any thread.
+      */
+-    public void beginSettleTracking() {
++    public synchronized void beginSettleTracking() {
++        if (trackingStream != null) TrackingGeometry.clear(trackingStream);
+         mSettleCounter.reset();
+         mSettleTracking = true;
+     }
+@@ -241,26 +273,35 @@ public final class M10RViewfinder extends MainRenderer implements GLSurfaceView.
+             }
+         }
+
++        final TrackingStream stream;
+         synchronized (this) {
+             if (mUpdateST) {
+                 mSTexture.updateTexImage();
++                long timestamp = mSTexture.getTimestamp();
++                if (timestamp != latchedTimestamp) {
++                    latchedTimestamp = timestamp;
++                    latchedAt = SystemClock.elapsedRealtimeNanos();
++                }
+                 mUpdateST = false;
+             }
++            stream = trackingStream;
++            System.arraycopy(mTexRotateMatrix, 0, drawRotation, 0, drawRotation.length);
+         }
+
+         // Sharp preview, letterboxed into the viewfinder rect when the surface
+         // is full-bleed (edge blur enabled). Without a sharp rect the whole
+         // surface is the viewfinder, exactly as before.
+-        int sharpLeft = mSharpRectSet ? Math.max(0, mSharpX) : 0;
++        int sharpLeft = mSharpRectSet ? Math.max(0, Math.min(mViewW - 1, mSharpX)) : 0;
+         int sharpWidth = mSharpRectSet ? Math.min(mSharpW, mViewW - sharpLeft) : mViewW;
+-        int sharpBottom = mSharpRectSet ? Math.max(0, mViewH - (mSharpY + mSharpH)) : 0;
++        int sharpBottom = mSharpRectSet ? Math.max(0, Math.min(mViewH - 1, mViewH - (mSharpY + mSharpH))) : 0;
+         int sharpHeight = mSharpRectSet ? Math.min(mSharpH, mViewH - sharpBottom) : mViewH;
+         sharpWidth = Math.max(1, sharpWidth);
+         sharpHeight = Math.max(1, sharpHeight);
+         // The blurred backdrop is drawn whenever the option is on: it fills the
+         // letterbox areas and shows through the rounded-corner cutouts.
+         boolean edgeBlur = mEdgeBlurEnabled;
+-        boolean m10rStill = CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode);
++        CameraMode mode = PhotonCamera.getSettings().selectedMode;
++        boolean m10rStill = CameraMode.usesM10RStillPipeline(mode);
+         boolean monochrome = m10rStill && PreferenceKeys.getM10RJpegMonochrome();
+
+         // Blur first: both the panel backdrops and the edge backdrop sample it.
+@@ -303,13 +344,14 @@ public final class M10RViewfinder extends MainRenderer implements GLSurfaceView.
+         }
+
+         GLES20.glUseProgram(mSharpProgram);
+-        GLES20.glUniformMatrix4fv(uTexRotateMatrix, 1, false, mTexRotateMatrix, 0);
++        GLES20.glUniformMatrix4fv(uTexRotateMatrix, 1, false, drawRotation, 0);
++        final boolean mirrored = mMirrorPreview;
+         int peaking = getPeakEnabled();
+         int colour = m10rStill ? Color.MAGENTA : Color.MAGENTA;
+         GLES20.glUniform3f(peakingColourLocation, Color.red(colour) / 255f,
+                 Color.green(colour) / 255f, Color.blue(colour) / 255f);
+         GLES20.glUniform1i(enablePeak, peaking);
+-        GLES20.glUniform1i(mirror, mMirrorPreview ? 1 : 0);
++        GLES20.glUniform1i(mirror, mirrored ? 1 : 0);
+         GLES20.glUniform2f(resolution, sharpWidth, sharpHeight);
+         GLES20.glUniform1f(uCornerRadius, mRoundCorners ? mRoundCornerRadiusPx : 0f);
+         GLES20.glUniform2f(uSharpOrigin, sharpLeft, sharpBottom);
+@@ -319,8 +361,11 @@ public final class M10RViewfinder extends MainRenderer implements GLSurfaceView.
+         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, hTex[0]);
+         GLES20.glUniform1i(monochromeLocation, monochrome ? 1 : 0);
+         m10rPreviewGl1A.bind(mSharpProgram,mSTexture.getTimestamp());
+-        drawFocusPreview(sharpLeft, sharpBottom, sharpWidth, sharpHeight,
+-                m10rStill ? focusMagnifier : FocusMagnifier.FULL, peaking, m10rStill);
++        FocusMagnifier window = m10rStill ? focusMagnifier : FocusMagnifier.FULL;
++        drawFocusPreview(sharpLeft, sharpBottom, sharpWidth, sharpHeight, window, peaking, m10rStill);
++        boolean trackable = m10rStill && mSharpProgram != 0 && window.factor == 1
++                && (mManualModeConsole == null || !mManualModeConsole.isManualFocusModeActive());
++        publishTrackingFrame(stream, trackable, mode, mirrored, sharpLeft, sharpBottom, sharpWidth, sharpHeight);
+         if (m10rPreviewGl1A.hasSimulation() && com.particlesdevs.photoncamera.settings.PreferenceKeys.getAfDataValue()==2)
+             sampleExposureHistogram(sharpLeft,sharpBottom,sharpWidth,sharpHeight);
+         // GLES20.glFlush();
+@@ -509,6 +554,23 @@ public final class M10RViewfinder extends MainRenderer implements GLSurfaceView.
+         }
+     }
+
++    private synchronized void publishTrackingFrame(TrackingStream stream, boolean trackable, CameraMode mode,
++            boolean mirrored, int x, int y, int width, int height) {
++        if (stream == null || stream != trackingStream) return;
++        if (!trackable || mSettleTracking || latchedTimestamp < stream.firstTimestamp
++                || !stream.camera.equals(PhotonCamera.getSettings().mCameraID)) {
++            TrackingGeometry.clear(stream);
++            return;
++        }
++        trackingViewport[0] = x;
++        trackingViewport[1] = y;
++        trackingViewport[2] = width;
++        trackingViewport[3] = height;
++        // An overlay-only redraw may move the viewport, but cannot make old pixels fresh.
++        TrackingGeometry.publish(stream, stream.camera, mode.name(), mViewW, mViewH, trackingViewport,
++                drawRotation, mirrored, latchedTimestamp, latchedAt);
++    }
++
+     private void drawFocusPreview(int x, int y, int width, int height, FocusMagnifier window,
+                                   int peaking, boolean m10rStill) {
+         // The exposure probe reads the normal frame centre. Draw only its small patch
+@@ -926,6 +988,7 @@ public final class M10RViewfinder extends MainRenderer implements GLSurfaceView.
+     }
+
+     public synchronized void onFrameAvailable(SurfaceTexture st) {
++        if (st != mSTexture) return;
+         if (mSettleTracking) {
+             if (!mSettleCounter.onFrame()) {
+                 // Freeze: consume the frame on the GL thread (releasing its
+@@ -1044,11 +1107,11 @@ public final class M10RViewfinder extends MainRenderer implements GLSurfaceView.
+         return 0; // Off
+     }
+
+-    public void setOrientation(int or) {
++    public synchronized void setOrientation(int or) {
+         android.opengl.Matrix.setRotateM(mTexRotateMatrix, 0, or, 0f, 0f, 1f);
+     }
+
+-    public void setTransform(@NonNull android.graphics.Matrix matrix) {
++    public synchronized void setTransform(@NonNull android.graphics.Matrix matrix) {
+         Log.d("MainRenderer", "setTransform: " + matrix + " " + Arrays.toString(mTexRotateMatrix));
+         matrix.getValues(mTexRotateMatrix);
+     }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/M10RTrackingPreviewTest.java b/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/M10RTrackingPreviewTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f637df3a2d9bae8782b310cc4ec347d709058968
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/M10RTrackingPreviewTest.java
+@@ -0,0 +1,269 @@
++package com.particlesdevs.photoncamera.ui.camera;
++
++import android.app.Application;
++import android.graphics.Bitmap;
++import android.graphics.Rect;
++import android.graphics.SurfaceTexture;
++import android.hardware.camera2.CaptureRequest;
++import android.os.Looper;
++import android.os.SystemClock;
++import android.view.PixelCopy;
++import android.view.Surface;
++import android.view.SurfaceHolder;
++
++import com.particlesdevs.photoncamera.api.CameraMode;
++import com.particlesdevs.photoncamera.api.Settings;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.capture.CaptureController;
++import com.particlesdevs.photoncamera.circularbarlib.api.ManualModeConsole;
++import com.particlesdevs.photoncamera.control.subject.AutomaticSubjectSelection.Box;
++import com.particlesdevs.photoncamera.control.subject.SubjectFocusPolicy;
++import com.particlesdevs.photoncamera.control.tracking.SubjectAnchorPolicy.Candidate;
++import com.particlesdevs.photoncamera.control.tracking.TrackingGeometry;
++import com.particlesdevs.photoncamera.renderprofile.RenderProfile;
++import com.particlesdevs.photoncamera.settings.PreferenceKeys;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import com.particlesdevs.photoncamera.ui.camera.views.TrackingFocusView;
++import com.particlesdevs.photoncamera.ui.camera.views.viewfinder.FocusMagnifier;
++import com.particlesdevs.photoncamera.ui.camera.views.viewfinder.GLPreview;
++import com.particlesdevs.photoncamera.ui.camera.views.viewfinder.M10RViewfinder;
++
++import java.time.Duration;
++import java.util.List;
++import java.util.concurrent.ExecutorService;
++import java.util.function.Consumer;
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.mockito.MockedStatic;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.annotation.Config;
++import org.robolectric.shadows.ShadowSystemClock;
++import org.robolectric.util.ReflectionHelpers;
++
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++import static org.robolectric.Shadows.shadowOf;
++import static org.robolectric.util.ReflectionHelpers.ClassParameter.from;
++
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class M10RTrackingPreviewTest {
++    private static final String CAMERA = "0-5";
++    private static final Rect SHARP = new Rect(20, 75, 300, 435);
++    private MockedStatic<PhotonCamera> photon;
++    private MockedStatic<PreferenceKeys> preferences;
++    private GLPreview view;
++    private M10RViewfinder renderer;
++    private SurfaceTexture texture;
++    private Settings settings;
++
++    @Before public void open() {
++        Application app = RuntimeEnvironment.getApplication();
++        photon = mockStatic(PhotonCamera.class);
++        photon.when(PhotonCamera::getAppContext).thenReturn(app);
++        photon.when(PhotonCamera::getResourcesStatic).thenReturn(app.getResources());
++        photon.when(() -> PhotonCamera.getStringStatic(anyInt())).thenAnswer(i -> app.getString(i.getArgument(0)));
++        preferences = mockStatic(PreferenceKeys.class);
++        preferences.when(PreferenceKeys::getCameraID).thenReturn(CAMERA);
++        preferences.when(PreferenceKeys::getAfMode).thenReturn(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
++        settings = mock(Settings.class);
++        settings.mCameraID = CAMERA;
++        settings.selectedMode = CameraMode.PHOTO;
++        SettingsManager manager = mock(SettingsManager.class);
++        when(manager.getString(eq(SettingsManager.SCOPE_GLOBAL), anyString(), anyString()))
++                .thenAnswer(i -> i.getArgument(2));
++        when(manager.getString(SettingsManager.SCOPE_GLOBAL, RenderProfile.KEY, "M9")).thenReturn("M10R");
++        when(manager.getBoolean(eq(SettingsManager.SCOPE_GLOBAL), anyString(), anyBoolean()))
++                .thenAnswer(i -> i.getArgument(2));
++        photon.when(PhotonCamera::getSettings).thenReturn(settings);
++        photon.when(PhotonCamera::getSettingsManagerStatic).thenReturn(manager);
++
++        view = mock(GLPreview.class);
++        when(view.getResources()).thenReturn(app.getResources());
++        when(view.getContext()).thenReturn(app);
++        when(view.isAttachedToWindow()).thenReturn(true);
++        when(view.getWidth()).thenReturn(320);
++        when(view.getHeight()).thenReturn(520);
++        SurfaceHolder holder = mock(SurfaceHolder.class);
++        Surface surface = mock(Surface.class);
++        when(view.getHolder()).thenReturn(holder);
++        when(holder.getSurface()).thenReturn(surface);
++        when(surface.isValid()).thenReturn(true);
++        renderer = ReflectionHelpers.callConstructor(M10RViewfinder.class, from(GLPreview.class, view));
++        ReflectionHelpers.setField(view, "mRenderer", renderer);
++        doCallRealMethod().when(view).observeM10RTrackingFrame(anyInt(), anyString(), anyLong());
++        texture = mock(SurfaceTexture.class);
++        ReflectionHelpers.setField(renderer, "mSTexture", texture);
++        ReflectionHelpers.setField(renderer, "mGLInit", true);
++        ReflectionHelpers.setField(renderer, "mSharpProgram", 1);
++        ReflectionHelpers.setField(renderer, "hTex", new int[]{1});
++        renderer.onSurfaceChanged(null, 320, 520);
++        renderer.setSharpRect(SHARP);
++        renderer.setOrientation(90);
++        renderer.setMirror(true);
++        view.observeM10RTrackingFrame(1, CAMERA, 100);
++    }
++
++    @After public void close() {
++        TrackingGeometry g = current();
++        if (g != null) TrackingGeometry.clear(g.renderer);
++        preferences.close();
++        photon.close();
++    }
++
++    private TrackingGeometry current() { return TrackingGeometry.current(SystemClock.elapsedRealtimeNanos()); }
++
++    private void draw(long timestamp) {
++        when(texture.getTimestamp()).thenReturn(timestamp);
++        renderer.onFrameAvailable(texture);
++        renderer.onDrawFrame(null);
++    }
++
++    @Test public void aPersonInTheSharpFrameGetsABracketAndAfWithoutATap() {
++        checkAutomaticSubject("person");
++    }
++
++    @Test public void corroboratedCatsAndDogsUseTheSameNoTapPath() {
++        checkAutomaticSubject("cat");
++        checkAutomaticSubject("dog");
++    }
++
++    private void checkAutomaticSubject(String species) {
++        CameraFragment fragment = mock(CameraFragment.class);
++        CaptureController capture = mock(CaptureController.class);
++        CaptureController.TrackingFocus focus = mock(CaptureController.TrackingFocus.class);
++        when(fragment.getCaptureController()).thenReturn(capture);
++        when(capture.newTrackingFocus()).thenReturn(focus);
++        when(focus.valid()).thenReturn(true);
++        doAnswer(i -> {
++            Consumer<Boolean> submitted = i.getArgument(3);
++            submitted.accept(true);
++            return null;
++        }).when(focus).update(any(), anyFloat(), anyFloat(), any());
++        TrackingFocusView overlay = mock(TrackingFocusView.class);
++        when(overlay.getContext()).thenReturn(RuntimeEnvironment.getApplication());
++        HumanSubjectFocusController subjects = new HumanSubjectFocusController(fragment, view, overlay);
++
++        // Supply deterministic detector results. The real controller samples the drawn frame,
++        // admits the subject, positions the overlay and submits the continuous AF region.
++        Candidate detected = new Candidate(species, .91f, .25f, .25f, .55f, .61f);
++        Box target = Box.fromBody(detected);
++        TrackingSemanticDetector objects = mock(TrackingSemanticDetector.class);
++        when(objects.detect(any())).thenReturn(List.of(detected));
++        when(objects.peopleAtSecondScale(any())).thenReturn(List.of(target));
++        when(objects.admitPet(any(), any(), anyLong())).thenReturn(true);
++        HumanFaceLandmarkDetector detector = mock(HumanFaceLandmarkDetector.class);
++        when(detector.faceInput(any(), anyInt())).thenAnswer(i -> i.getArgument(0));
++        doAnswer(i -> {
++            Consumer<List<SubjectFocusPolicy.Face>> success = i.getArgument(1);
++            success.accept(List.of());
++            return null;
++        }).when(detector).process(any(), any(), any());
++        ExecutorService worker = mock(ExecutorService.class);
++        doAnswer(i -> { ((Runnable)i.getArgument(0)).run(); return null; }).when(worker).execute(any());
++        ReflectionHelpers.setField(subjects, "objectWorker", worker);
++        ReflectionHelpers.setField(subjects, "objects", objects);
++        ReflectionHelpers.setField(subjects, "detector", detector);
++        ReflectionHelpers.setField(subjects, "speciesLabel", mock(PetSpeciesLabel.class));
++        ReflectionHelpers.setField(subjects, "sceneDetectorUnavailable", true);
++        ReflectionHelpers.setField(subjects, "headUnavailable", true);
++        try (MockedStatic<PixelCopy> copies = mockStatic(PixelCopy.class)) {
++            copies.when(() -> PixelCopy.request(eq(view), eq(SHARP), any(Bitmap.class), any(), any()))
++                    .thenAnswer(i -> {
++                        PixelCopy.OnPixelCopyFinishedListener done = i.getArgument(3);
++                        done.onPixelCopyFinished(PixelCopy.SUCCESS);
++                        return null;
++                    });
++            subjects.start();
++            long sensorStart = SystemClock.elapsedRealtimeNanos();
++            for (int frame = 0; frame < 4; frame++) {
++                draw(sensorStart + frame * 200_000_000L);
++                shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200));
++            }
++            verify(overlay, atLeastOnce()).show(eq(SHARP.left + target.cx() * SHARP.width()),
++                    eq(SHARP.top + target.cy() * SHARP.height()), anyFloat(), anyFloat(), eq(false));
++            verify(focus, atLeastOnce()).update(any(TrackingGeometry.class), eq(target.aimX), eq(target.aimY), any());
++            TrackingGeometry g = current();
++            assertEquals(CAMERA, g.camera);
++            assertEquals("PHOTO", g.mode);
++            assertEquals(sensorStart + 600_000_000L, g.frameTime);
++            assertArrayEquals(new double[]{.75, .25}, g.sensorPoint(.25f, .25f), 1e-6);
++        } finally { subjects.close(); }
++    }
++
++    @Test public void tapUsesTheSameTrackingHandleAndRejectsTheLetterbox() {
++        CameraFragment fragment = mock(CameraFragment.class);
++        CaptureController capture = mock(CaptureController.class);
++        CaptureController.TrackingFocus focus = mock(CaptureController.TrackingFocus.class);
++        when(fragment.getCaptureController()).thenReturn(capture);
++        when(capture.newTrackingFocus()).thenReturn(focus);
++        when(focus.valid()).thenReturn(true);
++        FocusTrackingController taps = new FocusTrackingController(fragment, view, mock(TrackingFocusView.class));
++        try {
++            taps.start();
++            draw(101);
++            assertFalse(taps.tap(160, 40, true));
++            assertTrue(taps.tap(160, 255, true));
++            verify(focus).enableArbitraryCadence();
++            assertTrue(taps.hasExplicitTrackingTarget());
++        } finally { taps.close(); }
++    }
++
++    @Test public void sessionAndLensSwitchRequirePixelsFromTheNewStream() {
++        draw(100);
++        TrackingGeometry old = current();
++        assertNotNull(old);
++        settings.mCameraID = "0-3";
++        draw(110);
++        assertNull(current());
++        view.observeM10RTrackingFrame(2, "0-3", 200);
++        draw(199);
++        assertNull(current());
++        settings.selectedMode = CameraMode.MOTION;
++        draw(200);
++        TrackingGeometry next = current();
++        assertEquals("0-3", next.camera);
++        assertEquals("MOTION", next.mode);
++        assertFalse(old.same(next));
++        TrackingGeometry.clear(old.renderer);
++        assertSame(next, current());
++        renderer.beginSettleTracking();
++        assertNull(current());
++        renderer.onDrawFrame(null);
++        assertNull(current());
++        for (int i = 0; i < M10RViewfinder.ISZ_SETTLE_FRAMES; i++) {
++            renderer.onFrameAvailable(texture);
++        }
++        when(texture.getTimestamp()).thenReturn(300L);
++        renderer.onDrawFrame(null);
++        assertEquals(300L, current().frameTime);
++    }
++
++    @Test public void redrawsDoNotRefreshStalePixelsAndManualFocusYieldsTheRegion() {
++        draw(100);
++        assertNotNull(current());
++        ShadowSystemClock.advanceBy(Duration.ofMillis(501));
++        renderer.onDrawFrame(null);
++        assertNull(current());
++        draw(101);
++        assertNotNull(current());
++        renderer.setFocusMagnifier(FocusMagnifier.FULL.nextAt(.8f, .3f));
++        draw(102);
++        assertNull(current());
++        renderer.setFocusMagnifier(FocusMagnifier.FULL);
++        ManualModeConsole manual = mock(ManualModeConsole.class);
++        renderer.setManualModeConsole(manual);
++        when(manual.isManualFocusModeActive()).thenReturn(true);
++        draw(103);
++        assertNull(current());
++        when(manual.isManualFocusModeActive()).thenReturn(false);
++        draw(104);
++        assertNotNull(current());
++        settings.selectedMode = CameraMode.VIDEO;
++        draw(105);
++        assertNull(current());
++    }
++}
