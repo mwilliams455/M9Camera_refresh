@@ -155,6 +155,10 @@ if __name__ == "__main__":
         SUITES["RendererSwitchLifecycleTest"] = 6
     if switch_tests.is_file() and "compactExposureAndSheetUseTheSameCameraAndShutter" in switch_tests.read_text():
         SUITES["RendererSwitchLifecycleTest"] = 7
+    if switch_tests.is_file() and "m10rOpensAfterSelectionAndAgainOnRecreation" in switch_tests.read_text():
+        SUITES["RendererSwitchLifecycleTest"] = 8
+    if (switch_tests.parent / "M10RTrackingPreviewTest.java").is_file():
+        SUITES["M10RTrackingPreviewTest"] = 5
     if switch_tests.is_file() and "checkZoomPane" in switch_tests.read_text():
         SUITES["MonoProfilesUiTest"] = 2
     memory_suite = preview_tests / "M9MeterMemoryTest.java"
