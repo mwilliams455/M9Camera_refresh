@@ -1,0 +1,484 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 28d80f0ef77812c3e313b8887c6a7c8e8e48add8..5de09580522cec1e41d12a1b936e2e9ed4c82fb4 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27379
++        versionCode 27380
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '3.79-m10r-dng-colour'
++        versionName '3.80-m10r-spot-wb'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_3.79_M10RDngColour-${variant.name}.apk"
++            outputFileName = "M9Cam_3.80_M10RSpotWB-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 513dccdf913a6b7667c5d01fdac8c28bfedb816e..aa6aeaab2094df4d87b82655de62e67cb8edbf62 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -930,6 +930,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             // Resume from a new preview observation, without pausing repeating preview.
+             if (mState == STATE_WAITING_EXPOSURE_PLAN1A
+                     && !com.particlesdevs.photoncamera.renderprofile.RenderProfile.isMonochrom()
++                    && !CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode)
+                     && getM9DisplayedExposurePlan1A(SystemClock.elapsedRealtimeNanos()) != null) {
+                 mState = STATE_PICTURE_TAKEN;
+                 captureStillPicture();
+@@ -2224,9 +2225,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         zoomDrivenLensSwitch = req.zoomDriven;
+         armOrCancelIszTransition();
+         CameraFragment.mSelectedMode = PhotonCamera.getSettings().selectedMode;
+-        if (paramController != null) {
+-            paramController.onCameraChanged();
+-        }
++        // A RAW measurement can finish on the UI thread after this device has closed.
++        com.particlesdevs.photoncamera.control.SpotWhiteBalanceHelper.cancelPendingMeasurement();
+         final int token = openToken.incrementAndGet(); // invalidate callbacks of any previous open
+         mCameraOpening.set(false); // the device is closed below before reopening
+         boolean locked = false;
+@@ -2966,7 +2966,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         CameraCharacteristics characteristics = this.mCameraCharacteristicsMap.get(cameraId);
+         mCameraCharacteristics = characteristics;
+         if (paramController != null) {
+-            paramController.onCameraChanged();
++            String sensorId = isVideoLogicalActive() && mLogicalMemberPhysical != null
++                    && !mLogicalMemberPhysical.isEmpty() ? mLogicalMemberPhysical : cameraId;
++            paramController.onCameraChanged(sensorId);
+         }
+         // Re-anchor the active lens choice; the lens/facing model itself is fed
+         // from the lens-data map by CameraFragment on reopen. Skipped in video
+@@ -4442,7 +4444,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         final int failedGeneration = previewSessionGeneration.incrementAndGet();
+         CameraCaptureSession failedSession = mCaptureSession;
+         mCaptureSession = null;
+-        if (m10Drive != null) { m10Drive.failed(); m10Drive=null; }
++        failM10RDrive();
+         activeStillCapture = null;
+         burst = false;
+         mState = STATE_PREVIEW;
+@@ -4465,11 +4467,25 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+ 
+     void requestStillRecovery() { scheduleCameraRecovery(); }
+ 
+-    /** MONOPLANWAIT1A: a temporary plan gap is not a failed sensor capture. */
++    private void failM10RDrive() {
++        M10RDrive.Frame frame = m10Drive;
++        m10Drive = null;
++        if (frame != null) frame.failed();
++    }
++
++    boolean prepareM10RExposureReadiness(StillCaptureAttempt attempt, M10RHostPreview.Pair pair) {
++        return prepareExposureReadiness(attempt, pair != null, true);
++    }
++
+     boolean prepareMonoExposureReadiness(StillCaptureAttempt attempt, boolean required,
+             MonoExposurePlan1A plan) {
++        return prepareExposureReadiness(attempt, !required || plan != null, false);
++    }
++
++    // Both renderers can briefly lose a current exposure before submitting a still.
++    private boolean prepareExposureReadiness(StillCaptureAttempt attempt, boolean ready, boolean m10r) {
+         if (attempt != null && !isCurrentStill(attempt)) return false;
+-        if (!required || plan != null) {
++        if (ready) {
+             if (attempt != null && attempt.exposurePlanDeadlineMs >= 0L) {
+                 attempt.exposurePlanDeadlineMs = -1L;
+                 // Retire the retry before entering request/session preparation.
+@@ -4480,21 +4496,23 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         }
+         if (attempt == null) {
+             // Existing non-ordinary capture modes do not use StillCaptureAttempt.
+-            recordMonoExposureReadinessFailure1B(null);
++            if (m10r) failM10RDrive();
++            else recordMonoExposureReadinessFailure1B(null);
+             mState = STATE_PREVIEW;
+             unlockFocus();
+-            cameraEventsListener.onProcessingError(monoExposureReadinessError1D());
++            cameraEventsListener.onProcessingError(m10r ? M10R_EXPOSURE_WAIT_MESSAGE : monoExposureReadinessError1D());
+             return false;
+         }
+         if (attempt.submitted) return false;
+         long now = SystemClock.elapsedRealtime();
+         if (attempt.exposurePlanDeadlineMs < 0L) {
+             attempt.exposurePlanDeadlineMs = now + 1000L;
+-            Log.d(TAG, "MONOPLANWAIT1A waiting for a valid current exposure plan");
++            Log.d(TAG, "Waiting for a fresh preview exposure before submitting the still");
+         }
+         attempt.cancelDeadline();
+         if (now >= attempt.exposurePlanDeadlineMs) {
+-            rejectUnsubmittedExposurePlan(attempt);
++            if (m10r) rejectUnsubmittedExposurePlan(attempt, true);
++            else rejectUnsubmittedExposurePlan(attempt);
+             return false;
+         }
+         mState = STATE_WAITING_EXPOSURE_PLAN1A;
+@@ -4507,29 +4525,41 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     || mState != STATE_WAITING_EXPOSURE_PLAN1A) return;
+             if (session != mCaptureSession || preview != mPreviewRequestBuilder
+                     || attempt.handler != mBackgroundHandler
+-                    || !com.particlesdevs.photoncamera.renderprofile.RenderProfile.isMonochrom()) {
++                    || (m10r ? !CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode)
++                            || (m10Drive != null && !m10Drive.maySubmit())
++                        : !com.particlesdevs.photoncamera.renderprofile.RenderProfile.isMonochrom())) {
+                 cancelPendingStill();
+                 return;
+             }
+-            // MONOPLANWAIT1B: perform the final selection before deciding the budget expired.
+-            // A current plan may have arrived since the previous 33 ms poll. If still absent,
+-            // prepareMonoExposureReadiness rejects against the same, unextended deadline.
++            // Check once more at the deadline in case a frame arrived after the last poll.
+             mState = STATE_PICTURE_TAKEN;
+-            retryMonoStillCapture(attempt);
++            if (m10r) retryM10RStillCapture(attempt);
++            else retryMonoStillCapture(attempt);
+         };
+         if (!attempt.handler.postDelayed(attempt.deadline, Math.min(33L, deadlineMs - now)))
+             failStillCapture(attempt, "Camera stopped before exposure preparation.");
+         return false;
+     }
+ 
++    private static final String M10R_EXPOSURE_WAIT_MESSAGE = "M10-R waiting for the active camera's exposure";
++
++    void retryM10RStillCapture(StillCaptureAttempt attempt) {
++        if (isCurrentStill(attempt) && !attempt.submitted) captureStillPicture();
++    }
++
+     void retryMonoStillCapture(StillCaptureAttempt attempt) {
+         if (isCurrentStill(attempt) && !attempt.submitted) captureStillPictureMono();
+     }
+ 
+     /** No still was submitted, so there is no orphan RAW requiring session recovery. */
+     void rejectUnsubmittedExposurePlan(StillCaptureAttempt attempt) {
++        rejectUnsubmittedExposurePlan(attempt, false);
++    }
++
++    private void rejectUnsubmittedExposurePlan(StillCaptureAttempt attempt, boolean m10r) {
+         if (!isCurrentStill(attempt) || attempt.submitted || !attempt.finish()) return;
+-        recordMonoExposureReadinessFailure1B(attempt);
++        if (m10r) failM10RDrive();
++        else recordMonoExposureReadinessFailure1B(attempt);
+         attempt.exposurePlanDeadlineMs = -1L;
+         activeStillCapture = null;
+         burst = false;
+@@ -4538,7 +4568,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         abortMonoBracket1H();
+         unlockFocus();
+         cameraEventsListener.onCaptureSequenceCompleted(null);
+-        cameraEventsListener.onProcessingError(monoExposureReadinessError1D());
++        cameraEventsListener.onProcessingError(m10r ? M10R_EXPOSURE_WAIT_MESSAGE : monoExposureReadinessError1D());
+     }
+ 
+     // MONODIAGEXPORT1C: one immutable, small record per controller; no pixels or frame history.
+@@ -4649,6 +4679,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         retireTouchFocusForManual();
+         StillCaptureAttempt attempt = activeStillCapture;
+         if (attempt == null || !attempt.finish()) return;
++        if (!attempt.submitted) failM10RDrive();
+         activeStillCapture = null;
+         burst = false;
+         mState = STATE_PREVIEW;
+@@ -5600,10 +5631,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             final boolean m10Port = shutterSettings.profile == com.particlesdevs.photoncamera.renderprofile.RenderProfile.M10R;
+             final boolean plannedCapture1A = !m10Port && paramController.useM9ExposurePlan1A();
+             final M10RHostPreview.Pair m10Pair = m10Port ? M10RHostPreview.shutter(mCaptureSession,physicalID) : null;
+-            if (m10Port && m10Pair == null) {
+-                if (attempt != null) failStillCapture(attempt,"M10-R waiting for the active camera's exposure");
+-                return;
+-            }
++            if (m10Port && !prepareM10RExposureReadiness(attempt, m10Pair)) return;
+             final long shutterDrawLockNs1A = m9LivePairShutterElapsedNs1P > 0L
+                     ? m9LivePairShutterElapsedNs1P : SystemClock.elapsedRealtimeNanos();
+             final M9ExposurePlan1A latestCameraPlan1A = plannedCapture1A
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RHostPreview.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RHostPreview.java
+index a290ad07a8e185d8e3e31af68d52d8f419374594..8252bf98d2d27e369fb915f4d23d018f4bbfaaf4 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RHostPreview.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RHostPreview.java
+@@ -29,7 +29,7 @@ public final class M10RHostPreview {
+         int fixedIso = Math.max(0, manualIso);
+         long fixedTime = Math.max(0, manualTime);
+         boolean manual = fixedTime > 0 && fixedIso > 0;
+-        String controls = contrast.name() + "/" + saturation.name() + "/" + meter.key() + auto.controlKey()
++        String controls = contrast.name() + "/" + meter.key() + auto.controlKey()
+                 + "/" + fixedIso + "/" + fixedTime + "/" + userEv;
+         Integer comp = result.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION);
+         Rational step = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
+index ffb407588ba678ebae790cdc4cf0b6a12888baa9..6b3297517368a7c778825163531f28a4f8897f30 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
+@@ -221,7 +221,9 @@ public final class M10RPreviewState1A {
+         }
+         currentOwner=o.owner;currentControls=o.controls;currentKey=o.key;currentWhiteBalanceKey=o.whiteBalanceKey;
+         currentContrast4B=o.contrast4B;
+-        if (currentSaturation == null) currentSaturation=o.saturation;
++        // The host snapshots the selected look on each accepted camera callback.
++        // Retire an earlier colour transform without invalidating the exposure plan.
++        currentSaturation=o.saturation;
+         frames.addLast(o);while(frames.size()>48)frames.removeFirst();
+         if(o.captureEvidence&&(captureReference==null||o.timestamp>captureReference.timestamp))
+             captureReference=o;
+@@ -280,10 +282,6 @@ public final class M10RPreviewState1A {
+         rejectedResults++;lastRejected=reason==null?"unspecified_incomplete_result":reason;
+         unavailable("preview_result_incomplete");
+     }
+-    /** Colour preferences can change while the current meter reference and plan are still valid. */
+-    public static synchronized void selectSaturation(M10RSaturation level) {
+-        currentSaturation=level;
+-    }
+     public static synchronized boolean current(Observation o) {
+         return currentExposure(o) && o.saturation==currentSaturation;
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/manual/ParamController.java b/app/src/main/java/com/particlesdevs/photoncamera/manual/ParamController.java
+index df35aa28cb3658476d1c43edcb69084d05fab7cb..1a4a1604f42a8de8df37da659efa1da0ea291121 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/manual/ParamController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/manual/ParamController.java
+@@ -59,6 +59,7 @@ public class ParamController implements Observer {
+     private static final String TAG = "ParamController";
+     private final CaptureController captureController;
+     private ManualParamModel manualParamModel;
++    private String whiteBalanceCameraId;
+ 
+     public ParamController(@NonNull CaptureController captureController) {
+         this.captureController = captureController;
+@@ -336,7 +337,9 @@ public class ParamController implements Observer {
+     /**
+      * Resets sensor-specific spot gains when switching cameras, preserving target Kelvin (MWB).
+      */
+-    public void onCameraChanged() {
++    public void onCameraChanged(String sensorId) {
++        if (sensorId != null && sensorId.equals(whiteBalanceCameraId)) return;
++        whiteBalanceCameraId = sensorId;
+         this.isSpotWb = false;
+         this.spotTintStr = "";
+         this.spotGains = null;
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/MonoExposureReadinessTest.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/MonoExposureReadinessTest.java
+index 249647d9275c239eb0840fd1894fbdbac1d1dfde..90f1b5211852e55eaeb69364da92307be39ef9b5 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/capture/MonoExposureReadinessTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/MonoExposureReadinessTest.java
+@@ -2,9 +2,16 @@ package com.particlesdevs.photoncamera.capture;
+ 
+ import android.app.Application;
+ import android.hardware.camera2.*;
++import android.hardware.camera2.params.ColorSpaceTransform;
++import android.hardware.camera2.params.RggbChannelVector;
+ import android.os.Handler;
+ import android.os.Looper;
+ import com.particlesdevs.photoncamera.api.CameraEventsListener;
++import com.particlesdevs.photoncamera.api.CameraMode;
++import com.particlesdevs.photoncamera.api.Settings;
++import com.particlesdevs.photoncamera.manual.ParamController;
++import com.particlesdevs.photoncamera.m10r.M10RDrive;
++import com.particlesdevs.photoncamera.m10r.M10RHostPreview;
+ import com.particlesdevs.photoncamera.app.PhotonCamera;
+ import com.particlesdevs.photoncamera.control.TouchFocus;
+ import com.particlesdevs.photoncamera.monochrom.exposure.MonoExposurePlan1A;
+@@ -320,4 +327,89 @@ public class MonoExposureReadinessTest {
+         }
+     }
+ 
++
++    private final java.util.concurrent.atomic.AtomicReference<M10RHostPreview.Pair> m10rReading =
++            new java.util.concurrent.atomic.AtomicReference<>();
++
++    private StillCaptureAttempt waitForM10R() {
++        Settings settings = mock(Settings.class);
++        settings.selectedMode = CameraMode.PHOTO;
++        photon.when(PhotonCamera::getSettings).thenReturn(settings);
++        render.when(RenderProfile::selected).thenReturn(RenderProfile.M10R);
++        render.when(RenderProfile::isMonochrom).thenReturn(false);
++        doCallRealMethod().when(controller).prepareM10RExposureReadiness(any(), any());
++        doAnswer(call -> {
++            if (controller.prepareM10RExposureReadiness(call.getArgument(0), m10rReading.get())) resumed++;
++            return null;
++        }).when(controller).retryM10RStillCapture(any());
++        StillCaptureAttempt shot = begin();
++        assertFalse(controller.prepareM10RExposureReadiness(shot, null));
++        return shot;
++    }
++
++    @Test public void m10rResumesOnceWhenCurrentExposureArrives() {
++        StillCaptureAttempt shot = waitForM10R();
++        Runnable oldRetry = shot.deadline;
++        advance(990);
++        m10rReading.set(new M10RHostPreview.Pair(66666667L, 442));
++        advance(10);
++        oldRetry.run();
++        assertTrue(controller.isCurrentStill(shot));
++        assertEquals(1, resumed);
++        verify(session, never()).close();
++        verify(events, never()).onProcessingError(any());
++    }
++
++    @Test public void m10rExposureTimeoutReleasesDriveAndKeepsCameraOpen() {
++        M10RDrive.Frame drive = mock(M10RDrive.Frame.class);
++        when(drive.maySubmit()).thenReturn(true);
++        set("m10Drive", drive);
++        StillCaptureAttempt shot = waitForM10R();
++        advance(1000);
++        assertFalse(controller.isCurrentStill(shot));
++        assertFalse(shot.submitted);
++        assertEquals(0, resumed);
++        verify(drive).failed();
++        verify(controller).unlockFocus();
++        verify(session, never()).close();
++        verify(controller, never()).requestStillRecovery();
++        verify(events).onProcessingError("M10-R waiting for the active camera's exposure");
++        assertNotNull(begin());
++    }
++
++    @Test public void switchingCamerasDuringM10rWaitCancelsOriginalShot() {
++        StillCaptureAttempt shot = waitForM10R();
++        render.when(RenderProfile::selected).thenReturn(RenderProfile.M9);
++        m10rReading.set(new M10RHostPreview.Pair(66666667L, 442));
++        advance(33);
++        assertFalse(controller.isCurrentStill(shot));
++        assertEquals(0, resumed);
++        verify(controller, never()).requestStillRecovery();
++    }
++
++    @Test public void sameSensorRefreshRetainsMeasuredSpotGainsAndTint() {
++        ParamController controls = new ParamController(controller);
++        var gains = new RggbChannelVector(1.4f, 1f, 1f, 2.1f);
++        var matrix = new ColorSpaceTransform(new int[]{
++                1, 1, 0, 1, 0, 1,
++                0, 1, 1, 1, 0, 1,
++                0, 1, 0, 1, 1, 1
++        });
++        controls.onCameraChanged("0");
++        controls.setSpotWB(3327, "M+8.9", gains, matrix);
++        controls.onCameraChanged("0");
++        controls.setWB(3350); // Console echoes its nearest 50 K position.
++        assertTrue(controls.isSpotWb);
++        assertEquals(3327, controls.WB);
++        assertEquals("M+8.9", controls.spotTintStr);
++        assertSame(gains, controls.spotGains);
++        assertSame(matrix, controls.spotTransform);
++        assertEquals(gains, preview.get(CaptureRequest.COLOR_CORRECTION_GAINS));
++        assertEquals(matrix, preview.get(CaptureRequest.COLOR_CORRECTION_TRANSFORM));
++        controls.onCameraChanged("2");
++        assertFalse(controls.isSpotWb);
++        assertNull(controls.spotGains);
++        assertNull(controls.spotTransform);
++        assertEquals("", controls.spotTintStr);
++    }
+ }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPreviewControlsTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPreviewControlsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4debdbcbb125644d3b2c2a4bc28fe222fb2f16e7
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPreviewControlsTest.java
+@@ -0,0 +1,97 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.app.Application;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureRequest;
++import android.hardware.camera2.CaptureResult;
++import android.hardware.camera2.params.RggbChannelVector;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.settings.PreferenceKeys;
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.mockito.MockedStatic;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class M10RPreviewControlsTest {
++    private final Object session = new Object();
++    private MockedStatic<PhotonCamera> photon;
++    private MockedStatic<PreferenceKeys> preferences;
++    private CameraCharacteristics characteristics;
++    private long timestamp;
++
++    @Before public void setUp() {
++        Application context = org.robolectric.RuntimeEnvironment.getApplication();
++        photon = mockStatic(PhotonCamera.class);
++        photon.when(PhotonCamera::getResourcesStatic).thenReturn(context.getResources());
++        photon.when(PhotonCamera::getAppContext).thenReturn(context);
++        photon.when(() -> PhotonCamera.getStringStatic(anyInt())).thenAnswer(i -> context.getString(i.getArgument(0)));
++        preferences = mockStatic(PreferenceKeys.class);
++        preferences.when(PreferenceKeys::getM10RContrastValue).thenReturn("standard");
++        preferences.when(PreferenceKeys::getM10RMaximumAutoIso).thenReturn("1600");
++        preferences.when(PreferenceKeys::getM10RMaximumExposureTime).thenReturn("1/f");
++        characteristics = mock(CameraCharacteristics.class);
++        M10RPreviewState1A.clear(null);
++    }
++
++    @After public void tearDown() {
++        M10RPreviewState1A.clear(null);
++        preferences.close();
++        photon.close();
++    }
++
++    private M10RPreviewState1A.Observation deliver(String saturation, RggbChannelVector gains, int iso) {
++        preferences.when(PreferenceKeys::getM10RSaturationValue).thenReturn(saturation);
++        CaptureRequest request = mock(CaptureRequest.class);
++        when(request.get(CaptureRequest.CONTROL_AWB_MODE)).thenReturn(gains == null
++                ? CaptureRequest.CONTROL_AWB_MODE_AUTO : CaptureRequest.CONTROL_AWB_MODE_OFF);
++        when(request.get(CaptureRequest.COLOR_CORRECTION_GAINS)).thenReturn(gains);
++        CaptureResult frame = mock(CaptureResult.class);
++        when(frame.getRequest()).thenReturn(request);
++        when(frame.get(CaptureResult.SENSOR_TIMESTAMP)).thenReturn(++timestamp);
++        when(frame.get(CaptureResult.SENSOR_EXPOSURE_TIME)).thenReturn(66666667L);
++        when(frame.get(CaptureResult.SENSOR_SENSITIVITY)).thenReturn(iso);
++        when(frame.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION)).thenReturn(0);
++        M10RHostPreview.observe(session, "0", characteristics, frame, 0L, 0, 0.0);
++        return M10RPreviewState1A.latestObservation();
++    }
++
++    @Test public void allSaturationChangesReplacePreviewColourAndKeepExposureAvailable() {
++        var current = deliver("standard", null, 430);
++        long exposureEpoch = M10RPreviewState1A.identityEpoch161();
++        for (String level : new String[]{"low", "high", "standard"}) {
++            var previous = current;
++            var previousColour = new M10RPreviewColour1A.Frame(previous, true, "test", null, null, null);
++            current = deliver(level, null, previous.iso + 1);
++            assertSame(current, M10RPreviewState1A.forTexture(current.timestamp, current.observedNs));
++            assertNull(M10RPreviewColour1A.available(previousColour, null, current, current.observedNs));
++            assertEquals(exposureEpoch, M10RPreviewState1A.identityEpoch161());
++            assertEquals(new M10RHostPreview.Pair(66666667L, current.iso), M10RHostPreview.shutter(session, "0"));
++        }
++        assertNull(M10RHostPreview.shutter(session, "2"));
++        assertNull(M10RHostPreview.shutter(new Object(), "0"));
++    }
++
++    @Test public void lowThenSpotWhiteRejectsOldDrawAndAcceptsTheNewPhysicalFrame() {
++        var auto = deliver("standard", null, 430);
++        var low = deliver("low", null, 435);
++        M10RHostPreview.drawn(low, 1.0);
++        var spot = deliver("low", new RggbChannelVector(1.4f, 1f, 1f, 2.1f), 442);
++        assertNotEquals(auto.whiteBalanceKey, spot.whiteBalanceKey);
++        assertFalse(M10RPreviewState1A.current(low));
++        assertSame(spot, M10RPreviewState1A.forTexture(spot.timestamp, spot.observedNs));
++        M10RHostPreview.drawn(low, 1.0);
++        assertEquals(new M10RHostPreview.Pair(66666667L, 442), M10RHostPreview.shutter(session, "0"));
++        var colour = new M10RPreviewColour1A.Frame(spot, true, "spot", null, null, null);
++        var next = deliver("low", new RggbChannelVector(1.4f, 1f, 1f, 2.1f), 443);
++        assertSame(colour, M10RPreviewColour1A.available(colour, null, next, next.observedNs));
++        M10RPreviewState1A.clear(session);
++        assertNull(M10RHostPreview.shutter(session, "0"));
++    }
++}
