@@ -111,7 +111,7 @@ if __name__ == "__main__":
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/processing/M10RDngLookTest.java").is_file():
         SUITES.update(M10RDngLookTest=3, M10RRawSaveTest=8)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPreviewControlsTest.java").is_file():
-        SUITES.update(M10RPreviewControlsTest=3, MonoExposureReadinessTest=30)
+        SUITES.update(M10RPreviewControlsTest=2, MonoExposureReadinessTest=31)
     meter_suite = args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9TrackedSubjectMeterTest.java"
     if meter_suite.is_file():
         SUITES["M9TrackedSubjectMeterTest"] = 9 if "twoIndependentBrightFaceFramesProtectHighlightsOnce" in meter_suite.read_text() else 5
