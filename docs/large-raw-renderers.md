@@ -1,0 +1,64 @@
+# Large-RAW checklist for renderers
+
+M9Cam can be switched to the main camera's 50 MP full-resolution readout (8192 x 6144). Every
+still renderer must take it: M9 colour, Monochrom, M10-R and any renderer added later. This
+checklist says what that takes. `scripts/ci/large_raw_check.py` enforces rules 1, 2, 5 and 6 on
+every build, and the golden render enforces rule 8 for M9 colour and Monochrom.
+
+Memory scales with the frame. Each byte per pixel of working memory costs 12.6 MB at 12.5 MP and
+50 MB at 50 MP.
+
+## Rules
+
+1. **Accept an 8192-pixel long side.** Check the RAW against `MAX_RAW_LONG_SIDE` (8192), not the
+   4096 x 3072 design size. Limits that only scale or clamp, such as the exposure meter's
+   1600-pixel image, are fine.
+2. **Keep whole-frame working buffers out of the Java heap.** The app's Java heap is about
+   512 MB in all (`largeHeap`). On Android, `ByteBuffer.allocateDirect` is backed by that heap, so
+   a 50 MP RGB16 plane from it uses 300 MB of it. Allocate whole-frame buffers with
+   `M9NativeFrameBuffer` instead.
+3. **Do not add another whole-frame Java array.** M9 colour and Monochrom keep one: the
+   normalised RAW `short[]` (2 bytes per pixel), because Java lens shading and the pinned
+   `libmonocolor` read it.
+4. **Read Java arrays in place from native code.** Use `Get<Type>ArrayElements` released with
+   `JNI_ABORT`, or a direct buffer. A `Get<Type>ArrayRegion` copy of a whole frame doubles that
+   frame's memory. Android's runtime hands out large arrays without copying.
+5. **Close what you allocate, as soon as possible.** Close an `M9NativeFrameBuffer` in a
+   `finally`, after every OpenCV `Mat` that wraps it is released. Free finished bitmaps once the
+   JPEG and DNG review are made, as M10-R does.
+6. **Admit photographs through the shared capture budget.** Use `M9PrimaryRenderQueue` or
+   `MonoSaveQueue`, or read `RawCaptureBudget` in your own queue (a class named `...SaveQueue`
+   or `...RenderQueue`). At 50 MP the budget allows two photographs in flight instead of three.
+7. **Work in bands where the algorithm allows.** AMaZE converts one 256-row band window at a
+   time (3.81) instead of the whole frame.
+8. **Prove it in the golden render.** Add a 12.5 MP case and a 50 MP case to
+   `scripts/ci/golden/M9GoldenRenderTest.java`. The 50 MP colour chart must match the 12.5 MP one
+   to within 1 code value per patch. A change that is not meant to alter the look must leave
+   every pinned hash unchanged.
+
+## Not yet checked on a device
+
+- **Pixel-tuned settings.** Sharpening radii, detail scales and the noise model are tuned in
+  pixels on the 12.5 MP readout. At 50 MP the same radius covers a quarter of the area, and the
+  remosaiced readout's noise is not the 12.5 MP sensor's. Check each renderer on a 50 MP device
+  capture before relying on it.
+- **DNG noise filter.** The M9 DNG noise filter stays off above 32 MP, so a 50 MP DNG is written
+  unfiltered. It should be switched on only after it has been checked on a 50 MP device readout.
+
+## Where things stand (3.82)
+
+Java heap used by one M9 colour or Monochrom still render:
+
+| | 12.5 MP | 50 MP |
+|---|---|---|
+| 3.81: normalised RAW (2 B/px) + RGB16 plane from `allocateDirect` (6 B/px) | 100 MB | 400 MB, had the 4096 limit not turned 50 MP away |
+| 3.82: normalised RAW only; the RGB16 plane is in native memory and freed at once | 25 MB | 100 MB |
+
+In 3.82 the M9 noise and demosaic step also reads the normalised RAW in place, instead of copying
+it into native memory (2 B/px: 25 MB at 12.5 MP, 100 MB at 50 MP).
+
+M10-R already used native memory for its working planes; 3.81 removed its whole-frame float
+conversion and its Java RAW copy.
+
+The M9 live RAW preview is switched off (`M9LivePreview1A.ENABLED`). Zero-shutter-lag RAW buffering
+is never used by an M9-pipeline camera (`CaptureController.isZslMode`).

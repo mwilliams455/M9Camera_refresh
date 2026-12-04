@@ -29,7 +29,8 @@ for attempt in 1 2 3; do
     if (cd "$tree" && M9_GOLDEN_NATIVES="$natives" LD_LIBRARY_PATH="$natives${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
             M9_GOLDEN_EXPECTED="$here/expected.json" M9_GOLDEN_RECORD="$report/actual.json" \
             M9_GOLDEN_PREVIEW="$report/preview" JAVA_TOOL_OPTIONS="$tool_options" \
-            bash gradlew :app:testDebugUnitTest --tests '*M9GoldenRenderTest' --no-daemon --max-workers=2); then
+            bash gradlew --init-script "$here/test-heap.gradle" :app:testDebugUnitTest --tests '*M9GoldenRenderTest' \
+                --no-daemon --max-workers=2); then
         break
     fi
     if [ -f "$xml" ] && ! grep -q 'Failed to fetch maven artifact' "$xml"; then

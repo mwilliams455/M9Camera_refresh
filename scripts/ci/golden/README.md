@@ -1,4 +1,4 @@
-# Golden render check (M9GOLDENRENDER369)
+# Golden render check (M9GOLDENRENDER382)
 
 This check proves that a change to the app leaves the M9 colour and Monochrom looks exactly as
 they were. It renders fixed synthetic RAW scenes through both cameras' production still cores
@@ -22,7 +22,8 @@ characterisation. Scenes:
 - **midtones:** a dim scene without highlights.
 
 The test also covers portrait orientation, 2x digital zoom (both cameras) and an M9 exposure
-plan (automatic modes). It calls each renderer's `renderNativeSourceProduction1P`, the call the
+plan (automatic modes). Since 3.82 each camera also renders the colour chart from an 8192 x 6144
+RAW, the main camera's 50 MP full-resolution readout. It calls each renderer's `renderNativeSourceProduction1P`, the call the
 capture path makes, by reflection, so the app itself contains no test hooks. Look settings are
 at their first-run defaults.
 
@@ -31,7 +32,10 @@ The test also checks the harness itself:
 - each camera renders the same input identically twice;
 - a single flipped RAW bit changes the output;
 - the exposure plan changes the mid-tone render;
-- no render is blank or flat, so a broken render is never pinned.
+- no render is blank or flat, so a broken render is never pinned;
+- each camera's 50 MP chart matches its 12.5 MP chart: the mean colour of the middle of every
+  patch differs by at most 1 code value (8-bit). At 3.82 the largest difference is 0.26 for M9
+  colour and 0.03 for Monochrom.
 
 ## How it runs on a desktop machine
 
@@ -48,6 +52,8 @@ The test also checks the harness itself:
   could not run, because the build failed or Robolectric could not download its Android
   runtime, it tries twice more, fetching from Google's mirror of Maven Central. A check that
   ran keeps its verdict.
+- `test-heap.gradle` gives the test JVM a 3 GB heap for the 50 MP renders: Robolectric keeps
+  a bitmap's pixels in a Java array. It applies to this check only.
 
 Robolectric supplies the Android framework, and Mockito fakes the Camera2 metadata the cores
 read.
@@ -64,8 +70,8 @@ Needs a full JDK (with AWT, for OpenCV's JNI detection), ant, cmake, g++ and the
 
 ```sh
 bash scripts/ci/golden/build_opencv.sh ~/.cache/m9-golden-opencv
-python3 scripts/ci/prepare_368.py /tmp/m9
-bash scripts/ci/golden/run.sh /tmp/m9/PhotonCamera_368 ~/.cache/m9-golden-opencv/libopencv_java4130.so /tmp/golden-report
+python3 scripts/ci/prepare_382.py /tmp/m9
+bash scripts/ci/golden/run.sh /tmp/m9/PhotonCamera_382 ~/.cache/m9-golden-opencv/libopencv_java4130.so /tmp/golden-report
 ```
 
 ## When the look changes on purpose
