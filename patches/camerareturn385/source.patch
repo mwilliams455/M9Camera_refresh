@@ -1,0 +1,866 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index b8a586446b4124fb1b0f546c30e2512be8321989..427559f8bee90e7f0c199a0a017100028589df21 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27384
++        versionCode 27385
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '3.84-camera-startup'
++        versionName '3.85-camera-return'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_3.84_CameraStartup-${variant.name}.apk"
++            outputFileName = "M9Cam_3.85_CameraReturn-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CameraReturnWatch.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CameraReturnWatch.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..21d9962053f1cbf535c50221e8c56eef3c733b6b
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CameraReturnWatch.java
+@@ -0,0 +1,87 @@
++package com.particlesdevs.photoncamera.capture;
++
++import android.hardware.camera2.CameraManager;
++import android.os.Handler;
++
++import androidx.annotation.NonNull;
++
++import java.util.HashSet;
++import java.util.Set;
++
++/**
++ * Tells M9Cam when Android offers a camera again while it waits for one. On registration
++ * Android first reports every camera it already offers; those are only recorded. A camera
++ * reported after that, either new or back after going away, is passed to the listener.
++ */
++final class CameraReturnWatch extends CameraManager.AvailabilityCallback {
++    interface Listener {
++        void onCameraReturned(String cameraId);
++    }
++
++    private final CameraManager manager;
++    private final Handler handler;
++    private final Listener listener;
++    private final Set<String> offered = new HashSet<>();
++    private boolean armed;
++    private boolean snapshotDone;
++    private int generation;
++
++    CameraReturnWatch(CameraManager manager, Handler handler, Listener listener) {
++        this.manager = manager;
++        this.handler = handler;
++        this.listener = listener;
++    }
++
++    synchronized void arm() {
++        if (armed || manager == null) return;
++        armed = true;
++        snapshotDone = false;
++        offered.clear();
++        final int armedAt = ++generation;
++        try {
++            manager.registerAvailabilityCallback(this, handler);
++        } catch (RuntimeException unavailable) {
++            armed = false;
++            return;
++        }
++        // Android posts its current list to this handler during registration, so this
++        // marker runs after the cameras already offered have been recorded.
++        handler.post(() -> {
++            synchronized (CameraReturnWatch.this) {
++                if (armed && generation == armedAt) snapshotDone = true;
++            }
++        });
++    }
++
++    synchronized void disarm() {
++        if (!armed) return;
++        armed = false;
++        generation++;
++        offered.clear();
++        try {
++            manager.unregisterAvailabilityCallback(this);
++        } catch (RuntimeException ignored) {
++        }
++    }
++
++    synchronized boolean armed() {
++        return armed;
++    }
++
++    @Override
++    public void onCameraAvailable(@NonNull String cameraId) {
++        boolean returned;
++        synchronized (this) {
++            if (!armed) return;
++            returned = offered.add(cameraId) && snapshotDone;
++        }
++        if (returned) listener.onCameraReturned(cameraId);
++    }
++
++    @Override
++    public void onCameraUnavailable(@NonNull String cameraId) {
++        synchronized (this) {
++            offered.remove(cameraId);
++        }
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index b6d1f58fcad0a7a6883471b318f5a7a3774f2d29..4cfb53a0c1c40b3935526d08abb1b943d2e03513 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -317,8 +317,15 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     public StillRawResolution rawResolution() { return rawResolution; }
+ 
+     public boolean switchStillResolution() {
++        boolean cameraOnly = rawResolution.cameraOnly();
+         if (activeStillCapture != null || burst || !rawResolution.toggle()) return false;
+-        rawSizeCompatibility1A.retry(rawSizeCameraKey1A());
++        if (cameraOnly) {
++            // CAMERARETURN385: the camera never opened; retry it without changing the RAW size.
++            Log.i(TAG, "Retry camera after: " + setupFailureDetail);
++            cameraWaits.set(0);
++        } else {
++            rawSizeCompatibility1A.retry(rawSizeCameraKey1A());
++        }
+         restartCamera();
+         return true;
+     }
+@@ -435,6 +442,12 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     }
+ 
+     private volatile Map<String, CameraCharacteristics> mCameraCharacteristicsMap = new HashMap<>();
++
++    /** The map is concurrent once refreshed and rejects a null id, which means no camera yet. */
++    private CameraCharacteristics characteristicsFor(String cameraId) {
++        Map<String, CameraCharacteristics> map = mCameraCharacteristicsMap;
++        return cameraId == null || map == null ? null : map.get(cameraId);
++    }
+     private volatile Map<String, CameraLensData> availableLenses = Collections.emptyMap();
+ 
+     public Map<String, CameraLensData> getAvailableLenses() { return availableLenses; }
+@@ -565,6 +578,18 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     private boolean cycleStartScheduled = false;
+     private long cycleStartRequestedMs = 0L;
+     private final AtomicInteger disconnectRecoveries = new AtomicInteger(0);
++    /** CAMERARETURN385: why the last output setup failed. */
++    enum SetupFailure { NONE, CAMERA_MISSING, ERROR }
++    private volatile SetupFailure setupFailure = SetupFailure.NONE;
++    private volatile String setupFailureDetail = "";
++    /** True once the current output setup has chosen a RAW size. */
++    private volatile boolean outputsReachedRaw;
++    /** Checks made while Android does not offer the camera. */
++    private final AtomicInteger cameraWaits = new AtomicInteger(0);
++    private volatile Runnable cameraWaitRetry;
++    private volatile CameraReturnWatch cameraReturnWatch;
++    /** Collects the burst of cameras Android reports when its camera service comes back. */
++    private static final long CAMERA_RETURN_SETTLE_MS = 400L;
+     /**
+      * True only while the camera fragment is foregrounded (between
+      * {@link #resumeCamera()} and the next {@link #closeCamera()}). Open
+@@ -1409,14 +1434,15 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+      * @param height The height of available size for camera preview
+      */
+     private boolean setUpCameraOutputs(int width, int height) {
++        outputsReachedRaw = false;
++        String requested = null;
+         try {
+             fillInCameraCharacteristics();
+-            String requested = PhotonCamera.getSettings().mCameraID;
++            requested = PhotonCamera.getSettings().mCameraID;
+             String selected = isVideoLogicalActive() ? requested
+                     : CameraManager2.availableCameraId(requested, availableLenses);
+             if (selected == null) {
+-                Log.w(TAG, "No reachable camera during output setup");
+-                return false;
++                return setupFailed(SetupFailure.CAMERA_MISSING, "no reachable camera", requested, null);
+             }
+             if (!Objects.equals(selected, requested)) {
+                 Log.i(TAG, "Camera " + requested + " unavailable; opening " + selected);
+@@ -1425,17 +1451,55 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             }
+             parseCameraIds(selected);
+             CameraCharacteristics current = mCameraCharacteristicsMap.get(physicalID);
+-            if (current == null || current.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) == null)
+-                return false;
++            if (current == null) {
++                return setupFailed(SetupFailure.CAMERA_MISSING, "no characteristics for " + selected,
++                        requested, null);
++            }
++            if (current.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) == null) {
++                return setupFailed(SetupFailure.CAMERA_MISSING, "no stream configurations for " + selected,
++                        requested, null);
++            }
+             Size optimal = getPreviewOutputSize(getSafeDisplay(), current, CameraFragment.mSelectedMode);
+             mPreviewWidth = optimal.getWidth();
+             mPreviewHeight = optimal.getHeight();
+             UpdateCameraCharacteristics(physicalID);
+             configureTransform(width > 0 ? width : mPreviewWidth, height > 0 ? height : mPreviewHeight);
++            if (setupFailure == SetupFailure.CAMERA_MISSING) stopWaitingForCamera();
++            setupFailure = SetupFailure.NONE;
++            setupFailureDetail = "";
+             return true;
+         } catch (Exception failure) {
+-            Log.e(TAG, "Camera output setup failed for " + logicalID + "/" + physicalID, failure);
+-            return false;
++            return setupFailed(SetupFailure.ERROR, failure.toString() + " for " + logicalID + "/" + physicalID,
++                    requested, failure);
++        }
++    }
++
++    /** CAMERARETURN385: record and log a failed output setup with what Android offered. */
++    private boolean setupFailed(SetupFailure kind, String reason, String requested, Exception failure) {
++        Map<String, CameraLensData> reachable = availableLenses;
++        String detail = reason + " (asked " + requested + "; reachable "
++                + (reachable == null ? "[]" : reachable.keySet())
++                + "; saved " + Arrays.toString(savedCameraIds()) + "; Android lists " + publicCameraIds() + ")";
++        setupFailure = kind;
++        setupFailureDetail = detail;
++        if (failure != null) Log.e(TAG, "Camera output setup failed: " + detail, failure);
++        else Log.w(TAG, "Camera output setup failed: " + detail);
++        return false;
++    }
++
++    private String[] savedCameraIds() {
++        try {
++            return mCameraManager2 == null ? new String[0] : mCameraManager2.getCameraIdList();
++        } catch (RuntimeException unavailable) {
++            return new String[0];
++        }
++    }
++
++    private String publicCameraIds() {
++        try {
++            return mCameraManager == null ? "nothing" : Arrays.toString(mCameraManager.getCameraIdList());
++        } catch (Exception unavailable) {
++            return "nothing (" + unavailable.getClass().getSimpleName() + ")";
+         }
+     }
+ 
+@@ -1461,6 +1525,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         cycleStartScheduled = false;
+         cycleStartRequestedMs = 0L;
+         disconnectRecoveries.set(0);
++        stopWaitingForCamera();
+         openToken.incrementAndGet();
+         try {
+             mCameraOpenCloseLock.acquire();
+@@ -2012,7 +2077,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         if (cameraId != null && cameraId.contains("-")) {
+             physical = cameraId.split("-")[1];
+         }
+-        CameraCharacteristics chars = mCameraCharacteristicsMap.get(physical);
++        CameraCharacteristics chars = characteristicsFor(physical);
+         if (chars == null) return 1f;
+         Float max = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
+         return max != null && max > 0f ? Math.max(max, 20f) : 20f;
+@@ -2396,7 +2461,13 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         // races the callback and can hand it null readers, which used to abort
+         // session creation and strand the whole switch pipeline.
+         if (!setUpCameraOutputs(0, 0)) {
+-            handleOpenFailure(token);
++            if (setupFailure == SetupFailure.CAMERA_MISSING) {
++                // End this cycle; the camera wait owns the next open.
++                lensSwitchScheduler.cancel();
++                waitForCamera(token);
++            } else {
++                handleOpenFailure(token);
++            }
+             return;
+         }
+         if (rawResolution.phase() == StillRawResolution.Phase.FAILED) {
+@@ -2575,12 +2646,101 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+ 
+     private void finishCameraStartupFailure(int token, int message) {
+         if (token != openToken.get() || !isCameraResumed) return;
++        // CAMERARETURN385: a failure before any RAW size was chosen cannot be helped by 12.5 MP.
++        boolean cameraOnly = setupFailure == SetupFailure.CAMERA_MISSING
++                || (setupFailure == SetupFailure.ERROR && !outputsReachedRaw);
+         if (activeRawPlan != null || managesStillResolution()) {
+-            rawResolution.cameraUnavailable();
++            rawResolution.cameraUnavailable(cameraOnly);
+             activeRawPlan = null;
+-            message = R.string.m9_camera_open_failed;
++            message = cameraOnly ? R.string.m9_camera_missing : R.string.m9_camera_open_failed;
++        } else if (cameraOnly) {
++            message = R.string.m9_camera_unavailable;
++        }
++        String text = activity.getString(message);
++        String detail = setupFailureDetail;
++        if (cameraOnly && detail != null && !detail.isEmpty() && diagnosticsEnabled()) {
++            text += "\n" + detail;
+         }
+-        showToast(activity.getString(message));
++        showToast(text);
++    }
++
++    private static boolean diagnosticsEnabled() {
++        try {
++            return com.particlesdevs.photoncamera.m9.M9OutputSettings.diagnosticsEnabled();
++        } catch (RuntimeException unavailable) {
++            return false;
++        }
++    }
++
++    /**
++     * CAMERARETURN385: Android did not offer the camera, as when a camera configuration
++     * withdraws cameras or the camera service is restarting. Check again with the
++     * device-recovery backoff (about 20 s in all) and reopen as soon as Android reports a
++     * camera. After the last check the watch stays on, so a camera that comes back later
++     * still reopens without a tap.
++     */
++    private void waitForCamera(int token) {
++        if (token != openToken.get() || !isCameraResumed) return;
++        armCameraReturnWatch();
++        int attempt = cameraWaits.incrementAndGet();
++        if (attempt > MAX_DEVICE_RECOVERIES) {
++            Log.e(TAG, "Camera still unavailable after " + MAX_DEVICE_RECOVERIES + " checks: " + setupFailureDetail);
++            finishCameraStartupFailure(token, R.string.m9_camera_unavailable);
++            return;
++        }
++        long delay = DEVICE_RECOVERY_BASE_MS * attempt;
++        Log.w(TAG, "Waiting for camera, check " + attempt + "/" + MAX_DEVICE_RECOVERIES + " in " + delay + "ms");
++        scheduleCameraWaitOpen(token, delay);
++    }
++
++    private void scheduleCameraWaitOpen(int token, long delay) {
++        Runnable previous = cameraWaitRetry;
++        if (previous != null) mMainHandler.removeCallbacks(previous);
++        Runnable open = () -> {
++            if (token != openToken.get() || !isCameraResumed || setupFailure != SetupFailure.CAMERA_MISSING) return;
++            reopenAfterCameraWait();
++        };
++        cameraWaitRetry = open;
++        mMainHandler.postDelayed(open, delay);
++    }
++
++    /** True while Android does not offer the camera and M9Cam is still checking for it. */
++    public boolean waitingForCamera() {
++        return setupFailure == SetupFailure.CAMERA_MISSING
++                && rawResolution.phase() != StillRawResolution.Phase.FAILED;
++    }
++
++    /** Package-private so tests can observe the reopen. */
++    void reopenAfterCameraWait() {
++        enqueueLensSwitch(PhotonCamera.getSettings().mCameraID, true);
++    }
++
++    private void armCameraReturnWatch() {
++        CameraReturnWatch watch = cameraReturnWatch;
++        if (watch == null) {
++            watch = new CameraReturnWatch(mCameraManager, mMainHandler, this::onCameraReturned);
++            cameraReturnWatch = watch;
++        }
++        watch.arm();
++    }
++
++    /** Runs on the main thread when Android offers a camera again. */
++    private void onCameraReturned(String cameraId) {
++        // Only while waiting: once a setup succeeds, a camera that opens is not restarted.
++        if (!isCameraResumed || setupFailure != SetupFailure.CAMERA_MISSING) return;
++        Log.i(TAG, "Android offers camera " + cameraId + " again; reopening");
++        if (rawResolution.retryCamera() || cameraWaits.get() > MAX_DEVICE_RECOVERIES) cameraWaits.set(0);
++        scheduleCameraWaitOpen(openToken.get(), CAMERA_RETURN_SETTLE_MS);
++    }
++
++    /** Stop waiting: the camera opened, or the app left the camera. */
++    private void stopWaitingForCamera() {
++        cameraWaits.set(0);
++        Runnable pending = cameraWaitRetry;
++        cameraWaitRetry = null;
++        if (pending != null) mMainHandler.removeCallbacks(pending);
++        CameraReturnWatch watch = cameraReturnWatch;
++        if (watch != null) watch.disarm();
+     }
+ 
+     /** Schedules a bounded retry after an open attempt failed. */
+@@ -2641,6 +2801,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         mMainHandler.post(() -> {
+             if (token != openToken.get()) return;
+             disconnectRecoveries.set(0);
++            stopWaitingForCamera();
+             LensSwitchScheduler.Request next = lensSwitchScheduler.onSettled();
+             if (next != null) runLensSwitchCycle(next);
+         });
+@@ -2956,7 +3117,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             });
+             if (!setUpCameraOutputs(width, height)) {
+                 mCameraOpening.set(false);
+-                if (token == openToken.get()) scheduleCameraRecovery();
++                if (token == openToken.get()) {
++                    if (setupFailure == SetupFailure.CAMERA_MISSING) waitForCamera(token);
++                    else scheduleCameraRecovery();
++                }
+                 return;
+             }
+             if (rawResolution.phase() == StillRawResolution.Phase.FAILED) {
+@@ -3073,6 +3237,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     PhotonCamera.getSettings().QuadBayer, standard, full, maximum,
+                     StillRawResolution.closest(rawSizeDiscovery1A.additions, true));
+             useMaximumResolutionKey = managedMaximum();
++            outputsReachedRaw = true;
+             Log.i(TAG, "Still RAW open " + rawSizeCameraKey1A() + " standard=" + standard
+                     + " full=" + full + " maximum=" + maximum + " vendor=" + rawSizeDiscovery1A.additions
+                     + " selected=" + (activeRawPlan == null ? "legacy" : activeRawPlan.size));
+@@ -7413,6 +7578,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         cycleStartScheduled = false;
+         cycleStartRequestedMs = 0L;
+         disconnectRecoveries.set(0);
++        cameraWaits.set(0);
++        setupFailure = SetupFailure.NONE;
+         openToken.incrementAndGet();
+         if(PhotonCamera.getSettings().previewFormat != 0) {
+             mPreviewTargetFormat = PhotonCamera.getSettings().previewFormat;
+@@ -7428,7 +7595,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 // The GL surface survived backgrounding (no onSurfaceCreated will
+                 // fire on resume), so open the camera directly against the
+                 // existing SurfaceTexture instead of waiting for a callback.
+-                Log.d(TAG,"ID:"+mCameraCharacteristicsMap.get(physicalID));
++                Log.d(TAG,"ID:"+characteristicsFor(physicalID));
+                 openCamera(mTextureView.getWidth(), mTextureView.getHeight());
+             } else {
+                 mTextureView.setSurfaceTextureListener(mSurfaceTextureListener);
+@@ -7663,7 +7830,7 @@ public boolean useMonoExposurePlan1A() {
+                 && !isDualSession && !mIsRecordingVideo && !mFlashed;
+     }
+ public String monoCameraKey1A() { return logicalID+"/"+physicalID; }
+-public CameraCharacteristics monoCharacteristics1A() { return mCameraCharacteristicsMap.get(physicalID); }
++public CameraCharacteristics monoCharacteristics1A() { return characteristicsFor(physicalID); }
+ public MonoExposurePlan1A.Controls monoControls1A() {
+         String metering=String.valueOf(System.identityHashCode(mCaptureSession));
+         if(mPreviewRequestBuilder!=null) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/StillRawResolution.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/StillRawResolution.java
+index ec5a321be29aec5ea45add21b87ca030bf4ce327..671a4ed8812b96b80c245559a7a7b80b91a72c0e 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/StillRawResolution.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/StillRawResolution.java
+@@ -62,9 +62,12 @@ public final class StillRawResolution {
+     private ImageReader boundReader;
+     private volatile Phase phase = Phase.IDLE;
+     private volatile String displayed = "—";
++    private volatile boolean cameraOnly;
+ 
+     public Phase phase() { return phase; }
+     public String displayed() { return displayed; }
++    /** FAILED because no camera could be opened, before any RAW size was tried. */
++    public boolean cameraOnly() { return cameraOnly; }
+ 
+     public synchronized boolean openingFull() {
+         return plan != null ? plan.full() : Boolean.TRUE.equals(requested);
+@@ -81,7 +84,7 @@ public final class StillRawResolution {
+         boolean maxMode = defaultFull == null && maximumFull != null;
+         boolean selectFull = full != null && (want || standard == null);
+         Size selected = selectFull ? full : standard;
+-        boundReader = null; measured = configuredRaw = false;
++        boundReader = null; measured = configuredRaw = false; cameraOnly = false;
+         width = height = 0; displayed = "—";
+         plan = selected == null ? null : new Plan(key, selected, selectFull && maxMode,
+                 standard != null && full != null, want);
+@@ -90,17 +93,33 @@ public final class StillRawResolution {
+     }
+ 
+     synchronized void cameraUnavailable() {
++        cameraUnavailable(false);
++    }
++
++    /** @param beforeRaw the camera failed before a RAW size was chosen, so a smaller size cannot help */
++    synchronized void cameraUnavailable(boolean beforeRaw) {
+         plan = null;
+         boundReader = null;
+         width = height = 0;
+         displayed = "—";
+         measured = configuredRaw = false;
++        cameraOnly = beforeRaw;
+         phase = Phase.FAILED;
+     }
+ 
++    /** Leave a camera-only failure to open again. The requested RAW size is kept. */
++    synchronized boolean retryCamera() {
++        if (phase != Phase.FAILED || !cameraOnly) return false;
++        cameraOnly = false;
++        plan = null;
++        boundReader = null;
++        phase = Phase.IDLE;
++        return true;
++    }
++
+     synchronized void reset() {
+         lens = null; plan = null; boundReader = null; preferences = null; requested = null;
+-        failedModes = 0; width = height = 0; displayed = "—"; phase = Phase.IDLE;
++        failedModes = 0; width = height = 0; displayed = "—"; cameraOnly = false; phase = Phase.IDLE;
+     }
+ 
+     synchronized void bind(Plan owner, ImageReader reader) {
+@@ -109,6 +128,7 @@ public final class StillRawResolution {
+ 
+     synchronized boolean toggle() {
+         if (phase != Phase.READY && phase != Phase.FAILED) return false;
++        if (cameraOnly) return retryCamera();
+         boolean currentlyFull = width > 0 ? isFull(width, height) : plan != null && plan.full();
+         requested = phase != Phase.FAILED && !currentlyFull;
+         failedModes = 0; plan = null; boundReader = null; phase = Phase.OPENING;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayController.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayController.java
+index 11835f05b1fdbf4102524e6da2ba6b49ae7684e3..a86c1ef8aef6c6ce3b3b3dda80935e498396e823 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayController.java
+@@ -219,10 +219,12 @@ final class M9OverlayController implements AutoCloseable {
+         int format = PreferenceKeys.isRawSave() ? R.string.m9_format_raw : R.string.m9_format_jpg;
+         if (!context.getText(format).equals(saveFormat.getText())) saveFormat.setText(format);
+         boolean opening = phase == StillRawResolution.Phase.OPENING;
+-        blockShutterForResolution(failed || opening);
++        boolean waiting = !failed && camera != null && camera.waitingForCamera();
++        blockShutterForResolution(failed || opening || waiting);
+         captureStatus.setClickable(failed);
+         captureStatus.setFocusable(failed);
+-        if (failed) return context.getString(R.string.m9_retry_standard);
++        if (failed) return context.getString(state.cameraOnly() ? R.string.m9_retry_camera : R.string.m9_retry_standard);
++        if (waiting) return context.getString(R.string.m9_waiting_for_camera);
+         if (opening) return context.getString(state.openingFull() ? R.string.m9_opening_full : R.string.m9_opening_standard);
+         return heading;
+     }
+diff --git a/app/src/main/res/values/m9_raw_resolution.xml b/app/src/main/res/values/m9_raw_resolution.xml
+index 35f6b648526a03bf5688258503a6488b622dd083..c42a41b146401f1c70f6b20598357348b2562d7b 100644
+--- a/app/src/main/res/values/m9_raw_resolution.xml
++++ b/app/src/main/res/values/m9_raw_resolution.xml
+@@ -6,6 +6,8 @@
+     <string name="m9_opening_standard">Opening 12.5 MP…</string>
+     <string name="m9_opening_full">Opening 50 MP…</string>
+     <string name="m9_retry_standard">Retry 12.5 MP</string>
++    <string name="m9_retry_camera">Retry camera</string>
++    <string name="m9_waiting_for_camera">Waiting for camera…</string>
+     <string name="m9_resolution_failed">Camera could not start a RAW stream. Tap Retry 12.5 MP.</string>
+     <string name="m9_try_standard">50 MP unavailable. Opening the standard stream.</string>
+     <string name="m9_try_full">Standard stream unavailable. Trying 50 MP.</string>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 15724fd0ff862ba6d18ce95ad2350d74f83bb0a2..dd1da56bf69d87c2413aedc9b7806d998f7a06e9 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -9,6 +9,7 @@
+     <string name="request_permission">This app needs camera permission.</string>
+     <string name="m9_camera_unavailable">Camera unavailable. Please try again.</string>
+     <string name="m9_camera_open_failed">Camera unavailable. Tap Retry 12.5 MP to reconnect.</string>
++    <string name="m9_camera_missing">Camera unavailable. M9Cam reconnects when Android offers it again, or tap Retry camera.</string>
+     <string name="camera_error">This device doesn\'t support Camera2 API.</string>
+     <string name="luma_nr_count">Luminance Noise Reduction Strength</string>
+     <string name="frame_count">HDR Frame Count</string>
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/CameraReturnTest.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/CameraReturnTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a99e033a9f46f9f93152b07b4d325d961d6f9c8e
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/CameraReturnTest.java
+@@ -0,0 +1,299 @@
++package com.particlesdevs.photoncamera.capture;
++
++import android.app.Activity;
++import android.app.Application;
++import android.content.Context;
++import android.content.SharedPreferences;
++import android.graphics.ImageFormat;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CameraManager;
++import android.hardware.camera2.params.StreamConfigurationMap;
++import android.os.Handler;
++import android.os.Looper;
++import android.util.Size;
++import android.util.SizeF;
++import com.particlesdevs.photoncamera.api.CameraManager2;
++import com.particlesdevs.photoncamera.api.Settings;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.api.CameraMode;
++import com.particlesdevs.photoncamera.ui.camera.data.CameraLensData;
++import java.lang.reflect.Method;
++import java.time.Duration;
++import java.util.LinkedHashMap;
++import java.util.Map;
++import java.util.concurrent.atomic.AtomicBoolean;
++import java.util.concurrent.atomic.AtomicInteger;
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.mockito.ArgumentCaptor;
++import org.mockito.MockedStatic;
++import org.robolectric.Robolectric;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.annotation.Config;
++import org.robolectric.util.ReflectionHelpers;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++import static org.robolectric.Shadows.shadowOf;
++
++/** CAMERARETURN385: a camera Android does not offer is waited for, not reported as a RAW failure. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class CameraReturnTest {
++    private final Size binned = new Size(4096, 3072), full = new Size(8192, 6144);
++    private final Map<String, CameraLensData> profiles = new LinkedHashMap<>();
++    private final CameraManager manager = mock(CameraManager.class);
++    private final Handler main = new Handler(Looper.getMainLooper());
++    private final Settings settings = mock(Settings.class);
++    private MockedStatic<PhotonCamera> photon;
++    private CaptureController camera;
++    private CameraManager2 catalog;
++    private StillRawResolution state;
++    private SharedPreferences prefs;
++
++    @Before public void setUp() throws Exception {
++        photon = mockStatic(PhotonCamera.class);
++        photon.when(() -> PhotonCamera.getStringStatic(anyInt())).thenAnswer(call ->
++                RuntimeEnvironment.getApplication().getString(call.getArgument(0)));
++        photon.when(PhotonCamera::getSettings).thenReturn(settings);
++        settings.mCameraID = "2";
++        settings.selectedMode = CameraMode.PHOTO;
++        catalog = mock(CameraManager2.class);
++        when(catalog.getCameraLensDataMap()).thenReturn(profiles);
++        when(catalog.getCameraIdList()).thenAnswer(call -> profiles.keySet().toArray(new String[0]));
++        when(catalog.readAvailableLenses(any(), anyMap())).thenCallRealMethod();
++        when(manager.getCameraIdList()).thenReturn(new String[0]);
++        // The camera list M9Cam saved on the reporting phone: front 1, wide 2, ultra wide 3, tele 4 and 5.
++        profile("1", CameraCharacteristics.LENS_FACING_FRONT, 22);
++        profile("2", CameraCharacteristics.LENS_FACING_BACK, 24);
++        profile("3", CameraCharacteristics.LENS_FACING_BACK, 15);
++        profile("4", CameraCharacteristics.LENS_FACING_BACK, 72);
++        profile("5", CameraCharacteristics.LENS_FACING_BACK, 99);
++
++        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
++        state = new StillRawResolution();
++        prefs = RuntimeEnvironment.getApplication().getSharedPreferences("camera-return", Context.MODE_PRIVATE);
++        prefs.edit().clear().commit();
++        camera = mock(CaptureController.class);
++        when(camera.getAvailableLenses()).thenCallRealMethod();
++        doCallRealMethod().when(camera).onPreviewConfigured(anyInt());
++        when(camera.monoCharacteristics1A()).thenCallRealMethod();
++        when(camera.waitingForCamera()).thenCallRealMethod();
++        ReflectionHelpers.setField(camera, "activity", activity);
++        ReflectionHelpers.setField(camera, "mCameraManager", manager);
++        ReflectionHelpers.setField(camera, "mCameraManager2", catalog);
++        ReflectionHelpers.setField(camera, "mMainHandler", main);
++        ReflectionHelpers.setField(camera, "rawResolution", state);
++        ReflectionHelpers.setField(camera, "isCameraResumed", true);
++        ReflectionHelpers.setField(camera, "openToken", new AtomicInteger(5));
++        ReflectionHelpers.setField(camera, "cameraWaits", new AtomicInteger(0));
++        ReflectionHelpers.setField(camera, "disconnectRecoveries", new AtomicInteger(0));
++        ReflectionHelpers.setField(camera, "mCameraOpening", new AtomicBoolean(false));
++        ReflectionHelpers.setField(camera, "lensSwitchScheduler", new LensSwitchScheduler());
++        ReflectionHelpers.setField(camera, "availableLenses", java.util.Collections.emptyMap());
++        ReflectionHelpers.setField(camera, "setupFailure", CaptureController.SetupFailure.NONE);
++        ReflectionHelpers.setField(camera, "setupFailureDetail", "");
++    }
++
++    @After public void tearDown() {
++        photon.close();
++    }
++
++    private void profile(String id, int facing, float focalLength35mm) {
++        CameraLensData data = new CameraLensData(id);
++        data.setFacing(facing);
++        data.setCamera35mmFocalLength(focalLength35mm);
++        profiles.put(id, data);
++    }
++
++    private CameraCharacteristics sensor() {
++        CameraCharacteristics chars = mock(CameraCharacteristics.class);
++        StreamConfigurationMap map = mock(StreamConfigurationMap.class);
++        when(chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)).thenReturn(map);
++        when(map.getOutputSizes(ImageFormat.RAW_SENSOR)).thenReturn(new Size[]{binned, full});
++        when(chars.get(CameraCharacteristics.LENS_FACING)).thenReturn(CameraCharacteristics.LENS_FACING_BACK);
++        when(chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)).thenReturn(new float[]{8.7f});
++        when(chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)).thenReturn(new float[]{1.6f});
++        when(chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)).thenReturn(new SizeF(13f, 9.8f));
++        when(chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE)).thenReturn(true);
++        return chars;
++    }
++
++    private void unknown(String... ids) throws Exception {
++        for (String id : ids) {
++            when(manager.getCameraCharacteristics(id)).thenThrow(new IllegalArgumentException(
++                    "Unable to retrieve camera characteristics for unknown device " + id));
++        }
++    }
++
++    private Object call(String name, Class<?>[] types, Object... args) throws Exception {
++        Method method = CaptureController.class.getDeclaredMethod(name, types);
++        method.setAccessible(true);
++        return method.invoke(camera, args);
++    }
++
++    private boolean setUpOutputs() throws Exception {
++        return (Boolean) call("setUpCameraOutputs", new Class<?>[]{int.class, int.class}, 0, 0);
++    }
++
++    private void waitForCamera(int token) throws Exception {
++        call("waitForCamera", new Class<?>[]{int.class}, token);
++    }
++
++    private void idle(long ms) {
++        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms));
++    }
++
++    @Test public void aWithdrawnFrontCameraStillOpensTheWideCamera() throws Exception {
++        unknown("1");
++        for (String id : new String[]{"2", "3", "4", "5"}) {
++            CameraCharacteristics chars = sensor();
++            when(manager.getCameraCharacteristics(id)).thenReturn(chars);
++        }
++        assertTrue(setUpOutputs());
++        assertEquals(CaptureController.SetupFailure.NONE, ReflectionHelpers.getField(camera, "setupFailure"));
++        assertEquals("2", ReflectionHelpers.getField(camera, "physicalID"));
++        assertFalse(camera.getAvailableLenses().containsKey("1"));
++    }
++
++    @Test public void noReachableCameraIsReportedWithWhatAndroidOffered() throws Exception {
++        unknown("1", "2", "3", "4", "5");
++        assertFalse(setUpOutputs());
++        assertEquals(CaptureController.SetupFailure.CAMERA_MISSING, ReflectionHelpers.getField(camera, "setupFailure"));
++        assertEquals("no reachable camera (asked 2; reachable []; saved [1, 2, 3, 4, 5]; Android lists [])",
++                ReflectionHelpers.getField(camera, "setupFailureDetail"));
++        assertFalse((Boolean) ReflectionHelpers.getField(camera, "outputsReachedRaw"));
++    }
++
++    @Test public void aCameraWithoutStreamConfigurationsIsTreatedAsMissing() throws Exception {
++        unknown("1", "3", "4", "5");
++        CameraCharacteristics wide = sensor();
++        when(wide.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)).thenReturn(null);
++        when(manager.getCameraCharacteristics("2")).thenReturn(wide);
++        assertFalse(setUpOutputs());
++        assertEquals(CaptureController.SetupFailure.CAMERA_MISSING, ReflectionHelpers.getField(camera, "setupFailure"));
++        assertTrue(((String) ReflectionHelpers.getField(camera, "setupFailureDetail"))
++                .startsWith("no stream configurations for 2 (asked 2; reachable [2]"));
++    }
++
++    @Test public void aMissingCameraIsCheckedForAboutTwentySecondsThenOffersRetryCamera() throws Exception {
++        ReflectionHelpers.setField(camera, "setupFailure", CaptureController.SetupFailure.CAMERA_MISSING);
++        long waited = 0;
++        assertTrue(camera.waitingForCamera());
++        for (int check = 1; check <= 6; check++) {
++            waitForCamera(5);
++            assertEquals(check, ((AtomicInteger) ReflectionHelpers.getField(camera, "cameraWaits")).get());
++            idle(1000L * check - 1);
++            verify(camera, times(check - 1)).reopenAfterCameraWait();
++            idle(1);
++            verify(camera, times(check)).reopenAfterCameraWait();
++            waited += 1000L * check;
++        }
++        assertEquals(21_000L, waited);
++        assertEquals(StillRawResolution.Phase.IDLE, state.phase());
++        assertTrue(camera.waitingForCamera());
++        waitForCamera(5);
++        assertEquals(StillRawResolution.Phase.FAILED, state.phase());
++        assertTrue(state.cameraOnly());
++        assertFalse(camera.waitingForCamera());
++        verify(manager, times(1)).registerAvailabilityCallback(any(CameraManager.AvailabilityCallback.class), eq(main));
++        idle(60_000);
++        verify(camera, times(6)).reopenAfterCameraWait();
++    }
++
++    @Test public void androidOfferingTheCameraAgainReopensWithoutATap() throws Exception {
++        ReflectionHelpers.setField(camera, "setupFailure", CaptureController.SetupFailure.CAMERA_MISSING);
++        ArgumentCaptor<CameraManager.AvailabilityCallback> registered =
++                ArgumentCaptor.forClass(CameraManager.AvailabilityCallback.class);
++        doAnswer(call -> {
++            // Android first reports every camera it already offers, through the given handler.
++            CameraManager.AvailabilityCallback callback = call.getArgument(0);
++            ((Handler) call.getArgument(1)).post(() -> callback.onCameraAvailable("0"));
++            return null;
++        }).when(manager).registerAvailabilityCallback(registered.capture(), any(Handler.class));
++        for (int check = 0; check <= 6; check++) waitForCamera(5);
++        assertTrue(state.cameraOnly());
++        idle(0);
++        CameraManager.AvailabilityCallback watch = registered.getValue();
++        verify(camera, never()).reopenAfterCameraWait();
++
++        watch.onCameraAvailable("0"); // already offered: not a return
++        idle(1000);
++        verify(camera, never()).reopenAfterCameraWait();
++
++        watch.onCameraAvailable("2");
++        assertEquals(StillRawResolution.Phase.IDLE, state.phase());
++        assertEquals(0, ((AtomicInteger) ReflectionHelpers.getField(camera, "cameraWaits")).get());
++        watch.onCameraAvailable("3"); // the rest of the burst collapses into one reopen
++        idle(399);
++        verify(camera, never()).reopenAfterCameraWait();
++        idle(1);
++        verify(camera, times(1)).reopenAfterCameraWait();
++
++        camera.onPreviewConfigured(5);
++        idle(0);
++        verify(manager).unregisterAvailabilityCallback(watch);
++        watch.onCameraUnavailable("2");
++        watch.onCameraAvailable("2");
++        idle(1000);
++        verify(camera, times(1)).reopenAfterCameraWait();
++    }
++
++    @Test public void aReopenForAnOlderOpenIsDropped() throws Exception {
++        ReflectionHelpers.setField(camera, "setupFailure", CaptureController.SetupFailure.CAMERA_MISSING);
++        waitForCamera(5);
++        ((AtomicInteger) ReflectionHelpers.getField(camera, "openToken")).set(6);
++        idle(5000);
++        verify(camera, never()).reopenAfterCameraWait();
++        waitForCamera(5);
++        assertEquals(1, ((AtomicInteger) ReflectionHelpers.getField(camera, "cameraWaits")).get());
++    }
++
++    @Test public void retryCameraKeepsTheChosenRawSize() {
++        prefs.edit().putBoolean("2", true).commit();
++        assertEquals(full, state.choose("2", prefs, false, binned, full, null, null).size);
++        state.cameraUnavailable(true);
++        assertEquals(StillRawResolution.Phase.FAILED, state.phase());
++        assertTrue(state.cameraOnly());
++        assertTrue(state.toggle());
++        assertEquals(StillRawResolution.Phase.IDLE, state.phase());
++        assertFalse(state.cameraOnly());
++        assertEquals(full, state.choose("2", prefs, false, binned, full, null, null).size);
++
++        // A failure after a RAW size was chosen still offers the standard size.
++        state.cameraUnavailable(false);
++        assertFalse(state.cameraOnly());
++        assertTrue(state.toggle());
++        assertEquals(binned, state.choose("2", prefs, false, binned, full, null, null).size);
++    }
++
++    @Test public void aSetupErrorBeforeTheRawSizeOffersRetryCameraAndAfterItRetry125() throws Exception {
++        Method finish = CaptureController.class.getDeclaredMethod("finishCameraStartupFailure", int.class, int.class);
++        finish.setAccessible(true);
++        ReflectionHelpers.setField(camera, "setupFailure", CaptureController.SetupFailure.ERROR);
++        ReflectionHelpers.setField(camera, "outputsReachedRaw", false);
++        finish.invoke(camera, 5, 0);
++        assertTrue(state.cameraOnly());
++
++        state.choose("2", prefs, true, binned, full, null, null);
++        ReflectionHelpers.setField(camera, "outputsReachedRaw", true);
++        finish.invoke(camera, 5, 0);
++        assertEquals(StillRawResolution.Phase.FAILED, state.phase());
++        assertFalse(state.cameraOnly());
++
++        // A device or session failure after a successful setup keeps the 3.84 RAW recovery.
++        state.choose("2", prefs, true, binned, full, null, null);
++        ReflectionHelpers.setField(camera, "setupFailure", CaptureController.SetupFailure.NONE);
++        ReflectionHelpers.setField(camera, "outputsReachedRaw", false);
++        finish.invoke(camera, 5, 0);
++        assertFalse(state.cameraOnly());
++    }
++
++    @Test public void lookupsBeforeAnyCameraWasParsedReturnNothing() throws Exception {
++        ReflectionHelpers.setField(camera, "mCameraCharacteristicsMap", new java.util.concurrent.ConcurrentHashMap<>());
++        assertNull(call("characteristicsFor", new Class<?>[]{String.class}, (Object) null));
++        assertNull(camera.monoCharacteristics1A());
++    }
++}
