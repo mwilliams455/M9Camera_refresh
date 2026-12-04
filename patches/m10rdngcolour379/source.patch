@@ -1,0 +1,258 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index ae45c3920f95f57f1daa909e45c1ca87d63542be..28d80f0ef77812c3e313b8887c6a7c8e8e48add8 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27378
++        versionCode 27379
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '3.78-m10r-dng-look'
++        versionName '3.79-m10r-dng-colour'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_3.78_M10RDngLook-${variant.name}.apk"
++            outputFileName = "M9Cam_3.79_M10RDngColour-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/M10RDngLook.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/M10RDngLook.java
+index b2a5fc193251bc74de88ca4e093d362f6123509b..884d65837c9aa8ad8cc3a1234dca93fe81321602 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/M10RDngLook.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/M10RDngLook.java
+@@ -11,7 +11,10 @@ public final class M10RDngLook {
+         void render(short[] proPhotoRgb, int[] argb);
+     }
+ 
+-    static final int HUES=90, SATURATIONS=33, VALUES=65, KNOTS=65;
++    static final int HUES = 180, SATURATIONS = 65, VALUES = 129, KNOTS = 65;
++    private static final int SAMPLES_PER_PLANE = HUES * SATURATIONS;
++    private static final int BYTES_PER_PLANE = SAMPLES_PER_PLANE * 3 * Float.BYTES;
++    private static final int PLANES_PER_BATCH = 16;
+     private final Renderer renderer;
+     private final String settings;
+ 
+@@ -30,6 +33,10 @@ public final class M10RDngLook {
+         final byte[] bytes;
+         final double[] inverseX=new double[16385], inverseY=new double[16385];
+ 
++        // Index the monotonic curve in output space so repeated inverse lookups stay local.
++        private static final int BUCKETS = 4096;
++        private final int[] lower = new int[BUCKETS + 1];
++
+         Tone(int[] neutrals) {
+             double[] x=new double[KNOTS], desired=new double[KNOTS];
+             for(int i=0;i<KNOTS;i++) {
+@@ -53,63 +60,104 @@ public final class M10RDngLook {
+                 inverseY[i]=clip(fitted.at(inverseX[i]));
+                 if(i>0) inverseY[i]=Math.max(inverseY[i-1],inverseY[i]);
+             }
++            int index = 0;
++            for (int bucket = 0; bucket <= BUCKETS; bucket++) {
++                double value = (double) bucket / BUCKETS;
++                while (index < inverseY.length - 1 && inverseY[index] < value) index++;
++                lower[bucket] = index;
++            }
++        }
++        double undo(double value) {
++            int bucket = Math.min((int) (value * BUCKETS), BUCKETS - 1);
++            return inverse(value, inverseY, inverseX, lower[bucket], lower[bucket + 1]);
+         }
+-        double undo(double v) { return inverse(v,inverseY,inverseX); }
+     }
+ 
+     private static short raw(double v) { return (short)Math.round(65535*clip(v)); }
+ 
+-    static M9DngProfileWriter.Tables sample(Renderer renderer) {
+-        int count=KNOTS+HUES*SATURATIONS*VALUES;
+-        short[] input=new short[3*count];
+-        int[] output=new int[count];
+-        for(int i=0;i<KNOTS;i++) {
+-            short v=raw(decode((double)i/(KNOTS-1)));
+-            input[3*i]=input[3*i+1]=input[3*i+2]=v;
++    private static Tone sampleTone(Renderer renderer) {
++        short[] input = new short[3 * KNOTS];
++        int[] output = new int[KNOTS];
++        for (int i = 0; i < KNOTS; i++) {
++            short value = raw(decode((double) i / (KNOTS - 1)));
++            input[3 * i] = input[3 * i + 1] = input[3 * i + 2] = value;
+         }
+-        int k=3*KNOTS;
+-        for(int v=0;v<VALUES;v++) {
+-            double value=decode((double)Math.max(1,v)/(VALUES-1));
+-            for(int h=0;h<HUES;h++) {
+-                double hue=h*6./HUES, r=triangle(hue),g=triangle(hue+4),b=triangle(hue+2);
+-                for(int s=0;s<SATURATIONS;s++) {
+-                    double sat=(double)s/(SATURATIONS-1);
+-                    input[k++]=raw(value*(1-sat+sat*r));
+-                    input[k++]=raw(value*(1-sat+sat*g));
+-                    input[k++]=raw(value*(1-sat+sat*b));
+-                }
++        renderer.render(input, output);
++        return new Tone(output);
++    }
++
++    private static void fillPlane(short[] input, int offset, int valueIndex) {
++        double value = decode((double) valueIndex / (VALUES - 1));
++        for (int h = 0; h < HUES; h++) {
++            double hue = h * 6.0 / HUES;
++            double r = triangle(hue), g = triangle(hue + 4), b = triangle(hue + 2);
++            for (int s = 0; s < SATURATIONS; s++) {
++                double sat = (double) s / (SATURATIONS - 1);
++                input[offset++] = raw(value * (1 - sat + sat * r));
++                input[offset++] = raw(value * (1 - sat + sat * g));
++                input[offset++] = raw(value * (1 - sat + sat * b));
+             }
+         }
+-        renderer.render(input,output);
+-        Tone tone=new Tone(output);
+-        double[] linear=new double[256];
+-        for(int i=0;i<linear.length;i++) linear[i]=decode(i/255.);
+-        ByteBuffer data=le(HUES*SATURATIONS*VALUES*12);
+-        k=KNOTS;
+-        for(int v=0;v<VALUES;v++) {
+-            double encodedValue=(double)Math.max(1,v)/(VALUES-1);
+-            for(int h=0;h<HUES;h++) for(int s=0;s<SATURATIONS;s++) {
+-                int pixel=output[k++];
+-                if(s==0) { data.putFloat(0).putFloat(1).putFloat(1);continue; }
+-                double r=linear[(pixel>>16)&255],g=linear[(pixel>>8)&255],b=linear[pixel&255];
+-                double pr=clip(SRGB_PP[0]*r+SRGB_PP[1]*g+SRGB_PP[2]*b);
+-                double pg=clip(SRGB_PP[3]*r+SRGB_PP[4]*g+SRGB_PP[5]*b);
+-                double pb=clip(SRGB_PP[6]*r+SRGB_PP[7]*g+SRGB_PP[8]*b);
+-                double lo=Math.min(pr,Math.min(pg,pb)), hi=Math.max(pr,Math.max(pg,pb));
+-                // The DNG reference tone maps the extrema, interpolating the middle channel.
+-                // Its inverse therefore preserves hue. Remove it before fitting HSV scales.
+-                double dark=tone.undo(lo), bright=tone.undo(hi), delta=hi-lo, hue=0;
+-                if(delta>1e-12) {
+-                    if(hi==pr) hue=(pg-pb)/delta;
+-                    else if(hi==pg) hue=2+(pb-pr)/delta;
+-                    else hue=4+(pr-pg)/delta;
++    }
++
++    private static void appendPlane(ByteBuffer data, int[] output, int offset, int valueIndex,
++            Tone tone, double[] linear) {
++        double encodedValue = (double) valueIndex / (VALUES - 1);
++        for (int h = 0; h < HUES; h++) {
++            for (int s = 0; s < SATURATIONS; s++) {
++                int pixel = output[offset++];
++                if (s == 0) {
++                    data.putFloat(0).putFloat(1).putFloat(1);
++                    continue;
+                 }
+-                double sat=bright>1e-12?(bright-dark)/bright:0;
+-                double shift=sat>1e-9?mod6(hue-6.*h/HUES+3)-3:0;
+-                data.putFloat((float)(60*shift)).putFloat((float)(sat*(SATURATIONS-1)/s))
+-                    .putFloat((float)(encode(bright)/encodedValue));
++                double r = linear[(pixel >> 16) & 255], g = linear[(pixel >> 8) & 255], b = linear[pixel & 255];
++                double pr = clip(SRGB_PP[0] * r + SRGB_PP[1] * g + SRGB_PP[2] * b);
++                double pg = clip(SRGB_PP[3] * r + SRGB_PP[4] * g + SRGB_PP[5] * b);
++                double pb = clip(SRGB_PP[6] * r + SRGB_PP[7] * g + SRGB_PP[8] * b);
++                double lo = Math.min(pr, Math.min(pg, pb)), hi = Math.max(pr, Math.max(pg, pb));
++                // Adobe's tone curve maps the extrema and interpolates the middle channel.
++                double dark = tone.undo(lo), bright = tone.undo(hi), delta = hi - lo, hue = 0;
++                if (delta > 1e-12) {
++                    if (hi == pr) hue = (pg - pb) / delta;
++                    else if (hi == pg) hue = 2 + (pb - pr) / delta;
++                    else hue = 4 + (pr - pg) / delta;
++                }
++                double sat = bright > 1e-12 ? (bright - dark) / bright : 0;
++                double shift = sat > 1e-9 ? mod6(hue - 6.0 * h / HUES + 3) - 3 : 0;
++                data.putFloat((float) (60 * shift));
++                data.putFloat((float) (sat * (SATURATIONS - 1) / s));
++                data.putFloat((float) (encode(bright) / encodedValue));
++            }
++        }
++    }
++
++    static M9DngProfileWriter.Tables sample(Renderer renderer) {
++        Tone tone = sampleTone(renderer);
++        double[] linear = new double[256];
++        for (int i = 0; i < linear.length; i++) linear[i] = decode(i / 255.0);
++
++        ByteBuffer data = le(VALUES * BYTES_PER_PLANE);
++        data.position(BYTES_PER_PLANE);
++        int batchSamples = Math.min(PLANES_PER_BATCH, VALUES - 1) * SAMPLES_PER_PLANE;
++        short[] input = new short[3 * batchSamples];
++        int[] output = new int[batchSamples];
++        for (int first = 1; first < VALUES; first += PLANES_PER_BATCH) {
++            int planes = Math.min(PLANES_PER_BATCH, VALUES - first);
++            int samples = planes * SAMPLES_PER_PLANE;
++            if (samples < output.length) {
++                input = new short[3 * samples];
++                output = new int[samples];
++            }
++            for (int i = 0; i < planes; i++) {
++                fillPlane(input, 3 * i * SAMPLES_PER_PLANE, first + i);
++            }
++            renderer.render(input, output);
++            for (int i = 0; i < planes; i++) {
++                appendPlane(data, output, i * SAMPLES_PER_PLANE, first + i, tone, linear);
+             }
+         }
+-        return new M9DngProfileWriter.Tables(HUES,SATURATIONS,VALUES,data.array(),tone.bytes);
++        // At black the original sampler uses the first nonzero plane's corrections.
++        System.arraycopy(data.array(), BYTES_PER_PLANE, data.array(), 0, BYTES_PER_PLANE);
++        return new M9DngProfileWriter.Tables(HUES, SATURATIONS, VALUES, data.array(), tone.bytes);
+     }
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfile.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfile.java
+index dfb6fbdca7b4db4d31411b6e1953fa3e82d1e540..d6384e77ed9f69b7e0476b3190474f7125bddc00 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfile.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfile.java
+@@ -150,7 +150,10 @@ public final class M9DngProfile {
+         return out;
+     }
+     static double inverse(double value,double[] y,double[] x) {
+-        int l=0,r=y.length-1;
++        return inverse(value, y, x, 0, y.length - 1);
++    }
++
++    static double inverse(double value, double[] y, double[] x, int l, int r) {
+         while(l<r) { int mid=(l+r)>>>1;if(y[mid]<value) l=mid+1;else r=mid; }
+         if(l==0) return x[0];
+         double dy=y[l]-y[l-1];
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/processing/M10RDngLookTest.java b/app/src/test/java/com/particlesdevs/photoncamera/processing/M10RDngLookTest.java
+index 603603cbb651c0b5fa3d6ab0d7efa582760b4022..11c67301a6a5e0e493d7087697781ac94b4937d8 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/processing/M10RDngLookTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/processing/M10RDngLookTest.java
+@@ -29,6 +29,8 @@ public class M10RDngLookTest {
+ 
+     private static M10RDngLook testLook(double power) {
+         return new M10RDngLook("Standard test",(rgb,out)->{
++            assertEquals(3 * out.length, rgb.length);
++            assertTrue("Colour sampling tile exceeds two megabytes", 10L * out.length <= 2_000_000);
+             for(int i=0;i<out.length;i++) {
+                 int pixel=0xff000000;
+                 for(int c=0;c<3;c++) pixel|=((int)Math.round(255*Math.pow((rgb[3*i+c]&65535)/65535.,power)))<<(16-c*8);
+@@ -56,7 +58,17 @@ public class M10RDngLookTest {
+             assertTrue(xml.contains("crs:CameraProfile=\""+name+"\""));
+             assertTrue(xml.contains("crs:CameraProfileDigest="));
+             assertTrue(xml.contains("crs:WhiteBalance=\"As Shot\""));
+-            assertTrue(entry(b,50982)>0); assertTrue(entry(b,50934)>0);
++            int dimensions = b.getInt(entry(b,50981) + 8);
++            assertEquals(180, b.getInt(dimensions));
++            assertEquals(65, b.getInt(dimensions + 4));
++            assertEquals(129, b.getInt(dimensions + 8));
++            assertEquals(65 * 2, b.getInt(e + 4));
++            int look = entry(b,50982);
++            assertEquals(180 * 65 * 129 * 3, b.getInt(look + 4));
++            int black = b.getInt(look + 8), planeBytes = 180 * 65 * 3 * Float.BYTES;
++            assertEquals(ByteBuffer.wrap(bytes, black, planeBytes),
++                    ByteBuffer.wrap(bytes, black + planeBytes, planeBytes));
++            assertTrue(entry(b,50934)>0);
+         }
+         assertFalse(Arrays.equals(curves[0],curves[1]));
+     }
