@@ -116,6 +116,8 @@ if __name__ == "__main__":
         SUITES["StillRawResolutionTest"] = 12
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/CameraReturnTest.java").is_file():
         SUITES["CameraReturnTest"] = 9
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/CameraStartReportTest.java").is_file():
+        SUITES["CameraStartReportTest"] = 6
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/RawCaptureBudgetTest.java").is_file():
         SUITES["RawCaptureBudgetTest"] = 4
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPreviewControlsTest.java").is_file():

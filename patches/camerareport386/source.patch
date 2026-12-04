@@ -1,0 +1,860 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 427559f8bee90e7f0c199a0a017100028589df21..dfa213999c5acbc57f6ebc3e43ffc30dc06ba46d 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27385
++        versionCode 27386
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '3.85-camera-return'
++        versionName '3.86-camera-report'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_3.85_CameraReturn-${variant.name}.apk"
++            outputFileName = "M9Cam_3.86_CameraReport-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CameraReturnWatch.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CameraReturnWatch.java
+index 21d9962053f1cbf535c50221e8c56eef3c733b6b..b3f1056e370d56bd920ae225c2092778454fdc3f 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CameraReturnWatch.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CameraReturnWatch.java
+@@ -18,18 +18,29 @@ final class CameraReturnWatch extends CameraManager.AvailabilityCallback {
+         void onCameraReturned(String cameraId);
+     }
+ 
++    /** CAMERASTART386: every report, for the camera start report. */
++    interface Recorder {
++        void record(String event, String cameraId);
++    }
++
+     private final CameraManager manager;
+     private final Handler handler;
+     private final Listener listener;
++    private final Recorder recorder;
+     private final Set<String> offered = new HashSet<>();
+     private boolean armed;
+     private boolean snapshotDone;
+     private int generation;
+ 
+     CameraReturnWatch(CameraManager manager, Handler handler, Listener listener) {
++        this(manager, handler, listener, null);
++    }
++
++    CameraReturnWatch(CameraManager manager, Handler handler, Listener listener, Recorder recorder) {
+         this.manager = manager;
+         this.handler = handler;
+         this.listener = listener;
++        this.recorder = recorder;
+     }
+ 
+     synchronized void arm() {
+@@ -42,8 +53,10 @@ final class CameraReturnWatch extends CameraManager.AvailabilityCallback {
+             manager.registerAvailabilityCallback(this, handler);
+         } catch (RuntimeException unavailable) {
+             armed = false;
++            record("listen_failed", CameraStartReport.describe(unavailable));
+             return;
+         }
++        record("listen_on", null);
+         // Android posts its current list to this handler during registration, so this
+         // marker runs after the cameras already offered have been recorded.
+         handler.post(() -> {
+@@ -62,6 +75,7 @@ final class CameraReturnWatch extends CameraManager.AvailabilityCallback {
+             manager.unregisterAvailabilityCallback(this);
+         } catch (RuntimeException ignored) {
+         }
++        record("listen_off", null);
+     }
+ 
+     synchronized boolean armed() {
+@@ -70,18 +84,43 @@ final class CameraReturnWatch extends CameraManager.AvailabilityCallback {
+ 
+     @Override
+     public void onCameraAvailable(@NonNull String cameraId) {
+-        boolean returned;
++        boolean returned, listed;
+         synchronized (this) {
+             if (!armed) return;
++            listed = !snapshotDone;
+             returned = offered.add(cameraId) && snapshotDone;
+         }
++        // "listed": already offered when M9Cam started listening.
++        record(listed ? "listed" : "available", cameraId);
+         if (returned) listener.onCameraReturned(cameraId);
+     }
+ 
+     @Override
+     public void onCameraUnavailable(@NonNull String cameraId) {
+         synchronized (this) {
++            if (!armed) return;
+             offered.remove(cameraId);
+         }
++        record("unavailable", cameraId);
++    }
++
++    @Override
++    public void onPhysicalCameraAvailable(@NonNull String cameraId, @NonNull String physicalCameraId) {
++        if (armed()) record("member_available", cameraId + "/" + physicalCameraId);
++    }
++
++    @Override
++    public void onPhysicalCameraUnavailable(@NonNull String cameraId, @NonNull String physicalCameraId) {
++        if (armed()) record("member_unavailable", cameraId + "/" + physicalCameraId);
++    }
++
++    private void record(String event, String cameraId) {
++        Recorder target = recorder;
++        if (target == null) return;
++        try {
++            target.record(event, cameraId);
++        } catch (RuntimeException ignored) {
++            // A diagnostic must never stop the camera from reopening.
++        }
+     }
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CameraStartReport.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CameraStartReport.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..02fc4d9a78b28ed2a191c94d6544ffdbe511ec88
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CameraStartReport.java
+@@ -0,0 +1,271 @@
++package com.particlesdevs.photoncamera.capture;
++
++import android.Manifest;
++import android.content.Context;
++import android.content.pm.PackageManager;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CameraManager;
++import android.os.Build;
++import android.os.Environment;
++import android.os.SystemClock;
++
++import com.particlesdevs.photoncamera.BuildConfig;
++import com.particlesdevs.photoncamera.m9.M9DiagnosticBurstSpool;
++import com.particlesdevs.photoncamera.util.Log;
++
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Path;
++import java.util.Arrays;
++import java.util.LinkedHashSet;
++import java.util.Set;
++import java.util.concurrent.Executor;
++
++/**
++ * CAMERASTART386: what Android offered while M9Cam could not set up a camera. With "Save
++ * diagnostic files" on it is written to DCIM/PhotonCamera as M9_CAMERA_START_*.json when the
++ * camera opens after a failure, when M9Cam stops checking, or when the user leaves while it
++ * waits. The text log is exported oldest first and can run hours behind; this file is small
++ * and is exported with the other diagnostic files. It never changes how the camera opens.
++ */
++final class CameraStartReport {
++    interface Sink { void write(String fileName, byte[] json); }
++
++    static final String ROLE = "M9CAMERASTART1A";
++    static final int MAX_ATTEMPTS = 24, MAX_EVENTS = 160, MAX_WRITES = 4;
++    private static final String TAG = "CameraStartReport";
++    /** The usual public and hidden camera IDs, probed even when Android lists none. */
++    private static final String[] USUAL_IDS = {"0", "1", "2", "3", "4", "5", "6", "7"};
++    private static final int MAX_TEXT = 240;
++
++    static volatile Sink sink = CameraStartReport::stage;
++    static volatile Executor writer = task -> {
++        Thread thread = new Thread(task, "M9CameraStartReport");
++        thread.setDaemon(true);
++        thread.start();
++    };
++
++    private final long startedEpochMs = System.currentTimeMillis();
++    private final long startedRealtimeMs = SystemClock.elapsedRealtime();
++    private final JSONArray attempts = new JSONArray();
++    private final JSONArray events = new JSONArray();
++    private int failures, droppedAttempts, droppedEvents, writes;
++    private long outputsReadyAtMs = -1;
++    private boolean changed;
++
++    synchronized int failures() {
++        return failures;
++    }
++
++    long startedEpochMs() {
++        return startedEpochMs;
++    }
++
++    /** One failed setup or open, with what Android offered at that moment. */
++    synchronized void failed(String kind, String detail, JSONObject probe) {
++        failures++;
++        changed = true;
++        if (attempts.length() >= MAX_ATTEMPTS) {
++            droppedAttempts++;
++            return;
++        }
++        JSONObject attempt = new JSONObject();
++        put(attempt, "atMs", sinceStart());
++        put(attempt, "kind", kind);
++        put(attempt, "detail", clip(detail));
++        put(attempt, "probe", probe);
++        attempts.put(attempt);
++    }
++
++    /** A camera availability report from Android, or a change in how M9Cam listens. */
++    synchronized void event(String what, String cameraId) {
++        if (failures == 0) return; // Only the story of a failed start is kept.
++        changed = true;
++        if (events.length() >= MAX_EVENTS) {
++            droppedEvents++;
++            return;
++        }
++        JSONObject event = new JSONObject();
++        put(event, "atMs", sinceStart());
++        put(event, "event", what);
++        put(event, "camera", cameraId);
++        events.put(event);
++    }
++
++    /** Output setup succeeded after at least one failure. */
++    synchronized void outputsReady() {
++        if (failures == 0 || outputsReadyAtMs >= 0) return;
++        outputsReadyAtMs = sinceStart();
++        changed = true;
++    }
++
++    /**
++     * Hand the report to the writer when it holds a failure and something changed since the
++     * last write. Returns the file name, or null when nothing was written.
++     */
++    String write(String outcome, Context context) {
++        String name;
++        byte[] bytes;
++        String compact;
++        synchronized (this) {
++            if (failures == 0 || !changed || writes >= MAX_WRITES) return null;
++            writes++;
++            changed = false;
++            JSONObject report = toJson(outcome, context);
++            name = "M9_CAMERA_START_" + startedEpochMs + "_" + outcome + ".json";
++            try {
++                bytes = report.toString(2).getBytes(StandardCharsets.UTF_8);
++            } catch (JSONException impossible) {
++                bytes = report.toString().getBytes(StandardCharsets.UTF_8);
++            }
++            compact = report.toString();
++        }
++        Log.i(TAG, name + " " + compact);
++        final String fileName = name;
++        final byte[] payload = bytes;
++        try {
++            writer.execute(() -> {
++                try {
++                    sink.write(fileName, payload);
++                } catch (Throwable failure) {
++                    Log.w(TAG, "Camera start report not saved", failure);
++                }
++            });
++        } catch (RuntimeException rejected) {
++            Log.w(TAG, "Camera start report not saved", rejected);
++        }
++        return name;
++    }
++
++    synchronized JSONObject toJson(String outcome, Context context) {
++        JSONObject report = new JSONObject();
++        put(report, "schema", "m9cam.camerastart.v1");
++        put(report, "revision", "CAMERASTART386");
++        put(report, "version", BuildConfig.VERSION_NAME);
++        put(report, "outcome", outcome);
++        put(report, "startedEpochMs", startedEpochMs);
++        put(report, "writtenAtMs", sinceStart());
++        // A start a few seconds after boot can meet a camera service still loading its cameras.
++        put(report, "msSinceBootAtStart", startedRealtimeMs);
++        JSONObject device = new JSONObject();
++        put(device, "manufacturer", Build.MANUFACTURER);
++        put(device, "model", Build.MODEL);
++        put(device, "display", Build.DISPLAY);
++        put(device, "incremental", Build.VERSION.INCREMENTAL);
++        put(device, "sdk", Build.VERSION.SDK_INT);
++        put(report, "device", device);
++        put(report, "cameraPermission", cameraPermission(context));
++        put(report, "failures", failures);
++        put(report, "outputsReadyAtMs", outputsReadyAtMs >= 0 ? outputsReadyAtMs : JSONObject.NULL);
++        put(report, "attempts", attempts);
++        put(report, "droppedAttempts", droppedAttempts);
++        put(report, "events", events);
++        put(report, "droppedEvents", droppedEvents);
++        return report;
++    }
++
++    /**
++     * What Android offers now: its own camera list, and for every listed, saved or usual
++     * camera ID either a short description or the error Android gave. Never opens a camera.
++     */
++    static JSONObject probe(CameraManager manager, String[] saved, Context context) {
++        JSONObject probe = new JSONObject();
++        Set<String> ids = new LinkedHashSet<>();
++        if (manager == null) {
++            put(probe, "androidLists", "no camera manager");
++            return probe;
++        }
++        try {
++            String[] listed = manager.getCameraIdList();
++            put(probe, "androidLists", new JSONArray(Arrays.asList(listed)));
++            ids.addAll(Arrays.asList(listed));
++        } catch (Throwable failure) {
++            put(probe, "androidLists", describe(failure));
++        }
++        if (saved != null) {
++            for (String route : saved) {
++                if (route == null || route.isEmpty()) continue;
++                String[] parts = route.split("-", 3);
++                ids.add(parts[0]);
++                if (parts.length > 1) ids.add(parts[1]);
++            }
++        }
++        ids.addAll(Arrays.asList(USUAL_IDS));
++        JSONObject cameras = new JSONObject();
++        for (String id : ids) {
++            Object answer;
++            try {
++                answer = describe(manager.getCameraCharacteristics(id));
++            } catch (Throwable failure) {
++                answer = describe(failure);
++            }
++            put(cameras, id, answer);
++        }
++        put(probe, "cameras", cameras);
++        put(probe, "cameraPermission", cameraPermission(context));
++        return probe;
++    }
++
++    private static Object describe(CameraCharacteristics camera) {
++        if (camera == null) return "no characteristics";
++        JSONObject summary = new JSONObject();
++        try {
++            Integer facing = camera.get(CameraCharacteristics.LENS_FACING);
++            put(summary, "facing", facing == null ? "unknown"
++                    : facing == CameraCharacteristics.LENS_FACING_FRONT ? "front"
++                    : facing == CameraCharacteristics.LENS_FACING_BACK ? "back" : "external");
++            put(summary, "streams", camera.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) != null);
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
++                Set<String> members = camera.getPhysicalCameraIds();
++                if (members != null && !members.isEmpty()) put(summary, "members", new JSONArray(members));
++            }
++        } catch (Throwable failure) {
++            put(summary, "error", describe(failure));
++        }
++        return summary;
++    }
++
++    static String describe(Throwable failure) {
++        String text = failure.getClass().getSimpleName();
++        if (failure.getMessage() != null) text += ": " + failure.getMessage();
++        return clip(text);
++    }
++
++    private static Object cameraPermission(Context context) {
++        if (context == null) return JSONObject.NULL;
++        try {
++            return context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
++        } catch (Throwable failure) {
++            return describe(failure);
++        }
++    }
++
++    private static String clip(String text) {
++        if (text == null) return null;
++        return text.length() <= MAX_TEXT ? text : text.substring(0, MAX_TEXT) + "…";
++    }
++
++    private long sinceStart() {
++        return Math.max(0L, SystemClock.elapsedRealtime() - startedRealtimeMs);
++    }
++
++    private static void put(JSONObject target, String key, Object value) {
++        try {
++            target.put(key, value == null ? JSONObject.NULL : value);
++        } catch (JSONException ignored) {
++            // Only non-finite numbers are refused, and none are written here.
++        }
++    }
++
++    /** Saved with the other diagnostic files; nothing is written unless they are switched on. */
++    private static void stage(String fileName, byte[] json) {
++        Path target = Environment.getExternalStorageDirectory().toPath()
++                .resolve("DCIM/PhotonCamera/" + fileName);
++        if (!M9DiagnosticBurstSpool.stage(target, json, ROLE)) {
++            Log.w(TAG, "Camera start report not staged: " + fileName);
++        }
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 4cfb53a0c1c40b3935526d08abb1b943d2e03513..edf9cee17e970556b8a7e599c6a93d8c0403cc9f 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -588,6 +588,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     private final AtomicInteger cameraWaits = new AtomicInteger(0);
+     private volatile Runnable cameraWaitRetry;
+     private volatile CameraReturnWatch cameraReturnWatch;
++    /** CAMERASTART386: what Android offered while this start failed, saved for diagnostics. */
++    private volatile CameraStartReport startReport;
+     /** Collects the burst of cameras Android reports when its camera service comes back. */
+     private static final long CAMERA_RETURN_SETTLE_MS = 400L;
+     /**
+@@ -1467,6 +1469,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             if (setupFailure == SetupFailure.CAMERA_MISSING) stopWaitingForCamera();
+             setupFailure = SetupFailure.NONE;
+             setupFailureDetail = "";
++            CameraStartReport report = startReport;
++            if (report != null) report.outputsReady();
+             return true;
+         } catch (Exception failure) {
+             return setupFailed(SetupFailure.ERROR, failure.toString() + " for " + logicalID + "/" + physicalID,
+@@ -1484,9 +1488,56 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         setupFailureDetail = detail;
+         if (failure != null) Log.e(TAG, "Camera output setup failed: " + detail, failure);
+         else Log.w(TAG, "Camera output setup failed: " + detail);
++        recordStartFailure(kind.name(), detail);
+         return false;
+     }
+ 
++    /** CAMERASTART386: the report for this start, created at the first failure if needed. */
++    private CameraStartReport startReport() {
++        CameraStartReport report = startReport;
++        if (report == null) {
++            report = new CameraStartReport();
++            startReport = report;
++        }
++        return report;
++    }
++
++    private void recordStartFailure(String kind, String detail) {
++        try {
++            startReport().failed(kind, detail,
++                    CameraStartReport.probe(mCameraManager, savedCameraIds(), activity));
++        } catch (RuntimeException ignored) {
++            // A diagnostic must never change how the camera opens.
++        }
++    }
++
++    private void recordCameraEvent(String event, String cameraId) {
++        CameraStartReport report = startReport;
++        if (report != null) report.event(event, cameraId);
++    }
++
++    /** Save the report when this start failed at least once; a clean start writes nothing. */
++    private void writeStartReport(String outcome) {
++        CameraStartReport report = startReport;
++        if (report == null) return;
++        try {
++            report.write(outcome, activity);
++        } catch (RuntimeException ignored) {
++        }
++    }
++
++    /** The user left the camera: save what this start saw, and start a new report next time. */
++    private void leaveStartReport() {
++        CameraStartReport report = startReport;
++        startReport = null;
++        if (report != null && report.failures() > 0) {
++            try {
++                report.write(waitingForCamera() ? "left_while_waiting" : "left", activity);
++            } catch (RuntimeException ignored) {
++            }
++        }
++    }
++
+     private String[] savedCameraIds() {
+         try {
+             return mCameraManager2 == null ? new String[0] : mCameraManager2.getCameraIdList();
+@@ -1525,6 +1576,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         cycleStartScheduled = false;
+         cycleStartRequestedMs = 0L;
+         disconnectRecoveries.set(0);
++        leaveStartReport();
+         stopWaitingForCamera();
+         openToken.incrementAndGet();
+         try {
+@@ -2661,6 +2713,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         if (cameraOnly && detail != null && !detail.isEmpty() && diagnosticsEnabled()) {
+             text += "\n" + detail;
+         }
++        recordStartFailure("GAVE_UP_" + setupFailure, detail);
++        writeStartReport("gave_up");
+         showToast(text);
+     }
+ 
+@@ -2718,7 +2772,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     private void armCameraReturnWatch() {
+         CameraReturnWatch watch = cameraReturnWatch;
+         if (watch == null) {
+-            watch = new CameraReturnWatch(mCameraManager, mMainHandler, this::onCameraReturned);
++            watch = new CameraReturnWatch(mCameraManager, mMainHandler, this::onCameraReturned,
++                    this::recordCameraEvent);
+             cameraReturnWatch = watch;
+         }
+         watch.arm();
+@@ -2802,6 +2857,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             if (token != openToken.get()) return;
+             disconnectRecoveries.set(0);
+             stopWaitingForCamera();
++            writeStartReport("opened");
+             LensSwitchScheduler.Request next = lensSwitchScheduler.onSettled();
+             if (next != null) runLensSwitchCycle(next);
+         });
+@@ -7580,6 +7636,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         disconnectRecoveries.set(0);
+         cameraWaits.set(0);
+         setupFailure = SetupFailure.NONE;
++        startReport = new CameraStartReport();
+         openToken.incrementAndGet();
+         if(PhotonCamera.getSettings().previewFormat != 0) {
+             mPreviewTargetFormat = PhotonCamera.getSettings().previewFormat;
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/CameraStartReportTest.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/CameraStartReportTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d428c2378176d7a61b1baa21f514ca691c80b848
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/CameraStartReportTest.java
+@@ -0,0 +1,326 @@
++package com.particlesdevs.photoncamera.capture;
++
++import android.app.Activity;
++import android.app.Application;
++import android.graphics.ImageFormat;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CameraManager;
++import android.hardware.camera2.params.StreamConfigurationMap;
++import android.os.Handler;
++import android.os.Looper;
++import android.util.Size;
++import android.util.SizeF;
++import com.particlesdevs.photoncamera.BuildConfig;
++import com.particlesdevs.photoncamera.api.CameraManager2;
++import com.particlesdevs.photoncamera.api.CameraMode;
++import com.particlesdevs.photoncamera.api.Settings;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.ui.camera.data.CameraLensData;
++import java.lang.reflect.Method;
++import java.nio.charset.StandardCharsets;
++import java.time.Duration;
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.Executor;
++import java.util.concurrent.atomic.AtomicBoolean;
++import java.util.concurrent.atomic.AtomicInteger;
++import org.json.JSONArray;
++import org.json.JSONObject;
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.mockito.ArgumentCaptor;
++import org.mockito.MockedStatic;
++import org.robolectric.Robolectric;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.annotation.Config;
++import org.robolectric.util.ReflectionHelpers;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++import static org.robolectric.Shadows.shadowOf;
++
++/** CAMERASTART386: a failed camera start is saved as a small report; a clean start saves nothing. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class CameraStartReportTest {
++    private final Size binned = new Size(4096, 3072), full = new Size(8192, 6144);
++    private final Map<String, CameraLensData> profiles = new LinkedHashMap<>();
++    private final CameraManager manager = mock(CameraManager.class);
++    private final Handler main = new Handler(Looper.getMainLooper());
++    private final Settings settings = mock(Settings.class);
++    private final Map<String, JSONObject> written = new LinkedHashMap<>();
++    private CameraStartReport.Sink savedSink;
++    private Executor savedWriter;
++    private MockedStatic<PhotonCamera> photon;
++    private CaptureController camera;
++    private StillRawResolution state;
++    private Activity activity;
++
++    @Before public void setUp() throws Exception {
++        savedSink = CameraStartReport.sink;
++        savedWriter = CameraStartReport.writer;
++        CameraStartReport.writer = Runnable::run;
++        CameraStartReport.sink = (name, bytes) -> {
++            try {
++                written.put(name, new JSONObject(new String(bytes, StandardCharsets.UTF_8)));
++            } catch (Exception broken) {
++                throw new AssertionError(broken);
++            }
++        };
++        photon = mockStatic(PhotonCamera.class);
++        photon.when(() -> PhotonCamera.getStringStatic(anyInt())).thenAnswer(call ->
++                RuntimeEnvironment.getApplication().getString(call.getArgument(0)));
++        photon.when(PhotonCamera::getSettings).thenReturn(settings);
++        settings.mCameraID = "2";
++        settings.selectedMode = CameraMode.PHOTO;
++        CameraManager2 catalog = mock(CameraManager2.class);
++        when(catalog.getCameraLensDataMap()).thenReturn(profiles);
++        when(catalog.getCameraIdList()).thenAnswer(call -> profiles.keySet().toArray(new String[0]));
++        when(catalog.readAvailableLenses(any(), anyMap())).thenCallRealMethod();
++        when(manager.getCameraIdList()).thenReturn(new String[0]);
++        // The camera list saved on the reporting phone: front 1, wide 2, ultra wide 3, tele 4 and 5.
++        profile("1", CameraCharacteristics.LENS_FACING_FRONT, 22);
++        profile("2", CameraCharacteristics.LENS_FACING_BACK, 24);
++        profile("3", CameraCharacteristics.LENS_FACING_BACK, 15);
++        profile("4", CameraCharacteristics.LENS_FACING_BACK, 72);
++        profile("5", CameraCharacteristics.LENS_FACING_BACK, 99);
++
++        activity = Robolectric.buildActivity(Activity.class).setup().get();
++        state = new StillRawResolution();
++        camera = mock(CaptureController.class);
++        when(camera.getAvailableLenses()).thenCallRealMethod();
++        doCallRealMethod().when(camera).onPreviewConfigured(anyInt());
++        when(camera.waitingForCamera()).thenCallRealMethod();
++        ReflectionHelpers.setField(camera, "activity", activity);
++        ReflectionHelpers.setField(camera, "mCameraManager", manager);
++        ReflectionHelpers.setField(camera, "mCameraManager2", catalog);
++        ReflectionHelpers.setField(camera, "mMainHandler", main);
++        ReflectionHelpers.setField(camera, "rawResolution", state);
++        ReflectionHelpers.setField(camera, "isCameraResumed", true);
++        ReflectionHelpers.setField(camera, "openToken", new AtomicInteger(5));
++        ReflectionHelpers.setField(camera, "cameraWaits", new AtomicInteger(0));
++        ReflectionHelpers.setField(camera, "disconnectRecoveries", new AtomicInteger(0));
++        ReflectionHelpers.setField(camera, "mCameraOpening", new AtomicBoolean(false));
++        ReflectionHelpers.setField(camera, "lensSwitchScheduler", new LensSwitchScheduler());
++        ReflectionHelpers.setField(camera, "availableLenses", java.util.Collections.emptyMap());
++        ReflectionHelpers.setField(camera, "setupFailure", CaptureController.SetupFailure.NONE);
++        ReflectionHelpers.setField(camera, "setupFailureDetail", "");
++    }
++
++    @After public void tearDown() {
++        photon.close();
++        CameraStartReport.sink = savedSink;
++        CameraStartReport.writer = savedWriter;
++    }
++
++    private void profile(String id, int facing, float focalLength35mm) {
++        CameraLensData data = new CameraLensData(id);
++        data.setFacing(facing);
++        data.setCamera35mmFocalLength(focalLength35mm);
++        profiles.put(id, data);
++    }
++
++    private CameraCharacteristics sensor() {
++        CameraCharacteristics chars = mock(CameraCharacteristics.class);
++        StreamConfigurationMap map = mock(StreamConfigurationMap.class);
++        when(chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)).thenReturn(map);
++        when(map.getOutputSizes(ImageFormat.RAW_SENSOR)).thenReturn(new Size[]{binned, full});
++        when(chars.get(CameraCharacteristics.LENS_FACING)).thenReturn(CameraCharacteristics.LENS_FACING_BACK);
++        when(chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)).thenReturn(new float[]{8.7f});
++        when(chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)).thenReturn(new float[]{1.6f});
++        when(chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)).thenReturn(new SizeF(13f, 9.8f));
++        when(chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE)).thenReturn(true);
++        return chars;
++    }
++
++    private void unknown(String... ids) throws Exception {
++        for (String id : ids) {
++            doThrow(new IllegalArgumentException("Unable to retrieve camera characteristics for unknown device " + id))
++                    .when(manager).getCameraCharacteristics(id);
++        }
++    }
++
++    private void offer(String... ids) throws Exception {
++        for (String id : ids) {
++            CameraCharacteristics chars = sensor();
++            doReturn(chars).when(manager).getCameraCharacteristics(id);
++        }
++    }
++
++    private Object call(String name, Class<?>[] types, Object... args) throws Exception {
++        Method method = CaptureController.class.getDeclaredMethod(name, types);
++        method.setAccessible(true);
++        return method.invoke(camera, args);
++    }
++
++    private boolean setUpOutputs() throws Exception {
++        return (Boolean) call("setUpCameraOutputs", new Class<?>[]{int.class, int.class}, 0, 0);
++    }
++
++    private void waitForCamera(int token) throws Exception {
++        call("waitForCamera", new Class<?>[]{int.class}, token);
++    }
++
++    private void leave() throws Exception {
++        call("leaveStartReport", new Class<?>[0]);
++    }
++
++    private CameraStartReport report() {
++        return ReflectionHelpers.getField(camera, "startReport");
++    }
++
++    private void idle(long ms) {
++        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms));
++    }
++
++    /** Android first reports every camera it already offers; returns the registered watch. */
++    private ArgumentCaptor<CameraManager.AvailabilityCallback> androidOffersAtRegistration(String... ids) {
++        ArgumentCaptor<CameraManager.AvailabilityCallback> registered =
++                ArgumentCaptor.forClass(CameraManager.AvailabilityCallback.class);
++        doAnswer(call -> {
++            CameraManager.AvailabilityCallback callback = call.getArgument(0);
++            for (String id : ids) ((Handler) call.getArgument(1)).post(() -> callback.onCameraAvailable(id));
++            return null;
++        }).when(manager).registerAvailabilityCallback(registered.capture(), any(Handler.class));
++        return registered;
++    }
++
++    private static List<String> events(JSONObject report) throws Exception {
++        List<String> out = new ArrayList<>();
++        JSONArray events = report.getJSONArray("events");
++        for (int i = 0; i < events.length(); i++) {
++            JSONObject event = events.getJSONObject(i);
++            out.add(event.isNull("camera") ? event.getString("event")
++                    : event.getString("event") + " " + event.getString("camera"));
++        }
++        return out;
++    }
++
++    @Test public void aFailedSetupRecordsWhatAndroidOfferedForEachCamera() throws Exception {
++        when(manager.getCameraIdList()).thenReturn(new String[]{"0"});
++        unknown("1", "2", "3", "4", "5");
++        assertFalse(setUpOutputs());
++        assertEquals(1, report().failures());
++
++        JSONObject json = report().toJson("test", activity);
++        assertEquals("m9cam.camerastart.v1", json.getString("schema"));
++        assertEquals(BuildConfig.VERSION_NAME, json.getString("version"));
++        assertTrue(json.getJSONObject("device").has("incremental"));
++        assertTrue(json.has("msSinceBootAtStart"));
++        JSONObject attempt = json.getJSONArray("attempts").getJSONObject(0);
++        assertEquals("CAMERA_MISSING", attempt.getString("kind"));
++        assertTrue(attempt.getString("detail").startsWith("no reachable camera (asked 2; reachable []"));
++        JSONObject probe = attempt.getJSONObject("probe");
++        assertEquals("[\"0\"]", probe.getJSONArray("androidLists").toString());
++        JSONObject cameras = probe.getJSONObject("cameras");
++        assertEquals("IllegalArgumentException: Unable to retrieve camera characteristics for unknown device 1",
++                cameras.getString("1"));
++        assertEquals("no characteristics", cameras.getString("0"));
++        // Saved cameras and the usual hidden IDs are probed even when Android lists none of them.
++        for (String id : new String[]{"0", "1", "2", "3", "4", "5", "6", "7"}) assertTrue(id, cameras.has(id));
++        assertTrue(probe.has("cameraPermission"));
++    }
++
++    @Test public void aCleanStartWritesNothing() throws Exception {
++        unknown("1");
++        offer("2", "3", "4", "5");
++        assertTrue(setUpOutputs());
++        camera.onPreviewConfigured(5);
++        idle(0);
++        leave();
++        assertTrue(written.isEmpty());
++        assertNull(report());
++    }
++
++    @Test public void openingAfterAWaitWritesOneReportWithAndroidsAvailabilityReports() throws Exception {
++        ArgumentCaptor<CameraManager.AvailabilityCallback> registered = androidOffersAtRegistration("0");
++        unknown("1", "2", "3", "4", "5");
++        assertFalse(setUpOutputs());
++        waitForCamera(5);
++        idle(0);
++        CameraManager.AvailabilityCallback watch = registered.getValue();
++        watch.onCameraUnavailable("0");
++        watch.onCameraAvailable("0");
++        watch.onPhysicalCameraUnavailable("0", "3");
++
++        offer("2");
++        assertTrue(setUpOutputs());
++        assertTrue(written.isEmpty()); // written once the preview runs
++        camera.onPreviewConfigured(5);
++        idle(0);
++        assertEquals(1, written.size());
++        String name = written.keySet().iterator().next();
++        assertEquals("M9_CAMERA_START_" + report().startedEpochMs() + "_opened.json", name);
++        JSONObject json = written.get(name);
++        assertEquals("opened", json.getString("outcome"));
++        assertEquals(1, json.getInt("failures"));
++        assertFalse(json.isNull("outputsReadyAtMs"));
++        assertEquals(java.util.Arrays.asList("listen_on", "listed 0", "unavailable 0", "available 0",
++                "member_unavailable 0/3", "listen_off"), events(json));
++
++        // Later sessions on the open camera and leaving add nothing new.
++        camera.onPreviewConfigured(5);
++        idle(0);
++        leave();
++        assertEquals(1, written.size());
++    }
++
++    @Test public void givingUpWritesTheReportAndLeavingAddsOnlyWhatChanged() throws Exception {
++        ArgumentCaptor<CameraManager.AvailabilityCallback> registered = androidOffersAtRegistration();
++        unknown("1", "2", "3", "4", "5");
++        assertFalse(setUpOutputs());
++        for (int check = 0; check <= 6; check++) waitForCamera(5);
++        assertEquals(StillRawResolution.Phase.FAILED, state.phase());
++        assertEquals(1, written.size());
++        JSONObject gaveUp = written.values().iterator().next();
++        assertEquals("gave_up", gaveUp.getString("outcome"));
++        JSONArray attempts = gaveUp.getJSONArray("attempts");
++        assertEquals("CAMERA_MISSING", attempts.getJSONObject(0).getString("kind"));
++        assertEquals("GAVE_UP_CAMERA_MISSING", attempts.getJSONObject(1).getString("kind"));
++
++        // The watch stays on after the last check; what Android reports later is kept.
++        idle(0);
++        registered.getValue().onCameraUnavailable("0");
++        leave();
++        assertEquals(2, written.size());
++        String last = new ArrayList<>(written.keySet()).get(1);
++        assertTrue(last, last.endsWith("_left.json"));
++        assertTrue(events(written.get(last)).contains("unavailable 0"));
++        assertNull(report());
++    }
++
++    @Test public void leavingWhileWaitingSavesTheReport() throws Exception {
++        unknown("1", "2", "3", "4", "5");
++        assertFalse(setUpOutputs());
++        waitForCamera(5);
++        leave();
++        assertEquals(1, written.size());
++        assertTrue(written.keySet().iterator().next().endsWith("_left_while_waiting.json"));
++    }
++
++    @Test public void reportsAreBounded() throws Exception {
++        CameraStartReport report = new CameraStartReport();
++        report.event("listed", "0"); // nothing is kept before a failure
++        for (int i = 0; i < 30; i++) report.failed("CAMERA_MISSING", "x", null);
++        for (int i = 0; i < 200; i++) report.event("available", String.valueOf(i));
++        JSONObject json = report.toJson("test", null);
++        assertEquals(CameraStartReport.MAX_ATTEMPTS, json.getJSONArray("attempts").length());
++        assertEquals(30 - CameraStartReport.MAX_ATTEMPTS, json.getInt("droppedAttempts"));
++        assertEquals(CameraStartReport.MAX_EVENTS, json.getJSONArray("events").length());
++        assertEquals(200 - CameraStartReport.MAX_EVENTS, json.getInt("droppedEvents"));
++        assertEquals("available 0", events(json).get(0));
++
++        int saved = 0;
++        for (int i = 0; i < 6; i++) {
++            if (report.write("test" + i, null) != null) saved++;
++            assertNull(report.write("again", null)); // nothing changed since the last write
++            report.failed("CAMERA_MISSING", "x", null);
++        }
++        assertEquals(CameraStartReport.MAX_WRITES, saved);
++        assertEquals(CameraStartReport.MAX_WRITES, written.size());
++    }
++}
