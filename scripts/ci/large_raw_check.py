@@ -59,6 +59,8 @@ DIRECT_BUFFERS = {
 
 # Rule 1: size limits below the 50 MP readout that may stay, as (path, text on the line, why).
 SIZE_LIMITS = [
+    ('capture/StillRawResolution.java', 'if (sites >= 11_500_000 && sites < 14_000_000) return "12.5M";',
+     'UI label for the standard band; a measured 50 MP frame has already returned its 50M label'),
     ('m10r/PerspectiveDngFile.java', 'width > 1440', 'DNG review thumbnail, not the RAW'),
     ('m10r/PerspectiveDngFile.java', 'height > 1440', 'DNG review thumbnail, not the RAW'),
     ('processing/M9DngNoiseStage.java', '32_000_000L',

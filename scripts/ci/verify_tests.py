@@ -110,6 +110,8 @@ if __name__ == "__main__":
         SUITES["M9DngProfileStagingTest"] = 3
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/processing/M10RDngLookTest.java").is_file():
         SUITES.update(M10RDngLookTest=3, M10RRawSaveTest=8)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/StillRawResolutionTest.java").is_file():
+        SUITES["StillRawResolutionTest"] = 10
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/RawCaptureBudgetTest.java").is_file():
         SUITES["RawCaptureBudgetTest"] = 4
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPreviewControlsTest.java").is_file():
