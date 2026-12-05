@@ -68,6 +68,13 @@ Memory scales with the frame. Each byte per pixel of working memory costs 12.6 M
     nothing. In 3.90 the DNG still reported the ISO the sensor delivered (ISO 800 beside a JPEG
     at ISO 2000). The golden render checks that a chart delivered at a third of its sensitivity
     and pushed matches the chart delivered as requested.
+13. **Expect a preview frame's result up to half a second after the frame.** With the 50 MP RAW
+    stream configured, the 15 Ultra reports a preview frame's capture result 0.27 to 0.46 s after
+    the frame (12.5 MP: within 33 ms). A live view that pairs each drawn frame with its own result
+    finds none when it draws. Use the newest result for what the view shows, and keep anything
+    the shutter relies on to exact pairs. In 3.91 the M10-R live view needed a result within
+    100 ms of its frame, so at 50 MP it showed the camera's own picture instead of the M10-R
+    look.
 
 ## Not yet checked on a device
 
@@ -82,7 +89,7 @@ Memory scales with the frame. Each byte per pixel of working memory costs 12.6 M
   readout too. Check the colours of a 50 MP JPEG and DNG against a 12.5 MP photograph of the
   same scene.
 
-## Where things stand (3.91)
+## Where things stand (3.92)
 
 Java heap used by one M9 colour or Monochrom still render:
 
@@ -117,6 +124,11 @@ In 3.91 every DNG of such a photograph reports the ISO its JPEG reports: M9 colo
 (the linear DNG and the optional sensor DNG) and M10-R. The Monochrom sensor DNG now also opens
 at the JPEG's exposure; in 3.90 it was saved without the push.
 The M10-R JPEG reports the sensor's ISO instead of twice it (Photon's ISO scale on the 15 Ultra).
+
+In 3.92 the M10-R live view keeps its look at 50 MP. When no result within 100 ms of a frame has
+arrived, the newest result (up to 1 s older, received in the last 250 ms) supplies the colour,
+for display only: it runs no live meter and acknowledges no frame, so the shutter's exposure is
+unchanged.
 
 The M9 live RAW preview is switched off (`M9LivePreview1A.ENABLED`). Zero-shutter-lag RAW buffering
 is never used by an M9-pipeline camera (`CaptureController.isZslMode`).
