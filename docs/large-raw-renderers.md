@@ -2,8 +2,8 @@
 
 M9Cam can be switched to the main camera's 50 MP full-resolution readout (8192 x 6144). Every
 still renderer must take it: M9 colour, Monochrom, M10-R and any renderer added later. This
-checklist says what that takes. `scripts/ci/large_raw_check.py` enforces rules 1, 2, 5 and 6 on
-every build, and the golden render enforces rule 8 for M9 colour and Monochrom.
+checklist says what that takes. `scripts/ci/large_raw_check.py` enforces rules 1, 2, 5, 6 and 9
+on every build, and the golden render enforces rules 8 and 9 for M9 colour and Monochrom.
 
 Memory scales with the frame. Each byte per pixel of working memory costs 12.6 MB at 12.5 MP and
 50 MB at 50 MP.
@@ -35,6 +35,15 @@ Memory scales with the frame. Each byte per pixel of working memory costs 12.6 M
    `scripts/ci/golden/M9GoldenRenderTest.java`. The 50 MP colour chart must match the 12.5 MP one
    to within 1 code value per patch. A change that is not meant to alter the look must leave
    every pinned hash unchanged.
+9. **Find the RAW's place on the sensor with `RawReadoutOrigin.resolve`.** A camera can deliver
+   its full readout while describing the sensor at the binned size: with the module that unlocks
+   the 50 MP stream, the Xiaomi 15 Ultra sends 8192 x 6144 but reports a 4096 x 3072 pixel array
+   and no maximum-resolution sizes. `RawReadoutOrigin` accepts the reported arrays, Android's
+   maximum-resolution arrays, and an exact 2, 3 or 4 times readout of a reported array; anything
+   else still fails closed, because a guessed origin can swap the Bayer phase. In 3.86 and
+   earlier, M9 colour and Monochrom refused the 50 MP RAW here and saved no JPEG. The golden
+   render repeats each 50 MP case with the sensor described at 4096 x 3072 and requires the same
+   picture.
 
 ## Not yet checked on a device
 
@@ -44,8 +53,12 @@ Memory scales with the frame. Each byte per pixel of working memory costs 12.6 M
   capture before relying on it.
 - **DNG noise filter.** The M9 DNG noise filter stays off above 32 MP, so a 50 MP DNG is written
   unfiltered. It should be switched on only after it has been checked on a 50 MP device readout.
+- **Colour filter layout of the remosaiced readout.** Android gives one colour filter layout
+  for the camera (RGGB on the 15 Ultra), and the renderers and DNG writer use it for the 50 MP
+  readout too. Check the colours of a 50 MP JPEG and DNG against a 12.5 MP photograph of the
+  same scene.
 
-## Where things stand (3.82)
+## Where things stand (3.87)
 
 Java heap used by one M9 colour or Monochrom still render:
 
@@ -59,6 +72,11 @@ it into native memory (2 B/px: 25 MB at 12.5 MP, 100 MB at 50 MP).
 
 M10-R already used native memory for its working planes; 3.81 removed its whole-frame float
 conversion and its Java RAW copy.
+
+In 3.87 the gallery reads a DNG's orientation and photo details by seeking to its tags
+(`DngTags`). ExifInterface read the file as a stream and kept every byte up to the Leica profile,
+which is appended at the end: about 100 MB for a 50 MP DNG, on the main thread, and the gallery
+stopped responding.
 
 The M9 live RAW preview is switched off (`M9LivePreview1A.ENABLED`). Zero-shutter-lag RAW buffering
 is never used by an M9-pipeline camera (`CaptureController.isZslMode`).

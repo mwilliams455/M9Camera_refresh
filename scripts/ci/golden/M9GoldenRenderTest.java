@@ -58,6 +58,8 @@ import java.util.TreeSet;
  *
  * <p>LARGERAW382: each camera also renders the colour chart from a 50 MP (8192 x 6144) RAW, the
  * full-resolution readout, and its patches must match the 12.5 MP render's in colour and tone.
+ * FULLRES387: the 50 MP RAW renders the same again when the camera describes its sensor at
+ * 4096 x 3072, as the Xiaomi 15 Ultra does with the module that unlocks the 50 MP stream.
  *
  * <p>Runs only when {@code M9_GOLDEN_NATIVES} names a directory that is also on
  * {@code LD_LIBRARY_PATH} with libm9color.so, libmonocolor.so, libm9sharpness.so and
@@ -199,6 +201,19 @@ public class M9GoldenRenderTest {
                     worst <= PATCH_TOLERANCE_50MP);
         }
 
+        // FULLRES387: a camera may describe its sensor at the binned size while delivering the full
+        // readout (the 15 Ultra with the 50 MP module reports 4096 x 3072 and sends 8192 x 6144).
+        // The renderers must take that RAW and draw exactly the same picture.
+        for (Case c : cases()) {
+            if (c.width != W50 || c.height != H50) continue;
+            Bitmap binned = render(c, scene(c.scene, -1, c.width, c.height), characteristics(W, H));
+            assertEquals("50 MP RAW from a sensor described at " + W + "x" + H + " renders differently: " + c.name,
+                    actual.get(c.name), hash(binned));
+            System.out.println(REVISION + " " + c.name + " also renders identically when the sensor is described at "
+                    + W + "x" + H);
+            binned.recycle();
+        }
+
         // The exposure-plan path is exercised: its render-intent scale changes the picture.
         assertNotEquals("exposure plan had no effect", actual.get("m9/midtones"), actual.get("m9/midtones-plan"));
 
@@ -247,9 +262,12 @@ public class M9GoldenRenderTest {
     // ---------------------------------------------------------------- rendering
 
     static Bitmap render(Case c, ByteBuffer raw) throws Exception {
+        return render(c, raw, characteristics(c.width, c.height));
+    }
+
+    static Bitmap render(Case c, ByteBuffer raw, CameraCharacteristics chars) throws Exception {
         Class<?> renderer = Class.forName(c.renderer);
         float[] black = {BLACK, BLACK, BLACK, BLACK};
-        CameraCharacteristics chars = characteristics(c.width, c.height);
         CaptureResult result = captureResult();
         Object core;
         if (c.renderer.equals(COLOUR)) {

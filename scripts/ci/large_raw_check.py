@@ -17,6 +17,10 @@ Rule 5, native frame buffers. Every M9NativeFrameBuffer that is allocated is hel
    local and closed in the same file, so its memory is returned when the render ends.
 Rule 6, capture budget. Every photograph queue (a class named ...SaveQueue or ...RenderQueue)
    reads RawCaptureBudget, and the camera sets that budget from the RAW reader it configures.
+Rule 9, RAW origin. A file that turns a photograph away because it cannot place the RAW on the
+   sensor (a thrown message about the "sensor origin") finds the origin with
+   RawReadoutOrigin.resolve, which also accepts the full unbinned readout of a sensor that
+   describes itself at its binned size (8192 x 6144 from a camera reporting 4096 x 3072).
 
 Prints each rule's result and exits non-zero on any violation. Changing an allowlist is a review
 decision: say in the commit why the new entry cannot reach a 50 MP frame.
@@ -221,12 +225,35 @@ def check_native_frame_buffers(tree, problems):
     print(f'rule 5: {allocations} native frame buffer allocations checked')
 
 
+ORIGIN_REFUSAL = re.compile(r'throw\s+new\s+\w+\s*\(\s*"[^"]*sensor origin', re.IGNORECASE)
+ORIGIN_RESOLVER = 'processing/RawReadoutOrigin.java'
+
+
+def check_raw_origin(tree, problems):
+    java = tree / JAVA_ROOT
+    found = 0
+    for path in sorted(java.rglob('*.java')):
+        rel = path.relative_to(java).as_posix()
+        if rel == ORIGIN_RESOLVER:
+            continue
+        raw = path.read_text(encoding='utf-8', errors='replace')
+        if not ORIGIN_REFUSAL.search(raw):
+            continue
+        found += 1
+        if not re.search(r'\bRawReadoutOrigin\s*\.\s*resolve\s*\(', strip_comments(raw)):
+            problems.append(f'rule 9: {rel} turns a photograph away when it cannot place the RAW on the '
+                            'sensor, but does not find the origin with RawReadoutOrigin.resolve, so the '
+                            '50 MP unbinned readout of a sensor described at 4096 x 3072 would fail')
+    print(f'rule 9: {found} RAW origin checks found')
+
+
 def run(tree):
     problems = []
     check_size_limits(tree, problems)
     check_direct_buffers(tree, problems)
     check_native_frame_buffers(tree, problems)
     check_capture_budget(tree, problems)
+    check_raw_origin(tree, problems)
     return problems
 
 
@@ -236,6 +263,12 @@ SELF_TEST_BASE = {
         '    mImageReaderRaw = ImageReader.newInstance(w, h, f, 3);\n'
         '    RawCaptureBudget.configure(w, h);\n} }\n'),
     'q9/render/Q9SaveQueue.java': 'class Q9SaveQueue { int n() { return RawCaptureBudget.maxInFlight(); } }\n',
+    'q9/render/Q9Origin.java': (
+        'class Q9Origin { Object o(CameraCharacteristics c, int w, int h) {\n'
+        '    RawReadoutOrigin origin = RawReadoutOrigin.resolve(c, w, h);\n'
+        '    if (origin == null) throw new IllegalStateException(\n'
+        '            "Q9 cannot prove RAW sensor origin for " + w + "x" + h);\n'
+        '    return origin;\n} }\n'),
     'q9/render/Q9Renderer.java': (
         'class Q9Renderer {\n'
         '  // ByteBuffer.allocateDirect(width * height * 6) used to live here.\n'
@@ -269,6 +302,11 @@ SELF_TEST_MUTANTS = [
     ('rule 6', 'capture/CaptureController.java', None),
     ('rule 5', 'q9/render/Q9Leak.java',
      'class Q9Leak { void r(long n) { M9NativeFrameBuffer leaked = M9NativeFrameBuffer.allocate(n); } }\n'),
+    ('rule 9', 'q9/render/Q9Origin.java',
+     'class Q9Origin { int[] o(Size pixel, int w, int h) {\n'
+     '  // RawReadoutOrigin.resolve(c, w, h) is only mentioned in this comment.\n'
+     '  if (w == pixel.getWidth() && h == pixel.getHeight()) return new int[]{0, 0};\n'
+     '  throw new IllegalStateException("Q9 cannot prove RAW sensor origin for " + w + "x" + h); } }\n'),
 ]
 
 
