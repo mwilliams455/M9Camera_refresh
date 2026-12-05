@@ -5,9 +5,9 @@
 
 INSTALLER_DIR is an M9Cam-*-installer artifact: one signed APK, SHA256SUMS.txt and the
 verification reports, with PACKAGED_VERIFICATION.json from patches/exactperf1a/package.py.
-The release is tagged m9cam-<version> (e.g. m9cam-3.68-zoommeta) at COMMIT_SHA. A version
-that already has a release is left as it is. The release is marked latest only when no
-released version is newer. Uses the gh CLI with GH_TOKEN (contents: write).
+The release is tagged m9cam-<version> (e.g. m9cam-3.68-zoommeta, m9cam-3.93-render-perf)
+at COMMIT_SHA. A version that already has a release is left as it is. The release is marked
+latest only when no released version is newer. Uses the gh CLI with GH_TOKEN (contents: write).
 """
 from pathlib import Path
 import hashlib
@@ -21,8 +21,13 @@ ASSETS = ('SHA256SUMS.txt', 'PACKAGED_VERIFICATION.json', 'SOURCE_VERIFICATION.j
           'TEST_VERIFICATION.json', 'NATIVE_PROVENANCE.json', 'MODEL_PROVENANCE.json')
 
 
+# A version name: major.minor (two digits), then a lower-case name of one or more
+# hyphen-separated words, e.g. 3.72-shootingcontrols or 3.93-render-perf.
+VERSION = r'(\d+)\.(\d{2})-[a-z0-9]+(?:-[a-z0-9]+)*'
+
+
 def version_number(version):
-    m = re.fullmatch(r'(\d+)\.(\d{2})-[a-z0-9]+', version)
+    m = re.fullmatch(VERSION, version)
     if not m:
         raise SystemExit(f'unexpected version name: {version}')
     return int(m.group(1)) * 100 + int(m.group(2))
@@ -95,7 +100,7 @@ def main(argv):
     if version in existing:
         print(f'{tag} is already released; leaving it unchanged')
         return
-    newer = [v for v in existing if re.fullmatch(r'\d+\.\d{2}-[a-z0-9]+', v)
+    newer = [v for v in existing if re.fullmatch(VERSION, v)
              and version_number(v) > version_number(version)]
     title = 'M9Cam ' + apk.stem.removeprefix('M9Cam_').replace('_', ' ')
     body = directory / 'RELEASE_NOTES.md'
