@@ -2,7 +2,7 @@
 
 M9Cam can be switched to the main camera's 50 MP full-resolution readout (8192 x 6144). Every
 still renderer must take it: M9 colour, Monochrom, M10-R and any renderer added later. This
-checklist says what that takes. `scripts/ci/large_raw_check.py` enforces rules 1, 2, 5, 6 and 9
+checklist says what that takes. `scripts/ci/large_raw_check.py` enforces rules 1, 2, 5, 6, 9 and 11
 on every build, and the golden render enforces rules 8, 9 and 10 for M9 colour and Monochrom.
 
 Memory scales with the frame. Each byte per pixel of working memory costs 12.6 MB at 12.5 MP and
@@ -50,6 +50,12 @@ Memory scales with the frame. Each byte per pixel of working memory costs 12.6 M
     refused number in notes written while rendering ends the photograph. Write such a value as
     `null` (M9 colour's `putFinite1A`). In 3.87 M9 colour saved no JPEG for a dark 50 MP
     photograph this way. The golden render takes a dark room through M9 colour and Monochrom.
+11. **Give the DNG's lens-shading map the whole frame.** A DNG carries the camera's lens-shading
+    map as GainMap opcodes; a reader spreads the map over the image and corrects only inside the
+    opcode's area. Take the area from `DngGainMapArea.of`: for a RAW exactly 2, 3 or 4 times the
+    active array it is the whole image. In 3.88 and earlier the area was the reported
+    4096 x 3072 active array, so a 50 MP DNG was corrected only in its top-left quarter and
+    Lightroom showed a seam through the middle.
 
 ## Not yet checked on a device
 
@@ -64,7 +70,7 @@ Memory scales with the frame. Each byte per pixel of working memory costs 12.6 M
   readout too. Check the colours of a 50 MP JPEG and DNG against a 12.5 MP photograph of the
   same scene.
 
-## Where things stand (3.88)
+## Where things stand (3.89)
 
 Java heap used by one M9 colour or Monochrom still render:
 
@@ -86,6 +92,9 @@ stopped responding.
 
 In 3.88 the M9 tone notes write `null` for a value with no meaning, so a dark photograph whose
 RAW median sits on the black level is saved.
+
+In 3.89 the DNG's lens-shading map covers the whole 50 MP frame, for M9 colour, Monochrom and
+M10-R.
 
 The M9 live RAW preview is switched off (`M9LivePreview1A.ENABLED`). Zero-shutter-lag RAW buffering
 is never used by an M9-pipeline camera (`CaptureController.isZslMode`).

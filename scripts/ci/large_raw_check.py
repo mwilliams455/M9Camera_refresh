@@ -21,6 +21,9 @@ Rule 9, RAW origin. A file that turns a photograph away because it cannot place 
    sensor (a thrown message about the "sensor origin") finds the origin with
    RawReadoutOrigin.resolve, which also accepts the full unbinned readout of a sensor that
    describes itself at its binned size (8192 x 6144 from a camera reporting 4096 x 3072).
+Rule 11, DNG lens-shading area. A file that writes a DNG's lens-shading map (setGainMap) takes
+   the map's area from DngGainMapArea.of, so the 50 MP readout of a sensor described at
+   4096 x 3072 is corrected across the whole frame, not only its top-left quarter.
 
 Prints each rule's result and exits non-zero on any violation. Changing an allowlist is a review
 decision: say in the commit why the new entry cannot reach a 50 MP frame.
@@ -247,6 +250,27 @@ def check_raw_origin(tree, problems):
     print(f'rule 9: {found} RAW origin checks found')
 
 
+GAIN_MAP_CALL = re.compile(r'\bsetGainMap\s*\(')
+
+
+def check_gain_map_area(tree, problems):
+    java = tree / JAVA_ROOT
+    found = 0
+    for path in sorted(java.rglob('*.java')):
+        rel = path.relative_to(java).as_posix()
+        code = strip_comments(path.read_text(encoding='utf-8', errors='replace'))
+        calls = [m for m in GAIN_MAP_CALL.finditer(code)
+                 if not re.search(r'\bvoid\s+$', code[max(0, m.start() - 40):m.start()])]
+        if not calls:
+            continue
+        found += 1
+        if not re.search(r'\bDngGainMapArea\s*\.\s*of\s*\(', code):
+            problems.append(f'rule 11: {rel} writes a DNG lens-shading map without taking its area from '
+                            'DngGainMapArea.of, so a 50 MP DNG from a sensor described at 4096 x 3072 '
+                            'would be corrected only in its top-left quarter')
+    print(f'rule 11: {found} DNG lens-shading writers checked')
+
+
 def run(tree):
     problems = []
     check_size_limits(tree, problems)
@@ -254,6 +278,7 @@ def run(tree):
     check_native_frame_buffers(tree, problems)
     check_capture_budget(tree, problems)
     check_raw_origin(tree, problems)
+    check_gain_map_area(tree, problems)
     return problems
 
 
@@ -269,6 +294,11 @@ SELF_TEST_BASE = {
         '    if (origin == null) throw new IllegalStateException(\n'
         '            "Q9 cannot prove RAW sensor origin for " + w + "x" + h);\n'
         '    return origin;\n} }\n'),
+    'q9/render/Q9Dng.java': (
+        'class Q9Dng { void d(DngCreator c, Parameters p) {\n'
+        '    int[] a = DngGainMapArea.of(p.sensorPix.left, p.sensorPix.top, p.sensorPix.right,\n'
+        '            p.sensorPix.bottom, p.rawSize.x, p.rawSize.y, p.isCropped);\n'
+        '    c.setGainMap(p.gainMap, a[0], a[1], a[2], a[3], p.mapSize.x, p.mapSize.y);\n} }\n'),
     'q9/render/Q9Renderer.java': (
         'class Q9Renderer {\n'
         '  // ByteBuffer.allocateDirect(width * height * 6) used to live here.\n'
@@ -307,6 +337,11 @@ SELF_TEST_MUTANTS = [
      '  // RawReadoutOrigin.resolve(c, w, h) is only mentioned in this comment.\n'
      '  if (w == pixel.getWidth() && h == pixel.getHeight()) return new int[]{0, 0};\n'
      '  throw new IllegalStateException("Q9 cannot prove RAW sensor origin for " + w + "x" + h); } }\n'),
+    ('rule 11', 'q9/render/Q9Dng.java',
+     'class Q9Dng { void d(DngCreator c, Parameters p) {\n'
+     '  // DngGainMapArea.of(...) is only mentioned in this comment.\n'
+     '  c.setGainMap(p.gainMap, p.sensorPix.left, p.sensorPix.top, p.sensorPix.right,\n'
+     '      p.sensorPix.bottom, p.mapSize.x, p.mapSize.y); } }\n'),
 ]
 
 
