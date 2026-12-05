@@ -62,10 +62,12 @@ Memory scales with the frame. Each byte per pixel of working memory costs 12.6 M
     requested. Take the white level you normalise with from `RawSensitivityPush` (built from
     the capture request and result), and use its effective ISO and noise-profile scaling for
     anything that depends on ISO. The RAW then reads as if the requested sensitivity had been
-    delivered. A DNG writer adds `baselineExposureEv()` to its BaselineExposure. In 3.89 and
+    delivered. A DNG writer adds `baselineExposureEv()` to its BaselineExposure and writes
+    `recordedIso()` as its ISO, so the DNG reports the same ISO as the JPEG. In 3.89 and
     earlier a 50 MP photograph above ISO 800 came out dark, and EV compensation seemed to do
-    nothing. The golden render checks that a chart delivered at a third of its sensitivity and
-    pushed matches the chart delivered as requested.
+    nothing. In 3.90 the DNG still reported the ISO the sensor delivered (ISO 800 beside a JPEG
+    at ISO 2000). The golden render checks that a chart delivered at a third of its sensitivity
+    and pushed matches the chart delivered as requested.
 
 ## Not yet checked on a device
 
@@ -80,7 +82,7 @@ Memory scales with the frame. Each byte per pixel of working memory costs 12.6 M
   readout too. Check the colours of a 50 MP JPEG and DNG against a 12.5 MP photograph of the
   same scene.
 
-## Where things stand (3.90)
+## Where things stand (3.91)
 
 Java heap used by one M9 colour or Monochrom still render:
 
@@ -110,6 +112,10 @@ In 3.90 M9 colour, Monochrom and M10-R render a 50 MP photograph at the sensitiv
 for when the camera delivers less (`RawSensitivityPush`). The JPEG reports that sensitivity,
 and the DNG, stored as the sensor delivered it, opens at the same exposure. A capture that
 received what it asked for renders exactly as before.
+
+In 3.91 every DNG of such a photograph reports the ISO its JPEG reports: M9 colour, Monochrom
+(the linear DNG and the optional sensor DNG) and M10-R. The Monochrom sensor DNG now also opens
+at the JPEG's exposure; in 3.90 it was saved without the push.
 
 The M9 live RAW preview is switched off (`M9LivePreview1A.ENABLED`). Zero-shutter-lag RAW buffering
 is never used by an M9-pipeline camera (`CaptureController.isZslMode`).

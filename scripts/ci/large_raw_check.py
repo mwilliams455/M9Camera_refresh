@@ -296,6 +296,19 @@ def check_sensitivity_push(tree, problems):
                             'from RawSensitivityPush, so a frame that received less sensitivity than it '
                             'asked for (the 50 MP stream delivers about ISO 800) would render dark')
     print(f'rule 12: {found} RAW normalisers checked')
+    # ISOTAG391: a DNG that opens at the pushed exposure reports the ISO the JPEG reports.
+    writers = 0
+    for path in sorted(java.rglob('*.java')):
+        rel = path.relative_to(java).as_posix()
+        code = strip_comments(path.read_text(encoding='utf-8', errors='replace'))
+        if not re.search(r'\.\s*baselineExposureEv\s*\(', code):
+            continue
+        writers += 1
+        if not re.search(r'\.\s*recordedIso\s*\(', code):
+            problems.append(f'rule 12: {rel} adds the push to a DNG\'s BaselineExposure without recording '
+                            'RawSensitivityPush.recordedIso as its ISO, so the DNG would report the ISO the '
+                            'sensor delivered (ISO 800) while the JPEG reports the ISO it was taken for')
+    print(f'rule 12: {writers} pushed DNG writers checked')
 
 
 def run(tree):
@@ -331,6 +344,10 @@ SELF_TEST_BASE = {
         'class Q9Normalise { static native long normalizeRawDirect(ByteBuffer b, int white);\n'
         '  long n(ByteBuffer b, int white, float[] black, RawSensitivityPush push) {\n'
         '    return normalizeRawDirect(b, push.whiteLevel(white, black)); } }\n'),
+    'q9/render/Q9DngIso.java': (
+        'class Q9DngIso { void d(DngCreator c, Parameters p, RawSensitivityPush push) {\n'
+        '    if (push.applied()) { c.setBaselineExposure(push.baselineExposureEv());\n'
+        '        c.setIso((short) push.recordedIso(p.iso)); } } }\n'),
     'q9/render/Q9Renderer.java': (
         'class Q9Renderer {\n'
         '  // ByteBuffer.allocateDirect(width * height * 6) used to live here.\n'
@@ -378,6 +395,10 @@ SELF_TEST_MUTANTS = [
      'class Q9Normalise { static native long normalizeRawDirect(ByteBuffer b, int white);\n'
      '  // RawSensitivityPush.whiteLevel(white, black) is only mentioned in this comment.\n'
      '  long n(ByteBuffer b, int white) { return normalizeRawDirect(b, white); } }\n'),
+    ('rule 12', 'q9/render/Q9DngIso.java',
+     'class Q9DngIso { void d(DngCreator c, Parameters p, RawSensitivityPush push) {\n'
+     '  // push.recordedIso(p.iso) is only mentioned in this comment.\n'
+     '  if (push.applied()) c.setBaselineExposure(push.baselineExposureEv()); } }\n'),
 ]
 
 

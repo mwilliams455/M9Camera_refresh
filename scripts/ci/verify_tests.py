@@ -129,7 +129,7 @@ if __name__ == "__main__":
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/processing/DngGainMapAreaTest.java").is_file():
         SUITES["DngGainMapAreaTest"] = 4
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/processing/RawSensitivityPushTest.java").is_file():
-        SUITES["RawSensitivityPushTest"] = 5
+        SUITES["RawSensitivityPushTest"] = 6
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/RawCaptureBudgetTest.java").is_file():
         SUITES["RawCaptureBudgetTest"] = 4
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPreviewControlsTest.java").is_file():
