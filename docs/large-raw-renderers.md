@@ -116,6 +116,7 @@ received what it asked for renders exactly as before.
 In 3.91 every DNG of such a photograph reports the ISO its JPEG reports: M9 colour, Monochrom
 (the linear DNG and the optional sensor DNG) and M10-R. The Monochrom sensor DNG now also opens
 at the JPEG's exposure; in 3.90 it was saved without the push.
+The M10-R JPEG reports the sensor's ISO instead of twice it (Photon's ISO scale on the 15 Ultra).
 
 The M9 live RAW preview is switched off (`M9LivePreview1A.ENABLED`). Zero-shutter-lag RAW buffering
 is never used by an M9-pipeline camera (`CaptureController.isZslMode`).
