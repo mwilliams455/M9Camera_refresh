@@ -142,6 +142,8 @@ if __name__ == "__main__":
         SUITES["M9RawHashDiagnosticTest"] = 3
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/processing/M9DngProfileParallelLookTest.java").is_file():
         SUITES["M9DngProfileParallelLookTest"] = 3
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/M9SaveReasonTest.java").is_file():
+        SUITES["M9SaveReasonTest"] = 6
     meter_suite = args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9TrackedSubjectMeterTest.java"
     if meter_suite.is_file():
         SUITES["M9TrackedSubjectMeterTest"] = 9 if "twoIndependentBrightFaceFramesProtectHighlightsOnce" in meter_suite.read_text() else 5
