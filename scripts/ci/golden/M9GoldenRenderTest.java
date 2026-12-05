@@ -77,6 +77,9 @@ public class M9GoldenRenderTest {
     static final int W50 = 8192, H50 = 6144;
     /** Largest difference, in 8-bit code values, allowed between a patch's mean colour at 50 MP and at 12.5 MP. */
     static final double PATCH_TOLERANCE_50MP = 1.0;
+    /** ISOPUSH390: a pushed chart matches the chart delivered as requested within 1 code value. */
+    static final double PATCH_TOLERANCE_PUSH = 1.0;
+    static final int PUSH_ISO = 200;
     static final int BLACK = 64, WHITE = 1023;
     static final int RGGB = 0;
     static final float[] NEUTRAL = {0.52f, 1.0f, 0.61f};
@@ -227,6 +230,35 @@ public class M9GoldenRenderTest {
             dark.recycle();
         }
 
+        // ISOPUSH390: the 50 MP stream delivers about ISO 800 whatever it is asked for, so an
+        // ISO 2500 photograph came out 1.6 stops dark. A frame that received a third of the
+        // sensitivity it asked for must render as the frame that received it all.
+        for (String renderer : new String[] {COLOUR, MONO}) {
+            String camera = renderer.equals(COLOUR) ? "m9" : "monochrom";
+            Case c = new Case("iso-push", renderer, "patches", 0, 1.0);
+            Bitmap asked = render(c, scene("patches", -1, W, H), characteristics(W, H), captureResult(PUSH_ISO * 3));
+            double[][] askedMeans = patchMeans(asked);
+            asked.recycle();
+            ByteBuffer third = thirdOfTheSignal(scene("patches", -1, W, H));
+            Bitmap dark = render(c, third, characteristics(W, H), captureResult(PUSH_ISO));
+            double[][] darkMeans = patchMeans(dark);
+            dark.recycle();
+            third.rewind();
+            Bitmap pushed = renderPushed(c, third, com.particlesdevs.photoncamera.processing.RawSensitivityPush
+                    .of(0, 0, PUSH_ISO * 3, PUSH_ISO));
+            double[][] pushedMeans = patchMeans(pushed);
+            pushed.recycle();
+            double worst = maxPatchDifference(askedMeans, pushedMeans);
+            double unpushed = maxPatchDifference(askedMeans, darkMeans);
+            System.out.println(REVISION + " " + camera + " ISO shortfall pushed: largest patch difference "
+                    + String.format(java.util.Locale.ROOT, "%.3f", worst) + " code values (unpushed "
+                    + String.format(java.util.Locale.ROOT, "%.1f", unpushed) + ")");
+            assertTrue(camera + ": pushed chart differs from the chart delivered as requested by " + worst,
+                    worst <= PATCH_TOLERANCE_PUSH);
+            assertTrue(camera + ": the shortfall should darken the chart unless pushed, " + unpushed,
+                    unpushed > 10 * PATCH_TOLERANCE_PUSH);
+        }
+
         // The exposure-plan path is exercised: its render-intent scale changes the picture.
         assertNotEquals("exposure plan had no effect", actual.get("m9/midtones"), actual.get("m9/midtones-plan"));
 
@@ -298,9 +330,42 @@ public class M9GoldenRenderTest {
     }
 
     static Bitmap render(Case c, ByteBuffer raw, CameraCharacteristics chars) throws Exception {
+        return render(c, raw, chars, captureResult());
+    }
+
+    /**
+     * Renders with an ISOPUSH390 push in force, as the renderer's save path sets it for a still
+     * whose camera delivered less sensitivity than the request asked for.
+     */
+    static Bitmap renderPushed(Case c, ByteBuffer raw,
+                               com.particlesdevs.photoncamera.processing.RawSensitivityPush push) throws Exception {
+        Field f = Class.forName(c.renderer).getDeclaredField("SENSITIVITY_PUSH_390");
+        f.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        ThreadLocal<Object> slot = (ThreadLocal<Object>) f.get(null);
+        slot.set(push);
+        try {
+            return render(c, raw, characteristics(c.width, c.height), captureResult(push.deliveredIso));
+        } finally {
+            slot.remove();
+        }
+    }
+
+    /** The scene as a sensor at a third of the sensitivity records it (signal above black / 3). */
+    static ByteBuffer thirdOfTheSignal(ByteBuffer raw) {
+        ByteBuffer out = ByteBuffer.allocateDirect(raw.capacity()).order(ByteOrder.LITTLE_ENDIAN);
+        raw.rewind();
+        while (raw.remaining() >= 2) {
+            int q = raw.getShort() & 0xffff;
+            out.putShort((short) (BLACK + Math.round((q - BLACK) / 3.0)));
+        }
+        out.rewind();
+        return out;
+    }
+
+    static Bitmap render(Case c, ByteBuffer raw, CameraCharacteristics chars, CaptureResult result) throws Exception {
         Class<?> renderer = Class.forName(c.renderer);
         float[] black = {BLACK, BLACK, BLACK, BLACK};
-        CaptureResult result = captureResult();
         Object core;
         if (c.renderer.equals(COLOUR)) {
             Method m = method(renderer, "renderNativeSourceProduction1P", 13);
@@ -456,11 +521,15 @@ public class M9GoldenRenderTest {
     }
 
     static CaptureResult captureResult() throws Exception {
+        return captureResult(200);
+    }
+
+    static CaptureResult captureResult(int iso) throws Exception {
         Map<CaptureResult.Key<?>, Object> v = new LinkedHashMap<>();
         v.put(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT, new Rational[] {
                 new Rational(5200, 10000), new Rational(1, 1), new Rational(6100, 10000)});
         v.put(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP, shadingMap());
-        v.put(CaptureResult.SENSOR_SENSITIVITY, 200);
+        v.put(CaptureResult.SENSOR_SENSITIVITY, iso);
         v.put(CaptureResult.SENSOR_EXPOSURE_TIME, 8_000_000L);
         CaptureResult result = mock(CaptureResult.class);
         when(result.get(any())).thenAnswer(inv -> v.get(inv.getArgument(0)));

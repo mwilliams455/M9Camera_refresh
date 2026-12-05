@@ -39,6 +39,10 @@ The test also checks the harness itself:
 - each camera finishes a dark room whose RAW median sits on the black level (3.88): six in ten
   samples exactly on black, as the remosaiced 50 MP readout of a dim room delivers. This render
   is not pinned; it must complete at full size. In 3.87 the M9 core failed here.
+- each camera renders the colour chart from a RAW that received a third of the sensitivity it
+  asked for (3.90): with the push the camera applies (`RawSensitivityPush`), the mean colour of
+  every patch is within 1 code value of the chart delivered as requested, and without it the
+  chart is clearly darker. These renders are not pinned.
 
 ## How it runs on a desktop machine
 

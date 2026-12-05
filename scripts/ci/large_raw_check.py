@@ -24,6 +24,10 @@ Rule 9, RAW origin. A file that turns a photograph away because it cannot place 
 Rule 11, DNG lens-shading area. A file that writes a DNG's lens-shading map (setGainMap) takes
    the map's area from DngGainMapArea.of, so the 50 MP readout of a sensor described at
    4096 x 3072 is corrected across the whole frame, not only its top-left quarter.
+Rule 12, delivered sensitivity. A file that normalises a photograph's RAW (normalizeRaw... or
+   normalizeBayer...) takes the white level it normalises with from RawSensitivityPush, so a
+   frame that received less sensitivity than it asked for (the 50 MP stream delivers about
+   ISO 800 when asked for ISO 2500) is rendered at the exposure it asked for, not dark.
 
 Prints each rule's result and exits non-zero on any violation. Changing an allowlist is a review
 decision: say in the commit why the new entry cannot reach a 50 MP frame.
@@ -271,6 +275,29 @@ def check_gain_map_area(tree, problems):
     print(f'rule 11: {found} DNG lens-shading writers checked')
 
 
+NORMALISE_CALL = re.compile(r'\bnormali[sz]e(?:Raw|Bayer)\w*\s*\(')
+
+
+def check_sensitivity_push(tree, problems):
+    java = tree / JAVA_ROOT
+    found = 0
+    for path in sorted(java.rglob('*.java')):
+        rel = path.relative_to(java).as_posix()
+        code = strip_comments(path.read_text(encoding='utf-8', errors='replace'))
+        # A call, not a declaration: no return type directly before the name.
+        calls = [m for m in NORMALISE_CALL.finditer(code)
+                 if not re.search(r'(?<![\w.])(?!return\b)[A-Za-z_][\w<>\[\]]*\s+$',
+                                  code[max(0, m.start() - 60):m.start()])]
+        if not calls:
+            continue
+        found += 1
+        if not (re.search(r'\bRawSensitivityPush\b', code) and re.search(r'\.\s*whiteLevel\s*\(', code)):
+            problems.append(f'rule 12: {rel} normalises a photograph\'s RAW without taking its white level '
+                            'from RawSensitivityPush, so a frame that received less sensitivity than it '
+                            'asked for (the 50 MP stream delivers about ISO 800) would render dark')
+    print(f'rule 12: {found} RAW normalisers checked')
+
+
 def run(tree):
     problems = []
     check_size_limits(tree, problems)
@@ -279,6 +306,7 @@ def run(tree):
     check_capture_budget(tree, problems)
     check_raw_origin(tree, problems)
     check_gain_map_area(tree, problems)
+    check_sensitivity_push(tree, problems)
     return problems
 
 
@@ -299,6 +327,10 @@ SELF_TEST_BASE = {
         '    int[] a = DngGainMapArea.of(p.sensorPix.left, p.sensorPix.top, p.sensorPix.right,\n'
         '            p.sensorPix.bottom, p.rawSize.x, p.rawSize.y, p.isCropped);\n'
         '    c.setGainMap(p.gainMap, a[0], a[1], a[2], a[3], p.mapSize.x, p.mapSize.y);\n} }\n'),
+    'q9/render/Q9Normalise.java': (
+        'class Q9Normalise { static native long normalizeRawDirect(ByteBuffer b, int white);\n'
+        '  long n(ByteBuffer b, int white, float[] black, RawSensitivityPush push) {\n'
+        '    return normalizeRawDirect(b, push.whiteLevel(white, black)); } }\n'),
     'q9/render/Q9Renderer.java': (
         'class Q9Renderer {\n'
         '  // ByteBuffer.allocateDirect(width * height * 6) used to live here.\n'
@@ -342,6 +374,10 @@ SELF_TEST_MUTANTS = [
      '  // DngGainMapArea.of(...) is only mentioned in this comment.\n'
      '  c.setGainMap(p.gainMap, p.sensorPix.left, p.sensorPix.top, p.sensorPix.right,\n'
      '      p.sensorPix.bottom, p.mapSize.x, p.mapSize.y); } }\n'),
+    ('rule 12', 'q9/render/Q9Normalise.java',
+     'class Q9Normalise { static native long normalizeRawDirect(ByteBuffer b, int white);\n'
+     '  // RawSensitivityPush.whiteLevel(white, black) is only mentioned in this comment.\n'
+     '  long n(ByteBuffer b, int white) { return normalizeRawDirect(b, white); } }\n'),
 ]
 
 

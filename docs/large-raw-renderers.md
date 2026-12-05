@@ -2,8 +2,9 @@
 
 M9Cam can be switched to the main camera's 50 MP full-resolution readout (8192 x 6144). Every
 still renderer must take it: M9 colour, Monochrom, M10-R and any renderer added later. This
-checklist says what that takes. `scripts/ci/large_raw_check.py` enforces rules 1, 2, 5, 6, 9 and 11
-on every build, and the golden render enforces rules 8, 9 and 10 for M9 colour and Monochrom.
+checklist says what that takes. `scripts/ci/large_raw_check.py` enforces rules 1, 2, 5, 6, 9, 11 and
+12 on every build, and the golden render enforces rules 8, 9, 10 and 12 for M9 colour and
+Monochrom.
 
 Memory scales with the frame. Each byte per pixel of working memory costs 12.6 MB at 12.5 MP and
 50 MB at 50 MP.
@@ -56,6 +57,15 @@ Memory scales with the frame. Each byte per pixel of working memory costs 12.6 M
     active array it is the whole image. In 3.88 and earlier the area was the reported
     4096 x 3072 active array, so a 50 MP DNG was corrected only in its top-left quarter and
     Lightroom showed a seam through the middle.
+12. **Render the sensitivity the photograph asked for.** The 50 MP stream delivers at most about
+    ISO 800: asked for ISO 2500, it returns a RAW exposed at ISO 801 with the shutter as
+    requested. Take the white level you normalise with from `RawSensitivityPush` (built from
+    the capture request and result), and use its effective ISO and noise-profile scaling for
+    anything that depends on ISO. The RAW then reads as if the requested sensitivity had been
+    delivered. A DNG writer adds `baselineExposureEv()` to its BaselineExposure. In 3.89 and
+    earlier a 50 MP photograph above ISO 800 came out dark, and EV compensation seemed to do
+    nothing. The golden render checks that a chart delivered at a third of its sensitivity and
+    pushed matches the chart delivered as requested.
 
 ## Not yet checked on a device
 
@@ -70,7 +80,7 @@ Memory scales with the frame. Each byte per pixel of working memory costs 12.6 M
   readout too. Check the colours of a 50 MP JPEG and DNG against a 12.5 MP photograph of the
   same scene.
 
-## Where things stand (3.89)
+## Where things stand (3.90)
 
 Java heap used by one M9 colour or Monochrom still render:
 
@@ -95,6 +105,11 @@ RAW median sits on the black level is saved.
 
 In 3.89 the DNG's lens-shading map covers the whole 50 MP frame, for M9 colour, Monochrom and
 M10-R.
+
+In 3.90 M9 colour, Monochrom and M10-R render a 50 MP photograph at the sensitivity it asked
+for when the camera delivers less (`RawSensitivityPush`). The JPEG reports that sensitivity,
+and the DNG, stored as the sensor delivered it, opens at the same exposure. A capture that
+received what it asked for renders exactly as before.
 
 The M9 live RAW preview is switched off (`M9LivePreview1A.ENABLED`). Zero-shutter-lag RAW buffering
 is never used by an M9-pipeline camera (`CaptureController.isZslMode`).
