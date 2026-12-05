@@ -124,6 +124,8 @@ if __name__ == "__main__":
         SUITES["DngTagsTest"] = 6
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RUnbinnedMappingTest.java").is_file():
         SUITES["M10RUnbinnedMappingTest"] = 2
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9DarkFrameToneNotesTest.java").is_file():
+        SUITES["M9DarkFrameToneNotesTest"] = 3
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/RawCaptureBudgetTest.java").is_file():
         SUITES["RawCaptureBudgetTest"] = 4
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPreviewControlsTest.java").is_file():

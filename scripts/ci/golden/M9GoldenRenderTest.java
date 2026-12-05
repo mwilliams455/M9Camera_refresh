@@ -60,6 +60,7 @@ import java.util.TreeSet;
  * full-resolution readout, and its patches must match the 12.5 MP render's in colour and tone.
  * FULLRES387: the 50 MP RAW renders the same again when the camera describes its sensor at
  * 4096 x 3072, as the Xiaomi 15 Ultra does with the module that unlocks the 50 MP stream.
+ * DARKSAVE388: both cameras finish a dark room whose RAW median sits on the black level.
  *
  * <p>Runs only when {@code M9_GOLDEN_NATIVES} names a directory that is also on
  * {@code LD_LIBRARY_PATH} with libm9color.so, libmonocolor.so, libm9sharpness.so and
@@ -214,6 +215,18 @@ public class M9GoldenRenderTest {
             binned.recycle();
         }
 
+        // DARKSAVE388: a dark room, as the remosaiced 50 MP readout delivers it, puts more than half
+        // of the RAW on the black level. Both cameras must still finish the picture: on 3.87 the M9
+        // core failed while writing its tone notes, so the phone saved no JPEG.
+        for (String renderer : new String[] {COLOUR, MONO}) {
+            Case c = new Case("dark-room", renderer, "dark-room", 0, 1.0);
+            Bitmap dark = render(c, darkRoom(W, H));
+            String camera = renderer.equals(COLOUR) ? "m9" : "monochrom";
+            assertEquals("dark room: " + camera, W + "x" + H, dark.getWidth() + "x" + dark.getHeight());
+            System.out.println(REVISION + " " + camera + " renders a dark room whose RAW median sits on the black level");
+            dark.recycle();
+        }
+
         // The exposure-plan path is exercised: its render-intent scale changes the picture.
         assertNotEquals("exposure plan had no effect", actual.get("m9/midtones"), actual.get("m9/midtones-plan"));
 
@@ -257,6 +270,25 @@ public class M9GoldenRenderTest {
             }
             assertTrue("Golden render changed:\n" + String.join("\n", problems), problems.isEmpty());
         }
+    }
+
+    /**
+     * DARKSAVE388: six in ten samples exactly on the black level, the rest one to three codes
+     * above it, and a dimly lit window in the middle.
+     */
+    static ByteBuffer darkRoom(int w, int h) {
+        Random r = new Random(388);
+        ByteBuffer raw = ByteBuffer.allocateDirect(w * h * 2).order(ByteOrder.LITTLE_ENDIAN);
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                boolean lit = Math.abs(x - w / 2) < w / 10 && Math.abs(y - h / 2) < h / 4;
+                int q = lit ? BLACK + 40 + r.nextInt(80)
+                        : r.nextInt(10) < 6 ? BLACK : BLACK + 1 + r.nextInt(3);
+                raw.putShort((short) q);
+            }
+        }
+        raw.rewind();
+        return raw;
     }
 
     // ---------------------------------------------------------------- rendering

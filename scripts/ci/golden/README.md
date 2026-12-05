@@ -36,6 +36,9 @@ The test also checks the harness itself:
 - each camera's 50 MP chart matches its 12.5 MP chart: the mean colour of the middle of every
   patch differs by at most 1 code value (8-bit). At 3.82 the largest difference is 0.26 for M9
   colour and 0.03 for Monochrom.
+- each camera finishes a dark room whose RAW median sits on the black level (3.88): six in ten
+  samples exactly on black, as the remosaiced 50 MP readout of a dim room delivers. This render
+  is not pinned; it must complete at full size. In 3.87 the M9 core failed here.
 
 ## How it runs on a desktop machine
 

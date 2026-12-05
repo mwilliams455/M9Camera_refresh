@@ -3,7 +3,7 @@
 M9Cam can be switched to the main camera's 50 MP full-resolution readout (8192 x 6144). Every
 still renderer must take it: M9 colour, Monochrom, M10-R and any renderer added later. This
 checklist says what that takes. `scripts/ci/large_raw_check.py` enforces rules 1, 2, 5, 6 and 9
-on every build, and the golden render enforces rules 8 and 9 for M9 colour and Monochrom.
+on every build, and the golden render enforces rules 8, 9 and 10 for M9 colour and Monochrom.
 
 Memory scales with the frame. Each byte per pixel of working memory costs 12.6 MB at 12.5 MP and
 50 MB at 50 MP.
@@ -44,6 +44,12 @@ Memory scales with the frame. Each byte per pixel of working memory costs 12.6 M
    earlier, M9 colour and Monochrom refused the 50 MP RAW here and saved no JPEG. The golden
    render repeats each 50 MP case with the sensor described at 4096 x 3072 and requires the same
    picture.
+10. **Finish a frame whose RAW sits mostly on the black level.** The remosaiced 50 MP readout of
+    a dark room puts more than half of its samples exactly on black, so the RAW median is 0 and
+    any ratio or stop count over it has no value. Android's JSON refuses NaN and infinity, and a
+    refused number in notes written while rendering ends the photograph. Write such a value as
+    `null` (M9 colour's `putFinite1A`). In 3.87 M9 colour saved no JPEG for a dark 50 MP
+    photograph this way. The golden render takes a dark room through M9 colour and Monochrom.
 
 ## Not yet checked on a device
 
@@ -58,7 +64,7 @@ Memory scales with the frame. Each byte per pixel of working memory costs 12.6 M
   readout too. Check the colours of a 50 MP JPEG and DNG against a 12.5 MP photograph of the
   same scene.
 
-## Where things stand (3.87)
+## Where things stand (3.88)
 
 Java heap used by one M9 colour or Monochrom still render:
 
@@ -77,6 +83,9 @@ In 3.87 the gallery reads a DNG's orientation and photo details by seeking to it
 (`DngTags`). ExifInterface read the file as a stream and kept every byte up to the Leica profile,
 which is appended at the end: about 100 MB for a 50 MP DNG, on the main thread, and the gallery
 stopped responding.
+
+In 3.88 the M9 tone notes write `null` for a value with no meaning, so a dark photograph whose
+RAW median sits on the black level is saved.
 
 The M9 live RAW preview is switched off (`M9LivePreview1A.ENABLED`). Zero-shutter-lag RAW buffering
 is never used by an M9-pipeline camera (`CaptureController.isZslMode`).
