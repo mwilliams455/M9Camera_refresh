@@ -1,0 +1,793 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 5de09580522cec1e41d12a1b936e2e9ed4c82fb4..302119811bec4e4c4ab4b6d37d2674339d5ea768 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27380
++        versionCode 27381
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '3.80-m10r-spot-wb'
++        versionName '3.81-large-raw'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_3.80_M10RSpotWB-${variant.name}.apk"
++            outputFileName = "M9Cam_3.81_LargeRaw-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/cpp/colourtrial1c/native.inc b/app/src/main/cpp/colourtrial1c/native.inc
+index ed81256766e7ca607c2316cc278ddd34ec63a384..49ff2077057be6c528aa8e7c6ccabe85da0b346f 100644
+--- a/app/src/main/cpp/colourtrial1c/native.inc
++++ b/app/src/main/cpp/colourtrial1c/native.inc
+@@ -7,6 +7,7 @@ extern "C" int trial_variance(const uint16_t*,int,int,int,int,const float*,int,c
+ extern "C" int trial_variance_parallel(const uint16_t*,int,int,int,int,const float*,int,const double*,const double*,int,int,double,float*,uint8_t*,int);
+ extern "C" int trial_reconstruct(const uint16_t*,const float*,const uint8_t*,int,int,int,double,double,double,uint16_t*,int,double*);
+ extern "C" int trial_reconstruct_perf(const uint16_t*,const float*,const uint8_t*,int,int,int,double,double,double,uint16_t*,int,double*,double*);
++extern "C" int trial_reconstruct_perf_release(const uint16_t*,const float*,const uint8_t*,int,int,int,double,double,double,uint16_t*,int,double*,double*,void(*)(void*),void*);
+ extern "C" int partial_chroma(const uint16_t*,int,int,double,uint16_t*);
+ extern "C" int partial_chroma_parallel(const uint16_t*,int,int,double,uint16_t*,int);
+ 
+@@ -187,8 +188,13 @@ Java_com_particlesdevs_photoncamera_m9_render_M9ColourTrial1C_reconstruct(JNIEnv
+             }
+         }
+         double stats[14]={},perf[5]={};
+-        int rc=trial_reconstruct_perf(raw.data(),noise?variance.data():nullptr,noise?censored.data():nullptr,
+-                w,h,cfa,nr,nb,scale,out,workers,stats,perf);if(rc)return rc;
++        // LARGERAW381: the noise planes (5 bytes/pixel) are freed as soon as the blend has used them.
++        struct NoisePlanes {std::vector<float>* variance;std::vector<uint8_t>* censored;} planes{&variance,&censored};
++        int rc=trial_reconstruct_perf_release(raw.data(),noise?variance.data():nullptr,noise?censored.data():nullptr,
++                w,h,cfa,nr,nb,scale,out,workers,stats,perf,[](void* context){
++                    auto* p=static_cast<NoisePlanes*>(context);
++                    std::vector<float>().swap(*p->variance);std::vector<uint8_t>().swap(*p->censored);
++                },&planes);if(rc)return rc;
+         const auto borderStart=std::chrono::steady_clock::now();
+         trialBorder(reinterpret_cast<const jshort*>(raw.data()),w,h,cfa,nr,nb,out);
+         const double borderMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-borderStart).count();
+diff --git a/app/src/main/cpp/colourtrial1c/reconstruct.cpp b/app/src/main/cpp/colourtrial1c/reconstruct.cpp
+index 2843330a9136ab1ef51075d9c7e067eb6dac9b61..d6f19252292f2f2d1b943bfed924beff834ab649 100644
+--- a/app/src/main/cpp/colourtrial1c/reconstruct.cpp
++++ b/app/src/main/cpp/colourtrial1c/reconstruct.cpp
+@@ -3,6 +3,7 @@
+ #include <cmath>
+ #include <cstdint>
+ #include <chrono>
++#include <cstring>
+ #include <vector>
+ #include <omp.h>
+ #include "librtprocess.h"
+@@ -123,8 +124,16 @@ extern "C" int trial_variance_parallel(const uint16_t* sensor,int w,int h,int cf
+  return 0;
+ }
+ 
+-extern "C" int trial_reconstruct_perf(const uint16_t* raw,const float* variance,const uint8_t* censored,
+- int w,int h,int cfa,double nr,double nb,double scale,uint16_t* out,int workers,double* stats,double* perf) {
++// LARGERAW381: as AMAZEPERF1A, with the same values in less memory.
++// - AMaZE reads only source rows [top-16, bottom+16) of a band (tiles start at
++//   winy-16, end by winy+winh+16; every border reflection stays inside), so the
++//   float input holds one band window instead of the frame. Rows are converted
++//   once with the same expression; the 32 shared rows move to the next window.
++// - release(context), when given, runs once the noise blend has consumed
++//   variance and censored, so the caller can free those planes before AMaZE.
++extern "C" int trial_reconstruct_perf_release(const uint16_t* raw,const float* variance,const uint8_t* censored,
++ int w,int h,int cfa,double nr,double nb,double scale,uint16_t* out,int workers,double* stats,double* perf,
++ void (*release)(void*),void* context) {
+  if(!raw||!out||!stats||!perf||w<64||h<64||w>8192||h>8192||cfa<0||cfa>3||workers<1||workers>8||
+     !std::isfinite(nr)||!std::isfinite(nb)||nr<.0625||nb<.0625||nr>16||nb>16||
+     !std::isfinite(scale)||scale<=0||scale>64||(bool(variance)!=bool(censored)))return -1;
+@@ -154,28 +163,45 @@ extern "C" int trial_reconstruct_perf(const uint16_t* raw,const float* variance,
+    stats[1]=double(changed);stats[2]=double(maxCorrection);stats[3]=double(censoredCount);
+    inputRaw=corrected.data();stats[0]=1.;
+   }
++  variance=nullptr;censored=nullptr;
++  if(release)release(context);
+ 
+   const double n[3]={nr,1.,nb},headroom=std::max({1.,1./nr,1./nb});
+   const unsigned patterns[4][2][2]={{{0,1},{1,2}},{{1,0},{2,1}},{{1,2},{0,1}},{{2,1},{1,0}}};
+   const auto& pattern=patterns[cfa];
+-  constexpr int bandRows=256;
+-  std::vector<float> input(count),red(size_t(w)*std::min(h,bandRows)),green(red.size()),blue(red.size());
+-  std::vector<float*> ir(h),r(h),g(h),b(h);
+-
+-  auto t0=Clock::now();
+-  #pragma omp parallel for num_threads(workers) schedule(dynamic,8)
+-  for(int y=0;y<h;y++){
+-   ir[y]=input.data()+size_t(y)*w;
+-   for(int x=0;x<w;x++)ir[y][x]=float(double(inputRaw[size_t(y)*w+x])/n[pattern[y&1][x&1]]/headroom);
+-  }
+-  perf[2]=elapsed(t0,Clock::now());
+-  std::vector<uint16_t>().swap(corrected);
++  constexpr int bandRows=256,halo=16;
++  const int windowRows=std::min(h,bandRows+2*halo);
++  // Zeroed tail: 4-wide loads at the end of the last window row stay allocated.
++  std::vector<float> input(size_t(w)*windowRows+16),red(size_t(w)*std::min(h,bandRows)),green(red.size()),blue(red.size());
++  std::vector<float*> ir(h,nullptr),r(h),g(h),b(h);
++  int windowTop=0,loadedEnd=0;
++  double convertMs=0.;
++  Clock::time_point t0;
+ 
+   struct Threads {int old;Threads(int n):old(omp_get_max_threads()){omp_set_num_threads(n);}~Threads(){omp_set_num_threads(old);}} threads(workers);
+   const auto progress=[](double){return false;};
+   double amazeMs=0.,quantizeMs=0.;
+   for(int top=0;top<h;top+=bandRows) {
+    const int bottom=std::min(h,top+bandRows);
++   const int first=std::max(0,top-halo),end=std::min(h,bottom+halo);
++   t0=Clock::now();
++   if(first>=loadedEnd)windowTop=loadedEnd=first;
++   else if(first>windowTop){
++    std::memmove(input.data(),input.data()+size_t(first-windowTop)*w,size_t(loadedEnd-first)*w*sizeof(float));
++    windowTop=first;
++   }
++   if(end-windowTop>windowRows)return -31;
++   const int from=loadedEnd;
++   #pragma omp parallel for num_threads(workers) schedule(dynamic,8)
++   for(int y=from;y<end;y++){
++    float* row=input.data()+size_t(y-windowTop)*w;
++    for(int x=0;x<w;x++)row[x]=float(double(inputRaw[size_t(y)*w+x])/n[pattern[y&1][x&1]]/headroom);
++   }
++   loadedEnd=end;
++   // Rows outside the window stay null: a read beyond the proven range faults.
++   std::fill(ir.begin(),ir.end(),nullptr);
++   for(int y=first;y<end;y++)ir[y]=input.data()+size_t(y-windowTop)*w;
++   convertMs+=elapsed(t0,Clock::now());
+    for(int y=top;y<bottom;y++) {
+     r[y]=red.data()+size_t(y-top)*w;g[y]=green.data()+size_t(y-top)*w;b[y]=blue.data()+size_t(y-top)*w;
+    }
+@@ -199,11 +225,16 @@ extern "C" int trial_reconstruct_perf(const uint16_t* raw,const float* variance,
+    quantizeMs+=elapsed(t0,Clock::now());
+    if(invalid)return -20;
+   }
+-  perf[3]=amazeMs;perf[4]=quantizeMs;
++  perf[2]=convertMs;perf[3]=amazeMs;perf[4]=quantizeMs;
+  }catch(...){return -30;}
+  return 0;
+ }
+ 
++extern "C" int trial_reconstruct_perf(const uint16_t* raw,const float* variance,const uint8_t* censored,
++ int w,int h,int cfa,double nr,double nb,double scale,uint16_t* out,int workers,double* stats,double* perf) {
++ return trial_reconstruct_perf_release(raw,variance,censored,w,h,cfa,nr,nb,scale,out,workers,stats,perf,nullptr,nullptr);
++}
++
+ extern "C" const char* m9_amazeperf1a_revision(){return "M9AMAZEPERF1A_PARALLEL_PERIPHERY_EXACT";}
+ 
+ 
+diff --git a/app/src/main/cpp/m10r/amaze1a/jni.cpp b/app/src/main/cpp/m10r/amaze1a/jni.cpp
+index 5fa8ffc194076f72995e4f5190181bc03aeea4d8..7350806d460d743cb504145edc2577e099163de6 100644
+--- a/app/src/main/cpp/m10r/amaze1a/jni.cpp
++++ b/app/src/main/cpp/m10r/amaze1a/jni.cpp
+@@ -11,7 +11,24 @@ void report(JNIEnv* env,const char* type,const char* text) {
+     jclass klass=env->FindClass(type);
+     if(klass){env->ThrowNew(klass,text);env->DeleteLocalRef(klass);}
+ }
+-Session* ptr(jlong h) { return reinterpret_cast<Session*>(static_cast<intptr_t>(h)); }
++// ROLLING1A: the session converts source rows band by band from the caller's
++// RAW array, which Java keeps unchanged until close (global reference).
++struct Native {
++    Session session;
++    jshortArray raw=nullptr;
++    std::vector<uint16_t> row;
++    Native(int w,int h,int cfa,double scale,double nr,double nb,int workers)
++      : session(w,h,cfa,scale,nr,nb,workers) {}
++};
++struct JavaPending {};
++Native* ptr(jlong h) { return reinterpret_cast<Native*>(static_cast<intptr_t>(h)); }
++void loadWindow(JNIEnv* env,Native* n,int top,int rows) {
++    Session& s=n->session;
++    s.loadWindowFor(top,rows,[&](int y,uint16_t* dst) {
++        env->GetShortArrayRegion(n->raw,y*s.width,s.width,reinterpret_cast<jshort*>(dst));
++        if(env->ExceptionCheck()) throw JavaPending{};
++    },n->row);
++}
+ }
+ extern "C" JNIEXPORT jlong JNICALL
+ Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeOpen(
+@@ -19,14 +36,13 @@ Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeOpen(
+  try {
+     if(!raw || w<64 || h<64 || w>8192 || h>8192 || env->GetArrayLength(raw)!=int64_t(w)*h)
+         throw std::invalid_argument("AMAZE1A RAW array shape");
+-    auto s=std::make_unique<Session>(w,h,cfa,scale,nr,nb,workers);
+-    std::vector<jshort> row(w);
+-    for(int y=0;y<h;++y) {
+-        env->GetShortArrayRegion(raw,y*w,w,row.data());
+-        if(env->ExceptionCheck()) return 0;
+-        s->loadRow(y,reinterpret_cast<const uint16_t*>(row.data()));
++    auto n=std::make_unique<Native>(w,h,cfa,scale,nr,nb,workers);
++    n->raw=static_cast<jshortArray>(env->NewGlobalRef(raw));
++    if(!n->raw) {
++        if(!env->ExceptionCheck()) throw std::bad_alloc();
++        return 0;
+     }
+-    return static_cast<jlong>(reinterpret_cast<intptr_t>(s.release()));
++    return static_cast<jlong>(reinterpret_cast<intptr_t>(n.release()));
+  }catch(const std::bad_alloc&) { report(env,"java/lang/OutOfMemoryError","AMAZE1A source allocation"); }
+  catch(const std::invalid_argument& e) {report(env,"java/lang/IllegalArgumentException",e.what());}
+  catch(const std::exception& e) {report(env,"java/lang/IllegalStateException",e.what());}
+@@ -37,9 +53,11 @@ extern "C" JNIEXPORT void JNICALL
+ Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeReadBand(
+  JNIEnv* env,jclass,jlong handle,jint top,jint rows,jshortArray rgb) {
+  try {
+-    Session* s=ptr(handle);
++    Native* n=ptr(handle);
++    Session* s=n?&n->session:nullptr;
+     if(!s || !rgb || rows<1 || rows>s->height || env->GetArrayLength(rgb)<int64_t(s->width)*rows*3)
+         throw std::invalid_argument("AMAZE1A output array shape or closed session");
++    loadWindow(env,n,top,rows);
+     s->process(top,rows);
+     const int count=(s->width-2*m10r_amaze1a::Border)*3;
+     const int first=std::max(top,m10r_amaze1a::Border);
+@@ -63,7 +81,8 @@ Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeReadBand(
+                 reinterpret_cast<const jshort*>(s->packedInterior.data()+size_t(y-first)*count));
+         if(env->ExceptionCheck()) return;
+     }
+- }catch(const std::bad_alloc&) {report(env,"java/lang/OutOfMemoryError","AMAZE1A band allocation");}
++ }catch(const JavaPending&) {}
++ catch(const std::bad_alloc&) {report(env,"java/lang/OutOfMemoryError","AMAZE1A band allocation");}
+  catch(const std::invalid_argument& e) {report(env,"java/lang/IllegalArgumentException",e.what());}
+  catch(const std::exception& e) {report(env,"java/lang/IllegalStateException",e.what());}
+  catch(...) {report(env,"java/lang/IllegalStateException","AMAZE1A unknown native band failure");}
+@@ -76,11 +95,13 @@ extern "C" JNIEXPORT void JNICALL
+ Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeReadSampledBand(
+  JNIEnv* env,jclass,jlong handle,jint top,jint rows,jint gridWidth,jint gridHeight,jshortArray samples) {
+  try {
+-    Session* s=ptr(handle);
++    Native* n=ptr(handle);
++    Session* s=n?&n->session:nullptr;
+     if(!s || !samples || gridWidth<1 || gridHeight<1 ||
+             gridWidth>s->width-2*m10r_amaze1a::Border || gridHeight>s->height-2*m10r_amaze1a::Border ||
+             env->GetArrayLength(samples)!=int64_t(gridWidth)*gridHeight*3)
+         throw std::invalid_argument("AMAZE1A meter grid shape or closed session");
++    loadWindow(env,n,top,rows);
+     s->process(top,rows);
+     std::vector<uint16_t> row(3*gridWidth);
+     for(int gy=0;gy<gridHeight;++gy) {
+@@ -92,12 +113,15 @@ Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeReadSampledBand(
+         env->SetShortArrayRegion(samples,gy*3*gridWidth,3*gridWidth,reinterpret_cast<const jshort*>(row.data()));
+         if(env->ExceptionCheck()) return;
+     }
+- }catch(const std::bad_alloc&) {report(env,"java/lang/OutOfMemoryError","AMAZE1A sampled band allocation");}
++ }catch(const JavaPending&) {}
++ catch(const std::bad_alloc&) {report(env,"java/lang/OutOfMemoryError","AMAZE1A sampled band allocation");}
+  catch(const std::invalid_argument& e) {report(env,"java/lang/IllegalArgumentException",e.what());}
+  catch(const std::exception& e) {report(env,"java/lang/IllegalStateException",e.what());}
+  catch(...) {report(env,"java/lang/IllegalStateException","AMAZE1A unknown native sampling failure");}
+ }
+ extern "C" JNIEXPORT void JNICALL
+-Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeClose(JNIEnv*,jclass,jlong handle) {
+- delete ptr(handle);
++Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeClose(JNIEnv* env,jclass,jlong handle) {
++ Native* n=ptr(handle);
++ if(n && n->raw) env->DeleteGlobalRef(n->raw);
++ delete n;
+ }
+diff --git a/app/src/main/cpp/m10r/amaze1a/session.h b/app/src/main/cpp/m10r/amaze1a/session.h
+index 76f333304ea66e30e79ea1e72e0a6928b673680e..dc4aa311cc85b82ffd47f2daee54d906806af7f5 100644
+--- a/app/src/main/cpp/m10r/amaze1a/session.h
++++ b/app/src/main/cpp/m10r/amaze1a/session.h
+@@ -3,6 +3,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdint>
++#include <cstring>
+ #include <stdexcept>
+ #include <vector>
+ 
+@@ -11,19 +12,30 @@
+ namespace m10r_amaze1a {
+ constexpr int Border = 16;
+ constexpr int BandRows = 256;
++// ROLLING1A: AMaZE reads only source rows [top-Border, top+renderRows+Border)
++// of a band (tile rows start at winy-16 and end by winy+winh+16; all border
++// reflections stay inside that range). The converted input therefore holds
++// one band window, not the frame: same float values, 4 bytes/pixel less.
++constexpr int WindowPadFloats = 16;
++inline int windowCapacityFor(int height, int capacity) {
++    return std::min(height, capacity + 3*Border);
++}
+ class Session {
+ public:
+-    const int width, height, cfa, workers, capacityRows;
++    const int width, height, cfa, workers, capacityRows, windowCapacity;
+     const double storageScale, nr, nb, headroom, initGain;
++    // Converted source rows [windowTop, loadedRows), row-contiguous, plus a
++    // zeroed tail so 4-wide loads at a row end stay inside the allocation.
+     std::vector<float> input;
+     std::vector<float*> inRows, rRows, gRows, bRows;
+     std::vector<float> red, green, blue;
+     // Used only by the photographic reader. The sparse meter never allocates this space.
+     std::vector<uint16_t> packedInterior;
+-    int nextRow = 0, loadedRows = 0;
++    int nextRow = 0, windowTop = 0, loadedRows = 0;
+     Session(int w, int h, int pattern, double s, double redNeutral,
+             double blueNeutral, int threads, int capacity = BandRows)
+       : width(w), height(h), cfa(pattern), workers(threads), capacityRows(capacity),
++        windowCapacity(windowCapacityFor(h, capacity)),
+         storageScale(s), nr(redNeutral), nb(blueNeutral),
+         headroom(std::max({1.0, 1.0/redNeutral, 1.0/blueNeutral})),
+         initGain(headroom/s) {
+@@ -33,14 +45,12 @@ public:
+             !std::isfinite(nr) || !std::isfinite(nb) ||
+             nr<0.0625 || nb<0.0625 || nr>16 || nb>16)
+             throw std::invalid_argument("AMAZE1A invalid dimensions/CFA/neutral/storage scale");
+-        const size_t count=size_t(w)*size_t(h);
+-        input.resize(count);
+-        inRows.resize(h); rRows.resize(h,nullptr); gRows.resize(h,nullptr); bRows.resize(h,nullptr);
++        input.resize(size_t(w)*size_t(windowCapacity)+WindowPadFloats);
++        inRows.resize(h,nullptr); rRows.resize(h,nullptr); gRows.resize(h,nullptr); bRows.resize(h,nullptr);
+         // Up to 15 extra scratch rows carry a penultimate band to the physical
+         // image bottom. Only the originally requested rows are emitted.
+         const size_t band=size_t(w)*std::min(h,capacity+Border);
+         red.resize(band); green.resize(band); blue.resize(band);
+-        for(int y=0;y<h;++y) inRows[y]=input.data()+size_t(y)*w;
+     }
+     Session(const Session&) = delete;
+     Session& operator=(const Session&) = delete;
+@@ -49,26 +59,62 @@ public:
+         return pattern[cfa][y&1][x&1];
+     }
+     double neutral(int ch) const {return ch==0?nr:ch==2?nb:1.0;}
++    // TAIL1A: when fewer than Border rows remain, upstream's window-end
++    // reflection must use the physical bottom, not this band's early end.
++    int renderRowsFor(int top,int rows) const {
++        const int tail=height-top-rows;
++        return rows+((tail>0 && tail<Border)?tail:0);
++    }
++    int sourceFirstFor(int top) const { return std::max(0,top-Border); }
++    int sourceEndFor(int top,int rows) const {
++        return std::min(height,top+renderRowsFor(top,rows)+Border);
++    }
++    // Drops rows above first; rows already converted are moved, not reconverted.
++    void retainFrom(int first) {
++        if(first<windowTop || first>height) throw std::invalid_argument("AMAZE1A source window moved backwards");
++        if(first>=loadedRows) { windowTop=loadedRows=first; return; }
++        if(first>windowTop) {
++            std::memmove(input.data(),input.data()+size_t(first-windowTop)*width,
++                    size_t(loadedRows-first)*width*sizeof(float));
++            windowTop=first;
++        }
++    }
+     void loadRow(int y,const uint16_t* raw) {
+-        if(!raw || y!=loadedRows || y>=height) throw std::invalid_argument("AMAZE1A nonsequential source row");
+-        for(int x=0;x<width;++x) inRows[y][x]=float(double(raw[x])/(neutral(channel(y,x))*headroom));
++        if(!raw || y!=loadedRows || y>=height || y-windowTop>=windowCapacity)
++            throw std::invalid_argument("AMAZE1A nonsequential source row");
++        float* row=input.data()+size_t(y-windowTop)*width;
++        for(int x=0;x<width;++x) row[x]=float(double(raw[x])/(neutral(channel(y,x))*headroom));
+         ++loadedRows;
+     }
++    // Loads exactly the rows the next band reads. row(y,dst) fills width samples.
++    template<class Source> void loadWindowFor(int top,int rows,Source row,std::vector<uint16_t>& scratch) {
++        if(top!=nextRow || top<0 || rows<1 || rows>height-top)
++            throw std::invalid_argument("AMAZE1A invalid band/global tile alignment");
++        retainFrom(sourceFirstFor(top));
++        scratch.resize(width);
++        for(const int end=sourceEndFor(top,rows);loadedRows<end;) {
++            row(loadedRows,scratch.data());
++            loadRow(loadedRows,scratch.data());
++        }
++    }
+     void process(int top,int rows) {
+-        if(loadedRows!=height || top!=nextRow || top<0 || top%128!=0 || rows<1 ||
++        if(top!=nextRow || top<0 || top%128!=0 || rows<1 ||
+             rows>capacityRows || rows>height-top || (top+rows!=height && rows%128!=0))
+             throw std::invalid_argument("AMAZE1A invalid band/global tile alignment");
++        const int first=sourceFirstFor(top),end=sourceEndFor(top,rows);
++        if(windowTop>first || loadedRows<end)
++            throw std::invalid_argument("AMAZE1A source window does not cover band");
++        // Rows outside the window stay null: any read beyond the proven range faults.
++        std::fill(inRows.begin(),inRows.end(),nullptr);
++        for(int y=first;y<end;++y) inRows[y]=input.data()+size_t(y-windowTop)*width;
+         std::fill(rRows.begin(),rRows.end(),nullptr);
+         std::fill(gRows.begin(),gRows.end(),nullptr);
+         std::fill(bRows.begin(),bRows.end(),nullptr);
+         std::fill(red.begin(),red.end(),0.0f);
+         std::fill(green.begin(),green.end(),0.0f);
+         std::fill(blue.begin(),blue.end(),0.0f);
+-        // TAIL1A: when fewer than Border rows remain, upstream's window-end
+-        // reflection must use the physical bottom, not this band's early end.
+         // Keep the global 128-row tile lattice and the logical output schedule.
+-        const int tail=height-top-rows;
+-        const int renderRows=rows+((tail>0 && tail<Border)?tail:0);
++        const int renderRows=renderRowsFor(top,rows);
+         for(int y=top;y<top+renderRows;++y) {
+             rRows[y]=red.data()+size_t(y-top)*width;
+             gRows[y]=green.data()+size_t(y-top)*width;
+diff --git a/app/src/main/cpp/m10r/m10rExposurePrep1E.cpp b/app/src/main/cpp/m10r/m10rExposurePrep1E.cpp
+index de5142964fe4863e1cfcd02953d598ca58ca5e57..a55093fb9b2446071be7595caf03f62da527cb82 100644
+--- a/app/src/main/cpp/m10r/m10rExposurePrep1E.cpp
++++ b/app/src/main/cpp/m10r/m10rExposurePrep1E.cpp
+@@ -4,6 +4,7 @@
+ #include <cmath>
+ #include <cstdint>
+ #include <new>
++#include <optional>
+ #include <stdexcept>
+ #include <thread>
+ #include <vector>
+@@ -29,19 +30,23 @@ struct Counts {std::array<jlong,4> at{},above{},near{};};
+ constexpr int CHANNELS[4][4]={{0,1,2,3},{1,0,3,2},{1,3,0,2},{3,1,2,0}};
+ }
+ 
+-extern "C" JNIEXPORT void JNICALL
+-Java_com_particlesdevs_photoncamera_m10r_M10RExposureRaw1E_00024Native_prepare(
+-        JNIEnv* e,jclass,jbyteArray input,jint offset,jint stride,jint w,jint h,jint cfa,
++// LARGERAW381: one body for both sources. A RAW16 byte[] and a direct
++// ByteBuffer (the camera frame) are read through the same byte pointer, so the
++// direct frame no longer needs a whole-frame Java copy first.
++static void prepare(
++        JNIEnv* e,jbyteArray input,jobject direct,jint offset,jint stride,jint w,jint h,jint cfa,
+         jdoubleArray blackArray,jint white,jfloatArray shadingArray,jint cols,jint rows,
+         jdouble scale,jint workers,jshortArray output,jdoubleArray greenArray,
+         jlongArray atArray,jlongArray aboveArray,jlongArray nearArray) {
+     try {
+         // Validate again at the JNI boundary, before any pointer arithmetic or worker launch.
+         const int64_t pixels=int64_t(w)*h;
+-        if(!input||!blackArray||!output||!greenArray||!atArray||!aboveArray||!nearArray
++        const int64_t available=input?int64_t(e->GetArrayLength(input))
++                :direct?int64_t(e->GetDirectBufferCapacity(direct)):-1;
++        if((!input&&!direct)||!blackArray||!output||!greenArray||!atArray||!aboveArray||!nearArray
+                 ||w<64||h<64||w>8192||h>8192||cfa<0||cfa>3||offset<0||stride<int64_t(w)*2
+                 ||white<2||white>65535||workers<1||workers>4
+-                ||int64_t(offset)+int64_t(h-1)*stride+int64_t(w)*2>e->GetArrayLength(input)
++                ||int64_t(offset)+int64_t(h-1)*stride+int64_t(w)*2>available
+                 ||e->GetArrayLength(blackArray)!=4||e->GetArrayLength(output)!=pixels
+                 ||e->GetArrayLength(greenArray)!=352||e->GetArrayLength(atArray)!=4
+                 ||e->GetArrayLength(aboveArray)!=4||e->GetArrayLength(nearArray)!=4)
+@@ -74,7 +79,16 @@ Java_com_particlesdevs_photoncamera_m10r_M10RExposureRaw1E_00024Native_prepare(
+             double gy=shading.empty()?0:(y/double(h-1))*(rows-1);
+             int lo=int(std::floor(gy));ay[y]={lo,std::min(rows-1,lo+1),std::min(15,int(int64_t(y)*16/h)),gy-lo};
+         }
+-        Bytes bytes(e,input);if(!bytes.p)return;
++        std::optional<Bytes> array;
++        const uint8_t* source=nullptr;
++        if(input) {
++            array.emplace(e,input);
++            source=reinterpret_cast<const uint8_t*>(array->p);
++        } else {
++            source=static_cast<const uint8_t*>(e->GetDirectBufferAddress(direct));
++            if(!source)throw std::invalid_argument("native RAW preparation direct buffer");
++        }
++        if(!source)return;
+         Shorts normalized(e,output);if(!normalized.p)return;
+         std::array<double,352> green{};std::array<jlong,352> count{};
+         std::array<Counts,4> counters{};
+@@ -86,7 +100,7 @@ Java_com_particlesdevs_photoncamera_m10r_M10RExposureRaw1E_00024Native_prepare(
+             auto& sums=counters[worker];
+             for(int y=begin;y<end;y++)for(int x=0;x<w;x++) {
+                 const int phase=((y&1)<<1)|(x&1),channel=CHANNELS[cfa][phase];
+-                const auto* p=reinterpret_cast<const uint8_t*>(bytes.p)+offset+int64_t(y)*stride+x*2;
++                const auto* p=source+offset+int64_t(y)*stride+x*2;
+                 const int code=p[0]|(int(p[1])<<8);
+                 double unit=std::max(0.0,(code-black[phase])/den[phase]);
+                 if(code==white)sums.at[phase]++;
+@@ -132,3 +146,25 @@ Java_com_particlesdevs_photoncamera_m10r_M10RExposureRaw1E_00024Native_prepare(
+       catch(const std::exception& ex) {fail(e,"java/lang/IllegalStateException",ex.what());}
+       catch(...) {fail(e,"java/lang/IllegalStateException","native RAW preparation failure");}
+ }
++
++extern "C" JNIEXPORT void JNICALL
++Java_com_particlesdevs_photoncamera_m10r_M10RExposureRaw1E_00024Native_prepare(
++        JNIEnv* e,jclass,jbyteArray input,jint offset,jint stride,jint w,jint h,jint cfa,
++        jdoubleArray blackArray,jint white,jfloatArray shadingArray,jint cols,jint rows,
++        jdouble scale,jint workers,jshortArray output,jdoubleArray greenArray,
++        jlongArray atArray,jlongArray aboveArray,jlongArray nearArray) {
++    if(!input) {fail(e,"java/lang/IllegalArgumentException","native RAW preparation layout");return;}
++    prepare(e,input,nullptr,offset,stride,w,h,cfa,blackArray,white,shadingArray,cols,rows,
++            scale,workers,output,greenArray,atArray,aboveArray,nearArray);
++}
++
++extern "C" JNIEXPORT void JNICALL
++Java_com_particlesdevs_photoncamera_m10r_M10RExposureRaw1E_00024Native_prepareDirect(
++        JNIEnv* e,jclass,jobject buffer,jint offset,jint stride,jint w,jint h,jint cfa,
++        jdoubleArray blackArray,jint white,jfloatArray shadingArray,jint cols,jint rows,
++        jdouble scale,jint workers,jshortArray output,jdoubleArray greenArray,
++        jlongArray atArray,jlongArray aboveArray,jlongArray nearArray) {
++    if(!buffer) {fail(e,"java/lang/IllegalArgumentException","native RAW preparation layout");return;}
++    prepare(e,nullptr,buffer,offset,stride,w,h,cfa,blackArray,white,shadingArray,cols,rows,
++            scale,workers,output,greenArray,atArray,aboveArray,nearArray);
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index aa6aeaab2094df4d87b82655de62e67cb8edbf62..89fb90bdd9cbe0adc0e4d0afa3734572ebec4b1e 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -3048,6 +3048,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             return;
+         }
+         mImageReaderRaw.setOnImageAvailableListener(mOnRawImageAvailableListener, mBackgroundHandler);
++        // LARGERAW381: render queues size their admission from the stream actually configured.
++        RawCaptureBudget.configure(target.getWidth(), target.getHeight());
+         // Find out if we need to swap dimension to get the preview size relative to sensor
+         // coordinate.
+         int displayRotation = PhotonCamera.getGravity().getRotation();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/RawCaptureBudget.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/RawCaptureBudget.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..24890db750767a4a9816582a84edf82b58525a53
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/RawCaptureBudget.java
+@@ -0,0 +1,54 @@
++package com.particlesdevs.photoncamera.capture;
++
++/**
++ * LARGERAW381: how many photographs may be held between the shutter and a finished
++ * render, from the configured RAW stream size. Shared by every renderer queue: M9 and
++ * M10-R admit through M9PrimaryRenderQueue, Monochrom through MonoSaveQueue, and a
++ * later renderer that uses either queue inherits the same budget.
++ *
++ * <p>Streams up to 2^24 sites (16.8 MP, which covers every current 12.5 MP stream)
++ * keep 3.80's limits exactly. A larger stream (the 50 MP full-resolution readout)
++ * holds four times the bytes per RAW copy, so it keeps one photograph rendering and
++ * one waiting, and its DNG stage keeps at most one RAW instead of one writing plus
++ * one queued. Rendering itself is unchanged; only how many copies wait for it.
++ */
++public final class RawCaptureBudget {
++    public static final String REVISION = "LARGERAW381_RAW_CAPTURE_BUDGET";
++    /** Largest stream, in sensor sites, that keeps the 3.80 queue limits. */
++    public static final long STANDARD_MAX_SITES = 1L << 24;
++    /** 3.80: one rendering and two waiting. */
++    public static final int STANDARD_IN_FLIGHT = 3;
++    /** Larger streams: one rendering and one waiting. */
++    public static final int LARGE_IN_FLIGHT = 2;
++
++    private static volatile long configuredSites;
++
++    private RawCaptureBudget() {}
++
++    /** Called when the RAW reader is created; a non-positive size means unknown (standard limits). */
++    public static void configure(int width, int height) {
++        configuredSites = width > 0 && height > 0 ? (long) width * height : 0L;
++    }
++
++    public static long configuredSites() {
++        return configuredSites;
++    }
++
++    public static boolean isLarge(long sites) {
++        return sites > STANDARD_MAX_SITES;
++    }
++
++    /** Photographs that may be admitted at the shutter while earlier ones are still rendering. */
++    public static int maxInFlight() {
++        return maxInFlight(configuredSites);
++    }
++
++    public static int maxInFlight(long sites) {
++        return isLarge(sites) ? LARGE_IN_FLIGHT : STANDARD_IN_FLIGHT;
++    }
++
++    /** Whether a rendered frame may queue its RAW behind a DNG that is still being written. */
++    public static boolean dngMayWait(long sites) {
++        return !isLarge(sites);
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmaze1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmaze1A.java
+index 914b331396284c0603bfaa8a2f78c937adcaaece..fea74af68f6142c9ba970b97bcbe147e373f86f0 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmaze1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmaze1A.java
+@@ -15,6 +15,7 @@ public final class M10RAmaze1A implements AutoCloseable {
+     private static native void nativeClose(long handle);
+     private M10RAmaze1A(long handle) { this.handle=handle; }
+ 
++    /** {@code raw} is read band by band until {@link #close()}: callers must not change it. */
+     public static M10RAmaze1A open(short[] raw,int width,int height,int cfa,
+             double scale,CaptureResult result,JSONObject d) throws Exception {
+         return open(raw,width,height,cfa,scale,result,
+@@ -61,7 +62,9 @@ public final class M10RAmaze1A implements AutoCloseable {
+         d.put("amazeRawNoiseCorrectionEnabled",false);
+         d.put("amazeDirectionalChromaEnabled",false);
+         d.put("amazeGlobalMagentaSuppressionEnabled",false);
+-        d.put("amazeNativeInputPlaneBytes",4L*width*height);
++        // ROLLING1A: converted input is one band window; raw stays the source until close.
++        d.put("amazeNativeInputPlaneBytes",4L*width*Math.min(height,256+48));
++        d.put("amazeInputWindowRevision","ROLLING1A_BAND_WINDOW_SAME_VALUES");
+         d.put("amazeBorderPixels",16);
+         d.put("amazeShortTailReflectionRevision","TAIL1A_PHYSICAL_BOTTOM");
+         d.put("amazeExtraScratchRows",16);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureRaw1E.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureRaw1E.java
+index 828b14a74d7993089921a62a3b45a95dd41df93f..da0bc9e9427c1fa2699566af287a406e1b4ee0e1 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureRaw1E.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureRaw1E.java
+@@ -11,6 +11,10 @@ public final class M10RExposureRaw1E {
+         static native void prepare(byte[] bytes,int offset,int stride,int width,int height,int cfa,
+                 double[] black,int white,float[] shading,int cols,int rows,double scale,int workers,
+                 short[] normalized,double[] green,long[] at,long[] above,long[] near);
++        // LARGERAW381: same native arithmetic, reading a direct RAW16 frame in place.
++        static native void prepareDirect(ByteBuffer direct,int offset,int stride,int width,int height,int cfa,
++                double[] black,int white,float[] shading,int cols,int rows,double scale,int workers,
++                short[] normalized,double[] green,long[] at,long[] above,long[] near);
+     }
+     public static M10RExposureRaw1B.Prepared prepare(ByteBuffer data,int offset,int rowStride,int pixelStride,
+             int width,int height,int originX,int originY,int cfa,double[] black,int white,
+@@ -40,6 +44,16 @@ public final class M10RExposureRaw1E {
+         short[] normalized=new short[Math.multiplyExact(width,height)];
+         double[] green=new double[352];
+         long[] at=new long[4],above=new long[4],near=new long[4];
++        if(!data.hasArray() && data.isDirect()) {
++            // LARGERAW381: the camera frame is a direct buffer. Read it in place instead of
++            // copying width*height*2 bytes to the Java heap; the bytes read are the same.
++            ByteBuffer source=data.duplicate();
++            Native.prepareDirect(source,offset,rowStride,width,height,cfa,black,white,shading,cols,rows,
++                    scale,workers,normalized,green,at,above,near);
++            var prepared=new M10RExposureRaw1B.Prepared(normalized,green,at,above,near,width,height,cfa,scale);
++            prepared.meterGreen1U=M10RMetering1U.sampleGreen(source,offset,rowStride,width,height,cfa,black,white);
++            return prepared;
++        }
+         byte[] bytes;
+         int nativeOffset,nativeStride;
+         if(data.hasArray()) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java
+index edfc396190e46b42902ca2c76f11ae07f12c7550..f8bd4486f547e17a4a1f4692350d674a4afcc8f9 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java
+@@ -130,6 +130,9 @@ public final class M10RSaveJob {
+         p.cameraRotation = rotation;
+         profile.apply(p);
+         if (frame.perspectiveDng != null) frame.perspectiveDng.preparePreview(finished);
++        // LARGERAW381: the JPEG and the DNG review above were the finished bitmap's last
++        // readers. Free its pixels (4 bytes/pixel) before the uncompressed DNG is written.
++        if (finished != null && !finished.isRecycled()) finished.recycle();
+         Path staging = M9DngPublication.createStagingFile(target);
+         try {
+             var creator = new DngCreator();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
+index 932a9650e097e5d81b25716594a1ec0c7c4cf53c..581b059364970e28b7b28cbc9fe6122d10037733 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
+@@ -102,12 +102,15 @@ public final class M9PrimaryRenderQueue {
+         final int active = EXECUTOR.getActiveCount();
+         final int pending = EXECUTOR.getQueue().size();
+         final long inFlight = IN_FLIGHT_COUNT.get();
+-        final boolean accepted = inFlight < MAX_IN_FLIGHT;
++        // LARGERAW381: 3 below 16.8 MP (unchanged); 2 for a 50 MP stream.
++        final int maxInFlight = Math.min(MAX_IN_FLIGHT,
++                com.particlesdevs.photoncamera.capture.RawCaptureBudget.maxInFlight());
++        final boolean accepted = inFlight < maxInFlight;
+         if (!accepted) {
+             final long rejected = ADMISSION_REJECT_COUNT.incrementAndGet();
+             Log.d(TAG, "PRIMARY2.4 QUEUE1B shutter admission rejected before RAW capture; "
+                     + "pending=" + pending + "; active=" + active
+-                    + "; inFlight=" + inFlight + "; maxInFlight=" + MAX_IN_FLIGHT
++                    + "; inFlight=" + inFlight + "; maxInFlight=" + maxInFlight
+                     + "; admissionRejectCount=" + rejected);
+         }
+         return accepted;
+@@ -465,6 +468,12 @@ public final class M9PrimaryRenderQueue {
+ 
+                 final long dngHandoffStartedNs = System.nanoTime();
+                 try {
++                    // LARGERAW381: a large RAW never waits behind another DNG; it is written
++                    // here instead, as the existing saturated-queue fallback already does.
++                    if (!com.particlesdevs.photoncamera.capture.RawCaptureBudget.dngMayWait(
++                            (long) ownedFrame.width * ownedFrame.height)
++                            && (DNG_EXECUTOR.getActiveCount() > 0 || !DNG_EXECUTOR.getQueue().isEmpty()))
++                        throw new RejectedExecutionException("LARGERAW381 large RAW keeps one DNG in flight");
+                     final DngJob acceptedDngJob = dngJob;
+                     DNG_EXECUTOR.execute(() -> runAsyncDng(acceptedDngJob));
+                     dngJob.dngHandoffElapsedMs =
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoSaveQueue.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoSaveQueue.java
+index fa88a5e843f4d353a3af2b3d42a9aff769ff5a68..1b10007cb0c26e6ff93263ec2ddd13efc3905f5f 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoSaveQueue.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoSaveQueue.java
+@@ -25,7 +25,11 @@ public final class MonoSaveQueue {
+     private static final ThreadPoolExecutor completionWorker=new ThreadPoolExecutor(1,1,0,TimeUnit.SECONDS,
+             new ArrayBlockingQueue<>(2),r->{Thread t=new Thread(r,"MonochromSaveCompletion");t.setDaemon(true);return t;});
+     private MonoSaveQueue(){}
+-    public static boolean preflightCaptureAdmission(){return pending.get()<3 && MonoDngExport1A.canAdmitCapture1B();}
++    // LARGERAW381: 3 below 16.8 MP (unchanged); 2 for a 50 MP stream.
++    public static boolean preflightCaptureAdmission(){
++        return pending.get()<Math.min(3,com.particlesdevs.photoncamera.capture.RawCaptureBudget.maxInFlight())
++                && MonoDngExport1A.canAdmitCapture1B();
++    }
+     public static boolean enqueue(Path path,ImageFrame frame,CameraCharacteristics chars,CaptureResult result,
+             CaptureRequest request,int rotation,long ownershipMs,long metadataMs,ProcessingEventsListener events) {
+         final long enqueued=System.nanoTime();
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/RawCaptureBudgetTest.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/RawCaptureBudgetTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ddf58fcbc545bdda8ae7031667b528b9d6cef9e0
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/RawCaptureBudgetTest.java
+@@ -0,0 +1,51 @@
++package com.particlesdevs.photoncamera.capture;
++
++import static org.junit.Assert.*;
++
++import org.junit.After;
++import org.junit.Test;
++
++public class RawCaptureBudgetTest {
++    @After
++    public void reset() {
++        RawCaptureBudget.configure(0, 0);
++    }
++
++    @Test
++    public void currentStreamsKeepThe380Limits() {
++        int[][] sizes = {{4096, 3072}, {4080, 3060}, {4000, 3000}, {4096, 4096}, {3264, 2448}};
++        for (int[] size : sizes) {
++            RawCaptureBudget.configure(size[0], size[1]);
++            assertEquals(size[0] + "x" + size[1], 3, RawCaptureBudget.maxInFlight());
++            assertTrue(RawCaptureBudget.dngMayWait((long) size[0] * size[1]));
++        }
++    }
++
++    @Test
++    public void fiftyMegapixelStreamsKeepOneWaiting() {
++        int[][] sizes = {{8192, 6144}, {8160, 6120}, {8000, 6000}, {4097, 4096}};
++        for (int[] size : sizes) {
++            RawCaptureBudget.configure(size[0], size[1]);
++            assertEquals(size[0] + "x" + size[1], 2, RawCaptureBudget.maxInFlight());
++            assertFalse(RawCaptureBudget.dngMayWait((long) size[0] * size[1]));
++        }
++    }
++
++    @Test
++    public void unknownStreamKeepsThe380Limits() {
++        RawCaptureBudget.configure(8192, 6144);
++        RawCaptureBudget.configure(0, 0);
++        assertEquals(0L, RawCaptureBudget.configuredSites());
++        assertEquals(3, RawCaptureBudget.maxInFlight());
++        RawCaptureBudget.configure(-1, 6144);
++        assertEquals(3, RawCaptureBudget.maxInFlight());
++    }
++
++    @Test
++    public void budgetNeverExceedsThe380Queues() {
++        for (long sites = 1; sites < (1L << 28); sites = sites * 3 + 1) {
++            assertTrue(RawCaptureBudget.maxInFlight(sites) <= 3);
++            assertTrue(RawCaptureBudget.maxInFlight(sites) >= 2);
++        }
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRawSaveTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRawSaveTest.java
+index 8d10939c6a80d73e9f0f889b0fffa0500f6803d0..a2d4977cc7ec8d0e77205d663b35628a3e0a61e7 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRawSaveTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRawSaveTest.java
+@@ -179,6 +179,8 @@ public class M10RRawSaveTest {
+                 .notifyImageSavedStatus(true, jpeg, true);
+         var colour = M10RNativeRenderer.prepareDng(frame, camera, result, request);
+         var bitmap = Bitmap.createBitmap(32, 24, Bitmap.Config.ARGB_8888);
++        TestDngEncoder.finished = bitmap;
++        TestDngEncoder.finishedFreedAtWrite = false;
+         var render = new M10RNativeRenderer.Result(bitmap, colour.diagnostics, colour.dngProfile, mock(M10RDngLook.class));
+         if (wrongFrame) when(result.get(CaptureResult.SENSOR_TIMESTAMP)).thenReturn(TIMESTAMP + 1);
+         try (var app = mockStatic(PhotonCamera.class); var renderer = mockStatic(M10RNativeRenderer.class);
+@@ -191,6 +193,9 @@ public class M10RRawSaveTest {
+         assertTrue(Files.size(jpeg) > 0);
+         verify(events).notifyImageSavedStatus(true, jpeg, true);
+         assertEquals(!wrongFrame, Files.exists(target));
++        // LARGERAW381: the finished pixels are freed once the JPEG is out, before the DNG write.
++        assertEquals(!wrongFrame, TestDngEncoder.finishedFreedAtWrite);
++        TestDngEncoder.finished = null;
+     }
+ 
+     private Path target() { return files.getRoot().toPath().resolve("IMG_20261203_172300_m10r.dng"); }
+@@ -211,12 +216,17 @@ public class M10RRawSaveTest {
+     /** File publication tests exercise the real spool and simulate only the native encoder. */
+     @Implements(value = DngCreator.class, isInAndroidSdk = false)
+     public static class TestDngEncoder {
++        static Bitmap finished;
++        static boolean finishedFreedAtWrite;
+         @Implementation protected static void __staticInitializer__() {}
+         @Implementation protected void __constructor__() {}
+         @Implementation protected void setParameters(Parameters parameters) {}
+         @Implementation protected void setCompression(boolean compression) {}
+         @Implementation protected void writeBuffer(OutputStream out, ByteBuffer raw, int width, int height,
+-                M10RPerspectiveDng perspective) throws IOException { out.write(42); }
++                M10RPerspectiveDng perspective) throws IOException {
++            finishedFreedAtWrite = finished != null && finished.isRecycled();
++            out.write(42);
++        }
+         @Implementation protected void close() {}
+     }
+ }

@@ -49,12 +49,18 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 
 /**
- * M9GOLDENRENDER369: golden-image check for the M9 colour and Monochrom looks.
+ * M9GOLDENRENDER382: golden-image check for the M9 colour and Monochrom looks.
  *
  * <p>Deterministic synthetic RAW scenes go through each renderer's production still core
  * ({@code renderNativeSourceProduction1P}, the call the capture path makes) with the real native
  * colour libraries and OpenCV built for the host. The SHA-256 of every output pixel is compared
  * with pinned values, so any change to how either camera renders shows up bit for bit.
+ *
+ * <p>LARGERAW382: each camera also renders the colour chart from a 50 MP (8192 x 6144) RAW, the
+ * full-resolution readout, and its patches must match the 12.5 MP render's in colour and tone.
+ * FULLRES387: the 50 MP RAW renders the same again when the camera describes its sensor at
+ * 4096 x 3072, as the Xiaomi 15 Ultra does with the module that unlocks the 50 MP stream.
+ * DARKSAVE388: both cameras finish a dark room whose RAW median sits on the black level.
  *
  * <p>Runs only when {@code M9_GOLDEN_NATIVES} names a directory that is also on
  * {@code LD_LIBRARY_PATH} with libm9color.so, libmonocolor.so, libm9sharpness.so and
@@ -65,8 +71,15 @@ import java.util.TreeSet;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 35, application = Application.class)
 public class M9GoldenRenderTest {
-    static final String REVISION = "M9GOLDENRENDER369";
+    static final String REVISION = "M9GOLDENRENDER382";
     static final int W = 4096, H = 3072;
+    /** The 50 MP full-resolution readout. */
+    static final int W50 = 8192, H50 = 6144;
+    /** Largest difference, in 8-bit code values, allowed between a patch's mean colour at 50 MP and at 12.5 MP. */
+    static final double PATCH_TOLERANCE_50MP = 1.0;
+    /** ISOPUSH390: a pushed chart matches the chart delivered as requested within 1 code value. */
+    static final double PATCH_TOLERANCE_PUSH = 1.0;
+    static final int PUSH_ISO = 200;
     static final int BLACK = 64, WHITE = 1023;
     static final int RGGB = 0;
     static final float[] NEUTRAL = {0.52f, 1.0f, 0.61f};
@@ -86,12 +99,17 @@ public class M9GoldenRenderTest {
         final int rotation;
         final double zoom;
         final boolean plan;
+        final int width, height;
         Case(String name, String renderer, String scene, int rotation, double zoom) {
             this(name, renderer, scene, rotation, zoom, false);
         }
         Case(String name, String renderer, String scene, int rotation, double zoom, boolean plan) {
+            this(name, renderer, scene, rotation, zoom, plan, W, H);
+        }
+        Case(String name, String renderer, String scene, int rotation, double zoom, boolean plan, int width, int height) {
             this.name = name; this.renderer = renderer; this.scene = scene;
             this.rotation = rotation; this.zoom = zoom; this.plan = plan;
+            this.width = width; this.height = height;
         }
     }
 
@@ -110,6 +128,9 @@ public class M9GoldenRenderTest {
         // Automatic modes carry an M9 exposure plan; the colour core then meters to its intent.
         // In a scene without highlights the meter, not the highlight guard, sets the exposure.
         out.add(new Case("m9/midtones-plan", COLOUR, "midtones", 0, 1.0, true));
+        // LARGERAW382: the 50 MP readout through the same production cores.
+        out.add(new Case("m9/patches-50mp", COLOUR, "patches", 0, 1.0, false, W50, H50));
+        out.add(new Case("monochrom/patches-50mp", MONO, "patches", 0, 1.0, false, W50, H50));
         return out;
     }
 
@@ -159,14 +180,83 @@ public class M9GoldenRenderTest {
 
         Map<String, String> actual = new TreeMap<>();
         Map<String, String> sizes = new TreeMap<>();
+        Map<String, double[][]> patchMeans = new TreeMap<>();
         for (Case c : cases()) {
-            Bitmap bitmap = render(c, scene(c.scene, -1));
+            ByteBuffer raw = scene(c.scene, -1, c.width, c.height);
+            long started = System.nanoTime();
+            Bitmap bitmap = render(c, raw);
+            long renderMs = (System.nanoTime() - started) / 1_000_000L;
             actual.put(c.name, hash(bitmap));
             preview(c.name, bitmap);
             assertPlausible(c.name, bitmap);
             sizes.put(c.name, bitmap.getWidth() + "x" + bitmap.getHeight());
+            if (c.scene.equals("patches") && c.rotation == 0 && c.zoom == 1.0) patchMeans.put(c.name, patchMeans(bitmap));
             bitmap.recycle();
-            System.out.println(REVISION + " " + c.name + " " + sizes.get(c.name) + " " + actual.get(c.name));
+            System.out.println(REVISION + " " + c.name + " " + sizes.get(c.name) + " " + actual.get(c.name)
+                    + " (" + c.width + "x" + c.height + " RAW, " + renderMs + " ms)");
+        }
+
+        // The 50 MP readout renders the chart with the same colour and tone as 12.5 MP.
+        for (String camera : new String[] {"m9", "monochrom"}) {
+            double worst = maxPatchDifference(patchMeans.get(camera + "/patches"), patchMeans.get(camera + "/patches-50mp"));
+            System.out.println(REVISION + " " + camera + " 50 MP vs 12.5 MP largest patch difference "
+                    + String.format(java.util.Locale.ROOT, "%.3f", worst) + " code values");
+            assertTrue(camera + ": 50 MP chart differs from 12.5 MP by " + worst + " code values",
+                    worst <= PATCH_TOLERANCE_50MP);
+        }
+
+        // FULLRES387: a camera may describe its sensor at the binned size while delivering the full
+        // readout (the 15 Ultra with the 50 MP module reports 4096 x 3072 and sends 8192 x 6144).
+        // The renderers must take that RAW and draw exactly the same picture.
+        for (Case c : cases()) {
+            if (c.width != W50 || c.height != H50) continue;
+            Bitmap binned = render(c, scene(c.scene, -1, c.width, c.height), characteristics(W, H));
+            assertEquals("50 MP RAW from a sensor described at " + W + "x" + H + " renders differently: " + c.name,
+                    actual.get(c.name), hash(binned));
+            System.out.println(REVISION + " " + c.name + " also renders identically when the sensor is described at "
+                    + W + "x" + H);
+            binned.recycle();
+        }
+
+        // DARKSAVE388: a dark room, as the remosaiced 50 MP readout delivers it, puts more than half
+        // of the RAW on the black level. Both cameras must still finish the picture: on 3.87 the M9
+        // core failed while writing its tone notes, so the phone saved no JPEG.
+        for (String renderer : new String[] {COLOUR, MONO}) {
+            Case c = new Case("dark-room", renderer, "dark-room", 0, 1.0);
+            Bitmap dark = render(c, darkRoom(W, H));
+            String camera = renderer.equals(COLOUR) ? "m9" : "monochrom";
+            assertEquals("dark room: " + camera, W + "x" + H, dark.getWidth() + "x" + dark.getHeight());
+            System.out.println(REVISION + " " + camera + " renders a dark room whose RAW median sits on the black level");
+            dark.recycle();
+        }
+
+        // ISOPUSH390: the 50 MP stream delivers about ISO 800 whatever it is asked for, so an
+        // ISO 2500 photograph came out 1.6 stops dark. A frame that received a third of the
+        // sensitivity it asked for must render as the frame that received it all.
+        for (String renderer : new String[] {COLOUR, MONO}) {
+            String camera = renderer.equals(COLOUR) ? "m9" : "monochrom";
+            Case c = new Case("iso-push", renderer, "patches", 0, 1.0);
+            Bitmap asked = render(c, scene("patches", -1, W, H), characteristics(W, H), captureResult(PUSH_ISO * 3));
+            double[][] askedMeans = patchMeans(asked);
+            asked.recycle();
+            ByteBuffer third = thirdOfTheSignal(scene("patches", -1, W, H));
+            Bitmap dark = render(c, third, characteristics(W, H), captureResult(PUSH_ISO));
+            double[][] darkMeans = patchMeans(dark);
+            dark.recycle();
+            third.rewind();
+            Bitmap pushed = renderPushed(c, third, com.particlesdevs.photoncamera.processing.RawSensitivityPush
+                    .of(0, 0, PUSH_ISO * 3, PUSH_ISO));
+            double[][] pushedMeans = patchMeans(pushed);
+            pushed.recycle();
+            double worst = maxPatchDifference(askedMeans, pushedMeans);
+            double unpushed = maxPatchDifference(askedMeans, darkMeans);
+            System.out.println(REVISION + " " + camera + " ISO shortfall pushed: largest patch difference "
+                    + String.format(java.util.Locale.ROOT, "%.3f", worst) + " code values (unpushed "
+                    + String.format(java.util.Locale.ROOT, "%.1f", unpushed) + ")");
+            assertTrue(camera + ": pushed chart differs from the chart delivered as requested by " + worst,
+                    worst <= PATCH_TOLERANCE_PUSH);
+            assertTrue(camera + ": the shortfall should darken the chart unless pushed, " + unpushed,
+                    unpushed > 10 * PATCH_TOLERANCE_PUSH);
         }
 
         // The exposure-plan path is exercised: its render-intent scale changes the picture.
@@ -174,13 +264,13 @@ public class M9GoldenRenderTest {
 
         // The same input renders identically twice, for each camera.
         for (Case c : new Case[] {cases().get(0), cases().get(1)}) {
-            Bitmap again = render(c, scene(c.scene, -1));
+            Bitmap again = render(c, scene(c.scene, -1, c.width, c.height));
             assertEquals("repeat render differs: " + c.name, actual.get(c.name), hash(again));
             again.recycle();
         }
         // A single flipped bit in the RAW changes the output: the check is sensitive.
         for (Case c : new Case[] {cases().get(0), cases().get(1)}) {
-            Bitmap flipped = render(c, scene(c.scene, (H / 2) * W + W / 2));
+            Bitmap flipped = render(c, scene(c.scene, (c.height / 2) * c.width + c.width / 2, c.width, c.height));
             assertNotEquals("one-bit RAW change not detected: " + c.name, actual.get(c.name), hash(flipped));
             flipped.recycle();
         }
@@ -214,21 +304,76 @@ public class M9GoldenRenderTest {
         }
     }
 
+    /**
+     * DARKSAVE388: six in ten samples exactly on the black level, the rest one to three codes
+     * above it, and a dimly lit window in the middle.
+     */
+    static ByteBuffer darkRoom(int w, int h) {
+        Random r = new Random(388);
+        ByteBuffer raw = ByteBuffer.allocateDirect(w * h * 2).order(ByteOrder.LITTLE_ENDIAN);
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                boolean lit = Math.abs(x - w / 2) < w / 10 && Math.abs(y - h / 2) < h / 4;
+                int q = lit ? BLACK + 40 + r.nextInt(80)
+                        : r.nextInt(10) < 6 ? BLACK : BLACK + 1 + r.nextInt(3);
+                raw.putShort((short) q);
+            }
+        }
+        raw.rewind();
+        return raw;
+    }
+
     // ---------------------------------------------------------------- rendering
 
     static Bitmap render(Case c, ByteBuffer raw) throws Exception {
+        return render(c, raw, characteristics(c.width, c.height));
+    }
+
+    static Bitmap render(Case c, ByteBuffer raw, CameraCharacteristics chars) throws Exception {
+        return render(c, raw, chars, captureResult());
+    }
+
+    /**
+     * Renders with an ISOPUSH390 push in force, as the renderer's save path sets it for a still
+     * whose camera delivered less sensitivity than the request asked for.
+     */
+    static Bitmap renderPushed(Case c, ByteBuffer raw,
+                               com.particlesdevs.photoncamera.processing.RawSensitivityPush push) throws Exception {
+        Field f = Class.forName(c.renderer).getDeclaredField("SENSITIVITY_PUSH_390");
+        f.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        ThreadLocal<Object> slot = (ThreadLocal<Object>) f.get(null);
+        slot.set(push);
+        try {
+            return render(c, raw, characteristics(c.width, c.height), captureResult(push.deliveredIso));
+        } finally {
+            slot.remove();
+        }
+    }
+
+    /** The scene as a sensor at a third of the sensitivity records it (signal above black / 3). */
+    static ByteBuffer thirdOfTheSignal(ByteBuffer raw) {
+        ByteBuffer out = ByteBuffer.allocateDirect(raw.capacity()).order(ByteOrder.LITTLE_ENDIAN);
+        raw.rewind();
+        while (raw.remaining() >= 2) {
+            int q = raw.getShort() & 0xffff;
+            out.putShort((short) (BLACK + Math.round((q - BLACK) / 3.0)));
+        }
+        out.rewind();
+        return out;
+    }
+
+    static Bitmap render(Case c, ByteBuffer raw, CameraCharacteristics chars, CaptureResult result) throws Exception {
         Class<?> renderer = Class.forName(c.renderer);
         float[] black = {BLACK, BLACK, BLACK, BLACK};
-        CameraCharacteristics chars = characteristics();
-        CaptureResult result = captureResult();
         Object core;
         if (c.renderer.equals(COLOUR)) {
             Method m = method(renderer, "renderNativeSourceProduction1P", 13);
-            core = m.invoke(null, raw, W, H, black, WHITE, NEUTRAL.clone(), c.rotation, 0.0,
+            core = m.invoke(null, raw, c.width, c.height, black, WHITE, NEUTRAL.clone(), c.rotation, 0.0,
                     chars, result, RGGB, c.plan ? exposurePlan() : null, c.zoom);
         } else {
             Method m = method(renderer, "renderNativeSourceProduction1P", 12);
-            core = m.invoke(null, raw, W, H, black, WHITE, NEUTRAL.clone(), c.rotation, 0.0,
+            core = m.invoke(null, raw, c.width, c.height, black, WHITE, NEUTRAL.clone(), c.rotation, 0.0,
                     chars, result, RGGB, c.zoom);
         }
         Field f = core.getClass().getDeclaredField("bitmap");
@@ -253,6 +398,40 @@ public class M9GoldenRenderTest {
             }
         }
         throw new AssertionError("renderer entry point not found: " + owner.getName() + "." + name + "/" + params);
+    }
+
+    /**
+     * Mean 8-bit RGB of the middle half of each of the 24 chart patches, located by the same
+     * fractions of the frame as the scene, so 12.5 MP and 50 MP renders can be compared.
+     */
+    static double[][] patchMeans(Bitmap b) {
+        int w = b.getWidth(), h = b.getHeight();
+        double[][] means = new double[24][3];
+        int[] row = new int[w];
+        for (int p = 0; p < 24; p++) {
+            int col = p % 6, rowIndex = p / 6;
+            int x0 = (int) Math.ceil((col + 0.25) * w / 6.0), x1 = (int) Math.floor((col + 0.75) * w / 6.0);
+            int y0 = (int) Math.ceil((rowIndex + 0.25) * h / 4.0), y1 = (int) Math.floor((rowIndex + 0.75) * h / 4.0);
+            double r = 0, g = 0, bl = 0;
+            long n = 0;
+            for (int y = y0; y < y1; y++) {
+                b.getPixels(row, 0, w, 0, y, w, 1);
+                for (int x = x0; x < x1; x++) {
+                    int v = row[x];
+                    r += (v >> 16) & 255; g += (v >> 8) & 255; bl += v & 255; n++;
+                }
+            }
+            means[p][0] = r / n; means[p][1] = g / n; means[p][2] = bl / n;
+        }
+        return means;
+    }
+
+    static double maxPatchDifference(double[][] a, double[][] b) {
+        double worst = 0;
+        for (int p = 0; p < a.length; p++) {
+            for (int k = 0; k < 3; k++) worst = Math.max(worst, Math.abs(a[p][k] - b[p][k]));
+        }
+        return worst;
     }
 
     /** Never pin a broken render: the image must have real content, not be blank or flat. */
@@ -321,11 +500,11 @@ public class M9GoldenRenderTest {
         return new ColorSpaceTransform(r);
     }
 
-    static CameraCharacteristics characteristics() {
+    static CameraCharacteristics characteristics(int width, int height) {
         Map<CameraCharacteristics.Key<?>, Object> v = new LinkedHashMap<>();
-        v.put(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE, new Size(W, H));
-        v.put(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE, new Rect(0, 0, W, H));
-        v.put(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE, new Rect(0, 0, W, H));
+        v.put(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE, new Size(width, height));
+        v.put(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE, new Rect(0, 0, width, height));
+        v.put(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE, new Rect(0, 0, width, height));
         v.put(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT, RGGB);
         v.put(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL, WHITE);
         v.put(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1, transform(CM1));
@@ -342,11 +521,15 @@ public class M9GoldenRenderTest {
     }
 
     static CaptureResult captureResult() throws Exception {
+        return captureResult(200);
+    }
+
+    static CaptureResult captureResult(int iso) throws Exception {
         Map<CaptureResult.Key<?>, Object> v = new LinkedHashMap<>();
         v.put(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT, new Rational[] {
                 new Rational(5200, 10000), new Rational(1, 1), new Rational(6100, 10000)});
         v.put(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP, shadingMap());
-        v.put(CaptureResult.SENSOR_SENSITIVITY, 200);
+        v.put(CaptureResult.SENSOR_SENSITIVITY, iso);
         v.put(CaptureResult.SENSOR_EXPOSURE_TIME, 8_000_000L);
         CaptureResult result = mock(CaptureResult.class);
         when(result.get(any())).thenAnswer(inv -> v.get(inv.getArgument(0)));
@@ -430,24 +613,24 @@ public class M9GoldenRenderTest {
      * plus seeded noise, quantised between the black and white levels. {@code flip} >= 0 flips
      * the lowest bit of that one pixel.
      */
-    static ByteBuffer scene(String name, int flip) {
+    static ByteBuffer scene(String name, int flip, int width, int height) {
         Scene s = sceneFor(name);
         Random noise = new Random(0x9C3D_0000L + name.hashCode());
-        ByteBuffer raw = ByteBuffer.allocateDirect(W * H * 2).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer raw = ByteBuffer.allocateDirect(width * height * 2).order(ByteOrder.LITTLE_ENDIAN);
         double range = WHITE - BLACK;
         double noiseSigma = name.equals("lowlight") ? 0.012 : 0.004;
-        for (int y = 0; y < H; y++) {
-            double ny = 2.0 * y / (H - 1) - 1;
-            for (int x = 0; x < W; x++) {
-                double nx = 2.0 * x / (W - 1) - 1;
+        for (int y = 0; y < height; y++) {
+            double ny = 2.0 * y / (height - 1) - 1;
+            for (int x = 0; x < width; x++) {
+                double nx = 2.0 * x / (width - 1) - 1;
                 int channel = (y & 1) * 2 + (x & 1);            // 0 R, 1 Gr, 2 Gb, 3 B
-                double[] rgb = s.rgb((double) x / W, (double) y / H);
+                double[] rgb = s.rgb((double) x / width, (double) y / height);
                 // Scene colours are white-balanced; the sensor sees them through the illuminant,
                 // so a grey reads the as-shot neutral (R 0.52, G 1, B 0.61) before white balance.
                 double v = channel == 0 ? rgb[0] * NEUTRAL[0] : channel == 3 ? rgb[2] * NEUTRAL[2] : rgb[1];
                 v = v / shadingGain(nx, ny, channel) + noiseSigma * noise.nextGaussian();
                 int q = (int) Math.round(BLACK + Math.max(0, Math.min(1, v)) * range);
-                if (y * W + x == flip) q ^= 1;
+                if (y * width + x == flip) q ^= 1;
                 raw.putShort((short) q);
             }
         }

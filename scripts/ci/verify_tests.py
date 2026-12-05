@@ -110,8 +110,38 @@ if __name__ == "__main__":
         SUITES["M9DngProfileStagingTest"] = 3
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/processing/M10RDngLookTest.java").is_file():
         SUITES.update(M10RDngLookTest=3, M10RRawSaveTest=8)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/CameraStartupTest.java").is_file():
+        SUITES["CameraStartupTest"] = 7
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/StillRawResolutionTest.java").is_file():
+        SUITES["StillRawResolutionTest"] = 12
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/CameraReturnTest.java").is_file():
+        SUITES["CameraReturnTest"] = 9
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/CameraStartReportTest.java").is_file():
+        SUITES["CameraStartReportTest"] = 6
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/processing/RawReadoutOriginTest.java").is_file():
+        SUITES["RawReadoutOriginTest"] = 8
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/gallery/helper/DngTagsTest.java").is_file():
+        SUITES["DngTagsTest"] = 6
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/gallery/helper/ExifNumbersTest.java").is_file():
+        SUITES["ExifNumbersTest"] = 3
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RUnbinnedMappingTest.java").is_file():
+        SUITES["M10RUnbinnedMappingTest"] = 2
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9DarkFrameToneNotesTest.java").is_file():
+        SUITES["M9DarkFrameToneNotesTest"] = 3
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/processing/DngGainMapAreaTest.java").is_file():
+        SUITES["DngGainMapAreaTest"] = 4
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/processing/RawSensitivityPushTest.java").is_file():
+        SUITES["RawSensitivityPushTest"] = 6
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/RawCaptureBudgetTest.java").is_file():
+        SUITES["RawCaptureBudgetTest"] = 4
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPreviewControlsTest.java").is_file():
         SUITES.update(M10RPreviewControlsTest=2, MonoExposureReadinessTest=31)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLateMetadataDisplayTest.java").is_file():
+        SUITES["M10RLateMetadataDisplayTest"] = 3
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9RawHashDiagnosticTest.java").is_file():
+        SUITES["M9RawHashDiagnosticTest"] = 3
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/processing/M9DngProfileParallelLookTest.java").is_file():
+        SUITES["M9DngProfileParallelLookTest"] = 3
     meter_suite = args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9TrackedSubjectMeterTest.java"
     if meter_suite.is_file():
         SUITES["M9TrackedSubjectMeterTest"] = 9 if "twoIndependentBrightFaceFramesProtectHighlightsOnce" in meter_suite.read_text() else 5

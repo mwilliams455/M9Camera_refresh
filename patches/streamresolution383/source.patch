@@ -1,0 +1,1093 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 3df4d37d0ffe352e7544d5cf1575b8c9b71db1b3..b5f511bee1c81a27070c85d109b9a628500cae22 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27382
++        versionCode 27383
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '3.82-large-raw'
++        versionName '3.83-stream-resolution'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_3.82_LargeRaw-${variant.name}.apk"
++            outputFileName = "M9Cam_3.83_StreamResolution-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 89fb90bdd9cbe0adc0e4d0afa3734572ebec4b1e..c9048fa9a5f20a77c3a876620051eebdf777263d 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -310,7 +310,64 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     private static final SparseIntArray DEFAULT_ORIENTATIONS = new SparseIntArray();
+     private static final SparseIntArray INVERSE_ORIENTATIONS = new SparseIntArray();
+ 
++    private final StillRawResolution rawResolution = new StillRawResolution();
++    private volatile StillRawResolution.Plan activeRawPlan;
+     private boolean useMaximumResolutionKey = false;
++
++    public StillRawResolution rawResolution() { return rawResolution; }
++
++    public boolean switchStillResolution() {
++        if (activeStillCapture != null || burst || !rawResolution.toggle()) return false;
++        rawSizeCompatibility1A.retry(rawSizeCameraKey1A());
++        restartCamera();
++        return true;
++    }
++
++    private void observeRawSize(ImageReader reader, Image image) {
++        if (image.getFormat() == ImageFormat.RAW_SENSOR
++                && rawResolution.delivered(reader, image.getWidth(), image.getHeight())) {
++            Log.i(TAG, "Still RAW delivered " + image.getWidth() + "x" + image.getHeight()
++                    + " on " + rawSizeCameraKey1A());
++        }
++    }
++
++    private boolean managedMaximum() {
++        StillRawResolution.Plan plan = activeRawPlan;
++        return plan != null && plan.maxPixelMode;
++    }
++
++    private boolean resolutionBlocksShutter() {
++        return activeRawPlan != null && (rawResolution.phase() == StillRawResolution.Phase.OPENING
++                || rawResolution.phase() == StillRawResolution.Phase.FAILED);
++    }
++
++    private void tellRawRecovery(StillRawResolution.Plan plan, StillRawResolution.Recovery recovery) {
++        if (recovery == StillRawResolution.Recovery.STOP) {
++            showToast(activity.getString(R.string.m9_resolution_failed));
++        } else if (recovery == StillRawResolution.Recovery.REOPEN) {
++            showToast(activity.getString(plan.full() ? R.string.m9_try_standard : R.string.m9_try_full));
++        }
++    }
++
++    private boolean recoverStillResolution(StillRawResolution.Plan owner,
++            RawSizeCompatibility1A.Trial trial, int token, StillCaptureAttempt attempt, String reason) {
++        if (owner == null) return false;
++        StillRawResolution.Recovery recovery = rawResolution.reject(owner);
++        if (recovery == StillRawResolution.Recovery.UNHANDLED) return false;
++        rejectRawSizeTrial1A(trial, reason);
++        Log.w(TAG, "Still RAW " + owner.key + " " + owner.size + " " + reason + " " + recovery);
++        tellRawRecovery(owner, recovery);
++        if (attempt != null) failStillCapture(attempt, activity.getString(R.string.m9_raw_capture_failed));
++        if (attempt == null || recovery == StillRawResolution.Recovery.STOP) {
++            runOnMain(() -> {
++                if (token != openToken.get() || !isCameraResumed) return;
++                LensSwitchScheduler.Request next = lensSwitchScheduler.onSettled();
++                if (next != null) runLensSwitchCycle(next);
++                else if (recovery == StillRawResolution.Recovery.REOPEN) restartCamera();
++            });
++        }
++        return true;
++    }
+     private final RawSizeCompatibility1A rawSizeCompatibility1A = new RawSizeCompatibility1A();
+     private RawSizeCompatibility1A.Discovery rawSizeDiscovery1A;
+     private volatile RawSizeCompatibility1A.Trial rawSizeTrial1A;
+@@ -350,7 +407,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         boolean supported = RawSizeCompatibility1A.supportsSession(device, configuration);
+         if (!acceptsSessionConfiguration(generation, token, device, preview)) return false;
+         if (supported) return true;
+-        recoverRawSizeTrial1A(trial, token, attempt, "session_support_unconfirmed");
++        if (!recoverStillResolution(activeRawPlan, trial, token, attempt, "session_support_unconfirmed"))
++            recoverRawSizeTrial1A(trial, token, attempt, "session_support_unconfirmed");
+         return false;
+     }
+ 
+@@ -608,6 +666,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     && m9LivePreviewProbeInFlight.get()) {
+                 final Image previewRaw = reader.acquireLatestImage();
+                 if (previewRaw == null) return;
++                observeRawSize(reader, previewRaw);
+                 synchronized (m9LiveWysiwygPairLock1A) {
+                     Image old = m9LiveWysiwygPendingImage1A;
+                     m9LiveWysiwygPendingImage1A = previewRaw;
+@@ -624,6 +683,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 mPendingRawMeteringCallback = null;
+                 Image img = reader.acquireNextImage();
+                 if (img != null) {
++                    observeRawSize(reader, img);
+                     cb.onRawFrameAvailable(img, mPreviewCaptureResult);
+                 }
+                 return;
+@@ -636,6 +696,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             if (isZslMode()) {
+                 Image img = reader.acquireNextImage();
+                 if (img == null) return;
++                observeRawSize(reader, img);
+                 if (mZslCapturing) {
+                     img.close();
+                     return;
+@@ -662,7 +723,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                             || (attempt != null && !isCurrentStill(attempt))) {
+                         discardReaderImage(reader); return;
+                     }
+-                    saver.initProcess(reader);
++                    saver.initProcess(reader, CaptureController.this::observeRawSize);
+                 }
+             };
+             if (PhotonCamera.getSettings().frameCount != 1) deliver.run();
+@@ -1028,6 +1089,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         if (mCameraDevice == cameraDevice) mCameraDevice = null;
+         Log.e(TAG, "onError(): cameraDevice = [" + cameraDevice + "], error = [" + error + "]");
+         if (!isCameraResumed) return;
++        StillRawResolution.Plan owner = activeRawPlan;
++        if (owner != null && rawResolution.unproven(owner)
++                && (error == CameraDevice.StateCallback.ERROR_CAMERA_DEVICE
++                    || error == CameraDevice.StateCallback.ERROR_CAMERA_SERVICE)
++                && recoverStillResolution(owner, rawSizeTrial1A, token, null, "device_start_error")) return;
+         // A device error while recording must not leave the UI stuck in a
+         // recording state; unwind the recorder before recovering.
+         unwindVideoRecording("camera error " + error);
+@@ -2060,7 +2126,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         mTextureView.setMirror(mirror);
+     }
+ 
+-    private ArrayList<Size> getAllTargets(){
++    private ArrayList<Size> getAllTargets() { return getAllTargets(false); }
++
++    private ArrayList<Size> getAllTargets(boolean manageStill){
+         rawSizeDiscovery1A = null;
+         rawSizeTrial1A = null;
+         useMaximumResolutionKey = false;
+@@ -2073,11 +2141,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         Size[] targetSizes = map.getOutputSizes(mTargetFormat);
+         if(targetSizes != null)
+             allTargets.addAll(Arrays.asList(targetSizes));
+-        if(PhotonCamera.getSettings().QuadBayer) {
++        if (manageStill || PhotonCamera.getSettings().QuadBayer) {
+             useMaximumResolutionKey = false;
+             int[] capabilities = characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
+             for (int capability : capabilities == null ? new int[0] : capabilities) {
+-                if (capability == CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR) {
++                if (!manageStill && capability == CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR) {
+                     Size arraySize = null;
+                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                         arraySize = characteristics.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE_MAXIMUM_RESOLUTION);
+@@ -2105,12 +2173,17 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                             if (key.getName().contains("StreamConfigurations")) {
+                                 Object res = characteristics.get(key);
+                                 int[] vals = (int[]) res;
++                                if (vals.length % 4 != 0) continue;
+                                 for (int i = 0; i < vals.length; i += 4) {
+                                     int format = vals[i];
+                                     int width = vals[i + 1];
+                                     int height = vals[i + 2];
+                                     if (format == mTargetFormat) {
+-                                        allTargets.add(new Size(width, height));
++                                        if (manageStill) {
++                                            if (vals[i + 3] == 0) rawSizeHints.add(new Size(width, height));
++                                        } else {
++                                            allTargets.add(new Size(width, height));
++                                        }
+                                         Log.d(TAG, "Added custom resolution(" + key.getName() + "):" + width + " " + height);
+                                     }
+                                 }
+@@ -2127,7 +2200,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         boolean hasPublicFallback = targetSizes != null && Arrays.stream(targetSizes)
+                 .anyMatch(RawSizeCompatibility1A::valid);
+         rawSizeDiscovery1A = rawSizeCompatibility1A.discover(rawSizeCameraKey1A(), allTargets,
+-                rawSizeHints, RawSizeCompatibility1A.eligible(PhotonCamera.getSettings().QuadBayer,
++                rawSizeHints, RawSizeCompatibility1A.eligible(manageStill || PhotonCamera.getSettings().QuadBayer,
+                         useMaximumResolutionKey, !stillMode, mTargetFormat), hasPublicFallback);
+         return rawSizeDiscovery1A.targets;
+     }
+@@ -2986,7 +3059,37 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         if (map == null) {
+             return;
+         }
+-        ArrayList<Size> allTargets = getAllTargets();
++        CameraMode mode = PhotonCamera.getSettings().selectedMode;
++        boolean manageStill = mTargetFormat == ImageFormat.RAW_SENSOR
++                && (mode == CameraMode.PHOTO || mode == CameraMode.MOTION || mode == CameraMode.NIGHT);
++        ArrayList<Size> allTargets = manageStill ? getAllTargets(true) : getAllTargets();
++        if (manageStill) {
++            ArrayList<Size> ordinary = new ArrayList<>(allTargets);
++            ordinary.removeAll(rawSizeDiscovery1A.additions);
++            Size standard = StillRawResolution.closest(ordinary, false);
++            Size full = StillRawResolution.closest(ordinary, true);
++            Size maximum = null;
++            if (full == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++                StreamConfigurationMap maxMap = characteristics.get(
++                        CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION);
++                if (maxMap != null) {
++                    ArrayList<Size> maxOutputs = new ArrayList<>();
++                    Size[] regular = maxMap.getOutputSizes(ImageFormat.RAW_SENSOR);
++                    Size[] slow = maxMap.getHighResolutionOutputSizes(ImageFormat.RAW_SENSOR);
++                    if (regular != null) maxOutputs.addAll(Arrays.asList(regular));
++                    if (slow != null) maxOutputs.addAll(Arrays.asList(slow));
++                    maximum = StillRawResolution.closest(maxOutputs, true);
++                }
++            }
++            activeRawPlan = rawResolution.choose(rawSizeCameraKey1A(),
++                    activity.getSharedPreferences("m9_still_resolution", Context.MODE_PRIVATE),
++                    PhotonCamera.getSettings().QuadBayer, standard, full, maximum,
++                    StillRawResolution.closest(rawSizeDiscovery1A.additions, true));
++            useMaximumResolutionKey = managedMaximum();
++        } else {
++            activeRawPlan = null;
++            rawResolution.reset();
++        }
+ 
+         Size preview = getCameraOutputSize(map.getOutputSizes(mPreviewTargetFormat));
+ 
+@@ -3007,8 +3110,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             rawSizeActiveBefore = active == null ? null : new Rect(active);
+             rawSizePreCorrectionBefore = pre == null ? null : new Rect(pre);
+         }
+-        Size target = getCameraOutputSize(allTargets.toArray(new Size[0]), preview);
+-        rawSizeTrial1A = rawSizeDiscovery1A == null ? null : rawSizeDiscovery1A.trial(target,
++        StillRawResolution.Plan rawPlan = activeRawPlan;
++        Size target = rawPlan == null ? getCameraOutputSize(allTargets.toArray(new Size[0]), preview)
++                : rawPlan.size;
++        this.target = target;
++        rawSizeTrial1A = rawSizeDiscovery1A == null || managedMaximum() ? null : rawSizeDiscovery1A.trial(target,
+                 characteristics, rawSizeActiveBefore, rawSizePreCorrectionBefore);
+         Size aspect = getAspect(PhotonCamera.getSettings().selectedMode);
+         if(preview.getWidth() > preview.getHeight())
+@@ -3043,10 +3149,15 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             mImageReaderRaw = ImageReader.newInstance(target.getWidth(), target.getHeight(), mTargetFormat, maxjpg);
+         }
+         } catch (IllegalArgumentException unsupportedSize) {
+-            if (!rejectRawSizeTrial1A(rawSizeTrial1A, "reader_rejected")) throw unsupportedSize;
++            StillRawResolution.Recovery recovery = rawResolution.reject(rawPlan);
++            boolean rejectedTrial = rejectRawSizeTrial1A(rawSizeTrial1A, "reader_rejected");
++            tellRawRecovery(rawPlan, recovery);
++            if (recovery == StillRawResolution.Recovery.STOP) return;
++            if (recovery == StillRawResolution.Recovery.UNHANDLED && !rejectedTrial) throw unsupportedSize;
+             UpdateCameraCharacteristics(cameraId);
+             return;
+         }
++        rawResolution.bind(rawPlan, mImageReaderRaw);
+         mImageReaderRaw.setOnImageAvailableListener(mOnRawImageAvailableListener, mBackgroundHandler);
+         // LARGERAW381: render queues size their admission from the stream actually configured.
+         RawCaptureBudget.configure(target.getWidth(), target.getHeight());
+@@ -3199,6 +3310,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         }
+         final int sessionToken = openToken.get();
+         final CameraDevice sessionDevice = mCameraDevice;
++        if (rawResolution.phase() == StillRawResolution.Phase.FAILED) {
++            onPreviewConfigured(sessionToken);
++            return;
++        }
++        final StillRawResolution.Plan sessionRawPlan = activeRawPlan;
+         final RawSizeCompatibility1A.Trial sessionRawSizeTrial = rawSizeTrial1A;
+         final StillCaptureAttempt sessionAttempt = isBurstSession ? activeStillCapture : null;
+         if (sessionAttempt != null && !isCurrentStill(sessionAttempt)) return;
+@@ -3242,6 +3358,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+ 
+             // Here, we create a CameraCaptureSession for camera preview.
+             List<Surface> surfaces = configureSurfaces(isBurstSession);
++            final Surface rawOutput = mImageReaderRaw.getSurface();
++            final boolean containsRaw = surfaces.contains(rawOutput);
+             Log.d(TAG, "createCameraPreviewSession() surfaces:" + Arrays.toString(surfaces.toArray()));
+             ArrayList<OutputConfiguration> outputConfigurations = new ArrayList<>();
+             long videoDynamicRange = android.hardware.camera2.params.DynamicRangeProfiles.STANDARD;
+@@ -3261,6 +3379,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             String streamPhysicalId = getSessionStreamPhysicalId();
+             for (Surface surfacei : surfaces) {
+                 var config = new OutputConfiguration(surfacei);
++                if (surfacei == rawOutput && sessionRawPlan != null && sessionRawPlan.maxPixelMode
++                        && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++                    config.addSensorPixelModeUsed(CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION);
++                }
+                 if(!Objects.equals(streamPhysicalId, logicalID) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P){
+                     config.setPhysicalCameraId(streamPhysicalId);
+                 }
+@@ -3334,7 +3456,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 @Override
+                 public void onConfigured(@NonNull CameraCaptureSession cameraCaptureSession) {
+                     Log.d(TAG, "CameraCaptureSession onConfigured():" + cameraCaptureSession);
+-                    if (!acceptsSessionConfiguration(sessionGeneration, sessionToken, sessionDevice, sessionPreview)) {
++                    if (!acceptsSessionConfiguration(sessionGeneration, sessionToken, sessionDevice, sessionPreview)
++                            || (sessionRawPlan != null && !rawResolution.owns(sessionRawPlan))) {
+                         cameraCaptureSession.close(); return;
+                     }
+                     configuredOpenToken = sessionToken;
+@@ -3360,7 +3483,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                         resetPreviewAEMode();
+                         applyAeMeteringRegions(mPreviewRequestBuilder);
+                         Camera2ApiAutoFix.applyPrev(mPreviewRequestBuilder);
+-                        VendorTagUtils.builderSessionApply(mPreviewRequestBuilder, false, useMaximumResolutionKey, getTunablePhysicalId());
++                        VendorTagUtils.builderSessionApply(mPreviewRequestBuilder, false,
++                                sessionRawPlan == null && useMaximumResolutionKey, getTunablePhysicalId());
+                         // Video-only tunable keys: global list, applied in VIDEO mode only
+                         // (preview + recording share this repeating builder).
+                         // HDR recordings get the HDR list, everything else the
+@@ -3424,7 +3548,14 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                             }
+                             scheduleM9LivePreview1A();
+                         }
++                        if (sessionRawPlan != null && !rawResolution.owns(sessionRawPlan)) return;
++                        if (rawResolution.configured(sessionRawPlan, containsRaw)) {
++                            showToast(activity.getString(sessionRawPlan.full()
++                                    ? R.string.m9_only_full : R.string.m9_only_standard));
++                        }
+                     } catch (Exception e) {
++                        if (containsRaw && recoverStillResolution(sessionRawPlan, sessionRawSizeTrial,
++                                sessionToken, sessionAttempt, "request_submission_rejected")) return;
+                         if (sessionAttempt != null) failStillCapture(sessionAttempt, "Camera session could not capture the photograph.");
+                         Log.e(TAG, Log.getStackTraceString(e));
+                     }
+@@ -3447,11 +3578,14 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 @Override
+                 public void onConfigureFailed(
+                         @NonNull CameraCaptureSession cameraCaptureSession) {
+-                    if (!acceptsSessionConfiguration(sessionGeneration, sessionToken, sessionDevice, sessionPreview)) {
++                    if (!acceptsSessionConfiguration(sessionGeneration, sessionToken, sessionDevice, sessionPreview)
++                            || (sessionRawPlan != null && !rawResolution.owns(sessionRawPlan))) {
+                         cameraCaptureSession.close(); return;
+                     }
+                     Log.d(TAG, "CameraCaptureSession onConfigureFailed()");
+-                    if (recoverRawSizeTrial1A(sessionRawSizeTrial, sessionToken, sessionAttempt,
++                    if ((containsRaw && recoverStillResolution(sessionRawPlan, sessionRawSizeTrial,
++                            sessionToken, sessionAttempt, "session_configuration_rejected"))
++                            || recoverRawSizeTrial1A(sessionRawSizeTrial, sessionToken, sessionAttempt,
+                             "session_configuration_rejected")) {
+                         cameraCaptureSession.close();
+                         return;
+@@ -3485,18 +3619,30 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                         Log.w(TAG, "setSessionParameters failed, continuing without", e);
+                     }
+                 }
+-                if (!prepareRawSizeSession1A(sessionRawSizeTrial, configuration, sessionGeneration,
++                if (containsRaw && !prepareRawSizeSession1A(sessionRawSizeTrial, configuration, sessionGeneration,
+                         sessionToken, sessionDevice, sessionPreview, sessionAttempt)) return;
+                 sessionDevice.createCaptureSession(configuration);
+             } else {
+                 m9AuditSessionSubmission[0] = "legacy_session_API_no_parameters";
+                 sessionDevice.createCaptureSession(surfaces, stateCallback, mBackgroundHandler);
+             }
++            if (containsRaw && sessionRawPlan != null && sessionAttempt == null
++                    && (sessionRawPlan.full() || sessionRawPlan.hasOther)) {
++                // Some camera services never call either configuration callback for a bad stream.
++                mMainHandler.postDelayed(() -> {
++                    if (isCameraResumed && rawResolution.opening(sessionRawPlan)
++                            && acceptsSessionConfiguration(sessionGeneration, sessionToken, sessionDevice, sessionPreview))
++                        recoverStillResolution(sessionRawPlan, sessionRawSizeTrial, sessionToken, null,
++                                "session_configuration_timeout");
++                }, 5000L);
++            }
+         } catch (Exception e) {
+             Log.e(TAG, Log.getStackTraceString(e));
+             if (sessionGeneration == previewSessionGeneration.get() && sessionToken == openToken.get()
+-                    && sessionDevice == mCameraDevice && recoverRawSizeTrial1A(sessionRawSizeTrial,
+-                            sessionToken, sessionAttempt, "session_creation_rejected")) return;
++                    && sessionDevice == mCameraDevice && ((sessionRawPlan != null && (!isDualSession || isBurstSession)
++                    && recoverStillResolution(sessionRawPlan, sessionRawSizeTrial, sessionToken,
++                            sessionAttempt, "session_creation_rejected")) || recoverRawSizeTrial1A(sessionRawSizeTrial,
++                            sessionToken, sessionAttempt, "session_creation_rejected"))) return;
+             if (sessionAttempt != null) failStillCapture(sessionAttempt, "Camera capture session could not be created.");
+             else if (sessionGeneration == previewSessionGeneration.get()) onPreviewSessionFailed(sessionToken);
+         }
+@@ -4099,7 +4245,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     }
+ 
+     private void requestM9LivePreviewProbe1A() {
+-        if (!M9LivePreview1A.ENABLED || isZslMode() || burst || isProcessing
++        if (!M9LivePreview1A.ENABLED || managedMaximum() || isZslMode() || burst || isProcessing
+                 || mState != STATE_PREVIEW || mCameraDevice == null || mCaptureSession == null
+                 || mPreviewRequestBuilder == null || mImageReaderRaw == null
+                 || m9LivePreviewRenderBusy.get()) return;
+@@ -4433,7 +4579,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+ 
+     void armStillDeadline(StillCaptureAttempt attempt, long delayMs, String reason) {
+         attempt.cancelDeadline();
+-        attempt.deadline = () -> failStillCapture(attempt, reason);
++        attempt.deadline = () -> {
++            if (attempt.submitted && isCurrentStill(attempt)) failRawSubmission(attempt, reason);
++            else failStillCapture(attempt, reason);
++        };
+         if (!attempt.handler.postDelayed(attempt.deadline, delayMs))
+             failStillCapture(attempt, "Camera stopped before capture could finish.");
+     }
+@@ -4467,7 +4616,17 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         }
+     }
+ 
+-    void requestStillRecovery() { scheduleCameraRecovery(); }
++    void requestStillRecovery() {
++        if (activeRawPlan == null || rawResolution.phase() != StillRawResolution.Phase.FAILED)
++            scheduleCameraRecovery();
++    }
++
++    private void failRawSubmission(StillCaptureAttempt attempt, String reason) {
++        StillRawResolution.Plan owner = activeRawPlan;
++        if (owner == null || !rawResolution.unproven(owner)
++                || !recoverStillResolution(owner, rawSizeTrial1A, attempt.openToken, attempt, reason))
++            failStillCapture(attempt, reason);
++    }
+ 
+     private void failM10RDrive() {
+         M10RDrive.Frame frame = m10Drive;
+@@ -4726,7 +4885,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             }
+             @Override public void onCaptureFailed(CameraCaptureSession s, CaptureRequest r,
+                     android.hardware.camera2.CaptureFailure failure) {
+-                if (acceptsStillResult(attempt, s)) failStillCapture(attempt, "Camera capture failed. Please try again.");
++                if (acceptsStillResult(attempt, s)) failRawSubmission(attempt, "Camera capture failed. Please try again.");
+             }
+             @Override public void onCaptureSequenceAborted(CameraCaptureSession s, int sequenceId) {
+                 if (acceptsStillResult(attempt, s)) failStillCapture(attempt, "Camera capture was cancelled. Please try again.");
+@@ -4755,7 +4914,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         try { session.captureBurst(requests, callback, mBackgroundHandler); }
+         catch (CameraAccessException | RuntimeException e) {
+             if (attempt == null) throw e;
+-            failStillCapture(attempt, "Camera could not submit the photograph. Please try again.");
++            failRawSubmission(attempt, "Camera could not submit the photograph. Please try again.");
+         }
+     }
+ 
+@@ -4799,7 +4958,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         }
+         if (ready) { handoff.run(); return; }
+         if (SystemClock.elapsedRealtime() >= deadline) {
+-            failStillCapture(attempt, "Camera did not deliver the RAW frame. Please try again."); return;
++            failRawSubmission(attempt, "Camera did not deliver the RAW frame. Please try again."); return;
+         }
+         attempt.deadline = () -> awaitStillRaw(attempt, expectedFrames, deadline, handoff);
+         if (!attempt.handler.postDelayed(attempt.deadline, 10L))
+@@ -4812,6 +4971,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     }
+ 
+     private void takePictureOnCameraThread() {
++        if (resolutionBlocksShutter()) return;
+         if(com.particlesdevs.photoncamera.renderprofile.RenderProfile.isMonochrom()) {
+             if(!com.particlesdevs.photoncamera.monochrom.export.MonoDngExport1A.admitCapture1B())return;
+             if(monoBracketActive1H){synchronized(this){monoBracketAwaitingFinish1H=true;}}
+@@ -4946,10 +5106,12 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         final CaptureRequest.Builder captureBuilder;
+         try {
+             captureBuilder = mCameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+-            if (mTargetFormat != mPreviewTargetFormat)
++            if (mTargetFormat != mPreviewTargetFormat) {
+                 captureBuilder.addTarget(mImageReaderRaw.getSurface());
+-            else
++                setMeterRawPixelMode(captureBuilder);
++            } else {
+                 captureBuilder.addTarget(mImageReaderPreview.getSurface());
++            }
+             return captureBuilder;
+         } catch (CameraAccessException e) {
+             Log.e(TAG, Log.getStackTraceString(e));
+@@ -5069,6 +5231,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     }
+ 
+     public boolean isZslMode() {
++        if (managedMaximum()) return false;
+         // M9EXPOSUREPLAN1B: buffered neutral-AE RAW cannot realize an exposure
+         // chosen by the shared plan. Motion uses one planned RAW request while
+         // repeating preview continues; its faster shutter allocation is retained.
+@@ -5504,7 +5667,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     }
+ 
+     public boolean isM9TimerCaptureReady() {
+-        return isCameraResumed && mCameraDevice!=null && mCaptureSession!=null && mPreviewRequestBuilder!=null;
++        return isCameraResumed && !resolutionBlocksShutter() && mCameraDevice!=null
++                && mCaptureSession!=null && mPreviewRequestBuilder!=null;
+     }
+ 
+     public String getM9TimerContext() {
+@@ -7394,6 +7558,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+      * Captures a single linear RAW frame for spot metering without triggering the photo save pipeline.
+      * Guarded against buffer contention and fully non-blocking in continuous ZSL mode.
+      */
++    private void setMeterRawPixelMode(CaptureRequest.Builder builder) {
++        if (managedMaximum() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
++            builder.set(CaptureRequest.SENSOR_PIXEL_MODE, CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION);
++    }
++
+     public void captureSingleRawForMetering(RawFrameCallback callback) {
+         if (mCameraDevice == null || mCaptureSession == null || mImageReaderRaw == null) {
+             return;
+@@ -7436,6 +7605,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             }
+ 
+             builder.addTarget(mImageReaderRaw.getSurface());
++            setMeterRawPixelMode(builder);
+ 
+             if (mPreviewExposureTime > 0) {
+                 builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, mPreviewExposureTime);
+@@ -7865,7 +8035,8 @@ private void captureStillPictureMono() {
+             } else {
+                 captureBuilder.addTarget(mImageReaderRaw.getSurface());
+                 CameraMode selectedMode = PhotonCamera.getSettings().selectedMode;
+-                if(frametime > 0.06 && !isDualSession || selectedMode == CameraMode.RAWVIDEO || selectedMode == CameraMode.UNLIMITED || (!MonoIsoExpoSelector.HDR)) {
++                if (!managedMaximum() && (frametime > 0.06 && !isDualSession || selectedMode == CameraMode.RAWVIDEO
++                        || selectedMode == CameraMode.UNLIMITED || !MonoIsoExpoSelector.HDR)) {
+                     captureBuilder.addTarget(surface);
+                 }
+             }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/RawSizeCompatibility1A.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/RawSizeCompatibility1A.java
+index 7f44364bff685ad3af7b777959967e2078d7fdb7..cbe800c8a39aa1bdbe4b343dc402015f0ddf2f56 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/RawSizeCompatibility1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/RawSizeCompatibility1A.java
+@@ -61,6 +61,8 @@ final class RawSizeCompatibility1A {
+ 
+     synchronized void reject(String cameraKey) { rejectedCameras.add(cameraKey); }
+ 
++    synchronized void retry(String cameraKey) { rejectedCameras.remove(cameraKey); }
++
+     static boolean supportsSession(CameraDevice device, SessionConfiguration configuration) {
+         if (Build.VERSION.SDK_INT < 29 || device == null || configuration == null) return false;
+         try { return device.isSessionConfigurationSupported(configuration); }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/StillRawResolution.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/StillRawResolution.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c9abede01c1ebebd563e468e1cbe8f79eb200f03
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/StillRawResolution.java
+@@ -0,0 +1,174 @@
++package com.particlesdevs.photoncamera.capture;
++
++import android.content.SharedPreferences;
++import android.media.ImageReader;
++import android.util.Size;
++import java.util.Collection;
++import java.util.Locale;
++import java.util.Objects;
++
++/** Tracks the RAW output of the active lens, shared by all still renderers and save formats. */
++public final class StillRawResolution {
++    public enum Phase { IDLE, OPENING, READY, FAILED }
++    enum Recovery { UNHANDLED, REOPEN, STOP }
++
++    static boolean isFull(int width, int height) {
++        long sites = (long) width * height;
++        return width > 0 && height > 0 && sites >= 45_000_000L && sites <= 54_000_000L;
++    }
++
++    static Size closest(Collection<Size> sizes, boolean full) {
++        long nominal = full ? 50_000_000L : 12_500_000L;
++        Size best = null;
++        long distance = Long.MAX_VALUE;
++        for (Size size : sizes) {
++            if (!RawSizeCompatibility1A.valid(size)) continue;
++            int w = size.getWidth(), h = size.getHeight();
++            if (Math.max(w, h) > 8192 || isFull(w, h) != full) continue;
++            long sites = (long) w * h;
++            if (!full && RawCaptureBudget.isLarge(sites)) continue;
++            long delta = Math.abs(sites - nominal);
++            if (delta < distance) { best = size; distance = delta; }
++        }
++        return best;
++    }
++
++    static String label(int w, int h) {
++        if (w <= 0 || h <= 0) return "—";
++        if (isFull(w, h)) return "50M";
++        long sites = (long) w * h;
++        if (sites >= 11_500_000 && sites < 14_000_000) return "12.5M";
++        return String.format(Locale.ROOT, "%.1fM", sites / 1_000_000.0);
++    }
++
++    static final class Plan {
++        final String key;
++        final Size size;
++        final boolean maxPixelMode, hasOther, wantedFull;
++        Plan(String key, Size size, boolean maxPixelMode, boolean hasOther, boolean wantedFull) {
++            this.key = key; this.size = size; this.maxPixelMode = maxPixelMode;
++            this.hasOther = hasOther; this.wantedFull = wantedFull;
++        }
++        boolean full() { return isFull(size.getWidth(), size.getHeight()); }
++    }
++
++    private String lens;
++    private SharedPreferences preferences;
++    private Boolean requested;
++    private int failedModes;
++    private int width, height;
++    private boolean measured, configuredRaw;
++    private Plan plan;
++    private ImageReader boundReader;
++    private volatile Phase phase = Phase.IDLE;
++    private volatile String displayed = "—";
++
++    public Phase phase() { return phase; }
++    public String displayed() { return displayed; }
++
++    public synchronized boolean openingFull() {
++        return plan != null ? plan.full() : Boolean.TRUE.equals(requested);
++    }
++
++    synchronized Plan choose(String key, SharedPreferences prefs, boolean legacyFull, Size standard,
++                             Size defaultFull, Size maximumFull, Size vendorFull) {
++        if (!Objects.equals(lens, key)) {
++            requested = null; failedModes = 0; width = height = 0; displayed = "—";
++        }
++        lens = key; preferences = prefs;
++        boolean want = requested != null ? requested : prefs.getBoolean(key, legacyFull);
++        Size full = defaultFull != null ? defaultFull : (maximumFull != null ? maximumFull : vendorFull);
++        boolean maxMode = defaultFull == null && maximumFull != null;
++        boolean selectFull = full != null && (want || standard == null);
++        Size selected = selectFull ? full : standard;
++        boundReader = null; measured = configuredRaw = false;
++        plan = selected == null ? null : new Plan(key, selected, selectFull && maxMode,
++                standard != null && full != null, want);
++        phase = plan == null ? Phase.IDLE : Phase.OPENING;
++        return plan;
++    }
++
++    synchronized void reset() {
++        lens = null; plan = null; boundReader = null; preferences = null; requested = null;
++        failedModes = 0; width = height = 0; displayed = "—"; phase = Phase.IDLE;
++    }
++
++    synchronized void bind(Plan owner, ImageReader reader) {
++        if (owner != null && plan == owner) boundReader = reader;
++    }
++
++    synchronized boolean toggle() {
++        if (phase != Phase.READY && phase != Phase.FAILED) return false;
++        boolean currentlyFull = width > 0 ? isFull(width, height) : plan != null && plan.full();
++        requested = phase != Phase.FAILED && !currentlyFull;
++        failedModes = 0; plan = null; boundReader = null; phase = Phase.OPENING;
++        return true;
++    }
++
++    /** A preview-only session on a dual-session camera can accept a shutter but cannot confirm RAW. */
++    synchronized boolean configured(Plan owner, boolean includesRaw) {
++        if (owner == null || owner != plan || boundReader == null) return false;
++        boolean first = !configuredRaw;
++        phase = Phase.READY;
++        if (!includesRaw && !measured && !configuredRaw) {
++            width = height = 0;
++            displayed = "—";
++        }
++        if (includesRaw && first) {
++            configuredRaw = true;
++            if (!measured) accept(owner.size.getWidth(), owner.size.getHeight(), false);
++        }
++        return first && includesRaw && owner.wantedFull != owner.full();
++    }
++
++    /** Image dimensions win over the surface request, including when an override changes them. */
++    synchronized boolean delivered(ImageReader reader, int w, int h) {
++        if (plan == null || reader == null || reader != boundReader || w <= 0 || h <= 0) return false;
++        if (measured && w == width && h == height) return false;
++        // A delivered frame completes this negotiation. A later hardware change gets
++        // its own attempt at each mode, even if the earlier negotiation needed a fallback.
++        failedModes = 0;
++        measured = true; phase = Phase.READY;
++        accept(w, h, true);
++        return true;
++    }
++
++    private void accept(int w, int h, boolean fromFrame) {
++        width = w; height = h; displayed = label(w, h);
++        boolean full = isFull(w, h);
++        requested = full;
++        // Persist a high selection only after a real RAW arrives. A failed first still must
++        // never make the next cold start depend on an unverified high-resolution stream.
++        if ((fromFrame || !full) && (!preferences.contains(lens) || preferences.getBoolean(lens, false) != full))
++            preferences.edit().putBoolean(lens, full).apply();
++        RawCaptureBudget.configure(w, h);
++    }
++
++    synchronized boolean owns(Plan owner) { return owner != null && owner == plan; }
++
++    synchronized boolean opening(Plan owner) { return owns(owner) && phase == Phase.OPENING; }
++
++    synchronized boolean unproven(Plan owner) {
++        return owner != null && owner == plan && !measured;
++    }
++
++    synchronized Recovery reject(Plan owner) {
++        if (owner == null || owner != plan) return Recovery.UNHANDLED;
++        int current = owner.full() ? 2 : 1;
++        failedModes |= current;
++        if (owner.full()) preferences.edit().putBoolean(lens, false).apply();
++        plan = null; boundReader = null;
++        if (owner.hasOther && (failedModes & (3 ^ current)) == 0) {
++            requested = !owner.full(); phase = Phase.OPENING;
++            return Recovery.REOPEN;
++        }
++        // Let the established camera recovery handle ordinary failures on a standard-only lens.
++        if (current == 1 && failedModes == 1 && !owner.wantedFull && !owner.hasOther) {
++            phase = Phase.IDLE;
++            return Recovery.UNHANDLED;
++        }
++        requested = false; width = height = 0; displayed = "—"; phase = Phase.FAILED;
++        preferences.edit().putBoolean(lens, false).apply();
++        return Recovery.STOP;
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageSaver.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageSaver.java
+index 6db1617f19c4610e834418d34855bbf14fb91576..74aada5a9697884245758c223007381e25e16738 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageSaver.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageSaver.java
+@@ -69,7 +69,9 @@ public class ImageSaver {
+         TunableInjector.inject(SETTINGS);
+     }
+ 
+-    public void initProcess(ImageReader mReader) {
++    public void initProcess(ImageReader mReader) { initProcess(mReader, null); }
++
++    public void initProcess(ImageReader mReader, java.util.function.BiConsumer<ImageReader, Image> observer) {
+         Log.v(TAG, "initProcess()");
+         if((frameCounter < desiredFrameCount) || desiredFrameCount == -1) {
+             Log.v(TAG, "initProcess() : called from \"" + Thread.currentThread().getName() + "\" Thread");
+@@ -81,6 +83,7 @@ public class ImageSaver {
+             }
+             if (mImage == null)
+                 return;
++            if (observer != null) observer.accept(mReader, mImage);
+             int format = mImage.getFormat();
+             imageFormat = mReader.getImageFormat();
+             implementation = getImageSaver(format, implementation);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayController.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayController.java
+index b1c57f0d16eff9d4419717bca0c0e9b882fb2373..11835f05b1fdbf4102524e6da2ba6b49ae7684e3 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayController.java
+@@ -25,6 +25,7 @@ import com.particlesdevs.photoncamera.R;
+ import com.particlesdevs.photoncamera.api.CameraMode;
+ import com.particlesdevs.photoncamera.app.PhotonCamera;
+ import com.particlesdevs.photoncamera.capture.CaptureController;
++import com.particlesdevs.photoncamera.capture.StillRawResolution;
+ import com.particlesdevs.photoncamera.m9.M9SaveStatus;
+ import com.particlesdevs.photoncamera.monochrom.MonoImageProfiles;
+ import com.particlesdevs.photoncamera.settings.PreferenceKeys;
+@@ -41,7 +42,9 @@ final class M9OverlayController implements AutoCloseable {
+     private final TextWatcher[] watchers = new TextWatcher[5];
+     private final String[] labels;
+     private final View photo, motion, settings, quickControls, renderer, torch, night;
+-    private final TextView captureStatus;
++    private final TextView captureStatus, resolution, saveFormat;
++    private boolean resolutionOwnsShutter;
++    private float shutterAlpha;
+     private final SharedPreferences overlayPreferences;
+     private CameraMode lastPrimaryMode;
+     private final M9LinearManualView manualRuler;
+@@ -108,6 +111,10 @@ final class M9OverlayController implements AutoCloseable {
+         quickControls = root.findViewById(R.id.m9_overlay_quick_controls);
+         renderer = root.findViewById(R.id.m9_overlay_renderer);
+         captureStatus = root.findViewById(R.id.m9_overlay_capture_status);
++        resolution = root.findViewById(R.id.m9_raw_resolution);
++        saveFormat = root.findViewById(R.id.m9_save_format);
++        resolution.setOnClickListener(v -> switchResolution());
++        captureStatus.setOnClickListener(v -> switchResolution());
+         torch = root.findViewById(R.id.m9_overlay_torch);
+         night = root.findViewById(R.id.m9_overlay_night);
+         photo.setOnClickListener(v -> selectMode(M9OverlayPolicy.primaryMode(false)));
+@@ -152,6 +159,8 @@ final class M9OverlayController implements AutoCloseable {
+ 
+     private boolean available() {
+         CaptureController c = fragment.captureController;
++        if (c != null && c.rawResolution() != null && c.rawResolution().phase() == StillRawResolution.Phase.OPENING)
++            return false;
+         return M9OverlayPolicy.controlsAvailable(c != null && source[0].hasOnClickListeners(),
+                 burstLocked, CaptureController.isProcessing,
+                 fragment.cameraFragmentBinding.layoutBottombar.bottomButtons.shutterButton.isHovered(),
+@@ -166,6 +175,58 @@ final class M9OverlayController implements AutoCloseable {
+         return false;
+     }
+ 
++    private void switchResolution() {
++        CaptureController camera = fragment.captureController;
++        if (camera == null) return;
++        if (camera.rawResolution().phase() != StillRawResolution.Phase.FAILED && !allowAction()) return;
++        if (camera.switchStillResolution()) refresh();
++    }
++
++    private void blockShutterForResolution(boolean blocked) {
++        View shutter = fragment.cameraFragmentBinding.layoutBottombar.bottomButtons.shutterButton;
++        if (blocked && !resolutionOwnsShutter && shutter.isEnabled()) {
++            resolutionOwnsShutter = true;
++            shutterAlpha = shutter.getAlpha();
++            shutter.setEnabled(false);
++            shutter.setAlpha(.45f);
++        } else if (!blocked && resolutionOwnsShutter) {
++            resolutionOwnsShutter = false;
++            shutter.setEnabled(true);
++            shutter.setAlpha(shutterAlpha);
++        }
++    }
++
++    private String refreshResolution(CameraMode mode, boolean enabled, String heading) {
++        boolean still = mode == CameraMode.PHOTO || mode == CameraMode.MOTION || mode == CameraMode.NIGHT;
++        resolution.setVisibility(still ? View.VISIBLE : View.GONE);
++        saveFormat.setVisibility(still ? View.VISIBLE : View.GONE);
++        if (!still) {
++            blockShutterForResolution(false);
++            captureStatus.setClickable(false);
++            captureStatus.setFocusable(false);
++            return heading;
++        }
++        CaptureController camera = fragment.captureController;
++        StillRawResolution state = camera == null ? null : camera.rawResolution();
++        StillRawResolution.Phase phase = state == null ? StillRawResolution.Phase.IDLE : state.phase();
++        boolean failed = phase == StillRawResolution.Phase.FAILED;
++        String label = state == null ? "—" : state.displayed();
++        if (!label.contentEquals(resolution.getText())) {
++            resolution.setText(label);
++            resolution.setContentDescription(context.getString(R.string.m9_switch_resolution, label));
++        }
++        setAvailable(resolution, failed || (enabled && phase == StillRawResolution.Phase.READY));
++        int format = PreferenceKeys.isRawSave() ? R.string.m9_format_raw : R.string.m9_format_jpg;
++        if (!context.getText(format).equals(saveFormat.getText())) saveFormat.setText(format);
++        boolean opening = phase == StillRawResolution.Phase.OPENING;
++        blockShutterForResolution(failed || opening);
++        captureStatus.setClickable(failed);
++        captureStatus.setFocusable(failed);
++        if (failed) return context.getString(R.string.m9_retry_standard);
++        if (opening) return context.getString(state.openingFull() ? R.string.m9_opening_full : R.string.m9_opening_standard);
++        return heading;
++    }
++
+     private void refresh() {
+         boolean enabled = available();
+         rail.setEnabled(enabled);
+@@ -202,6 +263,7 @@ final class M9OverlayController implements AutoCloseable {
+         if (seconds != 0 && (mode == CameraMode.PHOTO || mode == CameraMode.MOTION || mode == CameraMode.NIGHT)) {
+             heading += (heading.isEmpty() ? "" : " · ") + seconds + "s";
+         }
++        heading = refreshResolution(mode, enabled, heading);
+         if (!heading.contentEquals(captureStatus.getText())) captureStatus.setText(heading);
+         if (!enabled) dismissSurfaces();
+         else if (shootingControls != null) shootingControls.refresh();
+diff --git a/app/src/main/res/layout/layout_main_topbar.xml b/app/src/main/res/layout/layout_main_topbar.xml
+index f1f1b101578fac8e21dcda9692cd1b07501b4e76..5e3356fb5008e5f701e7ccbbf6630f7ffae02ceb 100644
+--- a/app/src/main/res/layout/layout_main_topbar.xml
++++ b/app/src/main/res/layout/layout_main_topbar.xml
+@@ -248,8 +248,17 @@
+                 android:textSize="11sp" android:paddingHorizontal="4dp" android:gravity="center"
+                 android:maxLines="2" android:ellipsize="end" android:textColor="@color/cam_on_surface"
+                 app:layout_constraintStart_toEndOf="@id/m9_overlay_night"
+-                app:layout_constraintEnd_toStartOf="@id/m9_ae_lock_button" app:layout_goneMarginEnd="64dp"
++                app:layout_constraintEnd_toStartOf="@id/m9_raw_resolution"
+                 app:layout_constraintTop_toTopOf="parent" />
++            <TextView android:id="@+id/m9_raw_resolution" android:layout_width="56dp" android:layout_height="48dp"
++                android:gravity="center" android:fontFamily="@font/m9_instrument" android:textSize="16sp"
++                android:singleLine="true" android:textColor="@color/cam_on_surface" android:focusable="true"
++                android:foreground="?attr/selectableItemBackgroundBorderless" tools:text="12.5M"
++                app:layout_constraintEnd_toStartOf="@id/m9_save_format" app:layout_constraintTop_toTopOf="parent" />
++            <TextView android:id="@+id/m9_save_format" android:layout_width="38dp" android:layout_height="48dp"
++                android:gravity="center" android:fontFamily="sans-serif-medium" android:textSize="14sp"
++                android:singleLine="true" android:textColor="@color/cam_on_surface" tools:text="JPG"
++                app:layout_constraintEnd_toStartOf="@id/m9_ae_lock_button" app:layout_constraintTop_toTopOf="parent" />
+             <Button android:id="@+id/m9_ae_lock_button" android:layout_width="64dp" android:layout_height="48dp"
+                 android:minWidth="0dp" android:minHeight="48dp" android:padding="0dp"
+                 android:text="@string/m9_ae_lock_label" android:singleLine="true" android:textSize="12sp"
+diff --git a/app/src/main/res/values/m9_raw_resolution.xml b/app/src/main/res/values/m9_raw_resolution.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..35f6b648526a03bf5688258503a6488b622dd083
+--- /dev/null
++++ b/app/src/main/res/values/m9_raw_resolution.xml
+@@ -0,0 +1,15 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="m9_format_jpg" translatable="false">JPG</string>
++    <string name="m9_format_raw" translatable="false">RAW</string>
++    <string name="m9_switch_resolution">Capture resolution, %1$s. Tap to switch.</string>
++    <string name="m9_opening_standard">Opening 12.5 MP…</string>
++    <string name="m9_opening_full">Opening 50 MP…</string>
++    <string name="m9_retry_standard">Retry 12.5 MP</string>
++    <string name="m9_resolution_failed">Camera could not start a RAW stream. Tap Retry 12.5 MP.</string>
++    <string name="m9_try_standard">50 MP unavailable. Opening the standard stream.</string>
++    <string name="m9_try_full">Standard stream unavailable. Trying 50 MP.</string>
++    <string name="m9_only_standard">50 MP is unavailable on this lens.</string>
++    <string name="m9_only_full">This lens is supplying 50 MP.</string>
++    <string name="m9_raw_capture_failed">Camera rejected the RAW capture. Please try again.</string>
++</resources>
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/StillRawResolutionTest.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/StillRawResolutionTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4cece9725e6afbfc040e16c5f87c7f2581c2efbd
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/StillRawResolutionTest.java
+@@ -0,0 +1,183 @@
++package com.particlesdevs.photoncamera.capture;
++
++import android.app.Application;
++import android.content.Context;
++import android.content.SharedPreferences;
++import android.media.ImageReader;
++import android.util.Size;
++import java.util.Arrays;
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.annotation.Config;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.mock;
++
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk=35, application=Application.class)
++public class StillRawResolutionTest {
++    private final Size standard = new Size(4096, 3072);
++    private final Size full = new Size(8192, 6144);
++    private final StillRawResolution state = new StillRawResolution();
++    private final ImageReader reader = mock(ImageReader.class);
++    private SharedPreferences prefs;
++
++    @Before public void start() {
++        prefs = RuntimeEnvironment.getApplication().getSharedPreferences("still-resolution-test", Context.MODE_PRIVATE);
++        prefs.edit().clear().commit();
++    }
++    @After public void clean() { RawCaptureBudget.configure(0, 0); }
++
++    private StillRawResolution.Plan choose(String key, Size low, Size ordinary, Size maximum, Size vendor) {
++        StillRawResolution.Plan plan = state.choose(key, prefs, false, low, ordinary, maximum, vendor);
++        state.bind(plan, reader);
++        return plan;
++    }
++
++    @Test public void twoSizesDefaultToStandardUntilToggled() {
++        StillRawResolution.Plan plan = choose("wide", standard, full, null, null);
++        assertEquals(standard, plan.size);
++        state.configured(plan, true);
++        assertEquals("12.5M", state.displayed());
++        assertTrue(state.toggle());
++        assertTrue(state.openingFull());
++        assertFalse(state.toggle());
++        assertEquals(full, choose("wide", standard, full, null, null).size);
++    }
++
++    @Test public void fullOnlyOverrideStartsWithoutAnySavedSelection() {
++        StillRawResolution.Plan plan = choose("wide", null, full, null, null);
++        assertEquals(full, plan.size);
++        assertFalse(plan.maxPixelMode);
++        state.configured(plan, true);
++        assertEquals("50M", state.displayed());
++        assertFalse(prefs.contains("wide"));
++        assertTrue(state.delivered(reader, 8192, 6144));
++        assertTrue(prefs.getBoolean("wide", false));
++    }
++
++    @Test public void measuredGeometryOverridesTheRequestInBothDirections() {
++        StillRawResolution.Plan plan = choose("wide", standard, null, null, null);
++        state.configured(plan, true);
++        assertTrue(state.delivered(reader, 8160, 6120));
++        assertEquals("50M", state.displayed());
++        assertEquals(2, RawCaptureBudget.maxInFlight());
++        assertFalse(state.delivered(reader, 8160, 6120));
++        state.configured(plan, true);
++        assertEquals("50M", state.displayed());
++        assertTrue(state.delivered(reader, 4080, 3060));
++        assertEquals("12.5M", state.displayed());
++        assertEquals(3, RawCaptureBudget.maxInFlight());
++        assertFalse(prefs.getBoolean("wide", true));
++    }
++
++    @Test public void dualSessionPreviewDoesNotConfirmOrPersistFull() {
++        StillRawResolution.Plan plan = choose("wide", null, full, null, null);
++        assertFalse(state.configured(plan, false));
++        assertEquals("—", state.displayed());
++        assertFalse(prefs.contains("wide"));
++        assertTrue(state.configured(plan, true));
++        assertEquals("50M", state.displayed());
++        assertFalse(state.configured(plan, true));
++        assertTrue(state.toggle());
++        StillRawResolution.Plan low = choose("wide", standard, full, null, null);
++        state.configured(low, false);
++        assertEquals("—", state.displayed());
++        assertTrue(state.toggle());
++        assertTrue(state.openingFull());
++    }
++
++    @Test public void ordinaryPublicMapWinsThenMaximumMapThenVendorHint() {
++        prefs.edit().putBoolean("wide", true).commit();
++        assertFalse(choose("wide", standard, full, full, full).maxPixelMode);
++        assertTrue(choose("wide", standard, null, full, full).maxPixelMode);
++        StillRawResolution.Plan plan = choose("wide", standard, null, null, full);
++        assertEquals(full, plan.size);
++        assertFalse(plan.maxPixelMode);
++    }
++
++    @Test public void rejectedFullRestoresStandardOnceThenExposesRetry() {
++        prefs.edit().putBoolean("wide", true).commit();
++        StillRawResolution.Plan high = choose("wide", standard, full, null, null);
++        assertEquals(StillRawResolution.Recovery.REOPEN, state.reject(high));
++        assertFalse(prefs.getBoolean("wide", true));
++        StillRawResolution.Plan low = choose("wide", standard, full, null, null);
++        assertEquals(standard, low.size);
++        assertEquals(StillRawResolution.Recovery.UNHANDLED, state.reject(high));
++        assertEquals(StillRawResolution.Recovery.STOP, state.reject(low));
++        assertEquals(StillRawResolution.Phase.FAILED, state.phase());
++        assertTrue(state.toggle());
++        assertEquals(standard, choose("wide", standard, full, null, null).size);
++    }
++
++    @Test public void rejectedStandardTriesAdvertisedFullOnce() {
++        StillRawResolution.Plan low = choose("wide", standard, full, null, null);
++        assertEquals(StillRawResolution.Recovery.REOPEN, state.reject(low));
++        StillRawResolution.Plan high = choose("wide", standard, full, null, null);
++        assertEquals(full, high.size);
++        state.configured(high, true);
++        assertEquals("50M", state.displayed());
++    }
++
++    @Test public void removingOverrideAfterConfirmedFallbackCanRecoverStandardAgain() {
++        StillRawResolution.Plan low = choose("wide", standard, full, null, null);
++        assertEquals(StillRawResolution.Recovery.REOPEN, state.reject(low));
++        StillRawResolution.Plan high = choose("wide", standard, full, null, null);
++        state.configured(high, true);
++        assertTrue(state.delivered(reader, 8192, 6144));
++        StillRawResolution.Plan afterOverride = choose("wide", standard, full, null, null);
++        assertEquals(StillRawResolution.Recovery.REOPEN, state.reject(afterOverride));
++        StillRawResolution.Plan restored = choose("wide", standard, full, null, null);
++        assertEquals(standard, restored.size);
++        state.configured(restored, true);
++        assertEquals("12.5M", state.displayed());
++    }
++
++    @Test public void explicitRetryRechecksOnlyTheSelectedLensVendorHint() {
++        RawSizeCompatibility1A hints = new RawSizeCompatibility1A();
++        java.util.List<Size> base = java.util.Collections.singletonList(standard);
++        java.util.List<Object> candidates = java.util.Collections.singletonList(full);
++        hints.reject("wide");
++        hints.reject("tele");
++        assertTrue(hints.discover("wide", base, candidates, true, true).additions.isEmpty());
++        hints.retry("wide");
++        assertTrue(hints.discover("wide", base, candidates, true, true).additions.contains(full));
++        assertTrue(hints.discover("tele", base, candidates, true, true).additions.isEmpty());
++    }
++
++    @Test public void lensSwitchRejectsLateFramesAndRestoresOnlyItsOwnPreference() {
++        StillRawResolution.Plan wide = choose("wide", null, full, null, null);
++        state.configured(wide, true);
++        state.delivered(reader, 8192, 6144);
++        ImageReader teleReader = mock(ImageReader.class);
++        StillRawResolution.Plan tele = state.choose("tele", prefs, false, standard, full, null, null);
++        state.bind(tele, teleReader);
++        state.configured(tele, true);
++        assertFalse(state.delivered(reader, 8192, 6144));
++        assertFalse(state.configured(wide, true));
++        assertEquals("12.5M", state.displayed());
++        assertEquals(full, choose("wide", standard, full, null, null).size);
++    }
++
++    @Test public void unsupportedHighUsesKnownStandardAndReportsIt() {
++        StillRawResolution.Plan low = choose("wide", standard, null, null, null);
++        state.configured(low, true);
++        assertTrue(state.toggle());
++        StillRawResolution.Plan next = choose("wide", standard, null, null, null);
++        assertEquals(standard, next.size);
++        assertTrue(state.configured(next, true));
++        assertEquals("12.5M", state.displayed());
++    }
++
++    @Test public void nearbyCameraModesAndInvalidDimensionsAreNotMislabelled50() {
++        Size cropped = new Size(4000, 2250);
++        assertEquals(full, StillRawResolution.closest(Arrays.asList(cropped, full, standard), true));
++        assertEquals(standard, StillRawResolution.closest(Arrays.asList(full, cropped, standard), false));
++        assertNull(StillRawResolution.closest(Arrays.asList(new Size(8193, 6144), cropped), true));
++        assertEquals("9.0M", StillRawResolution.label(4000, 2250));
++        assertEquals("—", StillRawResolution.label(0, 0));
++    }
++}

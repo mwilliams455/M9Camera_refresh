@@ -1,0 +1,391 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 302119811bec4e4c4ab4b6d37d2674339d5ea768..3df4d37d0ffe352e7544d5cf1575b8c9b71db1b3 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27381
++        versionCode 27382
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '3.81-large-raw'
++        versionName '3.82-large-raw'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_3.81_LargeRaw-${variant.name}.apk"
++            outputFileName = "M9Cam_3.82_LargeRaw-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/cpp/colourtrial1c/native.inc b/app/src/main/cpp/colourtrial1c/native.inc
+index 49ff2077057be6c528aa8e7c6ccabe85da0b346f..b963ad325ddac5ce287024f07d7b23a48f55b418 100644
+--- a/app/src/main/cpp/colourtrial1c/native.inc
++++ b/app/src/main/cpp/colourtrial1c/native.inc
+@@ -168,8 +168,15 @@ Java_com_particlesdevs_photoncamera_m9_render_M9ColourTrial1C_reconstruct(JNIEnv
+     try {
+         const auto start=std::chrono::steady_clock::now();const size_t count=size_t(w)*h;
+         const auto rawCopyStart=std::chrono::steady_clock::now();
+-        std::vector<uint16_t> raw(count);env->GetShortArrayRegion(norm,0,w*h,reinterpret_cast<jshort*>(raw.data()));
+-        if(env->ExceptionCheck())return -3;
++        // LARGERAW382: read the normalised plane in place instead of copying it (2 bytes/pixel).
++        // ART hands out large, non-movable arrays without a copy; a VM that copies gives the same
++        // values the region copy did. JNI_ABORT: the Java array is never written back.
++        struct NormElements {
++            JNIEnv* env;jshortArray array;jshort* data;
++            ~NormElements(){if(data)env->ReleaseShortArrayElements(array,data,JNI_ABORT);}
++        } elements{env,norm,env->GetShortArrayElements(norm,nullptr)};
++        if(!elements.data||env->ExceptionCheck())return -3;
++        const uint16_t* raw=reinterpret_cast<const uint16_t*>(elements.data);
+         const double rawCopyMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-rawCopyStart).count();
+         double varianceMs=0.;
+         std::vector<float> variance;std::vector<uint8_t> censored;bool noise=false;
+@@ -190,13 +197,13 @@ Java_com_particlesdevs_photoncamera_m9_render_M9ColourTrial1C_reconstruct(JNIEnv
+         double stats[14]={},perf[5]={};
+         // LARGERAW381: the noise planes (5 bytes/pixel) are freed as soon as the blend has used them.
+         struct NoisePlanes {std::vector<float>* variance;std::vector<uint8_t>* censored;} planes{&variance,&censored};
+-        int rc=trial_reconstruct_perf_release(raw.data(),noise?variance.data():nullptr,noise?censored.data():nullptr,
++        int rc=trial_reconstruct_perf_release(raw,noise?variance.data():nullptr,noise?censored.data():nullptr,
+                 w,h,cfa,nr,nb,scale,out,workers,stats,perf,[](void* context){
+                     auto* p=static_cast<NoisePlanes*>(context);
+                     std::vector<float>().swap(*p->variance);std::vector<uint8_t>().swap(*p->censored);
+                 },&planes);if(rc)return rc;
+         const auto borderStart=std::chrono::steady_clock::now();
+-        trialBorder(reinterpret_cast<const jshort*>(raw.data()),w,h,cfa,nr,nb,out);
++        trialBorder(reinterpret_cast<const jshort*>(raw),w,h,cfa,nr,nb,out);
+         const double borderMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-borderStart).count();
+         stats[4]=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+         stats[5]=rawCopyMs;stats[6]=varianceMs;stats[7]=perf[0];stats[8]=perf[1];stats[9]=perf[2];
+diff --git a/app/src/main/cpp/m9color_jni.cpp b/app/src/main/cpp/m9color_jni.cpp
+index 5a9acce25006c90f57d5baee8a910c8c8c62c385..438ed0d76419beb1c60a9bc255f897c7d71b933f 100644
+--- a/app/src/main/cpp/m9color_jni.cpp
++++ b/app/src/main/cpp/m9color_jni.cpp
+@@ -4,6 +4,7 @@
+ #include <array>
+ #include <cmath>
+ #include <cstdint>
++#include <cstdlib>
+ #include <chrono>
+ #include <thread>
+ #include <mutex>
+@@ -2979,3 +2980,32 @@ Java_com_particlesdevs_photoncamera_m9_render_M9NativeColorCore_renderFramePersi
+ extern "C" const char* m9_colorperf1a_revision() {
+     return "M9COLORPERF1A_PERSISTENTBLOCKS_EXACT";
+ }
++
++// LARGERAW382: whole-frame working buffers in native memory, freed when the render ends.
++// On Android, ByteBuffer.allocateDirect is backed by a Java-heap array, so a 6-byte-per-pixel
++// RGB16 plane counted against the app's Java heap limit (about 300 MB at 50 MP) until garbage
++// collection. calloc gives the same zero-filled bytes outside the Java heap.
++extern "C" JNIEXPORT jobject JNICALL
++Java_com_particlesdevs_photoncamera_m9_render_M9NativeFrameBuffer_allocateZeroed(
++        JNIEnv* env, jclass, jlong bytes) {
++    if (bytes <= 0 || bytes > 0x7fffffffLL) {
++        throwIllegalArgument(env, "LARGERAW382 native frame buffer size out of range");
++        return nullptr;
++    }
++    void* memory = std::calloc(static_cast<size_t>(bytes), 1);
++    if (memory == nullptr) {
++        jclass oom = env->FindClass("java/lang/OutOfMemoryError");
++        if (oom != nullptr) env->ThrowNew(oom, "LARGERAW382 native frame buffer allocation");
++        return nullptr;
++    }
++    jobject buffer = env->NewDirectByteBuffer(memory, bytes);
++    if (buffer == nullptr) std::free(memory);
++    return buffer;
++}
++
++extern "C" JNIEXPORT void JNICALL
++Java_com_particlesdevs_photoncamera_m9_render_M9NativeFrameBuffer_release(
++        JNIEnv* env, jclass, jobject buffer) {
++    if (buffer == nullptr) return;
++    std::free(env->GetDirectBufferAddress(buffer));
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9ColourTrial1C.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9ColourTrial1C.java
+index ef9ac57f68dba2fa95ebf81a6b3b1142208be7ff..161e689fd2b2d7212a61ced5eb06da6f413b3432 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9ColourTrial1C.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9ColourTrial1C.java
+@@ -15,7 +15,6 @@ final class M9ColourTrial1C {
+     private static native int reconstruct(short[] norm, ByteBuffer sensor, ByteBuffer rgb,
+             int w,int h,int cfa,int originY,float[] black,int white,double[] profile,
+             double[] gains,int mw,int mh,double scale,double nr,double nb,int workers,double[] stats);
+-    private static native int prepare(long context,long camera,int w,int h,double gain,ByteBuffer q14);
+     /** AMAZESIMD350: the AMaZE path compiled into libm9color. */
+     private static native String amazeSimdPath();
+     static String amazeSimdPathOrUnavailable() {
+@@ -86,12 +85,6 @@ final class M9ColourTrial1C {
+         if(q==null)throw new IllegalStateException("M9COLOURTRIAL1D in-place preparation failed");
+         return q.order(ByteOrder.nativeOrder());
+     }
+-    static ByteBuffer prepareFrame(long context,long camera,int w,int h,double gain) {
+-        ByteBuffer q=ByteBuffer.allocateDirect(Math.multiplyExact(Math.multiplyExact(w,h),6)).order(ByteOrder.nativeOrder());
+-        int rc=prepare(context,camera,w,h,gain,q);
+-        if(rc!=0)throw new IllegalStateException(ID+" colour preparation failure "+rc);
+-        return q;
+-    }
+     static boolean renderBlockParallelDirectBitmap(long context,long cam,int pixels,int w,
+             Bitmap bitmap,int y0,int h,double gain,double cb,double cr,int rotation,int workers,long[] stats,ByteBuffer q) {
+         if(q==null)return M9NativeColorCore.renderBlockParallelDirectBitmap(context,cam,pixels,w,bitmap,y0,h,gain,cb,cr,rotation,workers,stats);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9NativeFrameBuffer.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9NativeFrameBuffer.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d56221f200cb43264b5e0521fa4aee783b4d654c
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9NativeFrameBuffer.java
+@@ -0,0 +1,56 @@
++package com.particlesdevs.photoncamera.m9.render;
++
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++
++/**
++ * LARGERAW382: a zero-filled whole-frame working buffer held in native memory and freed as
++ * soon as its render ends.
++ *
++ * <p>On Android, {@link ByteBuffer#allocateDirect} is backed by a non-movable Java-heap array,
++ * so the 6-byte-per-pixel RGB16 plane of a still render counted against the app's Java heap
++ * limit (75 MB at 12.5 MP, 300 MB at 50 MP) and was only returned when the garbage collector
++ * ran. This buffer holds the same zero-filled bytes in native memory (libm9color, calloc) and
++ * {@link #close()} returns them at once. Native code reads it exactly as before, through
++ * {@code GetDirectBufferAddress}.
++ *
++ * <p>Used by the M9 colour and Monochrom renderers. Close it only after every OpenCV Mat that
++ * wraps the buffer has been released.
++ */
++public final class M9NativeFrameBuffer implements AutoCloseable {
++    public static final String REVISION = "LARGERAW382_NATIVE_FRAME_BUFFER";
++
++    private ByteBuffer buffer;
++
++    private M9NativeFrameBuffer(ByteBuffer buffer) {
++        this.buffer = buffer;
++    }
++
++    /** A zero-filled native buffer of {@code bytes} bytes, in the platform's byte order. */
++    public static M9NativeFrameBuffer allocate(long bytes) {
++        if (!M9NativeColorCore.ensureLoaded()) {
++            throw new IllegalStateException("LARGERAW382 native frame buffer: "
++                    + M9NativeColorCore.loadError());
++        }
++        ByteBuffer memory = allocateZeroed(bytes);
++        if (memory == null) throw new OutOfMemoryError("LARGERAW382 native frame buffer " + bytes);
++        return new M9NativeFrameBuffer(memory.order(ByteOrder.nativeOrder()));
++    }
++
++    public synchronized ByteBuffer buffer() {
++        if (buffer == null) throw new IllegalStateException("LARGERAW382 native frame buffer closed");
++        return buffer;
++    }
++
++    /** Frees the memory. Idempotent; the buffer must not be used afterwards. */
++    @Override
++    public synchronized void close() {
++        ByteBuffer memory = buffer;
++        buffer = null;
++        if (memory != null) release(memory);
++    }
++
++    private static native ByteBuffer allocateZeroed(long bytes);
++
++    private static native void release(ByteBuffer buffer);
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java
+index 67a568a49a49054bd6f87dc7e2969674cc75de9a..11675b31e42d229c3cda781dd0082cd94c1774f2 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java
+@@ -79,6 +79,12 @@ public final class M9R35Renderer {
+     private static final String TAG = "M9R35Renderer";
+ 
+     public static final int LONG_SIDE = 4096;
++    /**
++     * LARGERAW382: the largest RAW long side a still render accepts. The native cores already
++     * take up to 8192, as M10-R does, so a 50 MP stream renders; LONG_SIDE stays the
++     * 4096x3072 main-camera design size reported in diagnostics.
++     */
++    public static final int MAX_RAW_LONG_SIDE = 8192;
+     public static final int METER_LONG_SIDE = 1600;
+     // COLORNATIVE2A: collapse the promoted 24-row/128-call Java scheduling boundary into
+     // eight 384-row blocks at 12 MP. Each block crosses JNI once; four native threads then
+@@ -2364,8 +2370,8 @@ public final class M9R35Renderer {
+         long fullColorRenderElapsedMs = -1L;
+         long orientationElapsedMs = -1L;
+         long nativeColorContext = 0L;
+-        if (Math.max(width, height) > LONG_SIDE) {
+-            throw new IllegalArgumentException("PRIMARY2.4 TC20NATIVE1B-ORIENT1A-NORMNATIVE1A expects main-camera RAW <= " + LONG_SIDE
++        if (Math.max(width, height) > MAX_RAW_LONG_SIDE) {
++            throw new IllegalArgumentException("PRIMARY2.4 TC20NATIVE1B-ORIENT1A-NORMNATIVE1A expects main-camera RAW <= " + MAX_RAW_LONG_SIDE
+                     + " long side; got " + width + "x" + height);
+         }
+         final int expectedBytes = Math.multiplyExact(pixels, 2);
+@@ -4029,8 +4035,8 @@ public final class M9R35Renderer {
+         long fullColorRenderElapsedMs = -1L;
+         long orientationElapsedMs = -1L;
+         long nativeColorContext = 0L;
+-        if (Math.max(width, height) > LONG_SIDE) {
+-            throw new IllegalArgumentException("PRIMARY2.4 TC20NATIVE1B-ORIENT1A-NORMNATIVE1A expects main-camera RAW <= " + LONG_SIDE
++        if (Math.max(width, height) > MAX_RAW_LONG_SIDE) {
++            throw new IllegalArgumentException("PRIMARY2.4 TC20NATIVE1B-ORIENT1A-NORMNATIVE1A expects main-camera RAW <= " + MAX_RAW_LONG_SIDE
+                     + " long side; got " + width + "x" + height);
+         }
+         final int expectedBytes = Math.multiplyExact(pixels, 2);
+@@ -4166,16 +4172,27 @@ public final class M9R35Renderer {
+         // DEMOSAICAB1A keeps the production MHC direct RGB16 path exact. Only encoded
+         // diagnostic mode 54 allocates a Bayer Mat for the historical OpenCV EA control.
+         final int mhcBytes = Math.multiplyExact(Math.multiplyExact(width, height), 6);
+-        ByteBuffer mhcRgbBuffer = demosaicNeutralEa1A
++        // LARGERAW382: the RGB16 plane lives in native memory, not the Java heap, and is freed
++        // in the finally below once every Mat that wraps it has been released.
++        final M9NativeFrameBuffer mhcRgbNative = demosaicNeutralEa1A
+                 ? null
+-                : ByteBuffer.allocateDirect(mhcBytes).order(ByteOrder.nativeOrder());
+-        Mat rawMat = demosaicNeutralEa1A
+-                ? new Mat(height, width, CvType.CV_16UC1)
+-                : new Mat();
+-        Mat cam16 = demosaicNeutralEa1A
+-                ? new Mat()
+-                : new Mat(height, width, CvType.CV_16UC3, mhcRgbBuffer);
+-        Mat meterCam16 = new Mat();
++                : M9NativeFrameBuffer.allocate(mhcBytes);
++        ByteBuffer mhcRgbBuffer = mhcRgbNative == null ? null : mhcRgbNative.buffer();
++        Mat rawMat;
++        Mat cam16;
++        Mat meterCam16;
++        try {
++            rawMat = demosaicNeutralEa1A
++                    ? new Mat(height, width, CvType.CV_16UC1)
++                    : new Mat();
++            cam16 = demosaicNeutralEa1A
++                    ? new Mat()
++                    : new Mat(height, width, CvType.CV_16UC3, mhcRgbBuffer);
++            meterCam16 = new Mat();
++        } catch (RuntimeException | Error setupError) {
++            if (mhcRgbNative != null) mhcRgbNative.close();
++            throw setupError;
++        }
+         try {
+             long demosaicStartedNs = System.nanoTime();
+             long[] mhcStats = new long[2];
+@@ -5099,7 +5116,7 @@ public final class M9R35Renderer {
+                 d.put("demosaicNativeElapsedMs", mhcStats[0] / 1_000_000.0);
+                 d.put("demosaicWorkersUsed", mhcStats[1]);
+                 d.put("demosaicBackingLifetime",
+-                        "direct_ByteBuffer_reachabilityFence_through_Mat_release");
++                        "native_frame_buffer_freed_after_Mat_release");
+             }
+             d.put("demosaicControl", demosaicNeutralEa1A
+                     ? "active_sameRAW_OpenCV_EA_gainlocked_control"
+@@ -5537,6 +5554,9 @@ public final class M9R35Renderer {
+             // LIFETIME1A: Mat(ByteBuffer) wraps external direct memory and does not own
+             // the Java ByteBuffer. Keep it strongly reachable through every Mat release.
+             java.lang.ref.Reference.reachabilityFence(mhcRgbBuffer);
++            // LARGERAW382: every Mat over the plane is released above; return it now rather
++            // than when the garbage collector runs.
++            if (mhcRgbNative != null) mhcRgbNative.close();
+         }
+     }
+ 
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java
+index b2bd09ed1f9a5cc4d03f2fdb6963129cf8780336..ed0dc6216e0fba96e32d1f962d50d26e1eb304ae 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java
+@@ -72,6 +72,12 @@ public final class M9R35Renderer {
+     private static final String TAG = "M9R35Renderer";
+ 
+     public static final int LONG_SIDE = 4096;
++    /**
++     * LARGERAW382: the largest RAW long side a still render accepts. The native cores already
++     * take up to 8192, as M10-R does, so a 50 MP stream renders; LONG_SIDE stays the
++     * 4096x3072 main-camera design size reported in diagnostics.
++     */
++    public static final int MAX_RAW_LONG_SIDE = 8192;
+     public static final int METER_LONG_SIDE = 1600;
+     // COLORNATIVE2A: collapse the promoted 24-row/128-call Java scheduling boundary into
+     // eight 384-row blocks at 12 MP. Each block crosses JNI once; four native threads then
+@@ -1363,8 +1369,8 @@ public final class M9R35Renderer {
+         long fullColorRenderElapsedMs = -1L;
+         long orientationElapsedMs = -1L;
+         long nativeColorContext = 0L;
+-        if (Math.max(width, height) > LONG_SIDE) {
+-            throw new IllegalArgumentException("PRIMARY2.4 TC20NATIVE1B-ORIENT1A-NORMNATIVE1A expects main-camera RAW <= " + LONG_SIDE
++        if (Math.max(width, height) > MAX_RAW_LONG_SIDE) {
++            throw new IllegalArgumentException("PRIMARY2.4 TC20NATIVE1B-ORIENT1A-NORMNATIVE1A expects main-camera RAW <= " + MAX_RAW_LONG_SIDE
+                     + " long side; got " + width + "x" + height);
+         }
+         final int expectedBytes = Math.multiplyExact(pixels, 2);
+@@ -2574,8 +2580,8 @@ public final class M9R35Renderer {
+         long fullColorRenderElapsedMs = -1L;
+         long orientationElapsedMs = -1L;
+         long nativeColorContext = 0L;
+-        if (Math.max(width, height) > LONG_SIDE) {
+-            throw new IllegalArgumentException("PRIMARY2.4 TC20NATIVE1B-ORIENT1A-NORMNATIVE1A expects main-camera RAW <= " + LONG_SIDE
++        if (Math.max(width, height) > MAX_RAW_LONG_SIDE) {
++            throw new IllegalArgumentException("PRIMARY2.4 TC20NATIVE1B-ORIENT1A-NORMNATIVE1A expects main-camera RAW <= " + MAX_RAW_LONG_SIDE
+                     + " long side; got " + width + "x" + height);
+         }
+         final int expectedBytes = Math.multiplyExact(pixels, 2);
+@@ -2808,16 +2814,27 @@ public final class M9R35Renderer {
+         // DEMOSAICAB1A keeps the production MHC direct RGB16 path exact. Only encoded
+         // diagnostic mode 54 allocates a Bayer Mat for the historical OpenCV EA control.
+         final int mhcBytes = Math.multiplyExact(Math.multiplyExact(width, height), 6);
+-        ByteBuffer mhcRgbBuffer = demosaicNeutralEa1A
++        // LARGERAW382: the RGB16 plane lives in native memory, not the Java heap, and is freed
++        // in the finally below once every Mat that wraps it has been released.
++        final com.particlesdevs.photoncamera.m9.render.M9NativeFrameBuffer mhcRgbNative = demosaicNeutralEa1A
+                 ? null
+-                : ByteBuffer.allocateDirect(mhcBytes).order(ByteOrder.nativeOrder());
+-        Mat rawMat = demosaicNeutralEa1A
+-                ? new Mat(height, width, CvType.CV_16UC1)
+-                : new Mat();
+-        Mat cam16 = demosaicNeutralEa1A
+-                ? new Mat()
+-                : new Mat(height, width, CvType.CV_16UC3, mhcRgbBuffer);
+-        Mat meterCam16 = new Mat();
++                : com.particlesdevs.photoncamera.m9.render.M9NativeFrameBuffer.allocate(mhcBytes);
++        ByteBuffer mhcRgbBuffer = mhcRgbNative == null ? null : mhcRgbNative.buffer();
++        Mat rawMat;
++        Mat cam16;
++        Mat meterCam16;
++        try {
++            rawMat = demosaicNeutralEa1A
++                    ? new Mat(height, width, CvType.CV_16UC1)
++                    : new Mat();
++            cam16 = demosaicNeutralEa1A
++                    ? new Mat()
++                    : new Mat(height, width, CvType.CV_16UC3, mhcRgbBuffer);
++            meterCam16 = new Mat();
++        } catch (RuntimeException | Error setupError) {
++            if (mhcRgbNative != null) mhcRgbNative.close();
++            throw setupError;
++        }
+         MonoDngExport1A.Pending monoDngPending1A = null;
+         String monoDngCopyError1A = null;
+         try {
+@@ -3885,7 +3902,7 @@ public final class M9R35Renderer {
+                 d.put("demosaicNativeElapsedMs", mhcStats[0] / 1_000_000.0);
+                 d.put("demosaicWorkersUsed", mhcStats[1]);
+                 d.put("demosaicBackingLifetime",
+-                        "direct_ByteBuffer_reachabilityFence_through_Mat_release");
++                        "native_frame_buffer_freed_after_Mat_release");
+             }
+             d.put("demosaicControl", demosaicNeutralEa1A
+                     ? "active_sameRAW_OpenCV_EA_gainlocked_control"
+@@ -4235,6 +4252,9 @@ public final class M9R35Renderer {
+             // LIFETIME1A: Mat(ByteBuffer) wraps external direct memory and does not own
+             // the Java ByteBuffer. Keep it strongly reachable through every Mat release.
+             java.lang.ref.Reference.reachabilityFence(mhcRgbBuffer);
++            // LARGERAW382: every Mat over the plane is released above; return it now rather
++            // than when the garbage collector runs.
++            if (mhcRgbNative != null) mhcRgbNative.close();
+         }
+     }
+ 

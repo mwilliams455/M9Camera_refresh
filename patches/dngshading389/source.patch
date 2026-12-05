@@ -1,0 +1,151 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 83bf96d1ec22f7eb2ee170f71b9f2bada91165a5..887a3dabbef3cbca15a0b26db0b3ee3335fb3fbf 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27388
++        versionCode 27389
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '3.88-dark-save'
++        versionName '3.89-dng-shading'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_3.88_DarkSave-${variant.name}.apk"
++            outputFileName = "M9Cam_3.89_DngShading-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/DngCreator.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/DngCreator.java
+index d453ef1104b3357428459c7b78686483411cbb1e..32ce4ad8e0ad4e8b34df699cd837768392b4beb0 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/DngCreator.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/DngCreator.java
+@@ -562,11 +562,16 @@ public class DngCreator {
+         setCFAPattern(parameters.cfaPattern);
+         setOrientation(parameters.cameraRotation/90);
+         // Native signature is (xmin, ymin, xmax, ymax): left, top, right, bottom.
++        // DNGSHADING389: the area is where the active array lies in this RAW, so the 50 MP
++        // readout of a sensor described at 4096 x 3072 is corrected across the whole frame.
++        int[] area = DngGainMapArea.of(parameters.sensorPix.left, parameters.sensorPix.top,
++                parameters.sensorPix.right, parameters.sensorPix.bottom,
++                parameters.rawSize.x, parameters.rawSize.y, parameters.isCropped);
+         setGainMap(parameters.gainMap,
+-                   parameters.sensorPix.left,
+-                   parameters.sensorPix.top,
+-                   parameters.sensorPix.right,
+-                   parameters.sensorPix.bottom,
++                   area[0],
++                   area[1],
++                   area[2],
++                   area[3],
+                    parameters.mapSize.x,
+                    parameters.mapSize.y);
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/DngGainMapArea.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/DngGainMapArea.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d68511b9611674032b188a2e3ae84d2181f9d607
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/DngGainMapArea.java
+@@ -0,0 +1,41 @@
++package com.particlesdevs.photoncamera.processing;
++
++/**
++ * DNGSHADING389: the part of a DNG's RAW image that its lens-shading map (the GainMap opcodes)
++ * corrects, in the DNG's own pixels.
++ *
++ * <p>Camera2's lens-shading map covers the active array. A DNG reader spreads the map over the
++ * whole image and corrects only inside the opcode's area, so the area must be where the active
++ * array lies in the stored RAW. Until 3.88 the area was always the active array's rectangle as
++ * Android reports it. With the module that unlocks the 50 MP stream, the Xiaomi 15 Ultra sends an
++ * 8192 x 6144 RAW but reports a 4096 x 3072 active array, so only the top-left quarter of the DNG
++ * was corrected, and Lightroom showed a seam along the middle of the frame.
++ *
++ * <p>A RAW exactly 2, 3 or 4 times the active array in both directions is the sensor's full,
++ * unbinned readout of that array, so the map covers the whole image. Every other RAW keeps the
++ * area it had before, unchanged, including frames cropped for digital zoom.
++ */
++public final class DngGainMapArea {
++    private DngGainMapArea() {}
++
++    /**
++     * The area as {left, top, right, bottom}.
++     *
++     * @param left the active array as Parameters.sensorPix holds it
++     * @param rawWidth the stored RAW's width
++     * @param rawHeight the stored RAW's height
++     * @param cropped true when the RAW was cut from the frame for digital zoom
++     */
++    public static int[] of(int left, int top, int right, int bottom,
++                           int rawWidth, int rawHeight, boolean cropped) {
++        int width = right - left, height = bottom - top;
++        if (!cropped && width > 0 && height > 0 && (rawWidth != width || rawHeight != height)) {
++            for (int k = 2; k <= 4; k++) {
++                if ((long) width * k == rawWidth && (long) height * k == rawHeight) {
++                    return new int[]{0, 0, rawWidth, rawHeight};
++                }
++            }
++        }
++        return new int[]{left, top, right, bottom};
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/processing/DngGainMapAreaTest.java b/app/src/test/java/com/particlesdevs/photoncamera/processing/DngGainMapAreaTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce6d09c216923c17e7b3095d6cc1021926c7a8a6
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/processing/DngGainMapAreaTest.java
+@@ -0,0 +1,42 @@
++package com.particlesdevs.photoncamera.processing;
++
++import static org.junit.Assert.assertArrayEquals;
++
++import org.junit.Test;
++
++/**
++ * DNGSHADING389: a 50 MP DNG from a sensor described at 4096 x 3072 was corrected for lens
++ * shading only in its top-left quarter.
++ */
++public class DngGainMapAreaTest {
++    @Test
++    public void rawTheSizeOfTheActiveArrayKeepsItsArea() {
++        assertArrayEquals(new int[]{0, 0, 4096, 3072}, DngGainMapArea.of(0, 0, 4096, 3072, 4096, 3072, false));
++        // An active array inside a larger pixel array keeps its offset, as before.
++        assertArrayEquals(new int[]{8, 8, 4104, 3080}, DngGainMapArea.of(8, 8, 4104, 3080, 4112, 3088, false));
++    }
++
++    @Test
++    public void unbinnedReadoutOfAnArrayDescribedAtItsBinnedSizeIsCorrectedEverywhere() {
++        // The Xiaomi 15 Ultra with the 50 MP module: 8192 x 6144 RAW, 4096 x 3072 active array.
++        assertArrayEquals(new int[]{0, 0, 8192, 6144}, DngGainMapArea.of(0, 0, 4096, 3072, 8192, 6144, false));
++        assertArrayEquals(new int[]{0, 0, 12288, 9216}, DngGainMapArea.of(0, 0, 4096, 3072, 12288, 9216, false));
++        assertArrayEquals(new int[]{0, 0, 16384, 12288}, DngGainMapArea.of(0, 0, 4096, 3072, 16384, 12288, false));
++        // An offset active array: the RAW is the readout of that array, so all of it is covered.
++        assertArrayEquals(new int[]{0, 0, 8192, 6144}, DngGainMapArea.of(8, 8, 4104, 3080, 8192, 6144, false));
++    }
++
++    @Test
++    public void sizesThatAreNotAnExactReadoutKeepTheirArea() {
++        assertArrayEquals(new int[]{0, 0, 4096, 3072}, DngGainMapArea.of(0, 0, 4096, 3072, 8000, 6000, false));
++        assertArrayEquals(new int[]{0, 0, 4096, 3072}, DngGainMapArea.of(0, 0, 4096, 3072, 8192, 3072, false));
++        assertArrayEquals(new int[]{0, 0, 4096, 3072}, DngGainMapArea.of(0, 0, 4096, 3072, 20480, 15360, false));
++        assertArrayEquals(new int[]{0, 0, 0, 0}, DngGainMapArea.of(0, 0, 0, 0, 8192, 6144, false));
++    }
++
++    @Test
++    public void digitalZoomCropKeepsItsArea() {
++        assertArrayEquals(new int[]{1024, 768, 3072, 2304}, DngGainMapArea.of(1024, 768, 3072, 2304, 2048, 1536, true));
++        assertArrayEquals(new int[]{0, 0, 4096, 3072}, DngGainMapArea.of(0, 0, 4096, 3072, 8192, 6144, true));
++    }
++}
