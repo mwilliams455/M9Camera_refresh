@@ -1,0 +1,643 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 50599efd8af83d9200106b063bb7d48e236aa339..981f763ec2e3e4bba68d78e317f872cceb2ac097 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27392
++        versionCode 27393
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '3.92-m10r-late-look'
++        versionName '3.93-render-perf'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_3.92_M10RLateLook-${variant.name}.apk"
++            outputFileName = "M9Cam_3.93_RenderPerf-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/cpp/colourtrial1c/phase_noise.cpp b/app/src/main/cpp/colourtrial1c/phase_noise.cpp
+index afff17d59a11b8ebf4ef5251f4af946ce798b18b..ea8a40fca7c746313ca74767a87583a0ba664fef 100644
+--- a/app/src/main/cpp/colourtrial1c/phase_noise.cpp
++++ b/app/src/main/cpp/colourtrial1c/phase_noise.cpp
+@@ -357,11 +357,19 @@ static inline bool phase_noise_region_clean_exact(const float* variance,const ui
+  return true;
+ }
+ 
++// UNITWEIGHT393: the patch weight is exp(-2*excess), excess=max(0,meanTerm-1). When the
++// patch differs by no more than noise, excess is exactly 0 and the weight is exp(-0.)=1.
++// Return that 1 without calling exp. Every other excess takes the same exp call as before,
++// so every weight, and every output sample, is bit-identical. max(0.,NaN) is 0., as before.
++static inline double phase_noise_weight_exact(double excess){
++ return excess==0.?1.:std::exp(-2.*excess);
++}
++
+ static inline void phase_noise_process_region_exact(const uint16_t* raw,const float* variance,
+  const uint8_t* clipped,int w,int h,uint16_t* out,
+  int y0,int y1,int x0,int x1,bool clean,
+  std::vector<double>& weights,std::vector<double>& term,std::vector<uint8_t>& valid,
+- size_t maxPlane){
++ std::vector<double>& rowSum,std::vector<double>& rowWeight,size_t maxPlane){
+  constexpr int canonicalCount=12;
+  (void)canonicalCount;
+  const int ey0=std::max(2,y0-4),ey1=std::min(h-2,y1+4);
+@@ -387,12 +395,18 @@ static inline void phase_noise_process_region_exact(const uint16_t* raw,const fl
+      const double d=double(raw[a])-raw[b];
+      term[size_t(y-termY0)*tw+(x-termX0)]=d*d/v;
+     }
+-    for(int y=ey0;y<ey1;y++)for(int x=ex0;x<ex1;x++){
+-     double distance=0.;
+-     for(int py=-2;py<=2;py+=2)for(int px=-2;px<=2;px+=2)
+-      distance+=term[size_t(y+py-termY0)*tw+(x+px-termX0)];
+-     wk[size_t(y-ey0)*ew+(x-ex0)]=
+-         std::exp(-2.*std::max(0.,distance/9.-1.));
++    // ROWVEC393: the same nine terms, added in the same py/px order, a row at a time.
++    // Each pixel's distance is its own lane, so the adds, the division and the max
++    // are those of the loop above, without the per-pixel dependency chain.
++    for(int y=ey0;y<ey1;y++){
++     double* __restrict row=wk+size_t(y-ey0)*ew;
++     for(int x=0;x<ew;x++)row[x]=0.;
++     for(int py=-2;py<=2;py+=2)for(int px=-2;px<=2;px+=2){
++      const double* __restrict t=term.data()+size_t(y+py-termY0)*tw+(ex0+px-termX0);
++      for(int x=0;x<ew;x++)row[x]+=t[x];
++     }
++     for(int x=0;x<ew;x++)row[x]=std::max(0.,row[x]/9.-1.);
++     for(int x=0;x<ew;x++)row[x]=phase_noise_weight_exact(row[x]);
+     }
+    }else{
+     std::fill(wk,wk+plane,0.0);
+@@ -420,7 +434,7 @@ static inline void phase_noise_process_region_exact(const uint16_t* raw,const fl
+      }
+      if(count<7)continue;
+      wk[size_t(y-ey0)*ew+(x-ex0)]=
+-         std::exp(-2.*std::max(0.,distance/count-1.));
++         phase_noise_weight_exact(std::max(0.,distance/count-1.));
+     }
+    }
+    ck++;
+@@ -428,20 +442,27 @@ static inline void phase_noise_process_region_exact(const uint16_t* raw,const fl
+  }
+ 
+  if(clean){
+-  for(int y=y0;y<y1;y++)for(int x=x0;x<x1;x++){
+-   const int i=y*w+x;
+-   double sum=raw[i],ws=1.;
++  // ROWVEC393: the same 24 weighted samples, accumulated in the same dy/dx order, a row
++  // at a time. sum and ws per pixel see the same operations in the same order as the
++  // scalar loop this replaces (kept below for the censored path).
++  const int n=x1-x0;
++  double* __restrict sumRow=rowSum.data();
++  double* __restrict wsRow=rowWeight.data();
++  for(int y=y0;y<y1;y++){
++   const uint16_t* __restrict centre=raw+size_t(y)*w+x0;
++   for(int x=0;x<n;x++){sumRow[x]=centre[x];wsRow[x]=1.;}
+    for(int dy=-4;dy<=4;dy+=2)for(int dx=-4;dx<=4;dx+=2){
+     if(!dx&&!dy)continue;
+-    const int j=(y+dy)*w+(x+dx);
+     int k=phase_noise_canonical_index(dy,dx);
+-    int qx=x,qy=y;
+-    if(k<0){k=phase_noise_canonical_index(-dy,-dx);qx=x+dx;qy=y+dy;}
+-    const double weight=weights[size_t(k)*maxPlane+
+-        size_t(qy-ey0)*ew+(qx-ex0)];
+-    sum+=weight*raw[j];ws+=weight;
++    int oy=0,ox=0;
++    if(k<0){k=phase_noise_canonical_index(-dy,-dx);oy=dy;ox=dx;}
++    const double* __restrict wr=weights.data()+size_t(k)*maxPlane+
++        size_t(y+oy-ey0)*ew+(x0+ox-ex0);
++    const uint16_t* __restrict r=raw+size_t(y+dy)*w+(x0+dx);
++    for(int x=0;x<n;x++){sumRow[x]+=wr[x]*r[x];wsRow[x]+=wr[x];}
+    }
+-   out[i]=uint16_t(std::llround(sum/ws));
++   uint16_t* o=out+size_t(y)*w+x0;
++   for(int x=0;x<n;x++)o[x]=uint16_t(std::llround(sumRow[x]/wsRow[x]));
+   }
+  }else{
+   for(int y=y0;y<y1;y++)for(int x=x0;x<x1;x++){
+@@ -486,6 +507,7 @@ extern "C" int phase_noise_symtile_adaptive_exact(const uint16_t* raw,const floa
+   std::vector<double> weights(size_t(canonicalCount)*maxPlane);
+   std::vector<double> term(maxTermPlane);
+   std::vector<uint8_t> valid(maxTermPlane);
++  std::vector<double> rowSum(outerCols),rowWeight(outerCols);
+ 
+   #pragma omp for schedule(dynamic,1)
+   for(int tile=0;tile<tileCount;tile++){
+@@ -495,13 +517,13 @@ extern "C" int phase_noise_symtile_adaptive_exact(const uint16_t* raw,const floa
+    const bool outerClean=phase_noise_region_clean_exact(variance,clipped,w,h,y0,y1,x0,x1);
+    if(outerClean){
+     phase_noise_process_region_exact(raw,variance,clipped,w,h,out,
+-        y0,y1,x0,x1,true,weights,term,valid,maxPlane);
++        y0,y1,x0,x1,true,weights,term,valid,rowSum,rowWeight,maxPlane);
+    }else{
+     for(int sx0=x0;sx0<x1;sx0+=dirtySubCols){
+      const int sx1=std::min(x1,sx0+dirtySubCols);
+      const bool subClean=phase_noise_region_clean_exact(variance,clipped,w,h,y0,y1,sx0,sx1);
+      phase_noise_process_region_exact(raw,variance,clipped,w,h,out,
+-         y0,y1,sx0,sx1,subClean,weights,term,valid,maxPlane);
++         y0,y1,sx0,sx1,subClean,weights,term,valid,rowSum,rowWeight,maxPlane);
+     }
+    }
+   }
+@@ -509,6 +531,9 @@ extern "C" int phase_noise_symtile_adaptive_exact(const uint16_t* raw,const floa
+  return 0;
+ }
+ 
++extern "C" const char* m9_phasenoiseperf393_revision(){
++ return "M9PHASENOISE393_ROWVEC_UNITWEIGHT_EXACT";
++}
+ extern "C" const char* m9_phasenoiseperf1c_revision(){
+  return "M9PHASENOISEPERF1C_ADAPTIVE128_EXACT";
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9ColourTrial1C.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9ColourTrial1C.java
+index 39d5500338a6aed36a69ed02016cf604c769c314..b67dcee35faf08d4ca14a9ed2f5249471fd5b0a2 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9ColourTrial1C.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9ColourTrial1C.java
+@@ -61,7 +61,8 @@ final class M9ColourTrial1C {
+         d.put("amazeRawCopyMs",stats[5]);
+         d.put("amazeVarianceMs",stats[6]);
+         d.put("amazePhaseNoiseMs",stats[7]);
+-        d.put("phaseNoisePerfRevision","M9PHASENOISEPERF1D_DYNAMIC_EXACT");
++        d.put("phaseNoisePerfRevision","M9PHASENOISE393_ROWVEC_UNITWEIGHT_EXACT");
++        d.put("phaseNoisePerfPreviousRevision","M9PHASENOISEPERF1D_DYNAMIC_EXACT");
+         d.put("phaseNoisePerfScheduling","dynamic_tiles_chunk1");
+         d.put("phaseNoisePerfBandRows",64);
+         d.put("phaseNoisePerfTileCols",512);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PhotonBoundary2Q.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PhotonBoundary2Q.java
+index 40cac332016809ff31ad2a81c3d20c525cec7560..a0176a487d8d877c92e2c3d1d31daca2b9c738be 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PhotonBoundary2Q.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PhotonBoundary2Q.java
+@@ -12,9 +12,18 @@ import java.util.Map;
+ /** Per-owned-frame, read-only RAW handoff evidence. No global frame/result lookup. */
+ public final class M9PhotonBoundary2Q {
+     public static final String ID = "M9PHOTONBOUNDARY2Q_READONLY";
++    public static final String RAW_HASH_REVISION = "RAWHASH393";
+     private M9PhotonBoundary2Q() {}
+ 
+     public static final class Trace {
++        /**
++         * RAWHASH393: whether this capture fingerprints whole RAW buffers. Each fingerprint
++         * reads the full RAW (100 MB at 50 MP), five times per capture, three of them before
++         * the render starts. They only reach the diagnostic sidecar, which is written only
++         * with diagnostics on, so with diagnostics off they are skipped. The trace itself is
++         * always kept: it also carries the unfiltered sensor DNG's path for publication.
++         */
++        final boolean hashing;
+         final JSONObject acquisition = new JSONObject();
+         final Map<String, JSONObject> stages = new LinkedHashMap<>();
+         final Map<String, String> hashes = new LinkedHashMap<>();
+@@ -28,6 +37,8 @@ public final class M9PhotonBoundary2Q {
+         boolean failed;
+         long elapsedNs;
+ 
++        Trace(boolean hashing) { this.hashing = hashing; }
++
+         synchronized void error(Throwable error) {
+             failed = true;
+             put(acquisition, "error", error.getClass().getSimpleName() + ": " + error.getMessage());
+@@ -50,12 +61,9 @@ public final class M9PhotonBoundary2Q {
+         view.position(offset);
+         view.limit(offset + length);
+         MessageDigest hash = MessageDigest.getInstance("SHA-256");
+-        byte[] block = new byte[Math.min(length, 65536)];
+-        while (view.hasRemaining()) {
+-            int n = Math.min(block.length, view.remaining());
+-            view.get(block, 0, n);
+-            hash.update(block, 0, n);
+-        }
++        // RAWHASH393: the digest reads the window directly (a direct RAW buffer is hashed
++        // natively, without copying it through a Java array). Same bytes, same SHA-256.
++        hash.update(view);
+         char[] hex = new char[64];
+         char[] digits = "0123456789abcdef".toCharArray();
+         byte[] digest = hash.digest();
+@@ -68,7 +76,13 @@ public final class M9PhotonBoundary2Q {
+ 
+     public static Trace beforeCopy(Image image, int width, int height,
+                                    int offset, int capacity, boolean binning) {
+-        Trace trace = new Trace();
++        return beforeCopy(image, width, height, offset, capacity, binning,
++                com.particlesdevs.photoncamera.m9.M9OutputSettings.diagnosticsEnabled());
++    }
++
++    static Trace beforeCopy(Image image, int width, int height,
++                            int offset, int capacity, boolean binning, boolean hashing) {
++        Trace trace = new Trace(hashing);
+         long started = System.nanoTime();
+         try {
+             trace.imageTimestamp = image.getTimestamp();
+@@ -91,6 +105,8 @@ public final class M9PhotonBoundary2Q {
+             put(trace.acquisition, "binning", binning);
+             put(trace.acquisition, "fullImageWidthEqualsCopyWidth", image.getWidth() == width);
+             put(trace.acquisition, "raw16CopyComparable", trace.raw16Copy);
++            put(trace.acquisition, "rawHashRevision", RAW_HASH_REVISION);
++            put(trace.acquisition, "rawHashes", hashing ? "diagnostics_on" : "skipped_diagnostics_off");
+             snapshot(trace, "cameraPlaneBeforeCopy", plane.getBuffer(), offset, capacity,
+                     trace.imageTimestamp, null, null);
+         } catch (Throwable error) { trace.error(error); }
+@@ -112,6 +128,12 @@ public final class M9PhotonBoundary2Q {
+             put(item, "byteCount", length);
+             put(item, "thread", Thread.currentThread().getName());
+             put(item, "captureResultPresent", result != null);
++            if (!trace.hashing) {
++                put(item, "hashComplete", false);
++                put(item, "hashSkipped", "diagnostics_off");
++                trace.stages.put(stage, item);
++                return;
++            }
+             try {
+                 String hash = hashWindow(buffer, offset, length);
+                 trace.hashes.put(stage, hash);
+@@ -206,6 +228,7 @@ public final class M9PhotonBoundary2Q {
+                 put(out,"thresholdPolicy", "phone_variance_not_Leica_ISO_LUT");
+                 put(out,"noiseReductionAppliedTag", "omitted_default_unknown_0_over_0");
+                 put(out,"writerUsesSeparateBuffer", stage.buffer != frame.buffer);
++                if (!trace.hashing) { put(out,"writerHashSkipped","diagnostics_off"); return; }
+                 String hash=hashWindow(stage.buffer,0,Math.multiplyExact(Math.multiplyExact(frame.width,frame.height),2));
+                 put(out,afterWriter ? "writerReturnSha256" : "writerInputSha256",hash);
+                 if (afterWriter) put(out,"writerBufferUnchanged",hash.equals(out.optString("writerInputSha256")));
+@@ -310,7 +333,10 @@ public final class M9PhotonBoundary2Q {
+             put(out, "allImageResultTimestampsEqual", identitiesComplete ? identitiesMatch : null);
+             put(out, "diagnosticElapsedMs", trace.elapsedNs / 1_000_000.0);
+             put(out, "savedDngDecodedPixelsCompared", false);
+-            put(out, "status", !complete || !identitiesComplete || !dngSaved ? "incomplete"
++            put(out, "rawHashRevision", RAW_HASH_REVISION);
++            put(out, "rawHashes", trace.hashing ? "diagnostics_on" : "skipped_diagnostics_off");
++            put(out, "status", !trace.hashing ? "hashes_skipped_diagnostics_off"
++                    : !complete || !identitiesComplete || !dngSaved ? "incomplete"
+                     : !trace.raw16Copy ? "unsupported_copy_layout"
+                     : !same ? "raw_bytes_changed"
+                     : !identitiesMatch ? "frame_result_timestamp_mismatch"
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfile.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfile.java
+index d6384e77ed9f69b7e0476b3190474f7125bddc00..4748a4fdcaaf5264ccf4cf5a0e919184a25b9a66 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfile.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfile.java
+@@ -38,6 +38,12 @@ public final class M9DngProfile {
+     }
+ 
+     public M9DngProfile(double[] commonSceneToM9, double renderGain, byte[] firmwareCurve, int bank) {
++        this(commonSceneToM9, renderGain, firmwareCurve, bank, LOOK_WORKERS);
++    }
++
++    /** Package-private so tests can show the look table does not depend on the thread count. */
++    M9DngProfile(double[] commonSceneToM9, double renderGain, byte[] firmwareCurve, int bank, int lookWorkers) {
++        if (lookWorkers<1) throw new IllegalArgumentException("Invalid look worker count");
+         if (!M9Saturation.isValid(bank)) throw new IllegalArgumentException("Invalid Leica saturation bank");
+         saturationBank=bank;
+         even=M9Saturation.matrix(bank,true); odd=M9Saturation.matrix(bank,false);
+@@ -79,43 +85,85 @@ public final class M9DngProfile {
+             if (value<previous-1e-7) throw new IllegalStateException("Nonmonotone DNG tone curve");
+             inverseY[i]=Math.max(previous,value); previous=inverseY[i];
+         }
+-        ByteBuffer data=le(H*S*V*12);
++        // PROFILEPAR393: every look-table cell is a pure function of (v,h,s) and the
++        // read-only fit above, so slices of V are built on a few threads, each writing its
++        // own cells at the offsets the sequential loop used. Same floats, same bytes.
++        byte[] table=new byte[H*S*V*12];
+         double[] encoded=new double[256];
+         for (int i=0;i<256;i++) encoded[i]=decode(i/255.0);
+-        for (int v=0;v<V;v++) {
+-            double vv=(double)Math.max(1,v)/(V-1), value=decode(vv);
+-            for (int h=0;h<H;h++) {
+-                double hue=(double)h*6/H;
+-                double wr=triangle(hue),wg=triangle(hue+4),wb=triangle(hue+2);
+-                for (int s=0;s<S;s++) {
+-                    if (s==0) { data.putFloat(0).putFloat(1).putFloat(1); continue; }
+-                    double sat=(double)s/(S-1);
+-                    reference(value*(1-sat+sat*wr),value*(1-sat+sat*wg),value*(1-sat+sat*wb),rgb);
+-                    double r=encoded[(int)Math.rint(rgb[0]*255)],g=encoded[(int)Math.rint(rgb[1]*255)],b=encoded[(int)Math.rint(rgb[2]*255)];
+-                    double pr=clip(SRGB_PP[0]*r+SRGB_PP[1]*g+SRGB_PP[2]*b);
+-                    double pg=clip(SRGB_PP[3]*r+SRGB_PP[4]*g+SRGB_PP[5]*b);
+-                    double pb=clip(SRGB_PP[6]*r+SRGB_PP[7]*g+SRGB_PP[8]*b);
+-                    double lo=Math.min(pr,Math.min(pg,pb)),hi=Math.max(pr,Math.max(pg,pb));
+-                    double a=inverse(lo,inverseY,inverseX),z=inverse(hi,inverseY,inverseX);
+-                    double scale=hi-lo>1e-14?(z-a)/(hi-lo):0;
+-                    pr=a+(pr-lo)*scale;pg=a+(pg-lo)*scale;pb=a+(pb-lo)*scale;
+-                    lo=Math.min(pr,Math.min(pg,pb));hi=Math.max(pr,Math.max(pg,pb));
+-                    double delta=hi-lo,hs=hi>1e-14?delta/hi:0,hh=0;
+-                    if (delta>1e-14) {
+-                        if (pr==hi) hh=(pg-pb)/delta;
+-                        else if (pg==hi) hh=2+(pb-pr)/delta;
+-                        else hh=4+(pr-pg)/delta;
+-                        hh=mod6(hh);
+-                    }
+-                    double shift=hs<1e-9?0:mod6(hh-hue+3)-3;
+-                    float dh=(float)(shift*60),ds=(float)(hs/sat),dv=(float)(encode(hi)/vv);
+-                    if (!Float.isFinite(dh)||!Float.isFinite(ds)||!Float.isFinite(dv))
+-                        throw new IllegalStateException("Nonfinite look table");
+-                    data.putFloat(dh).putFloat(ds).putFloat(dv);
++        buildLook(table,encoded,inverseX,inverseY,lookWorkers);
++        look=table; elapsedMs=(System.nanoTime()-start)/1_000_000L;
++    }
++
++    /** At most this many threads build the look table; the DNG worker is one of them. */
++    static final int LOOK_WORKERS=Math.max(1,Math.min(4,Runtime.getRuntime().availableProcessors()));
++
++    private void buildLook(byte[] table,double[] encoded,double[] inverseX,double[] inverseY,int workers) {
++        final java.util.concurrent.atomic.AtomicInteger next=new java.util.concurrent.atomic.AtomicInteger();
++        final java.util.concurrent.atomic.AtomicReference<Throwable> failure=new java.util.concurrent.atomic.AtomicReference<>();
++        Runnable slice=()->{
++            ByteBuffer out=ByteBuffer.wrap(table).order(ByteOrder.LITTLE_ENDIAN);
++            double[] rgb=new double[3];
++            try {
++                for (int v;failure.get()==null && (v=next.getAndIncrement())<V;)
++                    lookPlane(v,out,rgb,encoded,inverseX,inverseY);
++            } catch (Throwable t) { failure.compareAndSet(null,t); }
++        };
++        Thread[] helpers=new Thread[Math.max(0,workers-1)];
++        for (int i=0;i<helpers.length;i++) {
++            helpers[i]=new Thread(slice,"M9DngProfileLook"+i);
++            helpers[i].setDaemon(true);
++            helpers[i].start();
++        }
++        slice.run();
++        boolean interrupted=false;
++        for (Thread helper:helpers) {
++            while (true) {
++                try { helper.join(); break; }
++                catch (InterruptedException e) { interrupted=true; }
++            }
++        }
++        if (interrupted) Thread.currentThread().interrupt();
++        Throwable t=failure.get();
++        if (t instanceof RuntimeException) throw (RuntimeException)t;
++        if (t instanceof Error) throw (Error)t;
++        if (t!=null) throw new IllegalStateException(t);
++    }
++
++    /** One V plane of the look table: H*S cells of (hue shift, saturation scale, value scale). */
++    private void lookPlane(int v,ByteBuffer data,double[] rgb,double[] encoded,double[] inverseX,double[] inverseY) {
++        int index=v*H*S*12;
++        double vv=(double)Math.max(1,v)/(V-1), value=decode(vv);
++        for (int h=0;h<H;h++) {
++            double hue=(double)h*6/H;
++            double wr=triangle(hue),wg=triangle(hue+4),wb=triangle(hue+2);
++            for (int s=0;s<S;s++,index+=12) {
++                if (s==0) { data.putFloat(index,0).putFloat(index+4,1).putFloat(index+8,1); continue; }
++                double sat=(double)s/(S-1);
++                reference(value*(1-sat+sat*wr),value*(1-sat+sat*wg),value*(1-sat+sat*wb),rgb);
++                double r=encoded[(int)Math.rint(rgb[0]*255)],g=encoded[(int)Math.rint(rgb[1]*255)],b=encoded[(int)Math.rint(rgb[2]*255)];
++                double pr=clip(SRGB_PP[0]*r+SRGB_PP[1]*g+SRGB_PP[2]*b);
++                double pg=clip(SRGB_PP[3]*r+SRGB_PP[4]*g+SRGB_PP[5]*b);
++                double pb=clip(SRGB_PP[6]*r+SRGB_PP[7]*g+SRGB_PP[8]*b);
++                double lo=Math.min(pr,Math.min(pg,pb)),hi=Math.max(pr,Math.max(pg,pb));
++                double a=inverse(lo,inverseY,inverseX),z=inverse(hi,inverseY,inverseX);
++                double scale=hi-lo>1e-14?(z-a)/(hi-lo):0;
++                pr=a+(pr-lo)*scale;pg=a+(pg-lo)*scale;pb=a+(pb-lo)*scale;
++                lo=Math.min(pr,Math.min(pg,pb));hi=Math.max(pr,Math.max(pg,pb));
++                double delta=hi-lo,hs=hi>1e-14?delta/hi:0,hh=0;
++                if (delta>1e-14) {
++                    if (pr==hi) hh=(pg-pb)/delta;
++                    else if (pg==hi) hh=2+(pb-pr)/delta;
++                    else hh=4+(pr-pg)/delta;
++                    hh=mod6(hh);
+                 }
++                double shift=hs<1e-9?0:mod6(hh-hue+3)-3;
++                float dh=(float)(shift*60),ds=(float)(hs/sat),dv=(float)(encode(hi)/vv);
++                if (!Float.isFinite(dh)||!Float.isFinite(ds)||!Float.isFinite(dv))
++                    throw new IllegalStateException("Nonfinite look table");
++                data.putFloat(index,dh).putFloat(index+4,ds).putFloat(index+8,dv);
+             }
+         }
+-        look=data.array(); elapsedMs=(System.nanoTime()-start)/1_000_000L;
+     }
+ 
+     private void reference(double r,double g,double b,double[] out) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfileExport.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfileExport.java
+index 661893118e5a2ee5e6a83f81defc8ebf6a9cc7dc..6b0fe9009c802914117a7f54782d7408d40fa2a2 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfileExport.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfileExport.java
+@@ -59,6 +59,7 @@ public final class M9DngProfileExport {
+             report.put("leicaContrastIndex",contrastLevel);report.put("leicaContrastLevel",M9Contrast.name(contrastLevel));
+             report.put("status","embedded");report.put("profileName",result.name);report.put("profileDigest",result.digest);
+             report.put("generationElapsedMs",profile.elapsedMs);report.put("addedBytes",result.addedBytes);
++            report.put("lookRevision","PROFILEPAR393");report.put("lookWorkers",M9DngProfile.LOOK_WORKERS);
+             report.put("renderGain",profile.gain);report.put("source","capture_owned_common_scene_to_m9");
+             report.put("lightroomSelection","named_profile_digest_neutral_settings");
+             report.put("detailPolicy","zero_lightroom_sharpening_and_noise_reduction");
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9RawHashDiagnosticTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9RawHashDiagnosticTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae4d935d62ce6d4579e974d59ac7fed4696499c5
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9RawHashDiagnosticTest.java
+@@ -0,0 +1,115 @@
++package com.particlesdevs.photoncamera.m9.render;
++
++import android.app.Application;
++import android.hardware.camera2.CaptureResult;
++import android.media.Image;
++import com.particlesdevs.photoncamera.processing.ImageFrame;
++import com.particlesdevs.photoncamera.processing.M9DngRawPair;
++import org.json.JSONObject;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.nio.file.Paths;
++import java.security.MessageDigest;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++/**
++ * RAWHASH393: the photon-boundary diagnostic fingerprints whole RAW buffers only with
++ * diagnostics on, and a fingerprint is the same SHA-256 as before.
++ */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class M9RawHashDiagnosticTest {
++    private static final int W = 64, H = 48;
++
++    private static ByteBuffer raw() {
++        ByteBuffer b = ByteBuffer.allocateDirect(W * H * 2).order(ByteOrder.nativeOrder());
++        for (int i = 0; i < W * H; i++) b.putShort((short) ((i * 2654435761L) >>> 20));
++        b.position(17).limit(301); // a caller's position and limit never change the window
++        return b;
++    }
++
++    /** The 3.92 implementation: copy the window through a 64 KB array. */
++    private static String blockHash(ByteBuffer source, int offset, int length) throws Exception {
++        ByteBuffer view = source.asReadOnlyBuffer();
++        view.clear(); view.position(offset); view.limit(offset + length);
++        MessageDigest hash = MessageDigest.getInstance("SHA-256");
++        byte[] block = new byte[Math.min(length, 65536)];
++        while (view.hasRemaining()) {
++            int n = Math.min(block.length, view.remaining());
++            view.get(block, 0, n); hash.update(block, 0, n);
++        }
++        StringBuilder hex = new StringBuilder();
++        for (byte x : hash.digest()) hex.append(String.format("%02x", x));
++        return hex.toString();
++    }
++
++    private static Image image(ByteBuffer buffer) {
++        Image image = mock(Image.class);
++        Image.Plane plane = mock(Image.Plane.class);
++        when(plane.getBuffer()).thenReturn(buffer);
++        when(plane.getRowStride()).thenReturn(W * 2);
++        when(plane.getPixelStride()).thenReturn(2);
++        when(image.getPlanes()).thenReturn(new Image.Plane[]{plane});
++        when(image.getTimestamp()).thenReturn(1234L);
++        when(image.getFormat()).thenReturn(32);
++        when(image.getWidth()).thenReturn(W);
++        when(image.getHeight()).thenReturn(H);
++        return image;
++    }
++
++    private static ImageFrame owned(ByteBuffer buffer, M9PhotonBoundary2Q.Trace trace) {
++        ImageFrame frame = mock(ImageFrame.class);
++        frame.buffer = buffer; frame.timestamp = 1234L; frame.width = W; frame.height = H;
++        frame.m9PhotonBoundary2Q = trace;
++        return frame;
++    }
++
++    @Test public void fingerprintIsTheSameSha256AsBefore() throws Exception {
++        ByteBuffer b = raw();
++        assertEquals(blockHash(b, 0, W * H * 2), M9PhotonBoundary2Q.hashWindow(b, 0, W * H * 2));
++        assertEquals(blockHash(b, 96, 1000), M9PhotonBoundary2Q.hashWindow(b, 96, 1000));
++        assertEquals(17, b.position());
++        assertEquals(301, b.limit());
++        ByteBuffer heap = ByteBuffer.allocate(4096);
++        for (int i = 0; i < 4096; i++) heap.put(i, (byte) (i * 31));
++        assertEquals(blockHash(heap, 5, 4000), M9PhotonBoundary2Q.hashWindow(heap, 5, 4000));
++    }
++
++    @Test public void diagnosticsOnFingerprintsEveryHandoff() throws Exception {
++        ByteBuffer b = raw();
++        M9PhotonBoundary2Q.Trace trace = M9PhotonBoundary2Q.beforeCopy(image(b), W, H, 0, W * H * 2, false, true);
++        ImageFrame frame = owned(b, trace);
++        M9PhotonBoundary2Q.frame(frame, "photonOwnedAfterCopy", null, null);
++        JSONObject out = M9PhotonBoundary2Q.finish(frame, true);
++        JSONObject stages = out.getJSONObject("stages");
++        String expected = blockHash(b, 0, W * H * 2);
++        assertEquals(expected, stages.getJSONObject("cameraPlaneBeforeCopy").getString("sha256"));
++        assertEquals(expected, stages.getJSONObject("photonOwnedAfterCopy").getString("sha256"));
++        assertEquals("diagnostics_on", out.getString("rawHashes"));
++        assertNotEquals("hashes_skipped_diagnostics_off", out.getString("status"));
++    }
++
++    @Test public void diagnosticsOffSkipsFingerprintsButKeepsTheSensorDngPath() throws Exception {
++        ByteBuffer b = raw();
++        M9PhotonBoundary2Q.Trace trace = M9PhotonBoundary2Q.beforeCopy(image(b), W, H, 0, W * H * 2, false, false);
++        ImageFrame frame = owned(b, trace);
++        M9PhotonBoundary2Q.frame(frame, "photonOwnedAfterCopy", null, null);
++        M9DngRawPair.Result pair = new M9DngRawPair.Result();
++        pair.saved = true;
++        pair.path = Paths.get("/storage/emulated/0/DCIM/IMG_1_SENSOR.dng");
++        CaptureResult capture = mock(CaptureResult.class);
++        M9PhotonBoundary2Q.dngRawPair(frame, pair, 1023, new float[]{64, 64, 64, 64}, false, 1, capture);
++        assertEquals(pair.path, M9PhotonBoundary2Q.savedRawPairPath(frame));
++        JSONObject out = M9PhotonBoundary2Q.finish(frame, true);
++        JSONObject stage = out.getJSONObject("stages").getJSONObject("photonOwnedAfterCopy");
++        assertFalse(stage.has("sha256"));
++        assertEquals("diagnostics_off", stage.getString("hashSkipped"));
++        assertEquals("hashes_skipped_diagnostics_off", out.getString("status"));
++        assertEquals("skipped_diagnostics_off", out.getJSONObject("acquisition").getString("rawHashes"));
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/processing/M9DngProfileParallelLookTest.java b/app/src/test/java/com/particlesdevs/photoncamera/processing/M9DngProfileParallelLookTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1d24ca1625f4e451a300cf675541b859f901f388
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/processing/M9DngProfileParallelLookTest.java
+@@ -0,0 +1,88 @@
++package com.particlesdevs.photoncamera.processing;
++
++import org.junit.Test;
++
++import java.io.File;
++import java.io.IOException;
++import java.nio.file.Files;
++import java.security.MessageDigest;
++import java.util.Arrays;
++
++import static org.junit.Assert.assertArrayEquals;
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertTrue;
++import static org.junit.Assert.fail;
++
++/**
++ * PROFILEPAR393: the DNG look table is built on several threads. Its bytes must be the
++ * ones the 3.92 sequential loop wrote, whatever the thread count.
++ */
++public class M9DngProfileParallelLookTest {
++    private static final double[] NEUTRAL = {.9, .08, .02, .05, .9, .05, .01, .09, .9};
++    private static final double[] WARM = {1.12, -0.08, -0.04, -0.03, 1.05, -0.02, 0.01, -0.06, 1.05};
++    private static final double[] STRONG = {1.31, -0.22, -0.09, -0.11, 1.18, -0.07, 0.02, -0.15, 1.13};
++
++    // SHA-256 of tone and look from the 3.92 sequential implementation, same inputs.
++    private static final String[][] REFERENCE_392 = {
++        {"f11f575dfb0a6df0687071b52cc231c98ec5738200daf72301f7946f4fec4843",
++         "c6cb550c4a67a1eebad03689c17c6e70c70fe7d00cedcc8ec7b8e3b48a38f35c"},
++        {"a1e1c6b8073f7adeff9c962e42e1ca9035df8459cd5d33b35d3013478b793b15",
++         "3f387da428c2a57e7f472fa8083e78ebc0aad3bd20ebc8f61a8ae03df51ce24a"},
++        {"7c33452f94edd7bfa2b16b8b5a681c3b41cf73c0307749a71f66dbfa7d65de66",
++         "e80550beeed78199e386fe82862e961f8503c3e8ff0351338ccabd03a4835ec6"},
++    };
++
++    private static byte[] asset(String name) throws IOException {
++        for (String candidate : new String[] {"src/main/assets/m9/" + name, "app/src/main/assets/m9/" + name}) {
++            File file = new File(candidate);
++            if (file.isFile()) return Files.readAllBytes(file.toPath());
++        }
++        throw new IOException(name + " not found from " + new File(".").getAbsolutePath());
++    }
++
++    private static byte[] contrastCurve(int index) throws IOException {
++        byte[] bank = asset("m9_contrast_srgb_firmware.bin");
++        return Arrays.copyOfRange(bank, index * 2048, index * 2048 + 2048);
++    }
++
++    private static String sha(byte[] data) throws Exception {
++        StringBuilder hex = new StringBuilder();
++        for (byte b : MessageDigest.getInstance("SHA-256").digest(data)) hex.append(String.format("%02x", b));
++        return hex.toString();
++    }
++
++    private static void assertReference(int row, M9DngProfile profile) throws Exception {
++        assertEquals(REFERENCE_392[row][0], sha(profile.tone));
++        assertEquals(REFERENCE_392[row][1], sha(profile.look));
++    }
++
++    @Test public void productionBuildMatchesTheSequentialReference() throws Exception {
++        byte[] curve02 = asset("m9_curve02_firmware.bin");
++        assertReference(0, new M9DngProfile(NEUTRAL, 1.37, curve02, M9Saturation.STANDARD));
++        assertReference(1, new M9DngProfile(WARM, 2.6, curve02, 0));
++        assertReference(2, new M9DngProfile(STRONG, 0.83, contrastCurve(4), 4));
++    }
++
++    @Test public void lookTableDoesNotDependOnThreadCount() throws Exception {
++        byte[] curve = contrastCurve(4);
++        M9DngProfile single = new M9DngProfile(STRONG, 0.83, curve, 4, 1);
++        assertReference(2, single);
++        assertEquals(M9DngProfile.H * M9DngProfile.S * M9DngProfile.V * 12, single.look.length);
++        for (int workers : new int[] {2, 3, 4, 7, 16}) {
++            M9DngProfile parallel = new M9DngProfile(STRONG, 0.83, curve, 4, workers);
++            assertArrayEquals("workers " + workers, single.tone, parallel.tone);
++            assertArrayEquals("workers " + workers, single.look, parallel.look);
++        }
++    }
++
++    @Test public void helperThreadsAreJoinedAndWorkerCountIsChecked() throws Exception {
++        new M9DngProfile(NEUTRAL, 1.37, asset("m9_curve02_firmware.bin"), M9Saturation.STANDARD, 4);
++        for (Thread thread : Thread.getAllStackTraces().keySet())
++            assertTrue(thread.getName() + " still running", !thread.getName().startsWith("M9DngProfileLook"));
++        try {
++            new M9DngProfile(NEUTRAL, 1.37, asset("m9_curve02_firmware.bin"), M9Saturation.STANDARD, 0);
++            fail("a zero worker count must be refused");
++        } catch (IllegalArgumentException expected) { }
++        assertTrue(M9DngProfile.LOOK_WORKERS >= 1 && M9DngProfile.LOOK_WORKERS <= 4);
++    }
++}

@@ -89,7 +89,7 @@ Memory scales with the frame. Each byte per pixel of working memory costs 12.6 M
   readout too. Check the colours of a 50 MP JPEG and DNG against a 12.5 MP photograph of the
   same scene.
 
-## Where things stand (3.92)
+## Where things stand (3.93)
 
 Java heap used by one M9 colour or Monochrom still render:
 
@@ -129,6 +129,11 @@ In 3.92 the M10-R live view keeps its look at 50 MP. When no result within 100 m
 arrived, the newest result (up to 1 s older, received in the last 250 ms) supplies the colour,
 for display only: it runs no live meter and acknowledges no frame, so the shutter's exposure is
 unchanged.
+
+In 3.93 a 50 MP M9 colour photograph renders faster, with the same pixels and the same DNG
+profile bytes: the AMaZE noise weighting builds a row at a time (about 20% faster on the host),
+the diagnostic RAW fingerprints are skipped with diagnostics off and read the buffer directly
+with them on, and the DNG profile's look table is built on up to four threads.
 
 The M9 live RAW preview is switched off (`M9LivePreview1A.ENABLED`). Zero-shutter-lag RAW buffering
 is never used by an M9-pipeline camera (`CaptureController.isZslMode`).

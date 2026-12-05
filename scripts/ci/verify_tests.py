@@ -138,6 +138,10 @@ if __name__ == "__main__":
         SUITES.update(M10RPreviewControlsTest=2, MonoExposureReadinessTest=31)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLateMetadataDisplayTest.java").is_file():
         SUITES["M10RLateMetadataDisplayTest"] = 3
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9RawHashDiagnosticTest.java").is_file():
+        SUITES["M9RawHashDiagnosticTest"] = 3
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/processing/M9DngProfileParallelLookTest.java").is_file():
+        SUITES["M9DngProfileParallelLookTest"] = 3
     meter_suite = args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9TrackedSubjectMeterTest.java"
     if meter_suite.is_file():
         SUITES["M9TrackedSubjectMeterTest"] = 9 if "twoIndependentBrightFaceFramesProtectHighlightsOnce" in meter_suite.read_text() else 5
