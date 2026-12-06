@@ -217,6 +217,13 @@ if __name__ == "__main__":
         memory_text = memory_suite.read_text()
         SUITES["M9MeterMemoryTest"] = (13 if "wanderingPhoneExposureStillHoldsOnceTheAimIsSteady" in memory_text
                                        else 12 if "tenHertzHandTremorStillCountsAsSettled" in memory_text else 11)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/ui/camera/M10RBenchmarkInferenceTest.java").is_file():
+        SUITES.update(
+            M10RBenchmarkInferenceTest=6,
+            M10RBenchmarkRunnerTest=23,
+            M10RSaveBenchmarkTest=5,
+            M10RTrackingPreviewTest=6,
+        )
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
