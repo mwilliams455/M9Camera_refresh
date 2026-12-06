@@ -221,6 +221,7 @@ if __name__ == "__main__":
         SUITES.update(
             M10RBenchmarkInferenceTest=6,
             M10RBenchmarkRunnerTest=23,
+            M10RDngHandoffTest=6,
             M10RSaveBenchmarkTest=5,
             M10RTrackingPreviewTest=6,
         )
