@@ -114,6 +114,9 @@ if __name__ == "__main__":
         SUITES.update(M10RDiagnosticPreferenceTest=1, M10RRawSaveTest=10)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDngHandoffTest.java").is_file():
         SUITES["M10RDngHandoffTest"] = 4
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkRunnerTest.java").is_file():
+        SUITES.update(M10RDngHandoffTest=6, M10RBenchmarkRunnerTest=6,
+                      M10RSaveBenchmarkTest=3, M10RBenchmarkPixelsTest=3)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/CameraStartupTest.java").is_file():
         SUITES["CameraStartupTest"] = 7
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/StillRawResolutionTest.java").is_file():
