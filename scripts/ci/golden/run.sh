@@ -15,7 +15,7 @@ bash "$here/build_natives.sh" "$tree" "$opencv" "$natives"
 
 test_dir="$tree/app/src/test/java/com/particlesdevs/photoncamera/golden"
 mkdir -p "$test_dir"
-cp "$here/M9GoldenRenderTest.java" "$test_dir/"
+cp "$here/M9GoldenRenderTest.java" "$here/M9GoldenLookCases.java" "$test_dir/"
 
 xml="$tree/app/build/test-results/testDebugUnitTest/TEST-com.particlesdevs.photoncamera.golden.M9GoldenRenderTest.xml"
 # Robolectric downloads its Android runtime from Maven Central the first time it runs. Later
