@@ -1,0 +1,715 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 56d2f8ef9255b30c9e411db1e0c446d1b085870f..5473b4b190c23ec227ea632d1102f8a9d6fe7b33 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27399
++        versionCode 27400
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '3.99-m10r-save-benchmark'
++        versionName '4.00-m10r-render-diagnostics'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_3.99_M10RSaveBenchmark-${variant.name}.apk"
++            outputFileName = "M9Cam_4.00_M10RRenderDiagnostics-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+index a0eea374a39d732fbaa99b1c8ff42364731b587a..d84b77c3b51db811988eb339910960226d426fbe 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -314,8 +314,19 @@ public final class M10RNativeRenderer {
+                                 CaptureResult captureResult, CaptureRequest captureRequest, int cameraRotation,
+                                 java.util.function.Consumer<M10RPhotoDngProfile> rawFinished,
+                                 M10RPhotoPipeline.Stages stages) throws Exception {
++        return render(frame, characteristics, captureResult, captureRequest, cameraRotation, rawFinished, stages, false);
++    }
++
++    public static Result renderForBenchmark(ImageFrame frame, CameraCharacteristics characteristics,
++            CaptureResult captureResult, CaptureRequest captureRequest, int cameraRotation) throws Exception {
++        return render(frame, characteristics, captureResult, captureRequest, cameraRotation, null, null, true);
++    }
++
++    private static Result render(ImageFrame frame, CameraCharacteristics characteristics, CaptureResult captureResult,
++            CaptureRequest captureRequest, int cameraRotation, java.util.function.Consumer<M10RPhotoDngProfile> rawFinished,
++            M10RPhotoPipeline.Stages stages, boolean measureCpu) throws Exception {
+         long startNs = System.nanoTime();
+-        M10RStageTiming3E timing3E = new M10RStageTiming3E("frameMetadata", startNs);
++        M10RStageTiming3E timing3E = new M10RStageTiming3E("frameMetadata", startNs, System::nanoTime, measureCpu);
+         JSONObject d = photographDiagnostics(frame, characteristics, captureResult, captureRequest);
+         final M10RContrast4B.Level contrast4B = M10RContrast4B.fromRequest(captureRequest);
+         M10RContrast4B.append(d, captureRequest);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RStageTiming3E.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RStageTiming3E.java
+index a261453843d41c920f1453ef0c820fd6b326f2cd..cfca90b04448a9700c76b95c1395def8d97be88c 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RStageTiming3E.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RStageTiming3E.java
+@@ -1,5 +1,6 @@
+ package com.particlesdevs.photoncamera.m10r;
+ 
++import com.particlesdevs.photoncamera.m9.render.M10RBenchmarkResources;
+ import org.json.JSONObject;
+ import java.util.LinkedHashMap;
+ import java.util.Map;
+@@ -10,11 +11,14 @@ public final class M10RStageTiming3E {
+     private static final class Entry {
+         long ns;
+         int intervals;
++        boolean measureCpu;
++        long threadCpuNs, processCpuMs;
+     }
+ 
+     private final LongSupplier clock;
+     private final long startNs;
+-    private long lastNs;
++    private long lastNs, lastThreadCpuNs, lastProcessCpuMs;
++    private final boolean benchmarkCpu;
+     private final LinkedHashMap<String, Entry> stages = new LinkedHashMap<>();
+     private Entry active;
+     private boolean finished;
+@@ -24,6 +28,11 @@ public final class M10RStageTiming3E {
+     }
+ 
+     M10RStageTiming3E(String firstStage, long startNs, LongSupplier clock) {
++        this(firstStage, startNs, clock, false);
++    }
++
++    M10RStageTiming3E(String firstStage, long startNs, LongSupplier clock, boolean benchmarkCpu) {
++        this.benchmarkCpu = benchmarkCpu;
+         this.clock = clock;
+         this.startNs = this.lastNs = startNs;
+         enter(firstStage);
+@@ -33,6 +42,12 @@ public final class M10RStageTiming3E {
+         if (name == null || name.isEmpty()) throw new IllegalArgumentException("Timing stage missing");
+         active = stages.computeIfAbsent(name, unused -> new Entry());
+         active.intervals++;
++        if (benchmarkCpu && (name.equals("amazeBandReconstruction") || name.equals("nativeColourAndTone")
++                || name.equals("detail3D") || name.equals("rawNormalizationWithInlineMeterStats"))) {
++            active.measureCpu = true;
++            lastThreadCpuNs = M10RBenchmarkResources.threadCpuNs();
++            lastProcessCpuMs = M10RBenchmarkResources.processCpuMs();
++        }
+     }
+ 
+     private long closeInterval() {
+@@ -40,11 +55,20 @@ public final class M10RStageTiming3E {
+         long now = clock.getAsLong();
+         long elapsed = now - lastNs;
+         if (elapsed < 0) throw new IllegalStateException("Timing clock moved backwards");
++        if (active.measureCpu) {
++            active.threadCpuNs = accumulate(active.threadCpuNs, lastThreadCpuNs, M10RBenchmarkResources.threadCpuNs());
++            active.processCpuMs = accumulate(active.processCpuMs, lastProcessCpuMs, M10RBenchmarkResources.processCpuMs());
++        }
+         active.ns += elapsed;
+         lastNs = now;
+         return now;
+     }
+ 
++    // A missing reading invalidates the aggregate instead of undercounting a band.
++    private static long accumulate(long total, long start, long end) {
++        return total < 0 || start < 0 || end < start ? -1L : total + (end - start);
++    }
++
+     public void next(String stage) {
+         if (stage == null || stage.isEmpty()) throw new IllegalArgumentException("Timing stage missing");
+         closeInterval();
+@@ -67,7 +91,8 @@ public final class M10RStageTiming3E {
+             long sum = 0L;
+             for (Map.Entry<String, Entry> item : source.entrySet()) {
+                 Entry e = item.getValue();
+-                stages.put(item.getKey(), new long[]{e.ns, e.intervals});
++                stages.put(item.getKey(), e.measureCpu ? new long[]{e.ns, e.intervals, e.threadCpuNs, e.processCpuMs}
++                        : new long[]{e.ns, e.intervals});
+                 sum += e.ns;
+             }
+             stageSumNs = sum;
+@@ -77,8 +102,13 @@ public final class M10RStageTiming3E {
+             JSONObject values = new JSONObject();
+             for (Map.Entry<String, long[]> item : stages.entrySet()) {
+                 long[] value = item.getValue();
+-                values.put(item.getKey(), new JSONObject().put("elapsedNs", value[0])
+-                        .put("elapsedMs", value[0] / 1_000_000.0).put("intervals", value[1]));
++                JSONObject stage = new JSONObject().put("elapsedNs", value[0])
++                        .put("elapsedMs", value[0] / 1_000_000.0).put("intervals", value[1]);
++                if (value.length == 4) {
++                    stage.put("callingThreadCpuNs", value[2] < 0 ? JSONObject.NULL : value[2]);
++                    stage.put("processCpuMs", value[3] < 0 ? JSONObject.NULL : value[3]);
++                }
++                values.put(item.getKey(), stage);
+             }
+             return new JSONObject().put("revision", "M10R_RENDERPROFILE3E")
+                     .put("scope", scope).put("clock", "System.nanoTime_monotonic_wall_time")
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkResources.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkResources.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3bc261cb796f19aebe1f2be20ba11890978dff44
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkResources.java
+@@ -0,0 +1,163 @@
++package com.particlesdevs.photoncamera.m9.render;
++
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.os.BatteryManager;
++import android.os.Build;
++import android.os.Debug;
++import android.os.PowerManager;
++import android.os.SystemClock;
++
++import org.json.JSONException;
++import org.json.JSONObject;
++
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.util.function.LongSupplier;
++
++/** Resource measurements for the private RAW benchmark. File and framework queries run between pairs. */
++public final class M10RBenchmarkResources {
++    private static final File POLICIES = new File("/sys/devices/system/cpu/cpufreq");
++    private static long lastHeadroomReadMs = -10_000L;
++
++    private M10RBenchmarkResources() {}
++
++    static final class Clock {
++        final long wallNs, threadCpuNs, processCpuMs;
++        Clock(long wallNs, long threadCpuNs, long processCpuMs) {
++            this.wallNs = wallNs;
++            this.threadCpuNs = threadCpuNs;
++            this.processCpuMs = processCpuMs;
++        }
++    }
++
++    /** A before/after pair must be taken on the same render worker. Process CPU includes all threads. */
++    static Clock clock() {
++        return new Clock(SystemClock.elapsedRealtimeNanos(), threadCpuNs(), processCpuMs());
++    }
++
++    public static long threadCpuNs() { return counter(Debug::threadCpuTimeNanos); }
++
++    public static long processCpuMs() { return counter(android.os.Process::getElapsedCpuTime); }
++
++    static JSONObject elapsed(Clock start, Clock end) throws JSONException {
++        return new JSONObject().put("wallMs", milliseconds(start.wallNs, end.wallNs, 1e6))
++                .put("renderThreadCpuMs", milliseconds(start.threadCpuNs, end.threadCpuNs, 1e6))
++                .put("processCpuMs", milliseconds(start.processCpuMs, end.processCpuMs, 1.0));
++    }
++
++    private static Object milliseconds(long start, long end, double divisor) {
++        return start < 0 || end < start ? JSONObject.NULL : (end - start) / divisor;
++    }
++
++    static JSONObject snapshot(Context context) throws JSONException {
++        Runtime vm = Runtime.getRuntime();
++        JSONObject out = new JSONObject().put("elapsedRealtimeNs", SystemClock.elapsedRealtimeNanos())
++                .put("processCpuMs", number(processCpuMs()))
++                .put("javaHeapUsedBytes", vm.totalMemory() - vm.freeMemory())
++                .put("nativeHeapAllocatedBytes", number(counter(Debug::getNativeHeapAllocatedSize)))
++                .put("processRssKiB", number(rssKiB(read(new File("/proc/self/status"), 16384))))
++                .put("gcCount", number(counter(() -> Long.parseLong(Debug.getRuntimeStat("art.gc.gc-count")))))
++                .put("gcTimeMs", number(counter(() -> Long.parseLong(Debug.getRuntimeStat("art.gc.gc-time")))))
++                .put("blockingGcTimeMs", number(counter(() -> Long.parseLong(Debug.getRuntimeStat("art.gc.blocking-gc-time")))))
++                .put("cpuPolicies", cpuPolicies(POLICIES));
++        out.put("thermalStatus", number(counter(() -> Build.VERSION.SDK_INT < 29 ? -1 :
++                context.getSystemService(PowerManager.class).getCurrentThermalStatus())));
++        return out.put("thermalHeadroom", headroom(context)).put("batteryTemperatureC", batteryTemperature(context));
++    }
++
++    private static Object number(long value) {
++        return value < 0 ? JSONObject.NULL : value;
++    }
++
++    private static long counter(LongSupplier reading) {
++        try { return reading.getAsLong(); }
++        catch (RuntimeException | LinkageError unavailable) { return -1; }
++    }
++
++    private static Object batteryTemperature(Context context) {
++        try {
++            Intent battery = context.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
++            if (battery != null && battery.hasExtra(BatteryManager.EXTRA_TEMPERATURE))
++                return battery.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10.0;
++        } catch (RuntimeException unavailable) { /* Optional platform reading. */ }
++        return JSONObject.NULL;
++    }
++
++    private static synchronized Object headroom(Context context) {
++        if (Build.VERSION.SDK_INT < 30) return JSONObject.NULL;
++        long now = SystemClock.elapsedRealtime();
++        if (now - lastHeadroomReadMs < 10_000L) return JSONObject.NULL;
++        lastHeadroomReadMs = now;
++        try {
++            float value = context.getSystemService(PowerManager.class).getThermalHeadroom(0);
++            if (Float.isFinite(value) && value >= 0) return (double) value;
++        } catch (RuntimeException | LinkageError unavailable) { /* Unsupported or unavailable on this device. */ }
++        return JSONObject.NULL;
++    }
++
++    static long rssKiB(String status) {
++        if (status != null) for (String line : status.split("\n")) {
++            if (line.startsWith("VmRSS:")) {
++                String[] fields = line.trim().split("\\s+");
++                if (fields.length == 3 && "kB".equals(fields[2])) return unsigned(fields[1]);
++            }
++        }
++        return -1;
++    }
++
++    // Policy names and frequency tables come from the running kernel; model names do not enter the measurement.
++    static Object cpuPolicies(File root) throws JSONException {
++        File[] policies;
++        try { policies = root.listFiles((dir, name) -> name.matches("policy[0-9]+")); }
++        catch (SecurityException unavailable) { return JSONObject.NULL; }
++        if (policies == null || policies.length == 0) return JSONObject.NULL;
++        JSONObject out = new JSONObject();
++        for (int i = 0; i < Math.min(policies.length, 16); i++) {
++            File dir = policies[i];
++            String cpus = read(new File(dir, "related_cpus"), 256);
++            JSONObject policy = new JSONObject().put("relatedCpus", cpus == null ? JSONObject.NULL : cpus)
++                    .put("currentKHz", number(unsigned(read(new File(dir, "scaling_cur_freq"), 64))))
++                    .put("policyMaxKHz", number(unsigned(read(new File(dir, "scaling_max_freq"), 64))))
++                    .put("hardwareMaxKHz", number(unsigned(read(new File(dir, "cpuinfo_max_freq"), 64))))
++                    .put("residencyTicksByKHz", residency(read(new File(dir, "stats/time_in_state"), 4096)));
++            out.put(dir.getName(), policy);
++        }
++        return out;
++    }
++
++    // Monotonic policy-wide time-in-state counters. Deltas include other workloads on this policy.
++    private static Object residency(String rows) throws JSONException {
++        if (rows == null) return JSONObject.NULL;
++        JSONObject ticks = new JSONObject();
++        for (String row : rows.split("\n")) {
++            String[] fields = row.trim().split("\\s+");
++            if (fields.length != 2 || unsigned(fields[0]) <= 0 || unsigned(fields[1]) < 0) return JSONObject.NULL;
++            ticks.put(fields[0], Long.parseLong(fields[1]));
++        }
++        return ticks;
++    }
++
++    private static long unsigned(String value) {
++        if (value == null) return -1;
++        try { return Math.max(-1L, Long.parseLong(value)); }
++        catch (NumberFormatException invalid) { return -1; }
++    }
++
++    private static String read(File path, int limit) {
++        try (FileInputStream input = new FileInputStream(path)) {
++            byte[] bytes = new byte[limit + 1];
++            int length = 0;
++            while (length <= limit) {
++                int count = input.read(bytes, length, bytes.length - length);
++                if (count <= 0) break;
++                length += count;
++            }
++            if (length > limit || length == 0) return null;
++            return new String(bytes, 0, length, StandardCharsets.US_ASCII).trim();
++        } catch (IOException | SecurityException unavailable) { return null; }
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkRunner.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkRunner.java
+index 83fdc32cbfd727dc222e728c5f7912586a10db2c..285e6f9b0a897b858389c9b6cb89f005003fa59c 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkRunner.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkRunner.java
+@@ -5,7 +5,6 @@ import android.hardware.camera2.CameraCharacteristics;
+ import android.hardware.camera2.CaptureRequest;
+ import android.hardware.camera2.CaptureResult;
+ import android.os.Build;
+-import android.os.PowerManager;
+ import com.particlesdevs.photoncamera.BuildConfig;
+ import com.particlesdevs.photoncamera.processing.ImageFrame;
+ import com.particlesdevs.photoncamera.processing.M10RBenchmarkPixels;
+@@ -42,13 +41,21 @@ public final class M10RBenchmarkRunner {
+             Listener listener) throws JSONException {
+         return run(context, source, camera, result, request, rotation, snapshot, listener, 1550,
+                 new boolean[]{false, true},
+-                new boolean[]{false, true, true, false, true, false, false, true});
++                new boolean[]{false, true, true, false, true, false, false, true}, 60_000L);
+     }
+ 
+     /* Shorter schedules exercise the same runner in regression tests. */
+     static JSONObject run(Context context, ImageFrame source, CameraCharacteristics camera,
+             CaptureResult result, CaptureRequest request, int rotation, ProfileCapture.Snapshot snapshot,
+             Listener listener, long spacingMs, boolean[] warmupArms, boolean[] measuredArms) throws JSONException {
++        return run(context, source, camera, result, request, rotation, snapshot, listener,
++                spacingMs, warmupArms, measuredArms, 0L);
++    }
++
++    static JSONObject run(Context context, ImageFrame source, CameraCharacteristics camera,
++            CaptureResult result, CaptureRequest request, int rotation, ProfileCapture.Snapshot snapshot,
++            Listener listener, long spacingMs, boolean[] warmupArms, boolean[] measuredArms, long recoveryMs)
++            throws JSONException {
+         JSONObject report = new JSONObject();
+         JSONArray pairs = new JSONArray();
+         ResultSet serial = new ResultSet(), overlap = new ResultSet();
+@@ -56,6 +63,9 @@ public final class M10RBenchmarkRunner {
+         try {
+             report.put("schema", SCHEMA).put("versionName", BuildConfig.VERSION_NAME)
+                     .put("versionCode", BuildConfig.VERSION_CODE).put("device", Build.MODEL)
++                    .put("deviceSource", "android.os.Build.MODEL (OS-reported)")
++                    .put("cpuMeasurement", "Calling-thread CPU excludes native worker threads. Process CPU includes all app threads, including preview and DNG writing.")
++                    .put("requestedRecoveryRestMs", recoveryMs)
+                     .put("rawWidth", source.width).put("rawHeight", source.height)
+                     .put("rawTimestampNs", source.timestamp).put("captureFrameNumber", result.getFrameNumber())
+                     .put("captureIso", result.get(CaptureResult.SENSOR_SENSITIVITY))
+@@ -74,24 +84,41 @@ public final class M10RBenchmarkRunner {
+             report.put("sourceRawSha256", sourceSha);
+             JSONObject reference = null;
+             int count = warmupArms.length + measuredArms.length;
+-            for (int i = 0; i < count; i++) {
++            int totalPairs = count + (recoveryMs > 0 && count > 0 ? 1 : 0);
++            long lastPairCleanedNs = 0L;
++            for (int i = 0; i < totalPairs; i++) {
+                 if (listener.cancelled()) break;
+                 boolean warmup = i < warmupArms.length;
+-                boolean parallel = warmup ? warmupArms[i] : measuredArms[i - warmupArms.length];
++                boolean recovery = i == count;
++                boolean parallel = !recovery && (warmup ? warmupArms[i] : measuredArms[i - warmupArms.length]);
+                 String arm = parallel ? "overlap" : "serial";
+                 String label = warmup ? "Warm-up " + (i + 1) + "/" + warmupArms.length
+                         : "Pair " + (i + 1 - warmupArms.length) + "/" + measuredArms.length;
++                JSONObject rest = null;
++                if (recovery) {
++                    label = "Recovery pair";
++                    rest = new JSONObject().put("requestedRestMs", recoveryMs)
++                            .put("resourcesAtRestStart", M10RBenchmarkResources.snapshot(context));
++                    report.put("recovery", rest);
++                    listener.progress("Pausing renders · " + TimeUnit.MILLISECONDS.toSeconds(recoveryMs) + " s");
++                    if (!restAfterPair(lastPairCleanedNs, recoveryMs, listener)) break;
++                }
+                 listener.progress(label + " · " + arm);
+                 Path dir = Files.createDirectory(workspace.resolve("pair-" + (i + 1)));
+                 JSONObject pair = new JSONObject().put("arm", arm).put("warmup", warmup);
+-                pairs.put(pair);
+-                pair.put("thermalStatusBefore", thermalStatus(context));
++                if (recovery) rest.put("pair", pair);
++                else pairs.put(pair);
++                JSONObject before = M10RBenchmarkResources.snapshot(context);
++                pair.put("resourcesBeforeSave", before).put("thermalStatusBefore", before.opt("thermalStatus"));
++                if (recovery) rest.put("actualRestMs", (System.nanoTime() - lastPairCleanedNs) / 1e6);
+                 JSONObject[] shots = runPair(dir, source, camera, result, request, rotation, snapshot, parallel, spacingMs);
+-                pair.put("thermalStatusAfter", thermalStatus(context));
++                JSONObject after = M10RBenchmarkResources.snapshot(context);
++                pair.put("resourcesAfterSave", after).put("thermalStatusAfter", after.opt("thermalStatus"));
+                 captureMetrics(pair, shots, parallel);
+                 listener.progress(label + " · checking output");
+                 JSONArray fingerprints = new JSONArray();
+                 pair.put("outputs", fingerprints);
++                long checkStartNs = System.nanoTime();
+                 for (JSONObject shot : shots) {
+                     JSONObject actual = M10RBenchmarkPixels.fingerprint(
+                             publishedFile(dir, shot.getString("jpegFilename")),
+@@ -101,13 +128,17 @@ public final class M10RBenchmarkRunner {
+                     if (!sourceSha.equals(actual.getString("rawSha256"))
+                             || !M10RBenchmarkPixels.identical(reference, actual)) {
+                         report.put("status", "pixel_mismatch").put("differentPair", i + 1)
+-                                .put("differentShot", fingerprints.length());
++                                .put("differentShot", fingerprints.length()).put("differentSection",
++                                        recovery ? "recovery" : warmup ? "warmup" : "measured");
+                         break;
+                     }
+                 }
++                pair.put("verificationElapsedMs", (System.nanoTime() - checkStartNs) / 1e6);
++                pair.put("resourcesAfterVerification", M10RBenchmarkResources.snapshot(context));
+                 if (report.has("differentPair")) break;
+-                if (!warmup) (parallel ? overlap : serial).add(pair);
++                if (!warmup && !recovery) (parallel ? overlap : serial).add(pair);
+                 removeTree(dir);
++                lastPairCleanedNs = System.nanoTime();
+             }
+             if (!report.has("status")) report.put("status", listener.cancelled() ? "cancelled" : "complete");
+         } catch (Exception | OutOfMemoryError | LinkageError failure) {
+@@ -205,6 +236,13 @@ public final class M10RBenchmarkRunner {
+             JSONObject diagnostics = shot.optJSONObject("rendererDiagnostics");
+             JSONObject stages = diagnostics == null ? null : diagnostics.optJSONObject("rendererTiming3E");
+             if (stages != null) shot.put("rendererStages", stages.optJSONObject("stages"));
++            if (diagnostics != null && diagnostics.has("nativeColour3I")) {
++                JSONObject nativeColour = diagnostics.getJSONObject("nativeColour3I");
++                shot.put("nativeColour3I", new JSONObject(nativeColour, new String[]{
++                        "nativeApplied", "appliedBands", "fallbackBands", "maxWorkers", "pixels",
++                        "workerWallMs", "jniSetupMs", "jniReleaseAndCountsMs", "cacheHits", "cacheMisses",
++                        "cacheHitFraction", "cachePayloadBytesPerModule", "cacheScope"}));
++            }
+             shot.remove("rendererDiagnostics");
+             stamps.put(shot);
+         }
+@@ -215,12 +253,14 @@ public final class M10RBenchmarkRunner {
+                 .put("overlapMs", Math.max(0L, end - begin) / 1e6);
+     }
+ 
+-    private static Object thermalStatus(Context context) {
+-        if (Build.VERSION.SDK_INT < 29) return JSONObject.NULL;
+-        try {
+-            PowerManager power = context.getSystemService(PowerManager.class);
+-            return power == null ? JSONObject.NULL : power.getCurrentThermalStatus();
+-        } catch (RuntimeException unavailable) { return JSONObject.NULL; }
++    private static boolean restAfterPair(long startNs, long restMs, Listener listener) throws InterruptedException {
++        long restNs = TimeUnit.MILLISECONDS.toNanos(restMs);
++        long remaining;
++        while ((remaining = restNs - (System.nanoTime() - startNs)) > 0) {
++            if (listener.cancelled()) return false;
++            TimeUnit.NANOSECONDS.sleep(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(200)));
++        }
++        return !listener.cancelled();
+     }
+ 
+     private static final class ResultSet {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java
+index f30756e2abacbbcf2a01bfda7fdac206e09dc684..3d2377eb806d7235b85e9ef0eb032d6dc0517900 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java
+@@ -23,6 +23,7 @@ public final class M10RCaptureTiming {
+     private Path sidecar;
+     private String captureFilename, jpegFilename, dngFilename, error;
+     private JSONObject renderer, drive;
++    JSONObject renderResources;
+     private boolean jpegSaved, dngSaved, lookSaved, queueRejected;
+ 
+     long queued, worker, renderBegin, renderEnd, perspectiveBegin, perspectiveEnd;
+@@ -132,7 +133,8 @@ public final class M10RCaptureTiming {
+             result.complete(json(renderer)
+                     .put("queuedElapsedNs", queued)
+                     .put("renderEndElapsedNs", renderEnd)
+-                    .put("finishedElapsedNs", saveEnd));
++                    .put("finishedElapsedNs", saveEnd)
++                    .put("renderResources", renderResources));
+         } catch (JSONException malformed) {
+             result.completeExceptionally(malformed);
+         } finally {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java
+index 7a737b2bb380b0e40724321823c6fa6d553b0c0c..5754f5ee7c675e2e62646aa48f4f82525d372a6f 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java
+@@ -92,11 +92,19 @@ public final class M10RSaveJob {
+                     if (output.dng)
+                         frame.perspectiveDng = settings.perspective == M10RJpegSettings.Perspective.JPEG && guide != null
+                                 ? new M10RPerspectiveDng(frame, guide, rotation) : new M10RPerspectiveDng(rotation);
++                    M10RBenchmarkResources.Clock cpuStart = benchmark == null ? null : M10RBenchmarkResources.clock();
+                     if (timing != null) timing.renderBegin = SystemClock.elapsedRealtimeNanos();
+-                    var rendered = output.jpeg ? M10RNativeRenderer.render(frame, camera, result, request, rotation)
+-                            : M10RNativeRenderer.prepareDng(frame, camera, result, request);
++                    M10RNativeRenderer.Result rendered;
++                    if (benchmark != null)
++                        rendered = M10RNativeRenderer.renderForBenchmark(frame, camera, result, request, rotation);
++                    else if (output.jpeg)
++                        rendered = M10RNativeRenderer.render(frame, camera, result, request, rotation);
++                    else
++                        rendered = M10RNativeRenderer.prepareDng(frame, camera, result, request);
+                     if (timing != null) {
+                         timing.renderEnd = SystemClock.elapsedRealtimeNanos();
++                        if (cpuStart != null)
++                            timing.renderResources = M10RBenchmarkResources.elapsed(cpuStart, M10RBenchmarkResources.clock());
+                         timing.rendered(rendered.diagnostics);
+                     }
+                     bitmap = rendered.bitmap;
+diff --git a/app/src/main/res/values/m10r_save_benchmark.xml b/app/src/main/res/values/m10r_save_benchmark.xml
+index 58db07c1516da2b0eada9e3548923e5041a2a46d..2af5fdced4e45116ff45f7ee24b44944c44a1675 100644
+--- a/app/src/main/res/values/m10r_save_benchmark.xml
++++ b/app/src/main/res/values/m10r_save_benchmark.xml
+@@ -1,7 +1,7 @@
+ <resources>
+     <string name="m10r_save_benchmark">50 MP save benchmark</string>
+     <string name="m10r_benchmark_summary">Compare JPEG and DNG save times using one M10-R capture.</string>
+-    <string name="m10r_benchmark_details">Use M10-R at 50 MP with RAW + JPEG and Single drive. Take one photo and keep the viewfinder open. Your photo saves normally. The app then repeats the save with the same RAW and checks the pixels. This can take several minutes.</string>
++    <string name="m10r_benchmark_details">Use M10-R at 50 MP with RAW + JPEG and Single drive. Take one photo and keep the viewfinder open. Your photo saves normally. The app then repeats the save with the same RAW and checks the pixels. Keep the viewfinder open during the one-minute rest. The app will save one more test pair to check whether rendering speed recovers.</string>
+     <string name="m10r_benchmark_setup">Select RAW + JPEG and Single drive for the benchmark.</string>
+     <string name="m10r_benchmark_select_50">Select 50 MP in the viewfinder, then press the shutter.</string>
+     <string name="m10r_benchmark_arm">Use next photo</string>
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDngHandoffTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDngHandoffTest.java
+index bb09a5d95d49608faf86b85f7783cf822f041602..d3f6ea4c6bdc3ffae2e16867ef8b9970f4e95a93 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDngHandoffTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDngHandoffTest.java
+@@ -236,6 +236,7 @@ public class M10RDngHandoffTest {
+             shot.release.countDown();
+             JSONObject metrics = completed.get(10, TimeUnit.SECONDS);
+             verify(shot.frame).close();
++            assertNotNull(metrics.getJSONObject("renderResources"));
+             assertEquals(1, shot.closeCount.get());
+             assertTrue(shot.rendered.bitmap.isRecycled());
+             assertSame(shot.settings, shot.renderScope);
+@@ -377,6 +378,10 @@ public class M10RDngHandoffTest {
+ 
+     @Implements(value = M10RNativeRenderer.class, isInAndroidSdk = false)
+     public static class Renderer {
++        @Implementation protected static M10RNativeRenderer.Result renderForBenchmark(ImageFrame frame,
++                CameraCharacteristics c, CaptureResult result, CaptureRequest request, int rotation) {
++            return render(frame, c, result, request, rotation);
++        }
+         @Implementation protected static M10RNativeRenderer.Result render(ImageFrame frame, CameraCharacteristics c,
+                 CaptureResult result, CaptureRequest request, int rotation) {
+             Shot shot = requests.get(request);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkResourcesTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkResourcesTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d2665c428c4909fbef5c9d7c6fa2ff79e9d6ab5d
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkResourcesTest.java
+@@ -0,0 +1,60 @@
++package com.particlesdevs.photoncamera.m9.render;
++
++import org.json.JSONObject;
++import org.junit.Rule;
++import org.junit.Test;
++import org.junit.rules.TemporaryFolder;
++
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++
++import static org.junit.Assert.*;
++
++public class M10RBenchmarkResourcesTest {
++    @Rule public TemporaryFolder folder = new TemporaryFolder();
++
++    @Test public void distinguishesWallTimeRenderThreadAndConcurrentProcessCpu() throws Exception {
++        M10RBenchmarkResources.Clock start = new M10RBenchmarkResources.Clock(1_000_000L, 12_000_000L, 300);
++        M10RBenchmarkResources.Clock end = new M10RBenchmarkResources.Clock(4_500_000L, 13_500_000L, 306);
++        JSONObject delta = M10RBenchmarkResources.elapsed(start, end);
++        assertEquals(3.5, delta.getDouble("wallMs"), 0);
++        assertEquals(1.5, delta.getDouble("renderThreadCpuMs"), 0);
++        assertEquals(6, delta.getLong("processCpuMs"));
++        delta = M10RBenchmarkResources.elapsed(end, new M10RBenchmarkResources.Clock(6_000_000L, -1L, 299));
++        assertTrue(delta.isNull("renderThreadCpuMs"));
++        assertTrue(delta.isNull("processCpuMs"));
++        assertEquals(1.5, delta.getDouble("wallMs"), 0);
++    }
++
++    @Test public void unreadableAndMissingPoliciesAreOptional() throws Exception {
++        Path root = folder.getRoot().toPath();
++        assertSame(JSONObject.NULL, M10RBenchmarkResources.cpuPolicies(root.toFile()));
++        Path policy = Files.createDirectory(root.resolve("policy8"));
++        Files.createDirectory(root.resolve("other"));
++        Files.write(policy.resolve("related_cpus"), "8 9\n".getBytes(StandardCharsets.US_ASCII));
++        Files.write(policy.resolve("scaling_cur_freq"), "broken".getBytes(StandardCharsets.US_ASCII));
++        Files.write(policy.resolve("scaling_max_freq"), "1600000\n".getBytes(StandardCharsets.US_ASCII));
++        Path stats = Files.createDirectory(policy.resolve("stats")).resolve("time_in_state");
++        Files.write(stats, "1000000 12\n1600000 6\n".getBytes(StandardCharsets.US_ASCII));
++        JSONObject all = (JSONObject) M10RBenchmarkResources.cpuPolicies(root.toFile());
++        assertEquals(1, all.length());
++        JSONObject p = all.getJSONObject("policy8");
++        assertEquals("8 9", p.getString("relatedCpus"));
++        assertTrue(p.isNull("currentKHz"));
++        assertTrue(p.isNull("hardwareMaxKHz"));
++        assertEquals(1600000, p.getInt("policyMaxKHz"));
++        assertEquals(12, p.getJSONObject("residencyTicksByKHz").getInt("1000000"));
++        assertEquals(6, p.getJSONObject("residencyTicksByKHz").getInt("1600000"));
++        Files.write(stats, new byte[5000]);
++        p = ((JSONObject) M10RBenchmarkResources.cpuPolicies(root.toFile())).getJSONObject("policy8");
++        assertTrue(p.isNull("residencyTicksByKHz"));
++    }
++
++    @Test public void readsRssInKiBAndRejectsWrongUnitsOrUnavailableCounts() {
++        assertEquals(195488, M10RBenchmarkResources.rssKiB("Name:\trender\nVmRSS:\t  195488 kB\nThreads: 7\n"));
++        assertEquals(-1, M10RBenchmarkResources.rssKiB("VmRSS:\t-8 kB\n"));
++        assertEquals(-1, M10RBenchmarkResources.rssKiB("VmRSS:\t1024 MB\n"));
++        assertEquals(-1, M10RBenchmarkResources.rssKiB(null));
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkRunnerTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkRunnerTest.java
+index f1b2cb3f7204fc27c224269d4506325039f4cf25..f877515edddce6891fa78fdc3775b015d6c4df06 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkRunnerTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkRunnerTest.java
+@@ -52,6 +52,8 @@ public class M10RBenchmarkRunnerTest {
+     private ImageFrame source;
+     private int failedShot = -1, changedJpeg = -1, changedRaw = -1, invalidTiming = -1;
+     private int fingerprints, warmupShots;
++    private long recoveryMs;
++    private boolean cancelDuringRecovery;
+ 
+     @Before public void setUp() {
+         context = spy(RuntimeEnvironment.getApplication());
+@@ -74,6 +76,13 @@ public class M10RBenchmarkRunnerTest {
+             JSONObject pair = pairs.getJSONObject(i);
+             assertEquals(i < 2, pair.getBoolean("warmup"));
+             assertEquals(2, pair.getJSONArray("shots").length());
++            assertTrue(pair.getJSONObject("resourcesBeforeSave").has("processCpuMs"));
++            assertTrue(pair.getJSONObject("resourcesAfterSave").has("nativeHeapAllocatedBytes"));
++            assertTrue(pair.getJSONObject("resourcesAfterVerification").has("gcCount"));
++            assertTrue(pair.getDouble("verificationElapsedMs") >= 0);
++            JSONObject colour = pair.getJSONArray("shots").getJSONObject(0).getJSONObject("nativeColour3I");
++            assertEquals(4, colour.getInt("maxWorkers"));
++            assertFalse(colour.has("privateUnrelatedData"));
+             assertEquals(1.0, pair.getDouble("submissionSpacingMs"), 0.00001);
+             if (i >= 2) {
+                 boolean overlap = arms.get(2 * i);
+@@ -129,6 +138,40 @@ public class M10RBenchmarkRunnerTest {
+         assertClean();
+     }
+ 
++    @Test public void recoveryRepeatsSerialWithoutEnteringMeasuredMedians() throws Exception {
++        recoveryMs = 2L;
++        JSONObject report = replay(new boolean[]{false}, new boolean[]{true, false});
++        assertEquals(report.toString(), "complete", report.getString("status"));
++        assertEquals(3, report.getJSONArray("pairs").length());
++        JSONObject recovery = report.getJSONObject("recovery");
++        assertTrue(recovery.getDouble("actualRestMs") >= recoveryMs);
++        JSONObject pair = recovery.getJSONObject("pair");
++        assertEquals("serial", pair.getString("arm"));
++        assertEquals(2, pair.getJSONArray("outputs").length());
++        assertEquals(1, report.getJSONObject("summary").getJSONObject("serial").getInt("measuredPairs"));
++        assertClean();
++    }
++
++    @Test public void differingRecoveryOutputFailsPixelCheck() throws Exception {
++        changedJpeg = 4;
++        recoveryMs = 1L;
++        JSONObject report = replay(new boolean[]{}, new boolean[]{true});
++        assertEquals("pixel_mismatch", report.getString("status"));
++        assertEquals("recovery", report.getString("differentSection"));
++        assertEquals(2, report.getInt("differentShot"));
++        assertClean();
++    }
++
++    @Test public void cancelDuringRestSkipsRecoverySubmissions() throws Exception {
++        cancelDuringRecovery = true;
++        recoveryMs = 100L;
++        JSONObject report = replay(new boolean[]{}, new boolean[]{true});
++        assertEquals("cancelled", report.getString("status"));
++        assertFalse(report.getJSONObject("recovery").has("pair"));
++        assertEquals(2, arms.size());
++        assertClean();
++    }
++
+     private JSONObject replay(boolean[] warmups, boolean[] measured) throws Exception {
+         warmupShots = warmups.length * 2;
+         try (var saves = mockStatic(M10RSaveJob.class); var pixels = mockStatic(M10RBenchmarkPixels.class)) {
+@@ -166,9 +209,12 @@ public class M10RBenchmarkRunnerTest {
+             });
+             return M10RBenchmarkRunner.run(context, source, camera, result, request, 90, snapshot,
+                     new M10RBenchmarkRunner.Listener() {
+-                        public void progress(String state) { progress.add(state); }
++                        public void progress(String state) {
++                            progress.add(state);
++                            if (cancelDuringRecovery && state.startsWith("Pausing renders")) cancelled.set(true);
++                        }
+                         public boolean cancelled() { return cancelled.get(); }
+-                    }, 1L, warmups, measured);
++                    }, 1L, warmups, measured, recoveryMs);
+         }
+     }
+ 
+@@ -195,7 +241,9 @@ public class M10RBenchmarkRunnerTest {
+                 .put("dngWriterBeginElapsedNs", writer)
+                 .put("dngPublishedElapsedNs", published).put("finishedElapsedNs", published + 1)
+                 .put("jpegSaved", true).put("dngSaved", true).put("dngLookEmbedded", true)
+-                .put("rendererDiagnostics", new JSONObject()).put("timingMs", new JSONObject()));
++                .put("rendererDiagnostics", new JSONObject().put("nativeColour3I",
++                        new JSONObject().put("maxWorkers", 4).put("privateUnrelatedData", true)))
++                .put("timingMs", new JSONObject()));
+     }
+ 
+     private void assertClean() throws Exception {
