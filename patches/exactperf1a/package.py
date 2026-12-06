@@ -324,9 +324,14 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in ('M9JPEGPERF349_UNSYNCHRONIZED_64K_READER', 'JPEGPERF349_jpeg_encode_thread',
                        'mediaStoreReserveElapsedMs', 'indexedByMediaStore'):
             assert marker.encode() in dex, marker
+    if version_number(version) >= 395:
+        for marker in (b'M9PHASENOISE395', b'M9CHROMAPREP395'):
+            assert marker in dex, marker
+    else:
+        assert b'M9PHASENOISEPERF1D_DYNAMIC_EXACT' in dex
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
-                   'M9PHASENOISEPERF1D_DYNAMIC_EXACT', 'dynamic_tiles_chunk1', 'AutomaticSubjectSelection',
+                   'dynamic_tiles_chunk1', 'AutomaticSubjectSelection',
                    'SubjectAnchorPolicy', 'HumanSubjectFocusController', 'PetFocusController',
                    'M9DIAGINDEX1A_BOUNDED', 'M9DngProfileWriter']:
         assert marker.encode() in dex, marker
