@@ -1,0 +1,886 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 6a9dcc2b76c53bc0530c1f97e4c42aef690b1861..86915a836c25bebbe2930e18a97281da49630496 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27395
++        versionCode 27396
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '3.95-render-perf'
++        versionName '3.96-m10r-diagnostics'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_3.95_RenderPerf-${variant.name}.apk"
++            outputFileName = "M9Cam_3.96_M10RDiagnostics-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index edf9cee17e970556b8a7e599c6a93d8c0403cc9f..0fe70caf1eb1b1be99b9786ecf05d58786c6d718 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -4644,12 +4644,13 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     public void takeM10RFrame(M10RDrive.Frame frame) {
+         Handler handler = mBackgroundHandler;
+         if (handler == null) { frame.failed(); return; }
++        final long dispatchNs = frame.firstHostDispatch(SystemClock.elapsedRealtimeNanos());
+         handler.post(() -> {
+             if (!frame.maySubmit() || !isM9TimerCaptureReady() || !CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode)) { frame.failed(); return; }
+             if (activeStillCapture != null || m10Drive != null || burst) { frame.busy(); return; }
+             if (!com.particlesdevs.photoncamera.m9.render.M9PrimaryRenderQueue.preflightCaptureAdmission()) { frame.bufferFull(); return; }
+             m10Drive = frame;
+-            takePictureOnCameraThread();
++            takePictureOnCameraThread(dispatchNs);
+             if (activeStillCapture == null && m10Drive == frame) { m10Drive=null; frame.busy(); }
+         });
+     }
+@@ -4661,8 +4662,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         final int generation = previewSessionGeneration.get();
+         final CameraDevice device = mCameraDevice;
+         final CaptureRequest.Builder preview = mPreviewRequestBuilder;
++        final long dispatchNs = SystemClock.elapsedRealtimeNanos();
+         Runnable shutter = () -> {
+-            if (acceptsSessionConfiguration(generation, token, device, preview)) takePictureOnCameraThread();
++            if (acceptsSessionConfiguration(generation, token, device, preview)) takePictureOnCameraThread(dispatchNs);
+         };
+         if (Looper.myLooper() == handler.getLooper()) shutter.run();
+         else handler.post(shutter);
+@@ -4768,6 +4770,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         StillCaptureAttempt attempt = new StillCaptureAttempt(openToken.get(),
+                 previewSessionGeneration.get(), mCameraDevice, mCaptureSession,
+                 mPreviewRequestBuilder, mBackgroundHandler);
++        attempt.admittedElapsedNs = SystemClock.elapsedRealtimeNanos();
+         activeStillCapture = attempt;
+         focusCommandGeneration.incrementAndGet();
+         if (mTouchFocus != null) mTouchFocus.retireForCapture();
+@@ -5067,6 +5070,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         activeStillCapture = null;
+         burst = false;
+         mState = STATE_PREVIEW;
++        if (attempt.m10rTiming != null) attempt.m10rTiming.controllerGateOpened();
+         if (isDualSession) createCameraPreviewSession(false);
+         else if (attempt.session == mCaptureSession && attempt.preview == mPreviewRequestBuilder)
+             unlockFocus();
+@@ -5181,7 +5185,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         catch (Exception ignored) { }
+     }
+ 
+-    private void takePictureOnCameraThread() {
++    private void takePictureOnCameraThread(long dispatchNs) {
+         if (resolutionBlocksShutter()) return;
+         if(com.particlesdevs.photoncamera.renderprofile.RenderProfile.isMonochrom()) {
+             if(!com.particlesdevs.photoncamera.monochrom.export.MonoDngExport1A.admitCapture1B())return;
+@@ -5196,7 +5200,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             captureStillPicture();
+             return;
+         }
+-        if (useM9FocusContinuity2B() && beginStillCapture() == null) return;
++        if (useM9FocusContinuity2B()) {
++            StillCaptureAttempt attempt = beginStillCapture();
++            if (attempt == null) return;
++            attempt.dispatchedElapsedNs = dispatchNs;
++        }
+         if (mCameraAfModes.length > 1) lockFocus();
+         else {
+             try {
+@@ -5990,6 +5998,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             // M9LIVEGL1P_LIVEPAIRDIAG1A: shutter-time identity; no capture mutation.
+             final long m9LivePairShutterElapsedNs1P = SystemClock.elapsedRealtimeNanos();
+             final long m9LivePairShutterWallMs1P = System.currentTimeMillis();
++            if (shutterSettings.m10rTiming != null) {
++                shutterSettings.m10rTiming.shutter(attempt == null ? 0 : attempt.dispatchedElapsedNs,
++                        attempt == null ? 0 : attempt.admittedElapsedNs, m9LivePairShutterElapsedNs1P);
++                if (attempt != null) attempt.m10rTiming = shutterSettings.m10rTiming;
++            }
+             SensorConfigInjector.applyToSensor(getTunablePhysicalId(), this);
+             if (isZslMode()) {
+                 triggerZslCapture();
+@@ -6354,6 +6367,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                                              @NonNull CaptureRequest request,
+                                              long timestamp,
+                                              long frameNumber) {
++                    if (shutterSettings.m10rTiming != null)
++                        shutterSettings.m10rTiming.captureStarted(frameNumber, timestamp);
+                     if (shutterSettings.drive != null) shutterSettings.drive.sensorStarted(timestamp);
+                     if (PreferenceKeys.isM10RPerspectiveGuideOn()) m10Pose = PhotonCamera.getGravity().guidePose.at(SystemClock.elapsedRealtimeNanos());
+ 
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/StillCaptureAttempt.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/StillCaptureAttempt.java
+index 0ca301a3e232d56d94ca6a455096c825f8ac06bb..031c16d0b697035a8441fbdd074f98d15f46706f 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/StillCaptureAttempt.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/StillCaptureAttempt.java
+@@ -22,6 +22,8 @@ final class StillCaptureAttempt {
+     final AtomicBoolean terminal = new AtomicBoolean();
+     final AtomicBoolean sequenceEnded = new AtomicBoolean();
+     volatile boolean submitted;
++    long dispatchedElapsedNs, admittedElapsedNs;
++    volatile com.particlesdevs.photoncamera.m9.render.M10RCaptureTiming m10rTiming;
+     Runnable deadline;
+     // MONOPLANWAIT1A: one bounded readiness wait per shutter, before RAW submission.
+     long exposurePlanDeadlineMs = -1L;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDrive.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDrive.java
+index 61f0daaf73f1ef9a7e38e851c84f5983a0f690c9..d66cc4145f8e921caff14a75a547e58e324fff46 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDrive.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDrive.java
+@@ -68,6 +68,13 @@ public final class M10RDrive {
+         public final int number, offsetThirds;
+         public final long cameraEpoch;
+         private long requestedNs, attemptMs, sensorStartNs, sensorIntervalNs;
++        private long firstHostDispatchNs;
++
++        /** The same frame can return to the host several times while the buffer is full. */
++        public synchronized long firstHostDispatch(long nowNs) {
++            if (firstHostDispatchNs == 0) firstHostDispatchNs = nowNs;
++            return firstHostDispatchNs;
++        }
+         private int bufferFullRetries;
+         private boolean limited, handedOff;
+         private Long actualNs;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..18f4de20aa39da2d3a1e343ca6d11a59522da72d
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java
+@@ -0,0 +1,170 @@
++package com.particlesdevs.photoncamera.m9.render;
++
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureResult;
++import android.os.SystemClock;
++import com.particlesdevs.photoncamera.BuildConfig;
++import com.particlesdevs.photoncamera.m9.M9SaveSelection;
++import com.particlesdevs.photoncamera.util.Log;
++import java.nio.file.Path;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/** A single opted-in shutter owns these timestamps. No pixel or Camera2 buffer crosses to the exporter. */
++public final class M10RCaptureTiming {
++    private long dispatch, admission, handler, gateOpen, callbackFrame = -1, callbackSensor, callbackReceived;
++    private long rawHandoff, release, frameNumber = -1, sensorTimestamp;
++    private boolean sensorRealtime, matchingRaw;
++    private boolean awaitRelease;
++    private int width, height;
++    private M9SaveSelection outputs;
++    private Path sidecar;
++    private String captureFilename, jpegFilename, dngFilename, error;
++    private JSONObject renderer, drive;
++    private boolean jpegSaved, dngSaved, lookSaved, queueRejected;
++
++    long queued, worker, renderBegin, renderEnd, perspectiveBegin, perspectiveEnd;
++    long jpegReserveBegin, jpegBegin, jpegEncoded, jpegExifDone, jpegPublished;
++    long rawBegin, rawWriteBegin, rawWritten, profileDone, rawPublished, saveEnd;
++
++    public synchronized void shutter(long dispatchNs, long admissionNs, long handlerNs) {
++        dispatch = dispatchNs;
++        admission = admissionNs;
++        handler = handlerNs;
++    }
++
++    public synchronized void captureStarted(long frame, long sensor) {
++        callbackFrame = frame;
++        callbackSensor = sensor;
++        callbackReceived = SystemClock.elapsedRealtimeNanos();
++    }
++
++    public synchronized void rawHandedOff() {
++        rawHandoff = SystemClock.elapsedRealtimeNanos();
++        awaitRelease = true;
++    }
++
++    /** Host is about to deliver its "capture released" event. The UI may enable the shutter later. */
++    public synchronized void captureReleased() {
++        release = SystemClock.elapsedRealtimeNanos();
++        awaitRelease = false;
++    }
++
++    /** Ordinary still ownership and burst flags have returned to preview in finishStillCapture. */
++    public synchronized void controllerGateOpened() {
++        gateOpen = SystemClock.elapsedRealtimeNanos();
++    }
++
++    void prepare(Path rawPath, M9SaveSelection selection, int rawWidth, int rawHeight, long rawTimestamp,
++            CameraCharacteristics camera, CaptureResult result, com.particlesdevs.photoncamera.m10r.M10RDrive.Frame driveFrame) {
++        captureFilename = rawPath.getFileName().toString();
++        int dot = captureFilename.lastIndexOf('.');
++        String stem = dot > 0 ? captureFilename.substring(0, dot) : captureFilename;
++        sidecar = rawPath.resolveSibling(stem + "_M10R_PRIMARY.json");
++        outputs = selection;
++        width = rawWidth;
++        height = rawHeight;
++        try {
++            if (result != null) {
++                frameNumber = result.getFrameNumber();
++                Long timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP);
++                sensorTimestamp = timestamp == null ? 0 : timestamp;
++                matchingRaw = rawTimestamp > 0 && rawTimestamp == sensorTimestamp;
++            }
++            if (camera != null) {
++                Integer source = camera.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE);
++                sensorRealtime = source != null && source == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME;
++            }
++        } catch (RuntimeException unavailable) {
++            Log.w("M10RTiming", "Camera timestamp information unavailable", unavailable);
++        }
++        if (driveFrame != null) {
++            try { drive = driveFrame.diagnostic(); }
++            catch (JSONException | RuntimeException unavailable) {
++                Log.w("M10RTiming", "Drive information unavailable", unavailable);
++            }
++        }
++    }
++
++    void rendered(JSONObject diagnostics) { renderer = diagnostics; }
++    void jpegPublished(Path path) {
++        jpegPublished = SystemClock.elapsedRealtimeNanos();
++        jpegFilename = path.getFileName().toString();
++    }
++    void rawPublished(Path path) {
++        rawPublished = SystemClock.elapsedRealtimeNanos();
++        dngFilename = path.getFileName().toString();
++    }
++    void error(String reason) {
++        if (reason != null) error = error == null ? reason : error + " / " + reason;
++    }
++
++    synchronized void finish(boolean jpeg, boolean dng, boolean look, boolean rejected) {
++        jpegSaved = jpeg;
++        dngSaved = dng;
++        lookSaved = look;
++        queueRejected = rejected;
++        saveEnd = SystemClock.elapsedRealtimeNanos();
++        // The worker may win the race with the saver release or the camera looper. Allow their
++        // callbacks to populate the record, while still exporting if the camera shuts down.
++        long delayMs = awaitRelease || (admission > 0 && gateOpen == 0) ? 2000 : 0;
++        JSONObject completedRenderer = renderer;
++        renderer = null;
++        M9PrimaryTimingWriter.writeM10RTimingAsync(sidecar, () -> json(completedRenderer), delayMs);
++    }
++
++    private static Object interval(long start, long end) {
++        return start > 0 && end >= start ? (end - start) / 1_000_000.0 : JSONObject.NULL;
++    }
++
++    private static Object value(Object value) { return value == null ? JSONObject.NULL : value; }
++
++    private synchronized JSONObject json(JSONObject completedRenderer) throws JSONException {
++        long exposure = matchingRaw && sensorRealtime ? sensorTimestamp : 0;
++        long callback = matchingRaw && callbackFrame == frameNumber && callbackSensor == sensorTimestamp
++                ? callbackReceived : 0;
++        JSONObject times = new JSONObject()
++                .put("dispatchToAdmission", interval(dispatch, admission))
++                .put("dispatchToExposureStart", interval(dispatch, exposure))
++                .put("dispatchToCaptureStartedCallback", interval(dispatch, callback))
++                .put("dispatchToControllerGateOpen", interval(dispatch, gateOpen))
++                .put("dispatchToJpegPublished", interval(dispatch, jpegPublished))
++                .put("dispatchToDngPublished", interval(dispatch, rawPublished))
++                .put("admissionToControllerGateOpen", interval(admission, gateOpen))
++                .put("admissionToExposureStart", interval(admission, exposure))
++                .put("admissionToCaptureStartedCallback", interval(admission, callback))
++                .put("admissionToRawHandoff", interval(admission, rawHandoff))
++                .put("admissionToCaptureReleaseSignal", interval(admission, release))
++                .put("admissionToJpegPublished", interval(admission, jpegPublished))
++                .put("admissionToDngPublished", interval(admission, rawPublished))
++                .put("handlerToExposureStart", interval(handler, exposure))
++                .put("handlerToCaptureStartedCallback", interval(handler, callback))
++                .put("handlerToJpegPublished", interval(handler, jpegPublished))
++                .put("queueWait", interval(queued, worker))
++                .put("render", interval(renderBegin, renderEnd))
++                .put("perspectiveCorrection", interval(perspectiveBegin, perspectiveEnd))
++                .put("jpegReserve", interval(jpegReserveBegin, jpegBegin))
++                .put("jpegEncodeAndWrite", interval(jpegBegin, jpegEncoded))
++                .put("jpegExif", interval(jpegEncoded, jpegExifDone))
++                .put("jpegPublish", interval(jpegExifDone, jpegPublished))
++                .put("dngPrepare", interval(rawBegin, rawWriteBegin))
++                .put("dngWrite", interval(rawWriteBegin, rawWritten))
++                .put("dngProfile", interval(rawWritten, profileDone))
++                .put("dngPublish", interval(profileDone, rawPublished))
++                .put("workerTotal", interval(worker, saveEnd));
++        return new JSONObject().put("schema", "m9cam.m10r.primary_timing.v1")
++                .put("versionName", BuildConfig.VERSION_NAME).put("versionCode", BuildConfig.VERSION_CODE)
++                .put("captureAnchor", captureFilename).put("jpegFilename", value(jpegFilename))
++                .put("dngFilename", value(dngFilename)).put("rawWidth", width).put("rawHeight", height)
++                .put("frameNumber", frameNumber >= 0 ? frameNumber : JSONObject.NULL)
++                .put("sensorTimestampNs", sensorTimestamp > 0 ? sensorTimestamp : JSONObject.NULL)
++                .put("sensorRealtime", sensorRealtime).put("rawTimestampMatchesResult", matchingRaw)
++                .put("hostDispatchElapsedNs", dispatch > 0 ? dispatch : JSONObject.NULL)
++                .put("admissionElapsedNs", admission > 0 ? admission : JSONObject.NULL)
++                .put("stillHandlerElapsedNs", handler > 0 ? handler : JSONObject.NULL)
++                .put("jpegRequested", outputs.jpeg).put("dngRequested", outputs.dng)
++                .put("jpegSaved", jpegSaved).put("dngSaved", dngSaved).put("lookSaved", lookSaved)
++                .put("queueRejected", queueRejected).put("error", value(error))
++                .put("timingMs", times).put("drive", value(drive)).put("rendererDiagnostics", value(completedRenderer));
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java
+index 007c800412ee2cd8aea039ef318fd83833d70915..0c706edd2e115ee8bfda87b4bc6491e8b2664e63 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java
+@@ -6,6 +6,7 @@ import android.hardware.camera2.CameraCharacteristics;
+ import android.hardware.camera2.CaptureRequest;
+ import android.hardware.camera2.CaptureResult;
+ import android.os.ParcelFileDescriptor;
++import android.os.SystemClock;
+ import androidx.exifinterface.media.ExifInterface;
+ import com.particlesdevs.photoncamera.api.ParseExif;
+ import com.particlesdevs.photoncamera.app.PhotonCamera;
+@@ -34,43 +35,64 @@ public final class M10RSaveJob {
+         var ticket = M9SaveStatus.INSTANCE.begin(output, bracket == null ? null :
+                 issues -> events.onProcessingFinished(new M9Bracket1A.Completion(bracket, issues)));
+         var guide = ProfileCapture.guide(request);
++        M10RCaptureTiming timing = snapshot.m10rTiming;
++        if (timing != null) {
++            timing.prepare(rawPath, output, frame.width, frame.height, frame.timestamp, camera, result, snapshot.drive);
++            timing.queued = SystemClock.elapsedRealtimeNanos();
++        }
+         try {
+             M9PrimaryRenderQueue.executeCameraRender(() -> {
++                if (timing != null) timing.worker = SystemClock.elapsedRealtimeNanos();
+                 Bitmap bitmap = null;
+                 boolean jpgSaved = false, dngSaved = false, lookSaved = false, galleryNotified = true;
+                 try (ProfileCapture.Scope ignored = snapshot.open()) {
+                     if (output.dng)
+                         frame.perspectiveDng = settings.perspective == M10RJpegSettings.Perspective.JPEG && guide != null
+                                 ? new M10RPerspectiveDng(frame, guide, rotation) : new M10RPerspectiveDng(rotation);
++                    if (timing != null) timing.renderBegin = SystemClock.elapsedRealtimeNanos();
+                     var rendered = output.jpeg ? M10RNativeRenderer.render(frame, camera, result, request, rotation)
+                             : M10RNativeRenderer.prepareDng(frame, camera, result, request);
++                    if (timing != null) {
++                        timing.renderEnd = SystemClock.elapsedRealtimeNanos();
++                        timing.rendered(rendered.diagnostics);
++                    }
+                     bitmap = rendered.bitmap;
+                     if (output.jpeg) {
+-                        if (settings.perspective == M10RJpegSettings.Perspective.JPEG)
++                        if (settings.perspective == M10RJpegSettings.Perspective.JPEG) {
++                            if (timing != null) timing.perspectiveBegin = SystemClock.elapsedRealtimeNanos();
+                             bitmap = M10RPerspectiveJpeg.apply(bitmap, frame, guide, rotation, rendered.diagnostics);
++                            if (timing != null) timing.perspectiveEnd = SystemClock.elapsedRealtimeNanos();
++                        }
+                         try {
+-                            galleryNotified = saveJpeg(rawPath, bitmap, settings, result, request, events);
++                            galleryNotified = saveJpeg(rawPath, bitmap, settings, result, request, events, timing);
+                             jpgSaved = true;
+                         } catch (Exception failure) {
+                             Log.e("M10RSave", "JPEG publication failed", failure);
++                            if (timing != null) timing.error(failure.toString());
+                             ticket.reason(M9SaveStatus.JPEG, failure);
+                         }
+                     }
+                     if (output.dng) {
+-                        var raw = saveRaw(rawPath, frame, camera, result, request, rotation, rendered, bitmap);
++                        if (timing != null) timing.rawBegin = SystemClock.elapsedRealtimeNanos();
++                        var raw = saveRaw(rawPath, frame, camera, result, request, rotation, rendered, bitmap, timing);
++                        if (timing != null) timing.error(raw.lookFailure());
+                         lookSaved = raw.profiled();
+                         ticket.reason(M9SaveStatus.PROFILE, raw.lookFailure());
+                         dngSaved = true;
+                         galleryNotified &= announceSaved(events, raw.path(), false);
+                     }
+                 } catch (Exception | LinkageError | OutOfMemoryError failure) {
++                    if (timing != null) timing.error(failure.toString());
+                     Log.e("M10RSave", "M10-R photograph failed", failure);
+                     // SAVEREASON394: whichever requested output this left unsaved.
+                     ticket.reason(M9SaveStatus.JPEG, failure).reason(M9SaveStatus.DNG, failure);
+                 } finally {
+                     if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
+                     try { frame.close(); }
+-                    finally { ticket.complete(jpgSaved, dngSaved, lookSaved, false, galleryNotified); }
++                    finally {
++                        ticket.complete(jpgSaved, dngSaved, lookSaved, false, galleryNotified);
++                        if (timing != null) timing.finish(jpgSaved, dngSaved, lookSaved, false);
++                    }
+                 }
+             });
+             if (snapshot.drive != null) { snapshot.drive.cameraAvailable(); snapshot.drive.captured(); }
+@@ -78,6 +100,10 @@ public final class M10RSaveJob {
+             frame.close();
+             ticket.fail(M9SaveStatus.QUEUE);
+             if (snapshot.drive != null) snapshot.drive.failed();
++            if (timing != null) {
++                timing.error("Render queue rejected capture");
++                timing.finish(false, false, false, true);
++            }
+         }
+     }
+ 
+@@ -92,15 +118,18 @@ public final class M10RSaveJob {
+     }
+ 
+     private static boolean saveJpeg(Path rawPath, Bitmap bitmap, M10RJpegSettings settings, CaptureResult result,
+-            CaptureRequest request, ProcessingEventsListener events) throws IOException {
++            CaptureRequest request, ProcessingEventsListener events, M10RCaptureTiming timing) throws IOException {
+         String name = rawPath.getFileName().toString();
+         Path dest = rawPath.resolveSibling(name.substring(0, name.lastIndexOf('.')) + ".jpg");
++        if (timing != null) timing.jpegReserveBegin = SystemClock.elapsedRealtimeNanos();
+         M9PendingJpeg pending = M9PendingJpeg.create(dest, PhotonCamera.getAppContext().getContentResolver());
+         boolean published = false;
+         try {
++            if (timing != null) timing.jpegBegin = SystemClock.elapsedRealtimeNanos();
+             try (OutputStream out = pending.openOutput()) {
+                 if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 97, out)) throw new IOException("JPEG encoder failed");
+             }
++            if (timing != null) timing.jpegEncoded = SystemClock.elapsedRealtimeNanos();
+             try (ParcelFileDescriptor fd = pending.openExifDescriptor()) {
+                 var exif = fd == null ? new ExifInterface(pending.legacyFile.toString()) : new ExifInterface(fd.getFileDescriptor());
+                 var data = ParseExif.parse(result, request);
+@@ -122,8 +151,10 @@ public final class M10RSaveJob {
+                 exif.setAttribute(ExifInterface.TAG_SATURATION, Integer.toString(settings.colourSaturation.exifValue));
+                 exif.saveAttributes();
+             }
++            if (timing != null) timing.jpegExifDone = SystemClock.elapsedRealtimeNanos();
+             Path path = pending.publish();
+             published = true;
++            if (timing != null) timing.jpegPublished(path);
+             return announceSaved(events, path, pending.indexedByMediaStore());
+         } finally {
+             if (!published) pending.discard(new IOException("Incomplete M10-R JPEG"));
+@@ -133,7 +164,8 @@ public final class M10RSaveJob {
+     private record SavedRaw(Path path, boolean profiled, String lookFailure) {}
+ 
+     private static SavedRaw saveRaw(Path target, ImageFrame frame, CameraCharacteristics camera, CaptureResult result,
+-            CaptureRequest request, int rotation, M10RNativeRenderer.Result rendered, Bitmap finished) throws IOException {
++            CaptureRequest request, int rotation, M10RNativeRenderer.Result rendered, Bitmap finished,
++            M10RCaptureTiming timing) throws IOException {
+         M10RPhotoDngProfile profile=rendered.dngProfile;
+         if (profile == null || !profile.matches(frame.timestamp,result.get(CaptureResult.SENSOR_TIMESTAMP),result.getFrameNumber()))
+             throw new IOException("M10-R RAW calibration does not match the exposure");
+@@ -151,6 +183,7 @@ public final class M10RSaveJob {
+         if (finished != null && !finished.isRecycled()) finished.recycle();
+         Path staging = M9DngPublication.createStagingFile(target);
+         try {
++            if (timing != null) timing.rawWriteBegin = SystemClock.elapsedRealtimeNanos();
+             var creator = new DngCreator();
+             try (OutputStream out = Files.newOutputStream(staging)) {
+                 creator.setParameters(p);
+@@ -165,6 +198,7 @@ public final class M10RSaveJob {
+                 creator.setCompression(false);
+                 creator.writeBuffer(out, frame.buffer.duplicate(), frame.width, frame.height, frame.perspectiveDng);
+             } finally { creator.close(); }
++            if (timing != null) timing.rawWritten = SystemClock.elapsedRealtimeNanos();
+             boolean profiled=false;
+             String lookFailure=null;
+             try {
+@@ -177,7 +211,10 @@ public final class M10RSaveJob {
+                 Log.e("M10RSave","Saving the recoverable sensor RAW after profile export failed",failure);
+                 lookFailure=failure.toString();
+             }
+-            return new SavedRaw(M9DngPublication.publishStagedDng(staging, target),profiled,lookFailure);
++            if (timing != null) timing.profileDone = SystemClock.elapsedRealtimeNanos();
++            Path published = M9DngPublication.publishStagedDng(staging, target);
++            if (timing != null) timing.rawPublished(published);
++            return new SavedRaw(published,profiled,lookFailure);
+         } catch (IOException | RuntimeException | Error failure) {
+             Files.deleteIfExists(staging);
+             throw failure;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryTimingWriter.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryTimingWriter.java
+index dfbadf5666c32d6f7ef71dd8d647bfadcda46d5d..4915406b837435e5f6dcb6ed915a5b9578820a5b 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryTimingWriter.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryTimingWriter.java
+@@ -13,8 +13,9 @@ import org.json.JSONObject;
+ import java.io.OutputStream;
+ import java.nio.charset.StandardCharsets;
+ import java.nio.file.Path;
+-import java.util.concurrent.ExecutorService;
+ import java.util.concurrent.Executors;
++import java.util.concurrent.ScheduledExecutorService;
++import java.util.concurrent.TimeUnit;
+ import java.util.concurrent.ThreadFactory;
+ 
+ /** Capture-specific PRIMARY2.4 QUEUE1B + TIMINGFREEZE1A + DNGASYNC1A timing sidecar. */
+@@ -33,11 +34,29 @@ public final class M9PrimaryTimingWriter {
+     // this storage executor. DNGASYNC1A changes the thread that reaches that freeze:
+     // normally M9PrimaryDngIO after final DNG status is known; bounded fallback may
+     // freeze on M9PrimaryRenderer. SAF persistence is never performed on either owner.
+-    private static final ExecutorService TIMING_WRITER =
+-            Executors.newSingleThreadExecutor(TIMING_THREAD_FACTORY);
++    private static final ScheduledExecutorService TIMING_WRITER =
++            Executors.newSingleThreadScheduledExecutor(TIMING_THREAD_FACTORY);
+ 
+     private M9PrimaryTimingWriter() {}
+ 
++    /** Save the small M10-R metadata payload on the same storage worker as other PRIMARY sidecars. */
++    static void writeM10RTimingAsync(Path path, java.util.concurrent.Callable<JSONObject> payload, long delayMs) {
++        try {
++            TIMING_WRITER.schedule(() -> {
++                try {
++                    if (M9OutputSettings.diagnosticsEnabled()) {
++                        byte[] bytes = payload.call().toString().getBytes(StandardCharsets.UTF_8);
++                        persistFrozen(new FrozenTiming(path, bytes));
++                    }
++                } catch (Exception | OutOfMemoryError failure) {
++                    Log.w(TAG, "Could not export M10-R capture timing", failure);
++                }
++            }, delayMs, TimeUnit.MILLISECONDS);
++        } catch (RuntimeException | OutOfMemoryError unavailable) {
++            Log.w(TAG, "Could not schedule M10-R capture timing", unavailable);
++        }
++    }
++
+     private static final class FrozenTiming {
+         final Path timingPath;
+         final byte[] bytes;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
+index d4258482bb16b184b21c69855e3961f1ea9c3114..f760a0c512ad8ceee1f4dcd8dd4efffcddadab6d 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
+@@ -60,9 +60,11 @@ public class DefaultSaver extends SaverImplementation {
+                 } finally {
+                     bufferLock = false;
+                 }
++                if (captureSettings.m10rTiming != null) captureSettings.m10rTiming.rawHandedOff();
+                 Path path = M9CapturePathAllocator.allocate(ImagePath.newDNGFilePath(), captureSettings.profile);
+                 com.particlesdevs.photoncamera.m9.render.M10RSaveJob.enqueue(path, frame, characteristics,
+                         captureResult, captureRequest, cameraRotation, captureSettings, processingEventsListener);
++                if (captureSettings.m10rTiming != null) captureSettings.m10rTiming.captureReleased();
+                 processingEventsListener.onProcessingFinished("M10-R capture released");
+                 return;
+             }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/renderprofile/ProfileCapture.java b/app/src/main/java/com/particlesdevs/photoncamera/renderprofile/ProfileCapture.java
+index 3d65726c2fd3d182c317596ba26b3ca4f3743d02..4f895634646f962e77d4e5d119f0a56a43c12cbf 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/renderprofile/ProfileCapture.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/renderprofile/ProfileCapture.java
+@@ -2,6 +2,8 @@ package com.particlesdevs.photoncamera.renderprofile;
+ 
+ import android.hardware.camera2.CaptureRequest;
+ import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.m9.M9OutputSettings;
++import com.particlesdevs.photoncamera.m9.render.M10RCaptureTiming;
+ import java.util.Collections;
+ import java.util.HashMap;
+ import java.util.Map;
+@@ -29,6 +31,7 @@ public final class ProfileCapture {
+ 
+     public static final class Snapshot {
+         public final RenderProfile profile;
++        public final M10RCaptureTiming m10rTiming;
+         public final com.particlesdevs.photoncamera.m10r.M10RDrive.Frame drive;
+         private final Map<String, Object> values;
+         public Snapshot(RenderProfile profile, Map<String, ?> values) {
+@@ -46,6 +49,8 @@ public final class ProfileCapture {
+                     copied.put(entry.getKey(), value);
+             }
+             this.values = Collections.unmodifiableMap(copied);
++            this.m10rTiming = profile == RenderProfile.M10R && bool(M9OutputSettings.DIAGNOSTICS_KEY, false)
++                    ? new M10RCaptureTiming() : null;
+         }
+         public String string(String key, String fallback) {
+             Object value = values.get(key);
+diff --git a/app/src/main/res/xml/preferences_m10r.xml b/app/src/main/res/xml/preferences_m10r.xml
+index df51b0615b3fb7ddd927299c7f395fecd89285a7..6022c9018f34636555b332bd746b4c5ad7f1369c 100644
+--- a/app/src/main/res/xml/preferences_m10r.xml
++++ b/app/src/main/res/xml/preferences_m10r.xml
+@@ -51,6 +51,10 @@
+     <ListPreference android:key="pref_m10r_clip_high" android:title="@string/port_clip_high_title" android:dialogTitle="@string/port_clip_high_title" android:entries="@array/port_clip_high" android:entryValues="@array/port_clip_high" android:defaultValue="255" app:useSimpleSummaryProvider="true" android:layout="@layout/preference_with_margin" />
+   </PreferenceScreen>
+   <PreferenceScreen android:key="pref_m9_advanced_screen" android:title="@string/m9_menu_advanced" android:layout="@layout/preference_with_margin" android:icon="@drawable/ic_tune_black_24dp" android:orderingFromXml="true">
++    <PreferenceCategory android:key="pref_m9_diagnostics_category" android:title="@string/m9_menu_diagnostics" android:layout="@layout/preference_category_layout">
++      <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_save_diagnostic_files" android:title="@string/m9_save_diagnostic_files_title" android:summary="@string/m9_save_diagnostic_files_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
++      <Preference android:key="pref_export_tracking_trace" android:title="@string/m9_export_tracking_trace" android:persistent="false" android:layout="@layout/preference_with_margin" />
++    </PreferenceCategory>
+     <PreferenceCategory android:layout="@layout/preference_category_layout" android:key="@string/pref_category_backup_restore" android:title="@string/backup_restore">
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.BackupPreferences android:icon="@drawable/ic_save" android:layout="@layout/preference_with_margin" android:title="@string/backup" android:key="@string/pref_backup_preferences_key" />
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.RestorePreference android:icon="@drawable/ic_restore" android:layout="@layout/preference_with_margin" android:title="@string/restore" android:key="@string/pref_restore_preferences_key" />
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRawSaveTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRawSaveTest.java
+index a2d4977cc7ec8d0e77205d663b35628a3e0a61e7..6c91be0146f55f032c87e385e2d7aea94b567144 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRawSaveTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRawSaveTest.java
+@@ -19,6 +19,8 @@ import androidx.exifinterface.media.ExifInterface;
+ 
+ import com.particlesdevs.photoncamera.api.ParseExif;
+ import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.m9.M9DiagnosticBurstSpool;
++import com.particlesdevs.photoncamera.m9.M9OutputSettings;
+ import com.particlesdevs.photoncamera.m9.M9SaveFeedback;
+ import com.particlesdevs.photoncamera.m9.M9SaveStatus;
+ import com.particlesdevs.photoncamera.m9.render.M10RSaveJob;
+@@ -30,6 +32,8 @@ import com.particlesdevs.photoncamera.processing.render.Parameters;
+ import com.particlesdevs.photoncamera.renderprofile.ProfileCapture;
+ import com.particlesdevs.photoncamera.renderprofile.RenderProfile;
+ 
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import org.json.JSONObject;
+ import org.junit.Before;
+ import org.junit.Rule;
+ import org.junit.Test;
+@@ -46,6 +50,9 @@ import java.nio.ByteBuffer;
+ import java.nio.file.Files;
+ import java.nio.file.Path;
+ import java.util.Collections;
++import java.util.Map;
++import java.util.concurrent.TimeUnit;
++import java.util.function.BooleanSupplier;
+ 
+ import static org.junit.Assert.*;
+ import static org.mockito.Mockito.*;
+@@ -154,17 +161,139 @@ public class M10RRawSaveTest {
+     }
+ 
+     @Test public void pairedCaptureKeepsAnIndexedJpegWhenTheRawCannotBeWritten() throws Exception {
+-        checkPairedSave(true, false, M9SaveStatus.DNG);
++        checkJpegSave(target(), frame, true, false, M9SaveStatus.DNG, true, false);
+     }
+ 
+     @Test public void thumbnailCallbackCannotUndoAnAlreadyIndexedJpeg() throws Exception {
+-        checkPairedSave(false, true, 0);
++        checkJpegSave(target(), frame, false, true, 0, true, false);
+     }
+ 
+-    private void checkPairedSave(boolean wrongFrame, boolean thumbnailFails, int expectedIssues) throws Exception {
+-        var pair = new ProfileCapture.Snapshot(RenderProfile.M10R, Collections.singletonMap("pref_save_raw_key", "1"));
++    @Test
++    @Config(shadows = {TestDngEncoder.class, DiagnosticCamera.class})
++    public void separateShotsExportJpegAndPartialPairTimingWithTheirOwnNames() throws Exception {
++        Path first = target();
++        Path second = first.resolveSibling("IMG_20261203_172301_m10r.dng");
++        try (var diagnostics = new PublicReports()) {
++            checkJpegSave(first, frame, false, false, 0, false, true);
++            when(result.getFrameNumber()).thenReturn(FRAME + 1);
++            ImageFrame next = ImageFrame.borrowedRaw16(ByteBuffer.allocateDirect(24 * 32 * 2), 32, 24, TIMESTAMP);
++            checkJpegSave(second, next, true, false, M9SaveStatus.DNG, true, true);
++            JSONObject jpeg = diagnostics.read(first);
++            JSONObject pair = diagnostics.read(second);
++            assertEquals(FRAME, jpeg.getLong("frameNumber"));
++            assertEquals(FRAME + 1, pair.getLong("frameNumber"));
++            assertTrue(jpeg.getBoolean("jpegSaved"));
++            assertFalse(jpeg.getBoolean("dngRequested"));
++            assertTrue(jpeg.isNull("error"));
++            assertTrue(pair.getBoolean("jpegSaved"));
++            assertTrue(pair.getBoolean("dngRequested"));
++            assertFalse(pair.getBoolean("dngSaved"));
++            assertTrue(pair.isNull("dngFilename"));
++            assertFalse(pair.isNull("error"));
++            for (JSONObject report : new JSONObject[]{jpeg, pair}) {
++                assertTrue(report.getBoolean("jpegRequested"));
++                assertNotNull(report.getJSONObject("rendererDiagnostics"));
++                JSONObject times = report.getJSONObject("timingMs");
++                for (String key : new String[]{"queueWait", "render", "jpegEncodeAndWrite", "jpegExif", "jpegPublish"})
++                    assertTrue(key, times.getDouble(key) >= 0);
++                assertTrue(times.isNull("dngPublish"));
++            }
++            // A mismatched result cannot supply a sensor timestamp for this RAW.
++            assertFalse(pair.getBoolean("rawTimestampMatchesResult"));
++            assertTrue(pair.getJSONObject("timingMs").isNull("admissionToExposureStart"));
++        }
++    }
++
++    @Test
++    @Config(shadows = {TestDngEncoder.class, DiagnosticCamera.class})
++    public void rawOnlyReportRecordsSensorTimingAndSkipsFrozenOffShot() throws Exception {
++        Path off = target();
++        Path on = off.resolveSibling("IMG_20261203_172301_m10r.dng");
++        try (var diagnostics = new PublicReports()) {
++            assertNull(snapshot.m10rTiming);
++            assertEquals(0, save(off).issues);
++            var selected = new ProfileCapture.Snapshot(RenderProfile.M10R,
++                    Map.of("pref_save_raw_key", "2", M9OutputSettings.DIAGNOSTICS_KEY, "1"));
++            ProfileCapture.bind(request, selected);
++            // The REALTIME sensor and elapsed-realtime admission clock can be subtracted.
++            when(camera.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE))
++                    .thenReturn(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME);
++            org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(1));
++            selected.m10rTiming.shutter(TIMESTAMP - 8_000_000, TIMESTAMP - 5_000_000, TIMESTAMP - 1_000_000);
++            selected.m10rTiming.captureStarted(FRAME, TIMESTAMP);
++            selected.m10rTiming.rawHandedOff();
++            ImageFrame next = ImageFrame.borrowedRaw16(ByteBuffer.allocateDirect(24 * 32 * 2), 32, 24, TIMESTAMP);
++            assertEquals(0, save(on, next).issues);
++            selected.m10rTiming.captureReleased();
++            selected.m10rTiming.controllerGateOpened();
++            JSONObject report = diagnostics.read(on);
++            assertTrue(report.getBoolean("dngSaved"));
++            assertTrue(report.getBoolean("lookSaved"));
++            assertFalse(report.getBoolean("jpegRequested"));
++            assertTrue(report.isNull("jpegFilename"));
++            JSONObject times = report.getJSONObject("timingMs");
++            assertEquals(3.0, times.getDouble("dispatchToAdmission"), 0);
++            assertEquals(8.0, times.getDouble("dispatchToExposureStart"), 0);
++            assertTrue(times.getDouble("dispatchToControllerGateOpen") >= times.getDouble("dispatchToAdmission"));
++            assertEquals(5.0, times.getDouble("admissionToExposureStart"), 0);
++            assertEquals(1.0, times.getDouble("handlerToExposureStart"), 0);
++            assertTrue(times.getDouble("admissionToCaptureReleaseSignal") >= times.getDouble("admissionToRawHandoff"));
++            assertTrue(times.getDouble("dngWrite") >= 0);
++            assertTrue(times.isNull("jpegEncodeAndWrite"));
++            assertFalse(Files.exists(diagnostics.path(off)));
++            assertArrayEquals(Files.readAllBytes(off), Files.readAllBytes(on));
++        }
++    }
++
++    /** Keep the real timing and export executors, whose preference checks run on different threads. */
++    @Implements(value = PhotonCamera.class, isInAndroidSdk = false)
++    public static class DiagnosticCamera {
++        static Context context;
++        static SettingsManager settings;
++        @Implementation protected static Context getAppContext() { return context; }
++        @Implementation protected static SettingsManager getSettingsManagerStatic() { return settings; }
++    }
++
++    private class PublicReports implements AutoCloseable {
++        PublicReports() throws Exception {
++            DiagnosticCamera.context = mock(Context.class);
++            when(DiagnosticCamera.context.getFilesDir()).thenReturn(files.getRoot());
++            DiagnosticCamera.settings = mock(SettingsManager.class);
++            when(DiagnosticCamera.settings.getBoolean(SettingsManager.SCOPE_GLOBAL, M9OutputSettings.DIAGNOSTICS_KEY, false))
++                    .thenReturn(true);
++            M9DiagnosticBurstSpool.setAppVisible(true);
++            // Let first-launch spool migration finish before staging the test's first capture.
++            await(() -> M9DiagnosticBurstSpool.snapshotJson().optBoolean("spoolResetCompleted"));
++        }
++        Path path(Path capture) {
++            return capture.resolveSibling(capture.getFileName().toString().replace(".dng", "_M10R_PRIMARY.json"));
++        }
++        JSONObject read(Path capture) throws Exception {
++            Path report = path(capture);
++            await(() -> Files.isRegularFile(report) && report.toFile().length() > 0);
++            JSONObject json = new JSONObject(new String(Files.readAllBytes(report), java.nio.charset.StandardCharsets.UTF_8));
++            assertEquals("m9cam.m10r.primary_timing.v1", json.getString("schema"));
++            assertEquals(capture.getFileName().toString(), json.getString("captureAnchor"));
++            assertEquals(32, json.getInt("rawWidth"));
++            assertEquals(24, json.getInt("rawHeight"));
++            return json;
++        }
++        @Override public void close() {
++            M9DiagnosticBurstSpool.setAppVisible(false);
++        }
++    }
++
++    private static void await(BooleanSupplier condition) throws Exception {
++        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
++        while (!condition.getAsBoolean() && System.nanoTime() < deadline) Thread.sleep(10);
++        assertTrue("Diagnostic exporter did not finish", condition.getAsBoolean());
++    }
++
++    private void checkJpegSave(Path target, ImageFrame shot, boolean wrongFrame, boolean thumbnailFails,
++            int expectedIssues, boolean withRaw, boolean diagnostics) throws Exception {
++        var pair = new ProfileCapture.Snapshot(RenderProfile.M10R, Map.of("pref_save_raw_key", withRaw ? "1" : "0",
++                M9OutputSettings.DIAGNOSTICS_KEY, diagnostics ? "1" : "0"));
+         ProfileCapture.bind(request, pair);
+-        Path target = target();
+         Path jpeg = target.resolveSibling(target.getFileName().toString().replace(".dng", ".jpg"));
+         Context context = mock(Context.class);
+         ContentResolver resolver = mock(ContentResolver.class);
+@@ -177,7 +306,7 @@ public class M10RRawSaveTest {
+         when(resolver.update(eq(item), any(ContentValues.class), isNull(), isNull())).thenReturn(1);
+         if (thumbnailFails) doThrow(new IllegalStateException("thumbnail unavailable")).when(events)
+                 .notifyImageSavedStatus(true, jpeg, true);
+-        var colour = M10RNativeRenderer.prepareDng(frame, camera, result, request);
++        var colour = M10RNativeRenderer.prepareDng(shot, camera, result, request);
+         var bitmap = Bitmap.createBitmap(32, 24, Bitmap.Config.ARGB_8888);
+         TestDngEncoder.finished = bitmap;
+         TestDngEncoder.finishedFreedAtWrite = false;
+@@ -187,27 +316,29 @@ public class M10RRawSaveTest {
+              var exif = mockStatic(ParseExif.class); var descriptors = mockConstruction(ExifInterface.class)) {
+             app.when(PhotonCamera::getAppContext).thenReturn(context);
+             exif.when(() -> ParseExif.parse(result, request)).thenReturn(new ParseExif.ExifData());
+-            renderer.when(() -> M10RNativeRenderer.render(frame, camera, result, request, 0)).thenReturn(render);
+-            assertEquals(expectedIssues, save(target).issues);
++            renderer.when(() -> M10RNativeRenderer.render(shot, camera, result, request, 0)).thenReturn(render);
++            assertEquals(expectedIssues, save(target, shot).issues);
+         }
+         assertTrue(Files.size(jpeg) > 0);
+         verify(events).notifyImageSavedStatus(true, jpeg, true);
+-        assertEquals(!wrongFrame, Files.exists(target));
++        assertEquals(withRaw && !wrongFrame, Files.exists(target));
+         // LARGERAW381: the finished pixels are freed once the JPEG is out, before the DNG write.
+-        assertEquals(!wrongFrame, TestDngEncoder.finishedFreedAtWrite);
++        assertEquals(withRaw && !wrongFrame, TestDngEncoder.finishedFreedAtWrite);
+         TestDngEncoder.finished = null;
+     }
+ 
+     private Path target() { return files.getRoot().toPath().resolve("IMG_20261203_172300_m10r.dng"); }
+ 
+-    private M9SaveStatus.Snapshot save(Path target) {
++    private M9SaveStatus.Snapshot save(Path target) { return save(target, frame); }
++
++    private M9SaveStatus.Snapshot save(Path target, ImageFrame shot) {
+         try (var queue = mockStatic(M9PrimaryRenderQueue.class); var feedback = mockStatic(M9SaveFeedback.class);
+              var parameters = mockConstruction(Parameters.class); var profiles = mockConstruction(M10RDngLook.class)) {
+             queue.when(() -> M9PrimaryRenderQueue.executeCameraRender(any())).thenAnswer(task -> {
+                 task.<Runnable>getArgument(0).run();
+                 return null;
+             });
+-            M10RSaveJob.enqueue(target, frame, camera, result, request, 0, ProfileCapture.forRequest(request), events);
++            M10RSaveJob.enqueue(target, shot, camera, result, request, 0, ProfileCapture.forRequest(request), events);
+             assertEquals(0, M9SaveStatus.INSTANCE.snapshot().pending);
+             return M9SaveStatus.INSTANCE.snapshot();
+         }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/renderprofile/M10RDiagnosticPreferenceTest.java b/app/src/test/java/com/particlesdevs/photoncamera/renderprofile/M10RDiagnosticPreferenceTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..18631c061a388f14c08a7bc7d57ae398ba72ee73
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/renderprofile/M10RDiagnosticPreferenceTest.java
+@@ -0,0 +1,62 @@
++package com.particlesdevs.photoncamera.renderprofile;
++
++import android.app.Application;
++import android.content.Context;
++import androidx.preference.Preference;
++import androidx.preference.PreferenceCategory;
++import androidx.preference.PreferenceManager;
++import androidx.preference.PreferenceScreen;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.m9.M9OutputSettings;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.annotation.Config;
++
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class M10RDiagnosticPreferenceTest {
++    @Test public void m10rMenuSwitchFreezesItsValueAtCapture() {
++        Application context = RuntimeEnvironment.getApplication();
++        try (var app = mockStatic(PhotonCamera.class)) {
++            app.when(PhotonCamera::getResourcesStatic).thenReturn(context.getResources());
++            app.when(PhotonCamera::getAppContext).thenReturn(context);
++            app.when(() -> PhotonCamera.getStringStatic(anyInt())).thenAnswer(c -> context.getString(c.getArgument(0)));
++            SettingsManager settings = new SettingsManager(context);
++            settings.getDefaultPreferences().edit().clear().commit();
++            var camera = mock(PhotonCamera.class);
++            when(camera.getSettingsManager()).thenReturn(settings);
++            app.when(() -> PhotonCamera.getInstance(any(Context.class))).thenReturn(camera);
++            app.when(PhotonCamera::getSettingsManagerStatic).thenReturn(settings);
++
++            CameraPorts.select(CameraPorts.M10R);
++            PreferenceScreen menu = new PreferenceManager(context)
++                    .inflateFromResource(context, CameraPorts.selected().settingsMenu, null);
++            PreferenceScreen advanced = menu.findPreference("pref_m9_advanced_screen");
++            assertNotNull(advanced);
++            PreferenceCategory diagnostics = advanced.findPreference("pref_m9_diagnostics_category");
++            assertNotNull(diagnostics);
++            ManagedSwitchPreference toggle = diagnostics.findPreference(M9OutputSettings.DIAGNOSTICS_KEY);
++            assertNotNull(toggle);
++            Preference export = diagnostics.findPreference("pref_export_tracking_trace");
++            assertNotNull(export);
++            assertFalse(export.isPersistent());
++            assertFalse(toggle.isChecked());
++
++            toggle.setChecked(true);
++            var enabledShot = ProfileCapture.freeze();
++            toggle.setChecked(false);
++            var disabledShot = ProfileCapture.freeze();
++            CameraPorts.select(CameraPorts.MONOCHROM);
++            assertEquals(RenderProfile.M10R, enabledShot.profile);
++            assertTrue(enabledShot.bool(M9OutputSettings.DIAGNOSTICS_KEY, false));
++            assertFalse(disabledShot.bool(M9OutputSettings.DIAGNOSTICS_KEY, true));
++        }
++    }
++}
