@@ -119,6 +119,12 @@ if __name__ == "__main__":
                       M10RSaveBenchmarkTest=3, M10RBenchmarkPixelsTest=3)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkResourcesTest.java").is_file():
         SUITES.update(M10RBenchmarkResourcesTest=3, M10RBenchmarkRunnerTest=9)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkThreadCpuTest.java").is_file():
+        SUITES.update(
+            M10RBenchmarkPreviewTest=6,
+            M10RBenchmarkRunnerTest=16,
+            M10RBenchmarkThreadCpuTest=3,
+        )
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/CameraStartupTest.java").is_file():
         SUITES["CameraStartupTest"] = 7
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/StillRawResolutionTest.java").is_file():
