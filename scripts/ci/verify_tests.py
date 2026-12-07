@@ -234,6 +234,8 @@ if __name__ == "__main__":
             M10RSceneSearchCadenceTest=4,
             M10RTrackingPreviewTest=7,
         )
+    if (args.source / "app/src/main/java/com/particlesdevs/photoncamera/control/subject/SceneSearchRejection.java").is_file():
+        SUITES.update(M10RBenchmarkRunnerTest=33, M10RSceneSearchCadenceTest=7)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
