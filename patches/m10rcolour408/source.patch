@@ -1,0 +1,290 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index adbd63672b0ad4bd404f05f9bc248d19efd78db1..987d9087e36ee1b7d78b01fb815864a600b72d47 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27407
++        versionCode 27408
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.07-m10r-detail-buffers'
++        versionName '4.08-m10r-colour-timing'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.07_M10RDetailBuffers-${variant.name}.apk"
++            outputFileName = "M9Cam_4.08_M10RColourTiming-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/cpp/m10r/m10rColour3I.cpp b/app/src/main/cpp/m10r/m10rColour3I.cpp
+index 050aa292b0ab0f47dc548fe809e06a794833a0c5..21445431b4f4effd83075d0b6cf8ff3029eccf4c 100644
+--- a/app/src/main/cpp/m10r/m10rColour3I.cpp
++++ b/app/src/main/cpp/m10r/m10rColour3I.cpp
+@@ -9,6 +9,8 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdint>
++#include <memory>
++#include <new>
+ #include <thread>
+ #include <vector>
+ 
+@@ -45,6 +47,28 @@ inline int medium(int x, const jint* tone) {
+     return static_cast<int>(p >> 15);
+ }
+ 
++inline double scaledInput(uint16_t value, double inverseStorageScale) {
++    return value / 65535.0 * inverseStorageScale;
++}
++
++inline double mappedLuma(int code, const jint* tone) {
++    return medium(code, tone) / static_cast<double>(INPUT_MAX);
++}
++
++// Values depend on this tile's storage scale and tone curve. Workers only read
++// the completed tables. Short tiles and low-memory calls use the same formulas directly.
++struct ColourInputTables {
++    std::array<double, 1 << 16> scaled;
++    std::array<double, INPUT_MAX + 1> luma;
++
++    ColourInputTables(double inverseStorageScale, const jint* tone) {
++        for (size_t i = 0; i < scaled.size(); ++i)
++            scaled[i] = scaledInput(static_cast<uint16_t>(i), inverseStorageScale);
++        for (int i = 0; i <= INPUT_MAX; ++i)
++            luma[i] = mappedLuma(i, tone);
++    }
++};
++
+ inline int dg(int x, const jint* table, Counts& c) {
+     int xx = x;
+     if (xx < 0) { c.v[6]++; xx = 0; }
+@@ -124,6 +148,11 @@ Java_com_particlesdevs_photoncamera_m10r_M10RColour3I_nativeProcessTile(
+ 
+     jint* tone = env->GetIntArrayElements(jtone, nullptr);
+     jint* dgt = env->GetIntArrayElements(jdg, nullptr);
++    std::unique_ptr<const ColourInputTables> tables;
++    if (pixels >= (1 << 16) && tone && dgt) {
++        tables.reset(new (std::nothrow) ColourInputTables(inverseStorageScale, tone));
++    }
++
+     auto* rgb = static_cast<jshort*>(env->GetPrimitiveArrayCritical(jrgb, nullptr));
+     auto* argb = static_cast<jint*>(env->GetPrimitiveArrayCritical(jargb, nullptr));
+     if (!tone || !dgt || !rgb || !argb) {
+@@ -144,14 +173,14 @@ Java_com_particlesdevs_photoncamera_m10r_M10RColour3I_nativeProcessTile(
+     workers.reserve(static_cast<size_t>(nthreads));
+ 
+     std::vector<std::array<int64_t,2>> cacheCounts(static_cast<size_t>(nthreads));
+-    auto work = [&](int tid, int begin, int end) {
++    auto work = [&](int tid, int begin, int end, auto input, auto luma) {
+         Counts& cnt = local[static_cast<size_t>(tid)];
+         m10r_tonecache3i::Cache toneCache;
+         for (int i = begin; i < end; ++i) {
+             const int o = i * 3;
+-            const double sr = static_cast<uint16_t>(rgb[o]) / 65535.0 * inverseStorageScale;
+-            const double sg = static_cast<uint16_t>(rgb[o+1]) / 65535.0 * inverseStorageScale;
+-            const double sb = static_cast<uint16_t>(rgb[o+2]) / 65535.0 * inverseStorageScale;
++            const double sr = input(static_cast<uint16_t>(rgb[o]));
++            const double sg = input(static_cast<uint16_t>(rgb[o+1]));
++            const double sb = input(static_cast<uint16_t>(rgb[o+2]));
+ 
+             double tr = src[0]*sr + src[1]*sg + src[2]*sb;
+             double tg = src[3]*sr + src[4]*sg + src[5]*sb;
+@@ -171,8 +200,7 @@ Java_com_particlesdevs_photoncamera_m10r_M10RColour3I_nativeProcessTile(
+             // strongly favors Ya (post-RGB nonlinear luminance) for main output.
+             const double ytc = (1024.0*lr + 2661.0*lg + 410.0*lb) / 4096.0;
+             const int xy = toneInput(ytc, cnt);
+-            const int my = medium(xy, tone);
+-            const double toneY = my / static_cast<double>(INPUT_MAX);
++            const double toneY = luma(xy);
+             const double toneGain = ytc > 1.0e-12 ? toneY / ytc : 0.0;
+ 
+             const double toneR = lr * toneGain;
+@@ -223,11 +251,22 @@ Java_com_particlesdevs_photoncamera_m10r_M10RColour3I_nativeProcessTile(
+         cacheCounts[tid] = {static_cast<int64_t>(toneCache.hits), static_cast<int64_t>(toneCache.misses)};
+     };
+ 
++    // Select once per worker so the inner pixel loop has no lookup-mode branch.
++    auto run = [&](int tid, int begin, int end) {
++        if (tables) {
++            work(tid, begin, end, [&](uint16_t code) { return tables->scaled[code]; },
++                    [&](int code) { return tables->luma[code]; });
++        } else {
++            work(tid, begin, end, [&](uint16_t code) { return scaledInput(code, inverseStorageScale); },
++                    [&](int code) { return mappedLuma(code, tone); });
++        }
++    };
++
+     const auto setupDone = Clock::now();
+     int begin = 0;
+     for (int t = 0; t < nthreads; ++t) {
+         int end = (t == nthreads - 1) ? pixels : static_cast<int>((static_cast<int64_t>(pixels) * (t + 1)) / nthreads);
+-        workers.emplace_back(work, t, begin, end);
++        workers.emplace_back(run, t, begin, end);
+         begin = end;
+     }
+     for (auto& th : workers) th.join();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 6570ad824917865fb3fb97484547a5c83caa1e4b..72875ecf52060fa0716b49ae8e58e105b916bf08 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -5209,8 +5209,12 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     "Camera capture timed out. Please try again.");
+             if (!isCurrentStill(attempt)) return;
+         }
+-        try { session.captureBurst(requests, callback, mBackgroundHandler); }
+-        catch (CameraAccessException | RuntimeException e) {
++        final var timing = attempt == null ? null : attempt.m10rTiming;
++        try {
++            long callBeginNs = timing == null ? 0 : SystemClock.elapsedRealtimeNanos();
++            session.captureBurst(requests, callback, mBackgroundHandler);
++            if (timing != null) timing.stillRequestSubmitted(callBeginNs);
++        } catch (CameraAccessException | RuntimeException e) {
+             if (attempt == null) throw e;
+             failRawSubmission(attempt, "Camera could not submit the photograph. Please try again.");
+         }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java
+index 5154d849bafbf89f497ec7ca222399052a503135..65944e726d3282678271820736f0726fecd676a0 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java
+@@ -15,6 +15,7 @@ import org.json.JSONObject;
+ /** A single opted-in shutter owns these timestamps. No pixel or Camera2 buffer crosses to the exporter. */
+ public final class M10RCaptureTiming {
+     private long dispatch, admission, handler, gateOpen, callbackFrame = -1, callbackSensor, callbackReceived;
++    private long stillRequestSubmit;
+     private long rawHandoff, release, frameNumber = -1, sensorTimestamp;
+     private boolean sensorRealtime, matchingRaw;
+     private boolean awaitRelease;
+@@ -44,6 +45,11 @@ public final class M10RCaptureTiming {
+         callbackReceived = SystemClock.elapsedRealtimeNanos();
+     }
+ 
++    /** Entry to the successful Camera2 still submission, in elapsed-realtime nanoseconds. */
++    public synchronized void stillRequestSubmitted(long callBeginNs) {
++        stillRequestSubmit = callBeginNs;
++    }
++
+     public synchronized void rawHandedOff() {
+         rawHandoff = SystemClock.elapsedRealtimeNanos();
+         awaitRelease = true;
+@@ -153,6 +159,10 @@ public final class M10RCaptureTiming {
+                 ? callbackReceived : 0;
+         JSONObject times = new JSONObject()
+                 .put("dispatchToAdmission", interval(dispatch, admission))
++                .put("dispatchToStillRequestSubmit", interval(dispatch, stillRequestSubmit))
++                .put("handlerToStillRequestSubmit", interval(handler, stillRequestSubmit))
++                .put("stillRequestSubmitToExposureStart", interval(stillRequestSubmit, exposure))
++                .put("stillRequestSubmitToCaptureStartedCallback", interval(stillRequestSubmit, callback))
+                 .put("dispatchToExposureStart", interval(dispatch, exposure))
+                 .put("dispatchToCaptureStartedCallback", interval(dispatch, callback))
+                 .put("dispatchToControllerGateOpen", interval(dispatch, gateOpen))
+@@ -193,6 +203,7 @@ public final class M10RCaptureTiming {
+                 .put("hostDispatchElapsedNs", dispatch > 0 ? dispatch : JSONObject.NULL)
+                 .put("admissionElapsedNs", admission > 0 ? admission : JSONObject.NULL)
+                 .put("stillHandlerElapsedNs", handler > 0 ? handler : JSONObject.NULL)
++                .put("stillRequestSubmitElapsedNs", stillRequestSubmit > 0 ? stillRequestSubmit : JSONObject.NULL)
+                 .put("renderBeginElapsedNs", renderBegin > 0 ? renderBegin : JSONObject.NULL)
+                 .put("renderEndElapsedNs", renderEnd > 0 ? renderEnd : JSONObject.NULL)
+                 .put("jpegBeginElapsedNs", jpegBegin > 0 ? jpegBegin : JSONObject.NULL)
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/StillCaptureLifecycleTest.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/StillCaptureLifecycleTest.java
+index 682e1c40ad8f40c787a25f3911ef5d766fc2066f..26ed1f871088dc4f6e17a7ad5593114d2658365a 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/capture/StillCaptureLifecycleTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/StillCaptureLifecycleTest.java
+@@ -8,6 +8,7 @@ import android.os.SystemClock;
+ import com.particlesdevs.photoncamera.api.CameraEventsListener;
+ import com.particlesdevs.photoncamera.app.PhotonCamera;
+ import com.particlesdevs.photoncamera.control.TouchFocus;
++import com.particlesdevs.photoncamera.m9.render.M10RCaptureTiming;
+ import com.particlesdevs.photoncamera.processing.ImageFrame;
+ import com.particlesdevs.photoncamera.processing.ImageSaver;
+ import com.particlesdevs.photoncamera.processing.SaverImplementation;
+@@ -132,9 +133,11 @@ public class StillCaptureLifecycleTest {
+     }
+     @Test public void submissionExceptionRunsTerminalCleanup() throws Exception {
+         StillCaptureAttempt a = begin(); CaptureController.burst = true;
++        a.m10rTiming = mock(M10RCaptureTiming.class);
+         doThrow(new CameraAccessException(CameraAccessException.CAMERA_ERROR))
+                 .when(session).captureBurst(anyList(), any(), any());
+         controller.submitStillBurst(a, session, Collections.singletonList(request), guard(a));
++        verify(a.m10rTiming, never()).stillRequestSubmitted(anyLong());
+         assertFailedOnce();
+     }
+     @Test public void runtimeSubmissionFailureAlsoRecovers() throws Exception {
+@@ -149,7 +152,14 @@ public class StillCaptureLifecycleTest {
+     }
+     @Test public void submissionReplacesFocusDeadlineWithCaptureDeadline() throws Exception {
+         StillCaptureAttempt a = begin();
++        a.m10rTiming = mock(M10RCaptureTiming.class);
++        long before = SystemClock.elapsedRealtimeNanos();
++        doAnswer(call -> {
++            org.robolectric.shadows.ShadowSystemClock.advanceBy(Duration.ofMillis(20));
++            return 7;
++        }).when(session).captureBurst(anyList(), any(), any());
+         controller.submitStillBurst(a, session, Collections.singletonList(request), guard(a));
++        verify(a.m10rTiming).stillRequestSubmitted(before);
+         advance(2500); assertTrue(controller.isCurrentStill(a));
+         advance(8000); assertFailedOnce();
+     }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRawSaveTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRawSaveTest.java
+index 79532551b9fb90a2c8096149c3351375acdf9ff9..88f5d92697b680ff4453de28d18ecc4c596762dd 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRawSaveTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRawSaveTest.java
+@@ -175,6 +175,8 @@ public class M10RRawSaveTest {
+         Path first = target();
+         Path second = first.resolveSibling("IMG_20261203_172301_m10r.dng");
+         try (var diagnostics = new PublicReports()) {
++            when(camera.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE))
++                    .thenReturn(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_UNKNOWN);
+             checkJpegSave(first, frame, false, false, 0, false, true);
+             when(result.getFrameNumber()).thenReturn(FRAME + 1);
+             ImageFrame next = ImageFrame.borrowedRaw16(ByteBuffer.allocateDirect(24 * 32 * 2), 32, 24, TIMESTAMP);
+@@ -183,6 +185,11 @@ public class M10RRawSaveTest {
+             JSONObject pair = diagnostics.read(second);
+             assertEquals(FRAME, jpeg.getLong("frameNumber"));
+             assertEquals(FRAME + 1, pair.getLong("frameNumber"));
++            assertTrue(jpeg.getBoolean("rawTimestampMatchesResult"));
++            assertEquals(TIMESTAMP - 500_000, jpeg.getLong("stillRequestSubmitElapsedNs"));
++            assertTrue(jpeg.getJSONObject("timingMs").isNull("stillRequestSubmitToExposureStart"));
++            assertTrue(pair.isNull("stillRequestSubmitElapsedNs"));
++            assertTrue(pair.getJSONObject("timingMs").isNull("stillRequestSubmitToCaptureStartedCallback"));
+             assertTrue(jpeg.getBoolean("jpegSaved"));
+             assertFalse(jpeg.getBoolean("dngRequested"));
+             assertTrue(jpeg.isNull("error"));
+@@ -221,6 +228,7 @@ public class M10RRawSaveTest {
+                     .thenReturn(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME);
+             org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(1));
+             selected.m10rTiming.shutter(TIMESTAMP - 8_000_000, TIMESTAMP - 5_000_000, TIMESTAMP - 1_000_000);
++            selected.m10rTiming.stillRequestSubmitted(TIMESTAMP - 250_000);
+             selected.m10rTiming.captureStarted(FRAME, TIMESTAMP);
+             selected.m10rTiming.rawHandedOff();
+             ImageFrame next = ImageFrame.borrowedRaw16(ByteBuffer.allocateDirect(24 * 32 * 2), 32, 24, TIMESTAMP);
+@@ -238,6 +246,9 @@ public class M10RRawSaveTest {
+             assertTrue(times.getDouble("dispatchToControllerGateOpen") >= times.getDouble("dispatchToAdmission"));
+             assertEquals(5.0, times.getDouble("admissionToExposureStart"), 0);
+             assertEquals(1.0, times.getDouble("handlerToExposureStart"), 0);
++            assertEquals(7.75, times.getDouble("dispatchToStillRequestSubmit"), 0);
++            assertEquals(0.75, times.getDouble("handlerToStillRequestSubmit"), 0);
++            assertEquals(0.25, times.getDouble("stillRequestSubmitToExposureStart"), 0);
+             assertTrue(times.getDouble("admissionToCaptureReleaseSignal") >= times.getDouble("admissionToRawHandoff"));
+             assertTrue(times.getDouble("dngWrite") >= 0);
+             assertTrue(times.isNull("jpegEncodeAndWrite"));
+@@ -294,6 +305,7 @@ public class M10RRawSaveTest {
+             int expectedIssues, boolean withRaw, boolean diagnostics) throws Exception {
+         var pair = new ProfileCapture.Snapshot(RenderProfile.M10R, Map.of("pref_save_raw_key", withRaw ? "1" : "0",
+                 M9OutputSettings.DIAGNOSTICS_KEY, diagnostics ? "1" : "0"));
++        if (diagnostics && !wrongFrame) pair.m10rTiming.stillRequestSubmitted(TIMESTAMP - 500_000);
+         ProfileCapture.bind(request, pair);
+         Path jpeg = target.resolveSibling(target.getFileName().toString().replace(".dng", ".jpg"));
+         Context context = mock(Context.class);
