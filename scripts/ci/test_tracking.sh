@@ -65,6 +65,9 @@ fi
 if [[ -f "$source_tree/app/src/main/java/com/particlesdevs/photoncamera/control/subject/HeadContinuity.java" ]]; then
   tests+=(patches/headcontinuity1a/host/HeadContinuityTest.java)
 fi
+if [[ -f "$source_tree/app/src/main/java/com/particlesdevs/photoncamera/control/tracking/TapSelectRetry.java" ]]; then
+  tests+=(patches/taptrack409/host/PatchTracker409Test.java patches/taptrack409/host/TapSelectRetryTest.java)
+fi
 javac -Xlint:all -sourcepath "$source_tree/app/src/main/java" -d "$classes" "${tests[@]}"
 for suite in "${tests[@]}"; do
   java -ea -cp "$classes" "$(basename "$suite" .java)"

@@ -1,0 +1,649 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 987d9087e36ee1b7d78b01fb815864a600b72d47..d7ace68619f976510286b49d406b19cc8aa9acc8 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27408
++        versionCode 27409
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.08-m10r-colour-timing'
++        versionName '4.09-tap-tracking'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.08_M10RColourTiming-${variant.name}.apk"
++            outputFileName = "M9Cam_4.09_TapTracking-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/control/tracking/PatchTracker.java b/app/src/main/java/com/particlesdevs/photoncamera/control/tracking/PatchTracker.java
+index 5e4d140815e93d466ab8f9aac5774c6ed03e89ef..f50e0f675ec2db7175178a1a0a301667e6cd7511 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/control/tracking/PatchTracker.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/control/tracking/PatchTracker.java
+@@ -1,38 +1,58 @@
+ package com.particlesdevs.photoncamera.control.tracking;
+ 
+ /**
+- * M9Cam 3.06 — opt-in local textured-patch tracking with limited scale search
+- * and conservative, time-bounded occlusion hold.
++ * M9Cam 4.09 — tap-to-track patch tracker for an object the user taps.
+  *
+- * This is NOT an object detector. The original selection template is never
+- * rewritten from the running preview, preventing gradual visual identity drift.
+- * Only high-confidence, temporally consistent local matches can end a hold.
+- * During hold the caller MUST NOT move the Camera2 AF region.
+- * No AF/AE/AWB requests or camera APIs exist in this class.
++ * Matches a luma plus colour-difference template, so a coloured object on a background of similar
++ * brightness can be tracked. When the tapped spot is too plain or too repetitive at the base
++ * 21x21 size, selection tries 1.6x, 2.4x and 3.4x larger patches around the same point, so a
++ * smooth object is followed by its outline.
++ *
++ * Uniqueness compares the best match with any match more than one patch radius away, and with
++ * any distinct nearer peak (one separated from the best by a correlation valley). Neighbours on
++ * the slope of the same peak are not rivals, so a defocused frame during an AF hunt does not count
++ * as ambiguous.
++ *
++ * The template adapts slowly (12% per confident frame). It is reset to the tapped original
++ * whenever it drifts from it, and a match must still resemble the original to be published.
++ * The search window is centred on the position predicted from recent motion. While matches are
++ * not credible the tracker holds. During a hold the search window follows the best-scoring
++ * candidate, by at most 8 pixels per frame. Tracking resumes only after two consistent, credible
++ * frames. During a hold the caller MUST NOT move the Camera2 AF region. This class makes no AF,
++ * AE, AWB or other camera request.
+  */
+ public final class PatchTracker {
+-    public static final String REVISION = "FOCUSTRACK3A";
+-    private static final int HALF = 10, SIDE = 2 * HALF + 1;
+-    private static final int SEARCH = 22;
+-    private static final int MAX_CANDIDATES = 6500;
++    public static final String REVISION = "FOCUSTRACK409";
++    /** Longest hold without a credible match before the target retires. */
++    public static final long MAX_OCCLUSION_MS = 850;
++    private static final int HALF = 10, SIDE = 2 * HALF + 1, N = SIDE * SIDE;
++    private static final int SEARCH = 22, GRID = 2 * SEARCH + 1;
++    /** Largest move of the held search window per frame: drift, never a jump to a look-alike. */
++    private static final int FOLLOW_STEP = 8;
+     private static final long MAX_FRAME_GAP_MS = 600;
+-    private static final long MAX_OCCLUSION_MS = 850;
+-    private static final float MIN_SCALE = .62f, MAX_SCALE = 1.7f;
+-    private static final float[] RELATIVE_SCALE = {.82f, 1.0f, 1.22f};
+-    private static final double TRACK_MIN = .76, TRACK_GAP = .08;
+-    private static final double RECOVER_MIN = .86, RECOVER_GAP = .115;
+-    private final float[] template = new float[SIDE * SIDE];
+-    private final int[] locX = new int[MAX_CANDIDATES], locY = new int[MAX_CANDIDATES];
+-    private final float[] locScale = new float[MAX_CANDIDATES];
+-    private final double[] locScore = new double[MAX_CANDIDATES];
+-    private int count, width, height, x, y;
+-    // One patch tracker runs on one serial worker; reuse luma storage to avoid GC churn.
+-    private int[] grayscaleScratch;
+-    private float scale = 1f;
++    private static final float[] SIZES = {1f, 1.6f, 2.4f, 3.4f};
++    private static final float[] RELATIVE_SCALE = {.82f, 1.22f};
++    private static final float MAX_SCALE = 4f;
++    private static final double TRACK_MIN = .76, RECOVER_MIN = .86, GAP = .08;
++    private static final double PEAK_PROMINENCE = .1;
++    private static final double MIN_TEXTURE = 64;    // joint variance per sample
++    private static final double CHROMA = .75;        // colour-difference weight against luma
++    private static final double ADAPT = .12, ADAPT_MIN = .86, ADAPT_RESET = .7, IDENTITY_FLOOR = .5;
++    private final float[] original = new float[3 * N], template = new float[3 * N],
++            fresh = new float[3 * N];
++    private final double[][] grid = new double[1 + RELATIVE_SCALE.length][GRID * GRID];
++    private final float[] gridScale = new float[1 + RELATIVE_SCALE.length];
++    private int scales;
++    private int width, height, x, y, searchX, searchY;
++    // One patch tracker runs on one serial worker; reuse plane storage to avoid GC churn.
++    // lum, weighted colour differences and the per-pixel sum of their squares.
++    private float[] lum, cr, cb, square;
++    private float scale = 1f, minScale, maxScale;
+     private boolean active, holding;
+     private long lastFrameMs, lastGoodMs;
+     private int recoveryHits, recoveryX, recoveryY;
+     private float recoveryScale;
++    private double vx, vy; // pixels per millisecond
+ 
+     public static final class Result {
+         public final boolean tracking;
+@@ -52,33 +72,29 @@ public final class PatchTracker {
+         }
+     }
+ 
+-    /** One selection sets the immutable reference; a weak/repeated target is rejected. */
++    /** One selection sets the reference; a target too plain or repeated at every size is rejected. */
+     public Result select(int[] pixels, int w, int h, float u, float v, long now) {
+         active = holding = false;
+-        width = w; height = h; scale = 1f; recoveryHits = 0;
++        width = w; height = h; scale = 1f; recoveryHits = 0; vx = vy = 0;
+         if (w <= SIDE + 2 || h <= SIDE + 2 || pixels == null ||
+                 pixels.length != w * h || !Float.isFinite(u) || !Float.isFinite(v) ||
+                 u < 0 || u >= 1 || v < 0 || v >= 1 || now < 0)
+             return result(false, false, 0);
+         x = (int)(u * w); y = (int)(v * h);
+-        if (!inside(x, y, 1f)) return result(false, false, 0);
+-        int[] gray = grayscale(pixels);
+-        double sum = 0, square = 0;
+-        int n = 0;
+-        for (int j = -HALF; j <= HALF; j++) for (int i = -HALF; i <= HALF; i++) {
+-            int value = gray[(y + j) * w + x + i];
+-            template[n++] = value;
+-            sum += value;
+-            square += value * value;
+-        }
+-        double mean = sum / n, variance = square / n - mean * mean;
+-        if (variance < 64) return result(false, false, 0);
+-        double norm = Math.sqrt(variance * n);
+-        for (int i = 0; i < n; i++) template[i] = (float)((template[i] - mean) / norm);
+-        active = true;
+-        lastFrameMs = Long.MIN_VALUE;
+-        lastGoodMs = now;
+-        return match(gray, now, false);
++        planes(pixels);
++        for (float size : SIZES) {
++            if (!inside(x, y, size)) break;
++            if (!extract(x, y, size, template)) continue;
++            System.arraycopy(template, 0, original, 0, template.length);
++            scale = size; minScale = .62f * size; maxScale = Math.min(MAX_SCALE, 1.7f * size);
++            active = true;
++            lastFrameMs = Long.MIN_VALUE;
++            lastGoodMs = now;
++            Result r = match(now, false);
++            if (r.tracking) return r;
++        }
++        active = false; scale = 1f;
++        return result(false, false, 0);
+     }
+ 
+     /** Distinct newer frames only. No stale frame can change target identity. */
+@@ -89,69 +105,150 @@ public final class PatchTracker {
+         if (lastFrameMs != Long.MIN_VALUE && now - lastFrameMs > MAX_FRAME_GAP_MS)
+             return retire();
+         if (holding && now - lastGoodMs > MAX_OCCLUSION_MS) return retire();
+-        return match(grayscale(pixels), now, true);
++        planes(pixels);
++        return match(now, true);
+     }
+ 
+-    private Result match(int[] gray, long now, boolean allowHold) {
++    private Result match(long now, boolean allowHold) {
++        long dt = lastFrameMs == Long.MIN_VALUE ? 0 : now - lastFrameMs;
+         lastFrameMs = now;
+-        count = 0;
+-        // Full-resolution search for the stable accepted scale.
+-        float original = scale;
+-        int[][] offs = offsets(original);
+-        for (int dy = -SEARCH; dy <= SEARCH; dy++) for (int dx = -SEARCH; dx <= SEARCH; dx++)
+-            examine(gray, x + dx, y + dy, original, offs);
+-        int stableEnd = count;
+-        // Correlation can collapse at even a 1-pixel offset on a finely
+-        // textured subject. Search every centre for each additional scale,
+-        // rather than relying on coarse-grid peaks that can miss true matches.
++        int px = x, py = y;
++        if (holding) { px = searchX; py = searchY; }
++        else if (dt > 0) {
++            px = clamp((int) Math.round(x + vx * dt), x - SEARCH / 2, x + SEARCH / 2);
++            py = clamp((int) Math.round(y + vy * dt), y - SEARCH / 2, y + SEARCH / 2);
++        }
++        float current = scale;
++        scales = 0;
++        fill(px, py, current);
+         for (float factor : RELATIVE_SCALE) {
+-            if (factor == 1f) continue;
+-            float trial = clamp(original * factor, MIN_SCALE, MAX_SCALE);
+-            if (Math.abs(trial - original) < .01f) continue;
+-            offs = offsets(trial);
+-            for (int dy = -SEARCH; dy <= SEARCH; dy++)
+-                for (int dx = -SEARCH; dx <= SEARCH; dx++)
+-                    examine(gray, x + dx, y + dy, trial, offs);
+-        }
+-        int bestIndex = bestFrom(0, count);
+-        if (bestIndex < 0) return missing(now, allowHold, -2);
+-        int stableIndex = bestFrom(0, stableEnd);
++            float trial = Math.max(minScale, Math.min(maxScale, current * factor));
++            if (Math.abs(trial - current) >= .01f) fill(px, py, trial);
++        }
++        int stable = argmax(grid[0]), best = stable, bestGrid = 0;
++        double stableScore = stable < 0 ? -2 : grid[0][stable], score = stableScore;
++        for (int s = 1; s < scales; s++) {
++            int i = argmax(grid[s]);
++            if (i >= 0 && grid[s][i] > score) { best = i; bestGrid = s; score = grid[s][i]; }
++        }
+         // Avoid scale pumping on tiny correlation differences; only change size
+         // when an alternative substantially outperforms the current scale.
+-        if (stableIndex >= 0 && locScore[bestIndex] - locScore[stableIndex] < .045)
+-            bestIndex = stableIndex;
+-        double score = locScore[bestIndex];
+-        int bestX = locX[bestIndex], bestY = locY[bestIndex];
+-        float bestScale = locScale[bestIndex];
+-        double runner = -2;
+-        for (int n = 0; n < count; n++)
+-            if (Math.abs(bestX - locX[n]) > 4 || Math.abs(bestY - locY[n]) > 4)
+-                runner = Math.max(runner, locScore[n]);
+-        boolean edge = Math.abs(bestX - x) >= SEARCH - 1 || Math.abs(bestY - y) >= SEARCH - 1;
++        if (stable >= 0 && score - stableScore < .045) {
++            best = stable; bestGrid = 0; score = stableScore;
++        }
++        if (best < 0) return missing(now, allowHold, -2);
++        int bdx = best % GRID - SEARCH, bdy = best / GRID - SEARCH;
++        int bestX = px + bdx, bestY = py + bdy;
++        float bestScale = gridScale[bestGrid];
++        boolean edge = Math.abs(bdx) >= SEARCH - 1 || Math.abs(bdy) >= SEARCH - 1;
+         boolean credible = !edge && score >= (holding ? RECOVER_MIN : TRACK_MIN)
+-                && score - runner >= (holding ? RECOVER_GAP : TRACK_GAP);
+-        if (!credible) return missing(now, allowHold, score);
++                && score - runnerUp(bdx, bdy, bestScale) >= GAP;
++        // An adapted template must still resemble what was tapped.
++        if (credible && allowHold
++                && correlate(bestX, bestY, offsets(bestScale), original) < IDENTITY_FLOOR)
++            credible = false;
++        if (!credible) {
++            // While held, keep the search window on the best-looking candidate so a subject that
++            // drifts during an AF hunt stays inside it. The AF region does not move.
++            Result held = missing(now, allowHold, score);
++            if (held.holding && !edge && score >= TRACK_MIN
++                    && Math.abs(bestX - searchX) <= FOLLOW_STEP && Math.abs(bestY - searchY) <= FOLLOW_STEP) {
++                searchX = bestX; searchY = bestY;
++            }
++            return held;
++        }
+         if (holding) {
+             // Never seize the first patch that reappears; require two separate
+             // coherent frames with high identity confidence and local motion.
+             if (recoveryHits > 0 && Math.abs(bestX - recoveryX) <= 8
+                     && Math.abs(bestY - recoveryY) <= 8
+-                    && Math.abs(bestScale - recoveryScale) <= .30f) {
++                    && Math.abs(bestScale - recoveryScale) <= .30f * scale) {
+                 recoveryHits++;
+             } else {
+                 recoveryHits = 1;
+             }
+             recoveryX = bestX; recoveryY = bestY; recoveryScale = bestScale;
++            searchX = bestX; searchY = bestY;
+             if (recoveryHits < 2) return result(false, true, score);
++            vx = vy = 0;
++        } else if (dt > 0) {
++            vx = .5 * vx + .5 * (bestX - x) / (double) dt;
++            vy = .5 * vy + .5 * (bestY - y) / (double) dt;
+         }
+         x = bestX; y = bestY; scale = bestScale;
+         holding = false; recoveryHits = 0;
+         lastGoodMs = now;
++        if (allowHold && score >= ADAPT_MIN) adapt(bestX, bestY, bestScale);
+         return result(true, false, score);
+     }
+ 
++    /** Best rival: any score a full patch radius away, or a distinct nearer peak. */
++    private double runnerUp(int bdx, int bdy, float bestScale) {
++        int near = Math.max(2, Math.round(.25f * HALF * bestScale));
++        int far = Math.max(4, Math.round(HALF * bestScale));
++        int bi = bdx + SEARCH, bj = bdy + SEARCH;
++        double runner = -2;
++        for (int s = 0; s < scales; s++) {
++            double[] g = grid[s];
++            for (int j = 0; j < GRID; j++) for (int i = 0; i < GRID; i++) {
++                double value = g[j * GRID + i];
++                if (value <= runner) continue;
++                int d = Math.max(Math.abs(i - bi), Math.abs(j - bj));
++                if (d > far || (d > near && peak(g, i, j, value)
++                        && value - valley(g, i, j, bi, bj) >= PEAK_PROMINENCE)) runner = value;
++            }
++        }
++        return runner;
++    }
++    /** Lowest score on the straight line between two grid cells, ends excluded. */
++    private static double valley(double[] g, int i0, int j0, int i1, int j1) {
++        int steps = Math.max(Math.abs(i1 - i0), Math.abs(j1 - j0));
++        double low = 2;
++        for (int k = 1; k < steps; k++) {
++            int i = Math.round(i0 + (i1 - i0) * (float) k / steps);
++            int j = Math.round(j0 + (j1 - j0) * (float) k / steps);
++            low = Math.min(low, g[j * GRID + i]);
++        }
++        return low;
++    }
++    private static boolean peak(double[] g, int i, int j, double value) {
++        for (int b = -1; b <= 1; b++) for (int a = -1; a <= 1; a++) {
++            int ii = i + a, jj = j + b;
++            if ((a != 0 || b != 0) && ii >= 0 && jj >= 0 && ii < GRID && jj < GRID
++                    && g[jj * GRID + ii] > value) return false;
++        }
++        return true;
++    }
++
++    private void adapt(int cx, int cy, float s) {
++        if (!extract(cx, cy, s, fresh)) return;
++        for (int i = 0; i < template.length; i++)
++            template[i] = (float) ((1 - ADAPT) * template[i] + ADAPT * fresh[i]);
++        // Keep the blend zero-mean per channel and unit norm.
++        double norm = 0;
++        for (int c = 0; c < 3; c++) {
++            double mean = 0;
++            for (int i = 0; i < N; i++) mean += template[c * N + i];
++            mean /= N;
++            for (int i = 0; i < N; i++) {
++                double value = template[c * N + i] - mean;
++                template[c * N + i] = (float) value;
++                norm += value * value;
++            }
++        }
++        norm = Math.sqrt(norm);
++        double identity = 0;
++        if (norm > 0) for (int i = 0; i < template.length; i++) {
++            template[i] = (float) (template[i] / norm);
++            identity += template[i] * original[i];
++        }
++        if (!(identity >= ADAPT_RESET)) System.arraycopy(original, 0, template, 0, template.length);
++    }
++
+     private Result missing(long now, boolean allowHold, double score) {
++        vx = vy = 0;
+         if (!allowHold || now - lastGoodMs > MAX_OCCLUSION_MS) return retire();
++        if (!holding) { searchX = x; searchY = y; }
+         holding = true;
+         recoveryHits = 0;
+         return result(false, true, score);
+@@ -165,56 +262,87 @@ public final class PatchTracker {
+         return new Result(tracking, holding, x, y, width, height, scale, score);
+     }
+ 
+-    private int bestFrom(int start, int end) {
+-        int at = -1;
+-        double value = -2;
+-        for (int i = start; i < end; i++) if (locScore[i] > value) {
+-            value = locScore[i]; at = i;
++    private void fill(int px, int py, float trial) {
++        int s = scales++;
++        gridScale[s] = trial;
++        int[][] offs = offsets(trial);
++        double[] g = grid[s];
++        for (int dy = -SEARCH; dy <= SEARCH; dy++) for (int dx = -SEARCH; dx <= SEARCH; dx++) {
++            int cx = px + dx, cy = py + dy;
++            g[(dy + SEARCH) * GRID + dx + SEARCH] =
++                    inside(cx, cy, trial) ? correlate(cx, cy, offs, template) : -3;
+         }
++    }
++    private static int argmax(double[] g) {
++        int at = -1;
++        double value = -2.5;
++        for (int i = 0; i < g.length; i++) if (g[i] > value) { value = g[i]; at = i; }
+         return at;
+     }
+-    private void examine(int[] gray, int cx, int cy, float trial, int[][] offsets) {
+-        if (!inside(cx, cy, trial) || count == locScore.length) return;
++    /** Zero-mean, unit-norm joint luma/colour samples; false when the patch is too plain. */
++    private boolean extract(int cx, int cy, float s, float[] out) {
++        int[][] offs = offsets(s);
++        int[] ox = offs[0], oy = offs[1];
++        double s0 = 0, s1 = 0, s2 = 0, q0 = 0, q1 = 0, q2 = 0;
++        int n = 0;
++        for (int j = 0; j < SIDE; j++) {
++            int row = (cy + oy[j]) * width + cx;
++            for (int i = 0; i < SIDE; i++, n++) {
++                int k = row + ox[i];
++                double l = lum[k], a = cr[k], b = cb[k];
++                out[n] = (float) l; out[N + n] = (float) a; out[2 * N + n] = (float) b;
++                s0 += l; s1 += a; s2 += b; q0 += l * l; q1 += a * a; q2 += b * b;
++            }
++        }
++        double energy = (q0 - s0 * s0 / N) + (q1 - s1 * s1 / N) + (q2 - s2 * s2 / N);
++        if (energy < MIN_TEXTURE * N) return false;
++        double norm = Math.sqrt(energy), m0 = s0 / N, m1 = s1 / N, m2 = s2 / N;
++        for (int i = 0; i < N; i++) {
++            out[i] = (float) ((out[i] - m0) / norm);
++            out[N + i] = (float) ((out[N + i] - m1) / norm);
++            out[2 * N + i] = (float) ((out[2 * N + i] - m2) / norm);
++        }
++        return true;
++    }
++    private double correlate(int cx, int cy, int[][] offsets, float[] t) {
+         int[] ox = offsets[0], oy = offsets[1];
+-        double sum = 0, square = 0, dot = 0; int n = 0;
++        double s0 = 0, s1 = 0, s2 = 0, q = 0, dot = 0;
++        int n = 0;
+         for (int j = 0; j < SIDE; j++) {
+             int row = (cy + oy[j]) * width + cx;
+-            for (int i = 0; i < SIDE; i++) {
+-                int value = gray[row + ox[i]];
+-                sum += value; square += value * value;
+-                dot += template[n++] * value;
++            for (int i = 0; i < SIDE; i++, n++) {
++                int k = row + ox[i];
++                float l = lum[k], a = cr[k], b = cb[k];
++                s0 += l; s1 += a; s2 += b; q += square[k];
++                dot += t[n] * l + t[N + n] * a + t[2 * N + n] * b;
+             }
+         }
+-        double energy = square - sum * sum / n;
+-        double correlation = energy < 64 * n ? -2 : dot / Math.sqrt(energy);
+-        locX[count] = cx; locY[count] = cy;
+-        locScale[count] = trial;
+-        locScore[count++] = correlation;
++        double energy = q - (s0 * s0 + s1 * s1 + s2 * s2) / N;
++        return energy < MIN_TEXTURE * N ? -2 : dot / Math.sqrt(energy);
+     }
+     private static int[][] offsets(float scale) {
+-        int[] ox = new int[SIDE], oy = new int[SIDE];
+-        for (int i = 0; i < SIDE; i++) {
+-            ox[i] = Math.round((i - HALF) * scale);
+-            oy[i] = Math.round((i - HALF) * scale);
+-        }
+-        return new int[][]{ox,oy};
++        int[] o = new int[SIDE];
++        for (int i = 0; i < SIDE; i++) o[i] = Math.round((i - HALF) * scale);
++        return new int[][]{o, o};
+     }
+     private boolean inside(int cx, int cy, float scale) {
+         int radius = Math.round(HALF * scale);
+         return cx >= radius && cy >= radius && cx + radius < width && cy + radius < height;
+     }
+-    private int[] grayscale(int[] pixels) {
+-        if (grayscaleScratch == null || grayscaleScratch.length != pixels.length)
+-            grayscaleScratch = new int[pixels.length];
+-        int[] gray = grayscaleScratch;
++    private void planes(int[] pixels) {
++        if (lum == null || lum.length != pixels.length) {
++            lum = new float[pixels.length]; cr = new float[pixels.length];
++            cb = new float[pixels.length]; square = new float[pixels.length];
++        }
+         for (int i = 0; i < pixels.length; i++) {
+-            int argb = pixels[i];
+-            gray[i] = (77 * ((argb >> 16) & 255) + 150 * ((argb >> 8) & 255)
+-                    + 29 * (argb & 255)) >> 8;
++            int argb = pixels[i], r = (argb >> 16) & 255, g = (argb >> 8) & 255, b = argb & 255;
++            int l = (77 * r + 150 * g + 29 * b) >> 8;
++            float a = (float) (CHROMA * (r - l)), c = (float) (CHROMA * (b - l));
++            lum[i] = l; cr[i] = a; cb[i] = c;
++            square[i] = l * l + a * a + c * c;
+         }
+-        return gray;
+     }
+-    private static float clamp(float x, float lo, float hi) {
+-        return Math.max(lo, Math.min(hi, x));
++    private static int clamp(int v, int lo, int hi) {
++        return Math.max(lo, Math.min(hi, v));
+     }
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/control/tracking/TapSelectRetry.java b/app/src/main/java/com/particlesdevs/photoncamera/control/tracking/TapSelectRetry.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..65c6ffac5b026be8ebcee722abada001a7b010d2
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/control/tracking/TapSelectRetry.java
+@@ -0,0 +1,24 @@
++package com.particlesdevs.photoncamera.control.tracking;
++
++/**
++ * M9Cam 4.09 — a tapped spot that cannot be locked on its first preview frame is selected again
++ * on later frames for a short window, instead of ending as "Tracking lost" at once. A tap often
++ * jolts the phone, and the first frame can be motion-blurred or caught mid-exposure change.
++ * Until a patch locks, no AF region is sent.
++ */
++public final class TapSelectRetry {
++    /** Time after the tap during which later frames may still select the tapped point. */
++    public static final long WINDOW_MS = 300;
++
++    private TapSelectRetry() { }
++
++    /** Select (not update) while no patch has locked: the first attempt always, then within the window. */
++    public static boolean select(boolean locked, boolean attempted, long sinceTapMs) {
++        return !locked && (!attempted || (sinceTapMs >= 0 && sinceTapMs <= WINDOW_MS));
++    }
++
++    /** A refused selection waits for the next frame, rather than retiring, while the window is open. */
++    public static boolean retry(boolean selecting, long sinceTapMs) {
++        return selecting && sinceTapMs >= 0 && sinceTapMs < WINDOW_MS;
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/FocusTrackingController.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/FocusTrackingController.java
+index 2678955bcf88dd762abe2145fe87e2be69d7094b..58efc4485faed08cc2cf04bb1617447a907662ce 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/FocusTrackingController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/FocusTrackingController.java
+@@ -22,6 +22,7 @@ import com.particlesdevs.photoncamera.control.subject.FocusControlPolicy;
+ import com.particlesdevs.photoncamera.settings.PreferenceKeys;
+ import com.particlesdevs.photoncamera.settings.SettingsManager;
+ import com.particlesdevs.photoncamera.control.tracking.SubjectAnchorPolicy;
++import com.particlesdevs.photoncamera.control.tracking.TapSelectRetry;
+ import com.particlesdevs.photoncamera.control.tracking.TrackingFrameDecision;
+ import com.particlesdevs.photoncamera.control.tracking.TrackingGeometry;
+ import com.particlesdevs.photoncamera.m9.M9Config;
+@@ -59,7 +60,8 @@ final class FocusTrackingController {
+     // baseline arbitrary textured-patch tracker remains the fallback.
+     private TrackingSemanticDetector semanticDetector; // worker-thread owner
+     private volatile boolean semanticUnavailable;
+-    private boolean warmRequested, semanticOwned, patchInitialized;
++    // patchInitialized: a patch has locked for this tap. selectAttempted: one select has run.
++    private boolean warmRequested, semanticOwned, patchInitialized, selectAttempted;
+     private long lastSemanticRequestedMs = Long.MIN_VALUE;
+     private long tapStartedMs;
+     /** Identity checking applies only to a newly tapped opt-in target. */
+@@ -92,7 +94,7 @@ final class FocusTrackingController {
+                 com.particlesdevs.photoncamera.settings.SettingsManager.SCOPE_GLOBAL,
+                 HYBRID_KEY, true);
+     }
+-    private static final long PATCH_TIMEOUT_MS = 850;
++    private static final long PATCH_TIMEOUT_MS = PatchTracker.MAX_OCCLUSION_MS;
+ 
+     private void warmSemantic() {
+         if (warmRequested || destroyed || !TrackingDefaultPolicy.warmSemantic(selected,recognitionEnabled())) return;
+@@ -149,7 +151,7 @@ final class FocusTrackingController {
+     }
+     void clear() {
+         epoch++; focusPredictor.begin(epoch); selected = false; acquiring = false; holding = false; holdSince = 0;
+-        semanticOwned = false; patchInitialized = false;
++        semanticOwned = false; patchInitialized = false; selectAttempted = false;
+         identityForTap = false;
+         lastSemanticRequestedMs = Long.MIN_VALUE;
+         subjectAnchor.begin(epoch, Float.NaN, Float.NaN, 0);
+@@ -182,7 +184,7 @@ final class FocusTrackingController {
+         monochrom = com.particlesdevs.photoncamera.renderprofile.RenderProfile.isMonochrom();
+         geometry = g; tapX = u; tapY = v; tracker = new PatchTracker();
+         selected = true; acquiring = true; holding = false; holdSince = 0;
+-        patchInitialized = false; semanticOwned = false;
++        patchInitialized = false; selectAttempted = false; semanticOwned = false;
+         lastSemanticRequestedMs = Long.MIN_VALUE;
+         tapStartedMs = SystemClock.elapsedRealtime();
+         subjectAnchor.begin(epoch, u, v, tapStartedMs);
+@@ -250,7 +252,11 @@ final class FocusTrackingController {
+         final PatchTracker target = tracker;
+         final boolean hybrid = recognitionEnabled();
+         final boolean identity = hybrid && identityForTap;
+-        final boolean first = hybrid ? !patchInitialized : acquiring;
++        // 4.09: re-select the tapped point on later frames until a patch locks or the
++        // short retry window closes; then follow it with updates.
++        final boolean first = TapSelectRetry.select(patchInitialized, selectAttempted,
++                requested - tapStartedMs);
++        if (first) selectAttempted = true;
+         final float u = tapX, v = tapY;
+         // 448-pixel detector input improves person/cat/dog acquisition. The
+         // existing patch matcher still sees its original 256-pixel coordinate
+@@ -281,7 +287,6 @@ final class FocusTrackingController {
+                 else bitmap.getPixels(pixels, 0, w, 0, 0, w, h);
+                 final int[] framePixels = detectionPixels;
+                 final int[] sample = pixels;
+-                if (hybrid) patchInitialized = true;
+                 worker.execute(() -> {
+                     PatchTracker.Result patchResult = null;
+                     SubjectAnchorPolicy.Decision anchor = null;
+@@ -332,6 +337,7 @@ final class FocusTrackingController {
+                     final boolean recognitionFrame = detectorRan;
+                     main.post(() -> {
+                         if (!accepts(ticket, g)) { finish(); return; }
++                        if (first && patch != null && patch.tracking) patchInitialized = true;
+                         if (recognized != null && recognized.state == SubjectAnchorPolicy.State.ACQUIRED) {
+                             if (SystemClock.elapsedRealtime() - requested > 500) {
+                                 onHold(requested,recognized.x,recognized.y,
+@@ -363,6 +369,10 @@ final class FocusTrackingController {
+                                 TrackingFrameDecision.classify(patch,
+                                         SystemClock.elapsedRealtime() - requested);
+                         if (decision == TrackingFrameDecision.Action.RETIRE) {
++                            if (TapSelectRetry.retry(first && !patchInitialized,
++                                    SystemClock.elapsedRealtime() - tapStartedMs)) {
++                                onPending(); finish(); return; // try the tapped point again
++                            }
+                             if (hybrid && !semanticUnavailable &&
+                                     SystemClock.elapsedRealtime()-tapStartedMs<=SubjectAnchorPolicy.MAX_PENDING_MS &&
+                                     (recognized==null || recognized.state==SubjectAnchorPolicy.State.WAITING)) {
+@@ -434,7 +444,7 @@ final class FocusTrackingController {
+     }
+     private void lost() {
+         epoch++; focusPredictor.begin(epoch); selected = false; acquiring = false; holding = false; holdSince = 0;
+-        semanticOwned = false; patchInitialized = false;
++        semanticOwned = false; patchInitialized = false; selectAttempted = false;
+         subjectAnchor.begin(epoch,Float.NaN,Float.NaN,0);
+         if (focus != null) focus.close(); focus = null;
+         show(true);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/FocusTrackingLifecycleTest.java b/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/FocusTrackingLifecycleTest.java
+index 3a6ebeae5e87424b725ff4a44d0665b2c096c4e3..90a3288354e15aaaa90654054a77f2791c61cf1e 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/FocusTrackingLifecycleTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/FocusTrackingLifecycleTest.java
+@@ -92,4 +92,40 @@ public class FocusTrackingLifecycleTest {
+         verify(focus, never()).update(any(), anyFloat(), anyFloat(), any());
+         verify(overlay, never()).show(anyFloat(), anyFloat(), anyFloat(), anyFloat(), anyBoolean());
+     }
++    /** 4.09: a tap whose first frame cannot be locked waits for the next frame instead of losing. */
++    @Test public void refusedFirstFrameRetriesTheTapInsteadOfLosing() throws InterruptedException {
++        // Focus-area preferences at their defaults, for the AF region of the locked patch.
++        when(PhotonCamera.getSettingsManagerStatic().getString(anyString(), anyString(), anyString()))
++                .thenAnswer(i -> i.getArgument(2));
++        sample();
++        destination.eraseColor(0xff808080); // too plain to lock at any patch size
++        callback.onPixelCopyFinished(PixelCopy.SUCCESS);
++        settle(() -> called(overlay, "showPending"));
++        verify(focus, never()).close();
++        verify(focus, never()).update(any(), anyFloat(), anyFloat(), anyFloat(), anyFloat(), any());
++        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(50));
++        publish(); // the next preview frame, 50 ms later
++        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(100));
++        assertEquals("the tapped point is sampled again", 2, requests);
++        int w = destination.getWidth(), h = destination.getHeight();
++        int[] texture = new int[w * h];
++        java.util.Random random = new java.util.Random(5);
++        for (int i = 0; i < texture.length; i++) texture[i] = 0xff000000 | (40 + random.nextInt(170)) * 0x010101;
++        destination.setPixels(texture, 0, w, 0, 0, w, h);
++        callback.onPixelCopyFinished(PixelCopy.SUCCESS);
++        settle(() -> called(focus, "update"));
++        verify(focus, never()).close();
++    }
++    private static boolean called(Object mock, String method) {
++        return mockingDetails(mock).getInvocations().stream()
++                .anyMatch(invocation -> invocation.getMethod().getName().equals(method));
++    }
++    /** The tracker runs on its worker thread; its result is posted back to the paused main looper. */
++    private static void settle(java.util.function.BooleanSupplier done) throws InterruptedException {
++        for (int i = 0; i < 500 && !done.getAsBoolean(); i++) {
++            Thread.sleep(10);
++            shadowOf(Looper.getMainLooper()).idle();
++        }
++        assertTrue(done.getAsBoolean());
++    }
+ }
