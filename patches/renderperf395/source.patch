@@ -1,0 +1,338 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 05bd8627ea671e02995d22e15de53cc3a9edc319..6a9dcc2b76c53bc0530c1f97e4c42aef690b1861 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27394
++        versionCode 27395
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '3.94-save-reason'
++        versionName '3.95-render-perf'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_3.94_SaveReason-${variant.name}.apk"
++            outputFileName = "M9Cam_3.95_RenderPerf-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/cpp/colourtrial1c/native.inc b/app/src/main/cpp/colourtrial1c/native.inc
+index b963ad325ddac5ce287024f07d7b23a48f55b418..1d9ad24874826d0b283399cf83d165fad873def9 100644
+--- a/app/src/main/cpp/colourtrial1c/native.inc
++++ b/app/src/main/cpp/colourtrial1c/native.inc
+@@ -41,14 +41,11 @@ static void prepParallelRows(int first,int last,int workers,const F& fn) {
+ }
+ 
+ static inline int prepPerf1bMedian3(int a,int b,int c){
+-    return a+b+c-std::min({a,b,c})-std::max({a,b,c});
++    return std::clamp(b, std::min(a, c), std::max(a, c));
+ }
+ 
+-// PREPPERF1B: keep the exact 128-row in-place memory model and exact pixel math,
+-// but create the OpenMP worker team once for the whole frame. PREPPERF1A created
+-// one std::thread team for camera->M9 and another for chroma in every band.
+-// Here, implicit OpenMP barriers separate the same stages. No stage overlaps and
+-// no output row is committed until every chroma worker has finished that band.
++// One persistent worker team transforms each band before any output is written.
++// The chroma pass reads the transformed band and writes disjoint output rows.
+ static int trialPrepareInPlace(const ColorContext& ctx,jshort* cam,int w,int h,double gain,int bandRows=128) {
+     if(!cam||w<1||h<1||w>8192||h>8192||!std::isfinite(gain)||gain<=0||bandRows<2)return -1;
+     constexpr int prepWorkers=8;
+@@ -58,16 +55,14 @@ static int trialPrepareInPlace(const ColorContext& ctx,jshort* cam,int w,int h,d
+         // source halo on each side; production remains bandRows=128.
+         const size_t maxBandSamples=size_t(w)*(size_t(bandRows)+4u)*3u;
+         std::vector<uint16_t> previous(size_t(w)*2u*3u);
+-        std::vector<uint16_t> q(maxBandSamples),corrected(maxBandSamples);
++        std::vector<uint16_t> q(maxBandSamples);
+ 
+-        #pragma omp parallel num_threads(prepWorkers) shared(q,corrected,previous,out)
++        #pragma omp parallel num_threads(prepWorkers) shared(q,previous,out)
+         {
+             for(int top=0;top<h;top+=bandRows) {
+                 const int bottom=std::min(h,top+bandRows);
+                 const int start=std::max(0,top-2);
+                 const int end=std::min(h,bottom+2);
+-                const int bh=end-start;
+-                const size_t bandSamples=size_t(w)*size_t(bh)*3u;
+ 
+                 if(top>0) {
+                     #pragma omp single
+@@ -86,33 +81,40 @@ static int trialPrepareInPlace(const ColorContext& ctx,jshort* cam,int w,int h,d
+                     }
+                 }
+ 
+-                // Preserve the next band's untouched transform halo, then seed
+-                // corrected with the same memcpy performed by partial_chroma_parallel.
+-                #pragma omp single
+-                {
+-                    if(bottom<h)std::memcpy(previous.data(),
+-                        q.data()+size_t(bottom-start-2)*w*3u,size_t(w)*12u);
+-                    std::memcpy(corrected.data(),q.data(),bandSamples*sizeof(uint16_t));
++                // Retain the transformed halo for the next band. Every central
++                // pixel can now be written to cam: all reads use the immutable q.
++                if (bottom < h) {
++                    #pragma omp single
++                    std::memcpy(previous.data(), q.data() + size_t(bottom - start - 2) * w * 3u,
++                                size_t(w) * 12u);
+                 }
+ 
+-                // Exact frozen partial_chroma(.25) arithmetic. Source q is immutable
+-                // and every worker owns disjoint destination rows.
+                 #pragma omp for schedule(dynamic,1)
+-                for(int y=1;y<bh-1;y++) {
++                for (int row = top; row < bottom; ++row) {
++                    const int y = row - start;
++                    auto* result = out + size_t(row) * w * 3u;
++                    std::memcpy(result, q.data() + size_t(y) * w * 3u, size_t(w) * 6u);
++                    if (row == 0 || row == h - 1) continue;
+                     const int delta[4]={1,w,w+1,w-1};
+                     for(int x=1;x<w-1;x++) {
+                         int i=y*w+x;
+                         int r=int(q[3*i])-q[3*i+1];
+                         int b=int(q[3*i+2])-q[3*i+1];
+                         int rr=r,bb=b;
+-                        int64_t distance=INT64_MAX;
++                        int32_t distance = INT32_MAX;
+                         for(int d:delta) {
+                             int j=i-d,k=i+d;
+                             int mr=prepPerf1bMedian3(int(q[3*j])-q[3*j+1],r,
+                                                      int(q[3*k])-q[3*k+1]);
+                             int mb=prepPerf1bMedian3(int(q[3*j+2])-q[3*j+1],b,
+                                                      int(q[3*k+2])-q[3*k+1]);
+-                            int64_t dr=mr-r,db=mb-b,dd=dr*dr+db*db;
++                            // Two squared Q14 differences fit in signed 32 bits.
++                            const int32_t dr = mr - r, db = mb - b;
++                            const int32_t dd = dr * dr + db * db;
++                            if (dd == 0) {
++                                distance = 0;
++                                break;
++                            }
+                             if(dd<distance){distance=dd;rr=mr;bb=mb;}
+                         }
+                         if(distance==0)continue;
+@@ -121,16 +123,10 @@ static int trialPrepareInPlace(const ColorContext& ctx,jshort* cam,int w,int h,d
+                         double g=lum-.2126*nr-.0722*nb;
+                         double v[3]={g+nr,g,g+nb};
+                         for(int c=0;c<3;c++)
+-                            corrected[3*i+c]=uint16_t(std::clamp<long>(
++                            result[3*x+c]=uint16_t(std::clamp<long>(
+                                 std::lround(v[c]),0,16383));
+                     }
+                 }
+-
+-                // Commit only after the exact chroma stage for the whole band.
+-                #pragma omp single
+-                std::memcpy(out+size_t(top)*w*3u,
+-                    corrected.data()+size_t(top-start)*w*3u,
+-                    size_t(bottom-top)*w*6u);
+             }
+         }
+     }catch(...){return -30;}
+diff --git a/app/src/main/cpp/colourtrial1c/phase_noise.cpp b/app/src/main/cpp/colourtrial1c/phase_noise.cpp
+index ea8a40fca7c746313ca74767a87583a0ba664fef..50db360f61cfe8ed68e4fdd1d446492042096d15 100644
+--- a/app/src/main/cpp/colourtrial1c/phase_noise.cpp
++++ b/app/src/main/cpp/colourtrial1c/phase_noise.cpp
+@@ -365,6 +365,17 @@ static inline double phase_noise_weight_exact(double excess){
+  return excess==0.?1.:std::exp(-2.*excess);
+ }
+ 
++// Sum the nine samples from a single Bayer phase in their original row-major order.
++template<class Sample>
++static inline auto phase_noise_patch_sum(const Sample* top,int stride){
++ const Sample* middle=top+2*stride;
++ const Sample* bottom=middle+2*stride;
++ auto sum=top[0]+top[2]+top[4];
++ sum+=middle[0];sum+=middle[2];sum+=middle[4];
++ sum+=bottom[0];sum+=bottom[2];sum+=bottom[4];
++ return sum;
++}
++
+ static inline void phase_noise_process_region_exact(const uint16_t* raw,const float* variance,
+  const uint8_t* clipped,int w,int h,uint16_t* out,
+  int y0,int y1,int x0,int x1,bool clean,
+@@ -395,91 +406,79 @@ static inline void phase_noise_process_region_exact(const uint16_t* raw,const fl
+      const double d=double(raw[a])-raw[b];
+      term[size_t(y-termY0)*tw+(x-termX0)]=d*d/v;
+     }
+-    // ROWVEC393: the same nine terms, added in the same py/px order, a row at a time.
+-    // Each pixel's distance is its own lane, so the adds, the division and the max
+-    // are those of the loop above, without the per-pixel dependency chain.
+     for(int y=ey0;y<ey1;y++){
+      double* __restrict row=wk+size_t(y-ey0)*ew;
+-     for(int x=0;x<ew;x++)row[x]=0.;
+-     for(int py=-2;py<=2;py+=2)for(int px=-2;px<=2;px+=2){
+-      const double* __restrict t=term.data()+size_t(y+py-termY0)*tw+(ex0+px-termX0);
+-      for(int x=0;x<ew;x++)row[x]+=t[x];
++     const double* top=term.data()+size_t(y-2-termY0)*tw;
++     for(int x=0;x<ew;x++){
++      const double distance=phase_noise_patch_sum(top+x,tw);
++      row[x]=std::max(0.,distance/9.-1.);
+      }
+-     for(int x=0;x<ew;x++)row[x]=std::max(0.,row[x]/9.-1.);
+      for(int x=0;x<ew;x++)row[x]=phase_noise_weight_exact(row[x]);
+     }
+    }else{
+-    std::fill(wk,wk+plane,0.0);
+-    std::fill(valid.begin(),valid.begin()+termPlane,uint8_t(0));
+-    for(int y=termY0;y<termY1;y++)for(int x=termX0;x<termX1;x++){
+-     const int yb=y+cdy,xb=x+cdx;
+-     if(yb<0||yb>=h||xb<0||xb>=w)continue;
+-     const int a=y*w+x,b=yb*w+xb;
+-     if(clipped[a]||clipped[b])continue;
+-     const double v=double(variance[a])+variance[b];if(v<=0)continue;
+-     const double d=double(raw[a])-raw[b];
+-     const size_t q=size_t(y-termY0)*tw+(x-termX0);
+-     term[q]=d*d/v;valid[q]=1;
++    // Censored terms contribute zero to the distance and zero to the count.
++    // raw differences are squared; inserting +0 does not change any sum.
++    std::fill(wk,wk+plane,0.);
++    std::fill_n(term.data(),termPlane,0.);
++    std::fill_n(valid.data(),termPlane,uint8_t(0));
++    for(int y=std::max(termY0,-cdy);y<std::min(termY1,h-cdy);y++){
++     for(int x=std::max(termX0,-cdx);x<std::min(termX1,w-cdx);x++){
++      const int a=y*w+x,b=(y+cdy)*w+x+cdx;
++      if(clipped[a]||clipped[b])continue;
++      const double v=double(variance[a])+variance[b];if(v<=0.)continue;
++      const double d=double(raw[a])-raw[b];
++      const size_t q=size_t(y-termY0)*tw+(x-termX0);
++      term[q]=d*d/v;valid[q]=1;
++     }
+     }
+-    for(int y=ey0;y<ey1;y++)for(int x=ex0;x<ex1;x++){
+-     const int yj=y+cdy,xj=x+cdx;
+-     if(yj<2||yj>=h-2||xj<2||xj>=w-2)continue;
+-     const int i=y*w+x,j=yj*w+xj;
+-     if(clipped[i]||clipped[j])continue;
+-     double distance=0.;int count=0;
+-     for(int py=-2;py<=2;py+=2)for(int px=-2;px<=2;px+=2){
+-      const size_t q=size_t(y+py-termY0)*tw+(x+px-termX0);
+-      if(!valid[q])continue;
+-      distance+=term[q];count++;
++    for(int y=std::max(ey0,2-cdy);y<std::min(ey1,h-2-cdy);y++){
++     const int xBegin=std::max(ex0,2-cdx),xEnd=std::min(ex1,w-2-cdx);
++     const size_t topOffset=size_t(y-2-termY0)*tw;
++     const double* top=term.data()+topOffset;
++     const uint8_t* topValid=valid.data()+topOffset;
++     for(int x=xBegin;x<xEnd;x++){
++      const int i=y*w+x,j=(y+cdy)*w+x+cdx;
++      if(clipped[i]||clipped[j])continue;
++      const int n=x-ex0;
++      const int count=phase_noise_patch_sum(topValid+n,tw);
++      if(count<7)continue;
++      const double distance=phase_noise_patch_sum(top+n,tw);
++      wk[size_t(y-ey0)*ew+n]=
++          phase_noise_weight_exact(std::max(0.,distance/count-1.));
+      }
+-     if(count<7)continue;
+-     wk[size_t(y-ey0)*ew+(x-ex0)]=
+-         phase_noise_weight_exact(std::max(0.,distance/count-1.));
+     }
+    }
+    ck++;
+   }
+  }
+ 
+- if(clean){
+-  // ROWVEC393: the same 24 weighted samples, accumulated in the same dy/dx order, a row
+-  // at a time. sum and ws per pixel see the same operations in the same order as the
+-  // scalar loop this replaces (kept below for the censored path).
+-  const int n=x1-x0;
+-  double* __restrict sumRow=rowSum.data();
+-  double* __restrict wsRow=rowWeight.data();
+-  for(int y=y0;y<y1;y++){
+-   const uint16_t* __restrict centre=raw+size_t(y)*w+x0;
+-   for(int x=0;x<n;x++){sumRow[x]=centre[x];wsRow[x]=1.;}
+-   for(int dy=-4;dy<=4;dy+=2)for(int dx=-4;dx<=4;dx+=2){
+-    if(!dx&&!dy)continue;
+-    int k=phase_noise_canonical_index(dy,dx);
+-    int oy=0,ox=0;
+-    if(k<0){k=phase_noise_canonical_index(-dy,-dx);oy=dy;ox=dx;}
+-    const double* __restrict wr=weights.data()+size_t(k)*maxPlane+
+-        size_t(y+oy-ey0)*ew+(x0+ox-ex0);
+-    const uint16_t* __restrict r=raw+size_t(y+dy)*w+(x0+dx);
+-    for(int x=0;x<n;x++){sumRow[x]+=wr[x]*r[x];wsRow[x]+=wr[x];}
+-   }
+-   uint16_t* o=out+size_t(y)*w+x0;
+-   for(int x=0;x<n;x++)o[x]=uint16_t(std::llround(sumRow[x]/wsRow[x]));
++ // A censored centre/neighbor pair has exactly zero weight in either direction:
++ // both canonical centres were checked above. Accumulate clean and censored
++ // rows alike; the initial memcpy preserves any invalid target itself.
++ const int n=x1-x0;
++ double* __restrict sumRow=rowSum.data();
++ double* __restrict wsRow=rowWeight.data();
++ for(int y=y0;y<y1;y++){
++  const uint16_t* __restrict centre=raw+size_t(y)*w+x0;
++  for(int x=0;x<n;x++){sumRow[x]=centre[x];wsRow[x]=1.;}
++  for(int dy=-4;dy<=4;dy+=2)for(int dx=-4;dx<=4;dx+=2){
++   if(!dx&&!dy)continue;
++   int k=phase_noise_canonical_index(dy,dx);
++   int oy=0,ox=0;
++   if(k<0){k=phase_noise_canonical_index(-dy,-dx);oy=dy;ox=dx;}
++   const double* __restrict wr=weights.data()+size_t(k)*maxPlane+
++       size_t(y+oy-ey0)*ew+(x0+ox-ex0);
++   const uint16_t* __restrict r=raw+size_t(y+dy)*w+(x0+dx);
++   for(int x=0;x<n;x++){sumRow[x]+=wr[x]*r[x];wsRow[x]+=wr[x];}
+   }
+- }else{
+-  for(int y=y0;y<y1;y++)for(int x=x0;x<x1;x++){
+-   const int i=y*w+x;if(clipped[i]||variance[i]<=0)continue;
+-   double sum=raw[i],ws=1.;
+-   for(int dy=-4;dy<=4;dy+=2)for(int dx=-4;dx<=4;dx+=2){
+-    if(!dx&&!dy)continue;
+-    const int j=(y+dy)*w+(x+dx);if(clipped[j])continue;
+-    int k=phase_noise_canonical_index(dy,dx);
+-    int qx=x,qy=y;
+-    if(k<0){k=phase_noise_canonical_index(-dy,-dx);qx=x+dx;qy=y+dy;}
+-    const double weight=weights[size_t(k)*maxPlane+
+-        size_t(qy-ey0)*ew+(qx-ex0)];
+-    if(weight==0.)continue;
+-    sum+=weight*raw[j];ws+=weight;
++  uint16_t* o=out+size_t(y)*w+x0;
++  if(clean){
++   for(int x=0;x<n;x++)o[x]=uint16_t(std::llround(sumRow[x]/wsRow[x]));
++  }else{
++   for(int x=0;x<n;x++){
++    const int i=y*w+x0+x;
++    if(!clipped[i]&&!(variance[i]<=0.))o[x]=uint16_t(std::llround(sumRow[x]/wsRow[x]));
+    }
+-   out[i]=uint16_t(std::llround(sum/ws));
+   }
+  }
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9ColourTrial1C.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9ColourTrial1C.java
+index b67dcee35faf08d4ca14a9ed2f5249471fd5b0a2..a16a6a3e95cafcac4f4c97767188f7168680208d 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9ColourTrial1C.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9ColourTrial1C.java
+@@ -61,8 +61,8 @@ final class M9ColourTrial1C {
+         d.put("amazeRawCopyMs",stats[5]);
+         d.put("amazeVarianceMs",stats[6]);
+         d.put("amazePhaseNoiseMs",stats[7]);
+-        d.put("phaseNoisePerfRevision","M9PHASENOISE393_ROWVEC_UNITWEIGHT_EXACT");
+-        d.put("phaseNoisePerfPreviousRevision","M9PHASENOISEPERF1D_DYNAMIC_EXACT");
++        d.put("phaseNoisePerfRevision","M9PHASENOISE395");
++        d.put("phaseNoisePerfPreviousRevision","M9PHASENOISE393_ROWVEC_UNITWEIGHT_EXACT");
+         d.put("phaseNoisePerfScheduling","dynamic_tiles_chunk1");
+         d.put("phaseNoisePerfBandRows",64);
+         d.put("phaseNoisePerfTileCols",512);
+@@ -78,7 +78,7 @@ final class M9ColourTrial1C {
+         d.put("amazePeripheralScheduling","JPEGPERF346_dynamic_rows");
+         d.put("border","16px_true_noSharp_MHC_original_RAW");
+         d.put("chromaStrength",.25);d.put("chromaDomain","target_Q14_before_SAT");
+-        d.put("prepPerfRevision","M9PREPPERF1B_PERSISTENT8_EXACT");d.put("prepPerfWorkers",8);d.put("prepPerfBandRows",128);
++        d.put("prepPerfRevision","M9CHROMAPREP395");d.put("prepPerfWorkers",8);d.put("prepPerfBandRows",128);
+         d.put("prepPerfScheduling","JPEGPERF346_dynamic_rows");
+         return d;
+     }

@@ -1,0 +1,1476 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 5473b4b190c23ec227ea632d1102f8a9d6fe7b33..f5ed46233c8b105c9a3248bd1d22f27d2b24fac2 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27400
++        versionCode 27401
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.00-m10r-render-diagnostics'
++        versionName '4.01-m10r-preview-benchmark'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.00_M10RRenderDiagnostics-${variant.name}.apk"
++            outputFileName = "M9Cam_4.01_M10RPreviewBenchmark-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 63bfa871bb18a451f9b38f2aa007db22562d17b9..6570ad824917865fb3fb97484547a5c83caa1e4b 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -629,7 +629,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+ 
+     /*{@link CaptureRequest.Builder} for the camera preview*/
+     public volatile CaptureRequest.Builder mPreviewRequestBuilder;
+-    public CaptureRequest mPreviewInputRequest;
++    public volatile CaptureRequest mPreviewInputRequest;
+     /** Digital zoom source of truth; drives both the preview and the captured crop. */
+     public final ZoomController zoomController = new ZoomController();
+     /** True when the camera is (re)opening because of a zoom-driven lens switch. */
+@@ -781,6 +781,65 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+      * A {@link CameraCaptureSession } for camera preview.
+      */
+     private volatile CameraCaptureSession mCaptureSession;
++    private volatile M10RBenchmarkPreview m10rBenchmarkPreview;
++
++    public CameraCaptureSession m10rBenchmarkSeedSession() { return mCaptureSession; }
++
++    public synchronized M10RBenchmarkPreview openM10RBenchmarkPreview(CameraCaptureSession seedSession) throws java.io.IOException {
++        final CameraCaptureSession session = mCaptureSession;
++        final Handler handler = mBackgroundHandler;
++        final int generation = configuredSessionGeneration;
++        final int token = openToken.get();
++        if (session != seedSession || m10rBenchmarkPreview != null || !acceptsPreviewResult(session) || handler == null
++                || mPreviewInputRequest == null || mIsRecordingVideo
++                || !CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode)) {
++            throw new java.io.IOException("Live M10-R camera session unavailable");
++        }
++        m10rBenchmarkPreview = new M10RBenchmarkPreview(session, new M10RBenchmarkPreview.Session() {
++            public boolean current() {
++                return acceptsPreviewResult(session) && configuredSessionGeneration == generation
++                        && handler == mBackgroundHandler && !mIsRecordingVideo
++                        && CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode);
++            }
++            public int stopAndFence() throws CameraAccessException {
++                session.stopRepeating();
++                // A final single preview request identifies this drain even if an older
++                // onReady was already queued. The measurement starts after both receipts.
++                return session.capture(mPreviewInputRequest, mCaptureCallback, handler);
++            }
++            public void resume() throws CameraAccessException {
++                session.setRepeatingRequest(mPreviewInputRequest, mCaptureCallback, handler);
++            }
++            public void recover() {
++                handler.post(() -> {
++                    if (current()) onPreviewSessionFailed(token);
++                });
++            }
++            public void release() {
++                synchronized (CaptureController.this) { m10rBenchmarkPreview = null; }
++            }
++        }, 4000);
++        return m10rBenchmarkPreview;
++    }
++
++    @FunctionalInterface private interface PreviewSubmission { void submit() throws CameraAccessException; }
++
++    private void submitWhilePreviewLive(CameraCaptureSession session, PreviewSubmission op) throws CameraAccessException {
++        M10RBenchmarkPreview probe = m10rBenchmarkPreview;
++        if (probe != null && probe.owner == session) {
++            synchronized (probe) {
++                if (!probe.blocksRequests()) op.submit();
++            }
++        } else {
++            op.submit();
++        }
++    }
++
++    private boolean benchmarkBlocksPreview(CameraCaptureSession session) {
++        M10RBenchmarkPreview probe = m10rBenchmarkPreview;
++        return probe != null && probe.owner == session && probe.blocksRequests();
++    }
++
+     /**
+      * MediaRecorder
+      */
+@@ -845,6 +904,16 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     CameraCaptureSession.CaptureCallback createPreviewCaptureCallback() {
+         return new CameraCaptureSession.CaptureCallback() {
+ 
++        @Override public void onCaptureSequenceCompleted(@NonNull CameraCaptureSession session, int id, long frame) {
++            M10RBenchmarkPreview probe = m10rBenchmarkPreview;
++            if (probe != null && probe.owner == session) probe.sequenceEnded(id, false);
++        }
++
++        @Override public void onCaptureSequenceAborted(@NonNull CameraCaptureSession session, int id) {
++            M10RBenchmarkPreview probe = m10rBenchmarkPreview;
++            if (probe != null && probe.owner == session) probe.sequenceEnded(id, true);
++        }
++
+         private void process(CaptureResult result) {
+             debugCallback.process();
+             switch (mState) {
+@@ -935,6 +1004,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                                        @NonNull CaptureRequest request,
+                                        @NonNull TotalCaptureResult result) {
+             if (!acceptsPreviewResult(session)) return;
++            M10RBenchmarkPreview probe = m10rBenchmarkPreview;
++            if (probe != null && probe.owner == session) probe.frameCompleted();
+             if (CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode)) {
+                 updatePerspectivePreview(session, result);
+                 var c = mCameraCharacteristicsMap.get(physicalID);
+@@ -1559,6 +1630,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+      */
+     public void closeCamera() {
+         isCameraResumed = false;
++        M10RBenchmarkPreview probe = m10rBenchmarkPreview;
++        if (probe != null) probe.cameraClosed();
++        com.particlesdevs.photoncamera.m9.render.M10RSaveBenchmark.cancelPreviewInFlight();
+         previewSessionGeneration.incrementAndGet();
+         cancelPendingStill();
+         cancelM9Bracket("camera_close");
+@@ -1792,6 +1866,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+      * the request list must be generated from the builder and burst instead.
+      */
+     private void submitVideoRepeating() throws CameraAccessException {
++        if (benchmarkBlocksPreview(mCaptureSession)) return;
+         if (mHighSpeedRecording && mIsRecordingVideo
+                 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                 && mCaptureSession instanceof CameraConstrainedHighSpeedCaptureSession) {
+@@ -1801,11 +1876,12 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             mCaptureSession.setRepeatingBurst(hsList, mCaptureCallback, mBackgroundHandler);
+             return;
+         }
+-        mCaptureSession.setRepeatingRequest(mPreviewInputRequest, mCaptureCallback, mBackgroundHandler);
++        CameraCaptureSession session = mCaptureSession;
++        submitWhilePreviewLive(session, () -> session.setRepeatingRequest(mPreviewInputRequest, mCaptureCallback, mBackgroundHandler));
+     }
+ 
+      public void rebuildPreviewBuilderOneShot() {
+-        if(burst) return;
++        if (burst || benchmarkBlocksPreview(mCaptureSession)) return;
+         final CaptureRequest.Builder preview = mPreviewRequestBuilder;
+         final CameraCaptureSession session = mCaptureSession;
+         if (preview == null || session == null) {
+@@ -1819,7 +1895,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         }
+         try {
+             Log.d(TAG, "rebuildPreviewBuilderOneShot: " + mCaptureSession + " " + mPreviewRequestBuilder + " " + mCaptureCallback + " " + mBackgroundHandler);
+-            session.capture(preview.build(), mCaptureCallback, mBackgroundHandler);
++            submitWhilePreviewLive(session, () -> session.capture(preview.build(), mCaptureCallback, mBackgroundHandler));
+         } catch (IllegalStateException | IllegalArgumentException | NullPointerException e) {
+             Logger.warnShort(TAG, "Cannot rebuildPreviewBuilderOneShot()!", e);
+         } catch (CameraAccessException e) {
+@@ -3804,7 +3880,13 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     if (sessionAttempt != null) failStillCapture(sessionAttempt, "Camera capture session failed.");
+                     else onPreviewConfigureFailed(sessionToken);
+                 }
++                @Override public void onReady(@NonNull CameraCaptureSession session) {
++                    M10RBenchmarkPreview probe = m10rBenchmarkPreview;
++                    if (probe != null && probe.owner == session) probe.cameraReady();
++                }
+                 @Override public void onClosed(@NonNull CameraCaptureSession session) {
++                    M10RBenchmarkPreview probe = m10rBenchmarkPreview;
++                    if (probe != null && probe.owner == session) probe.cameraClosed();
+                     if (session != mCaptureSession || sessionGeneration != previewSessionGeneration.get()) return;
+                     StillCaptureAttempt attempt = activeStillCapture;
+                     if (attempt != null) failStillCapture(attempt, "Camera closed before capture finished.");
+@@ -4695,7 +4777,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         private final float zoom = getZoomRatio();
+ 
+         public boolean valid() {
+-            return builder != null && builder == mPreviewRequestBuilder && handler != null
++            return !benchmarkBlocksPreview(session) && builder != null && builder == mPreviewRequestBuilder && handler != null
+                     && handler == mBackgroundHandler && device == mCameraDevice
+                     && characteristics == mCameraCharacteristics && token == openToken.get()
+                     && generation == previewSessionGeneration.get()
+@@ -5279,8 +5361,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 && M9FocusContinuity2B.canTrigger(mode, minimum);
+         if (cancel) {
+             try {
+-                M9FocusContinuity2B.triggerOnce(preview, session,
+-                        mCaptureCallback, mBackgroundHandler, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL);
++                submitWhilePreviewLive(session, () -> M9FocusContinuity2B.triggerOnce(preview, session,
++                        mCaptureCallback, mBackgroundHandler, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL));
+             } catch (Exception e) {
+                 // A rejected one-shot must not prevent an IDLE preview restart.
+                 Log.w(TAG, "AFCONTINUITY1A focus release failed", e);
+@@ -6670,7 +6752,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         private volatile boolean closed;
+ 
+         public boolean valid() {
+-            if (closed || camera == null || builder == null || session == null || handler == null || crop == null
++            if (benchmarkBlocksPreview(session) || closed || camera == null || builder == null || session == null || handler == null || crop == null
+                     || preview == null || characteristics == null || isVideoMode()
+                     || burst || isProcessing || mState != STATE_PREVIEW
+                     || builder != mPreviewRequestBuilder || session != mCaptureSession
+@@ -6741,8 +6823,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                                 if (mTouchFocus != null) mTouchFocus.retireForTracking();
+                                 started = true;
+                                 // Release an earlier tap lock once. Movement never sends START or CANCEL.
+-                                com.particlesdevs.photoncamera.m9.preview.M9FocusContinuity2B.triggerOnce(
+-                                        builder, session, mCaptureCallback, handler, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL);
++                                submitWhilePreviewLive(session, () -> M9FocusContinuity2B.triggerOnce(
++                                        builder, session, mCaptureCallback, handler, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL));
+                             }
+                             if (owned == null ||
+                                     Math.abs(owned[0].getX()-regionX)+Math.abs(owned[0].getY()-regionY)
+@@ -6752,7 +6834,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                                 builder.set(CONTROL_AF_REGIONS, region);
+                                 builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
+                                 mPreviewInputRequest = builder.build();
+-                                session.setRepeatingRequest(mPreviewInputRequest, mCaptureCallback, handler);
++                                submitWhilePreviewLive(session, () -> session.setRepeatingRequest(mPreviewInputRequest, mCaptureCallback, handler));
+                             }
+                             success = true;
+                         }
+@@ -6782,7 +6864,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                         new MeteringRectangle[]{new MeteringRectangle(0, 0, 0, 0, 0)});
+                 builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
+                 mPreviewInputRequest = builder.build();
+-                session.setRepeatingRequest(mPreviewInputRequest, mCaptureCallback, handler);
++                submitWhilePreviewLive(session, () -> session.setRepeatingRequest(mPreviewInputRequest, mCaptureCallback, handler));
+             } catch (CameraAccessException | RuntimeException failure) {
+                 Log.w(TAG, "FOCUSTRACK1A AF restore unavailable", failure);
+             }
+@@ -7788,6 +7870,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     }
+ 
+     public void captureSingleRawForMetering(RawFrameCallback callback) {
++        if (benchmarkBlocksPreview(mCaptureSession)) return;
+         if (mCameraDevice == null || mCaptureSession == null || mImageReaderRaw == null) {
+             return;
+         }
+@@ -7839,7 +7922,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             }
+ 
+             mPendingRawMeteringCallback = callback;
+-            mCaptureSession.capture(builder.build(), null, mBackgroundHandler);
++            CameraCaptureSession session = mCaptureSession;
++            submitWhilePreviewLive(session, () -> session.capture(builder.build(), null, mBackgroundHandler));
+         } catch (Exception e) {
+             mPendingRawMeteringCallback = null;
+             Log.e(TAG, "captureSingleRawForMetering failed: " + e.getMessage());
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/M10RBenchmarkPreview.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/M10RBenchmarkPreview.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a13b9fd25922c0e09baf6492bc9dded7ac9dd974
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/M10RBenchmarkPreview.java
+@@ -0,0 +1,133 @@
++package com.particlesdevs.photoncamera.capture;
++
++import com.particlesdevs.photoncamera.m9.render.M10RBenchmarkRunner;
++
++import java.io.IOException;
++import java.util.concurrent.TimeUnit;
++
++/** Camera2 preview control for one retained-RAW benchmark on one configured session. */
++public final class M10RBenchmarkPreview implements M10RBenchmarkRunner.Preview {
++    interface Session {
++        boolean current();
++        int stopAndFence() throws Exception;
++        void resume() throws Exception;
++        void recover();
++        void release();
++    }
++
++    final android.hardware.camera2.CameraCaptureSession owner;
++    private final Session session;
++    private final long timeoutNs;
++    private volatile boolean paused;
++    private boolean ready;
++    private int fence = -1;
++    private boolean fenceDone;
++    private boolean fenceAborted;
++    private boolean needsRestart;
++    private boolean released;
++    private boolean closed;
++    private long frames;
++
++    M10RBenchmarkPreview(android.hardware.camera2.CameraCaptureSession owner, Session session, long timeoutMs) {
++        this.owner = owner;
++        this.session = session;
++        this.timeoutNs = TimeUnit.MILLISECONDS.toNanos(timeoutMs);
++    }
++
++    boolean blocksRequests() { return paused; }
++
++    synchronized void frameCompleted() {
++        frames++;
++        notifyAll();
++    }
++
++    synchronized void cameraReady() {
++        if (paused) ready = true;
++        notifyAll();
++    }
++
++    synchronized void sequenceEnded(int id, boolean aborted) {
++        if (paused && id == fence) {
++            fenceDone = true;
++            fenceAborted = aborted;
++            notifyAll();
++        }
++    }
++
++    synchronized void cameraClosed() {
++        closed = true;
++        notifyAll();
++    }
++
++    @Override public synchronized long frameCount() throws IOException {
++        requireCurrent();
++        return frames;
++    }
++
++    @Override public synchronized void setPaused(boolean pause) throws Exception {
++        requireCurrent();
++        long before = frames;
++        if (pause && !paused) {
++            ready = false;
++            paused = true;
++            fenceDone = false;
++            fenceAborted = false;
++            needsRestart = true;
++            fence = session.stopAndFence();
++        } else if (!pause && paused) {
++            // Leave the restore obligation set until Camera2 accepts the request.
++            session.resume();
++            paused = false;
++            ready = false;
++        }
++        long deadline = System.nanoTime() + timeoutNs;
++        while (pause ? !(ready && fenceDone) : frames == before) {
++            if (pause && fenceAborted) throw new IOException("Final preview request was aborted");
++            requireCurrent();
++            long remaining = deadline - System.nanoTime();
++            if (remaining <= 0) throw new IOException(pause
++                    ? "Camera2 did not finish draining preview requests"
++                    : "Camera2 did not deliver a live preview frame");
++            TimeUnit.NANOSECONDS.timedWait(this, Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(200)));
++        }
++        requireCurrent();
++        if (pause && fenceAborted) throw new IOException("Final preview request was aborted");
++        if (!pause) needsRestart = false;
++    }
++
++    private void resumeAndConfirm() throws Exception {
++        paused = true;
++        setPaused(false);
++    }
++
++    @Override public synchronized void restore() throws Exception {
++        if (released) return;
++        try {
++            requireCurrent();
++            if (needsRestart) {
++                try {
++                    resumeAndConfirm();
++                } catch (Exception firstFailure) {
++                    requireCurrent();
++                    try {
++                        resumeAndConfirm();
++                    } catch (Exception retryFailure) {
++                        retryFailure.addSuppressed(firstFailure);
++                        if (session.current()) session.recover();
++                        throw retryFailure;
++                    }
++                }
++            }
++        } finally {
++            released = true;
++            paused = false;
++            closed = true;
++            session.release();
++            notifyAll();
++        }
++    }
++
++    private void requireCurrent() throws IOException {
++        if (closed || !session.current()) throw new IOException("Camera preview session changed during benchmark");
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkRunner.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkRunner.java
+index 285e6f9b0a897b858389c9b6cb89f005003fa59c..f6ed165af00ca9bbaef23a76fbd33abe32942daf 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkRunner.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkRunner.java
+@@ -28,6 +28,7 @@ import java.util.concurrent.TimeUnit;
+ 
+ /** Run only on a background coordinator. Each pair owns two views of one immutable capture. */
+ public final class M10RBenchmarkRunner {
++    public static final String PREVIEW_SCHEMA = "m9cam.m10r.preview_benchmark.v1";
+     static final String SCHEMA = "m9cam.m10r.save_benchmark.v1";
+     private M10RBenchmarkRunner() {}
+ 
+@@ -36,6 +37,21 @@ public final class M10RBenchmarkRunner {
+         void progress(String progress);
+     }
+ 
++    /** A handle bound to the camera session that delivered the original capture. */
++    public interface Preview {
++        void setPaused(boolean paused) throws Exception;
++        long frameCount() throws Exception;
++        void restore() throws Exception;
++    }
++
++    public static JSONObject run(Context context, ImageFrame source, CameraCharacteristics camera,
++            CaptureResult result, CaptureRequest request, int rotation, ProfileCapture.Snapshot snapshot,
++            Listener listener, Preview preview) throws JSONException {
++        return run(context, source, camera, result, request, rotation, snapshot, listener, preview, 1550,
++                new boolean[]{false, true},
++                new boolean[]{false, true, true, false, true, false, false, true}, 5000L);
++    }
++
+     public static JSONObject run(Context context, ImageFrame source, CameraCharacteristics camera,
+             CaptureResult result, CaptureRequest request, int rotation, ProfileCapture.Snapshot snapshot,
+             Listener listener) throws JSONException {
+@@ -56,16 +72,25 @@ public final class M10RBenchmarkRunner {
+             CaptureResult result, CaptureRequest request, int rotation, ProfileCapture.Snapshot snapshot,
+             Listener listener, long spacingMs, boolean[] warmupArms, boolean[] measuredArms, long recoveryMs)
+             throws JSONException {
++        return run(context, source, camera, result, request, rotation, snapshot, listener, null,
++                spacingMs, warmupArms, measuredArms, recoveryMs);
++    }
++
++    static JSONObject run(Context context, ImageFrame source, CameraCharacteristics camera,
++            CaptureResult result, CaptureRequest request, int rotation, ProfileCapture.Snapshot snapshot,
++            Listener listener, Preview preview, long spacingMs, boolean[] warmupArms, boolean[] measuredArms,
++            long windowMs) throws JSONException {
++        boolean comparePreview = preview != null;
++        long recoveryMs = comparePreview ? 0 : windowMs;
+         JSONObject report = new JSONObject();
+         JSONArray pairs = new JSONArray();
+-        ResultSet serial = new ResultSet(), overlap = new ResultSet();
++        ResultSet control = new ResultSet(), alternative = new ResultSet();
+         Path workspace = null;
+         try {
+-            report.put("schema", SCHEMA).put("versionName", BuildConfig.VERSION_NAME)
++            report.put("schema", comparePreview ? PREVIEW_SCHEMA : SCHEMA).put("versionName", BuildConfig.VERSION_NAME)
+                     .put("versionCode", BuildConfig.VERSION_CODE).put("device", Build.MODEL)
+                     .put("deviceSource", "android.os.Build.MODEL (OS-reported)")
+                     .put("cpuMeasurement", "Calling-thread CPU excludes native worker threads. Process CPU includes all app threads, including preview and DNG writing.")
+-                    .put("requestedRecoveryRestMs", recoveryMs)
+                     .put("rawWidth", source.width).put("rawHeight", source.height)
+                     .put("rawTimestampNs", source.timestamp).put("captureFrameNumber", result.getFrameNumber())
+                     .put("captureIso", result.get(CaptureResult.SENSOR_SENSITIVITY))
+@@ -74,6 +99,13 @@ public final class M10RBenchmarkRunner {
+                     .put("storage", "app_private_cache").put("timeOrigin", "render_queue_submission")
+                     .put("warmupPairs", warmupArms.length).put("plannedMeasuredPairs", measuredArms.length)
+                     .put("pairs", pairs);
++            if (comparePreview) {
++                report.put("dngScheduling", "concurrent writer in both preview conditions")
++                        .put("previewFrames", "completed Camera2 preview callbacks")
++                        .put("requestedObservationMs", windowMs);
++            } else {
++                report.put("requestedRecoveryRestMs", recoveryMs);
++            }
+             source.requireM10rRaw16();
+             workspace = context.getCacheDir().toPath().resolve("m10r-benchmark-pairs");
+             // A process kill can interrupt an earlier run. This directory belongs only to the benchmark.
+@@ -90,8 +122,9 @@ public final class M10RBenchmarkRunner {
+                 if (listener.cancelled()) break;
+                 boolean warmup = i < warmupArms.length;
+                 boolean recovery = i == count;
+-                boolean parallel = !recovery && (warmup ? warmupArms[i] : measuredArms[i - warmupArms.length]);
+-                String arm = parallel ? "overlap" : "serial";
++                boolean alternate = !recovery && (warmup ? warmupArms[i] : measuredArms[i - warmupArms.length]);
++                boolean parallel = comparePreview || alternate;
++                String arm = comparePreview ? (alternate ? "paused" : "live") : (parallel ? "overlap" : "serial");
+                 String label = warmup ? "Warm-up " + (i + 1) + "/" + warmupArms.length
+                         : "Pair " + (i + 1 - warmupArms.length) + "/" + measuredArms.length;
+                 JSONObject rest = null;
+@@ -108,10 +141,25 @@ public final class M10RBenchmarkRunner {
+                 JSONObject pair = new JSONObject().put("arm", arm).put("warmup", warmup);
+                 if (recovery) rest.put("pair", pair);
+                 else pairs.put(pair);
++                if (comparePreview) {
++                    long transition = System.nanoTime();
++                    preview.setPaused(alternate);
++                    pair.put("transitionMs", (System.nanoTime() - transition) / 1e6);
++                    if (listener.cancelled()) break;
++                    pair.put("resourcesBeforeObservation", M10RBenchmarkResources.snapshot(context));
++                    Window observation = new Window(preview);
++                    if (!restAfterPair(System.nanoTime(), windowMs, listener)) break;
++                    JSONObject quiet = observation.finish(preview);
++                    pair.put("observation", quiet);
++                    requireFrames(quiet, alternate, "observation");
++                }
+                 JSONObject before = M10RBenchmarkResources.snapshot(context);
+                 pair.put("resourcesBeforeSave", before).put("thermalStatusBefore", before.opt("thermalStatus"));
+                 if (recovery) rest.put("actualRestMs", (System.nanoTime() - lastPairCleanedNs) / 1e6);
++                if (listener.cancelled()) break;
++                Window replay = comparePreview ? new Window(preview) : null;
+                 JSONObject[] shots = runPair(dir, source, camera, result, request, rotation, snapshot, parallel, spacingMs);
++                if (comparePreview) pair.put("replay", replay.finish(preview));
+                 JSONObject after = M10RBenchmarkResources.snapshot(context);
+                 pair.put("resourcesAfterSave", after).put("thermalStatusAfter", after.opt("thermalStatus"));
+                 captureMetrics(pair, shots, parallel);
+@@ -136,7 +184,11 @@ public final class M10RBenchmarkRunner {
+                 pair.put("verificationElapsedMs", (System.nanoTime() - checkStartNs) / 1e6);
+                 pair.put("resourcesAfterVerification", M10RBenchmarkResources.snapshot(context));
+                 if (report.has("differentPair")) break;
+-                if (!warmup && !recovery) (parallel ? overlap : serial).add(pair);
++                if (comparePreview) {
++                    requireFrames(pair.getJSONObject("replay"), alternate, "replay");
++                    if (pair.getInt("fallbackShots") > 0) throw new IOException("Concurrent DNG writer fell back in " + label);
++                }
++                if (!warmup && !recovery) (alternate ? alternative : control).add(pair);
+                 removeTree(dir);
+                 lastPairCleanedNs = System.nanoTime();
+             }
+@@ -144,10 +196,24 @@ public final class M10RBenchmarkRunner {
+         } catch (Exception | OutOfMemoryError | LinkageError failure) {
+             Throwable cause = failure instanceof CompletionException && failure.getCause() != null
+                     ? failure.getCause() : failure;
+-            report.put("status", "error").put("error", cause.toString());
++            report.put("status", listener.cancelled() ? "cancelled" : "error").put("error", cause.toString());
+             if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+         } finally {
+             try {
++                if (comparePreview) {
++                    // Restore even when the coordinator was interrupted while waiting between shots.
++                    boolean interrupted = Thread.interrupted();
++                    try {
++                        preview.restore();
++                        report.put("previewRestored", true);
++                    } catch (Exception | LinkageError | OutOfMemoryError failure) {
++                        report.put("previewRestored", false).put("previewRestoreError", failure.toString());
++                        if ("complete".equals(report.optString("status"))) report.put("status", "error");
++                        if (failure instanceof InterruptedException) interrupted = true;
++                    } finally {
++                        if (interrupted) Thread.currentThread().interrupt();
++                    }
++                }
+                 if (workspace != null) removeTree(workspace);
+             } catch (IOException | RuntimeException failure) {
+                 report.put("status", "error").put("cleanupError", failure.toString());
+@@ -155,10 +221,69 @@ public final class M10RBenchmarkRunner {
+                 source.close();
+             }
+         }
+-        report.put("summary", new JSONObject().put("serial", serial.json()).put("overlap", overlap.json()));
++        JSONObject summary = new JSONObject().put(comparePreview ? "live" : "serial", control.json())
++                .put(comparePreview ? "paused" : "overlap", alternative.json());
++        if (comparePreview && "complete".equals(report.optString("status"))) summary.put("balancedBlocks", balancedBlocks(pairs));
++        report.put("summary", summary);
+         return report;
+     }
+ 
++    private static final class Window {
++        final M10RBenchmarkThreadCpu.Sample threads;
++        final M10RBenchmarkResources.Clock clock;
++        final long frames;
++
++        Window(Preview preview) throws Exception {
++            frames = preview.frameCount();
++            threads = M10RBenchmarkThreadCpu.sample();
++            clock = M10RBenchmarkResources.clock();
++        }
++
++        JSONObject finish(Preview preview) throws Exception {
++            M10RBenchmarkResources.Clock end = M10RBenchmarkResources.clock();
++            M10RBenchmarkThreadCpu.Sample endThreads = M10RBenchmarkThreadCpu.sample();
++            long endFrames = preview.frameCount();
++            return M10RBenchmarkResources.elapsed(clock, end)
++                    .put("threadCpu", M10RBenchmarkThreadCpu.between(threads, endThreads))
++                    .put("previewFramesBefore", frames).put("previewFramesAfter", endFrames)
++                    .put("previewFrames", endFrames - frames);
++        }
++    }
++
++    private static void requireFrames(JSONObject window, boolean paused, String label) throws JSONException, IOException {
++        long frames = window.getLong("previewFrames");
++        if (paused ? frames != 0 : frames <= 0)
++            throw new IOException("Unexpected preview frame count in " + label + ": " + frames +
++                    (paused ? " while paused" : " while live"));
++    }
++
++    /** Mean live minus mean paused in each complete four-pair block, reducing linear drift. */
++    private static JSONArray balancedBlocks(JSONArray pairs) throws JSONException {
++        JSONArray blocks = new JSONArray();
++        double jpeg = 0, bothDngs = 0, render = 0;
++        int live = 0, paused = 0;
++        for (int i = 0; i < pairs.length(); i++) {
++            JSONObject pair = pairs.getJSONObject(i);
++            if (pair.getBoolean("warmup")) continue;
++            boolean isLive = "live".equals(pair.getString("arm"));
++            if (isLive) live++; else paused++;
++            double sign = isLive ? 1 : -1;
++            jpeg += sign * pair.getDouble("secondJpegMs");
++            bothDngs += sign * pair.getDouble("bothDngsMs");
++            render += sign * pair.getDouble("firstRenderMs");
++            if (live + paused == 4) {
++                if (live == 2 && paused == 2) {
++                    blocks.put(new JSONObject().put("firstRenderLiveMinusPausedMs", render / 2.0)
++                            .put("secondJpegLiveMinusPausedMs", jpeg / 2.0)
++                            .put("bothDngsLiveMinusPausedMs", bothDngs / 2.0));
++                }
++                jpeg = bothDngs = render = 0;
++                live = paused = 0;
++            }
++        }
++        return blocks;
++    }
++
+     private static JSONObject[] runPair(Path dir, ImageFrame source, CameraCharacteristics camera,
+             CaptureResult result, CaptureRequest request, int rotation, ProfileCapture.Snapshot snapshot,
+             boolean parallel, long spacingMs) throws InterruptedException {
+@@ -247,6 +372,7 @@ public final class M10RBenchmarkRunner {
+             stamps.put(shot);
+         }
+         pair.put("shots", stamps).put("writerShots", writerShots).put("fallbackShots", fallbackShots)
++                .put("firstRenderMs", (first.getLong("renderEndElapsedNs") - first.getLong("renderBeginElapsedNs")) / 1e6)
+                 .put("submissionSpacingMs", (q2 - q1) / 1e6)
+                 .put("secondJpegMs", (jpeg2 - q2) / 1e6)
+                 .put("bothDngsMs", (Math.max(dng1, dng2) - q1) / 1e6)
+@@ -264,6 +390,7 @@ public final class M10RBenchmarkRunner {
+     }
+ 
+     private static final class ResultSet {
++        final List<Double> firstRender = new ArrayList<>();
+         final List<Double> jpeg = new ArrayList<>();
+         final List<Double> dng = new ArrayList<>();
+         int writerShots, fallbackShots, pairsWithOverlap;
+@@ -272,12 +399,14 @@ public final class M10RBenchmarkRunner {
+             writerShots += pair.getInt("writerShots");
+             fallbackShots += pair.getInt("fallbackShots");
+             if (pair.getDouble("overlapMs") > 0) pairsWithOverlap++;
++            firstRender.add(pair.getDouble("firstRenderMs"));
+             jpeg.add(pair.getDouble("secondJpegMs"));
+             dng.add(pair.getDouble("bothDngsMs"));
+         }
+ 
+         JSONObject json() throws JSONException {
+             return new JSONObject().put("measuredPairs", jpeg.size())
++                    .put("medianFirstRenderMs", median(firstRender))
+                     .put("medianSecondJpegMs", median(jpeg)).put("medianBothDngsMs", median(dng))
+                     .put("writerShots", writerShots).put("fallbackShots", fallbackShots)
+                     .put("pairsWithObservedOverlap", pairsWithOverlap);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkThreadCpu.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkThreadCpu.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4eec07ec9bd8b8a061d918596dac568487dfa6e8
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkThreadCpu.java
+@@ -0,0 +1,181 @@
++package com.particlesdevs.photoncamera.m9.render;
++
++import android.os.SystemClock;
++import android.system.Os;
++import android.system.OsConstants;
++
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.HashMap;
++import java.util.Map;
++import java.util.regex.Pattern;
++
++/** Boundary samples of the app's own Linux threads, collected by the diagnostic worker only. */
++final class M10RBenchmarkThreadCpu {
++    private static final File TASKS = new File("/proc/self/task");
++    private static final Pattern SPACES = Pattern.compile("\\s+");
++
++    private M10RBenchmarkThreadCpu() {}
++
++    private static final class Stat {
++        final String name;
++        final long startTicks, userTicks, systemTicks;
++
++        Stat(String name, long startTicks, long userTicks, long systemTicks) {
++            this.name = name;
++            this.startTicks = startTicks;
++            this.userTicks = userTicks;
++            this.systemTicks = systemTicks;
++        }
++    }
++
++    static final class Sample {
++        final Map<Integer, Stat> tasks = new HashMap<>();
++        final long hz, elapsedNs, processMs;
++        int listed = -1;
++        long scanNs = -1;
++
++        Sample(long hz, long elapsedNs, long processMs) {
++            this.hz = hz;
++            this.elapsedNs = elapsedNs;
++            this.processMs = processMs;
++        }
++    }
++
++    static Sample sample() {
++        long hz;
++        try {
++            hz = Os.sysconf(OsConstants._SC_CLK_TCK);
++        } catch (RuntimeException | LinkageError unavailable) {
++            hz = -1;
++        }
++        long startNs = SystemClock.elapsedRealtimeNanos();
++        Sample sample = read(TASKS, hz, startNs, M10RBenchmarkResources.processCpuMs());
++        sample.scanNs = SystemClock.elapsedRealtimeNanos() - startNs;
++        return sample;
++    }
++
++    static Sample read(File root, long hz, long elapsedNs, long processMs) {
++        Sample sample = new Sample(hz, elapsedNs, processMs);
++        String[] entries;
++        try {
++            entries = root.list();
++        } catch (SecurityException unavailable) {
++            return sample;
++        }
++        if (entries == null) return sample;
++        sample.listed = 0;
++        byte[] buffer = new byte[4096];
++        for (String name : entries) {
++            int tid;
++            try {
++                tid = Integer.parseInt(name);
++            } catch (NumberFormatException otherEntry) {
++                continue;
++            }
++            if (tid <= 0) continue;
++            sample.listed++;
++            File stat = new File(new File(root, name), "stat");
++            try (FileInputStream stream = new FileInputStream(stat)) {
++                int length = 0;
++                while (length < buffer.length) {
++                    int count = stream.read(buffer, length, buffer.length - length);
++                    if (count <= 0) break;
++                    length += count;
++                }
++                if (length == buffer.length) continue;
++                Stat row = parse(tid, new String(buffer, 0, length, StandardCharsets.UTF_8));
++                if (row != null) sample.tasks.put(tid, row);
++            } catch (IOException | SecurityException ignored) {
++                // A task can exit after enumeration, or its counters may be restricted.
++            }
++        }
++        return sample;
++    }
++
++    private static Stat parse(int tid, String row) {
++        int open = row.indexOf('(');
++        int close = row.lastIndexOf(')');
++        if (open < 1 || close <= open) return null;
++        try {
++            if (Integer.parseInt(row.substring(0, open).trim()) != tid) return null;
++            // After the parenthesized comm, indices 11, 12 and 19 are stat fields 14, 15 and 22.
++            String[] fields = SPACES.split(row.substring(close + 1).trim(), 21);
++            if (fields.length < 20) return null;
++            long user = Long.parseLong(fields[11]);
++            long system = Long.parseLong(fields[12]);
++            long start = Long.parseLong(fields[19]);
++            if (user < 0 || system < 0 || start < 0) return null;
++            return new Stat(row.substring(open + 1, close), start, user, system);
++        } catch (NumberFormatException invalid) {
++            return null;
++        }
++    }
++
++    private static Object ticksToMs(long ticks, long hz) {
++        return hz > 0 ? ticks * (1000.0 / hz) : JSONObject.NULL;
++    }
++
++    static JSONObject between(Sample first, Sample last) throws JSONException {
++        long hz = first.hz == last.hz ? first.hz : -1;
++        long processMs = first.processMs >= 0 && last.processMs >= first.processMs
++                ? last.processMs - first.processMs : -1;
++        JSONObject out = new JSONObject()
++                .put("scope", "Same TID and start tick at both scans. Short-lived or unreadable threads can be absent. Kernel names may be truncated.")
++                .put("clockTicksPerSecond", hz > 0 ? hz : JSONObject.NULL)
++                .put("wallMs", (last.elapsedNs - first.elapsedNs) / 1e6)
++                .put("processCpuMs", processMs >= 0 ? processMs : JSONObject.NULL)
++                .put("startScanMs", first.scanNs >= 0 ? first.scanNs / 1e6 : JSONObject.NULL)
++                .put("endScanMs", last.scanNs >= 0 ? last.scanNs / 1e6 : JSONObject.NULL)
++                .put("startListed", first.listed >= 0 ? first.listed : JSONObject.NULL)
++                .put("endListed", last.listed >= 0 ? last.listed : JSONObject.NULL)
++                .put("startRead", first.tasks.size()).put("endRead", last.tasks.size());
++
++        // Null distinguishes a denied (or wholly unreadable) scan from a known idle interval.
++        boolean available = !first.tasks.isEmpty() && !last.tasks.isEmpty();
++        ArrayList<JSONObject> active = new ArrayList<>();
++        int matched = 0, reused = 0, regressed = 0;
++        long totalTicks = 0;
++        for (Map.Entry<Integer, Stat> entry : last.tasks.entrySet()) {
++            int tid = entry.getKey();
++            Stat end = entry.getValue();
++            Stat start = first.tasks.get(tid);
++            if (start == null) continue;
++            if (end.startTicks != start.startTicks) {
++                reused++;
++                continue;
++            }
++            if (end.userTicks < start.userTicks || end.systemTicks < start.systemTicks) {
++                regressed++;
++                continue;
++            }
++            matched++;
++            long ticks = (end.userTicks - start.userTicks) + (end.systemTicks - start.systemTicks);
++            totalTicks += ticks;
++            if (ticks == 0) continue;
++            JSONObject thread = new JSONObject().put("tid", tid).put("name", end.name)
++                    .put("startTick", end.startTicks).put("cpuTicks", ticks).put("cpuMs", ticksToMs(ticks, hz));
++            if (!end.name.equals(start.name)) thread.put("nameAtStart", start.name);
++            active.add(thread);
++        }
++        active.sort(Comparator.<JSONObject>comparingLong(row -> row.optLong("cpuTicks")).reversed()
++                .thenComparingInt(row -> row.optInt("tid")));
++        // Rounding and the non-atomic scans can make the process-minus-matched difference slightly negative.
++        return out.put("available", available).put("matchedThreads", matched)
++                .put("startOnlyReadable", available ? first.tasks.size() - matched - reused - regressed : JSONObject.NULL)
++                .put("endOnlyReadable", available ? last.tasks.size() - matched - reused - regressed : JSONObject.NULL)
++                .put("reusedTids", reused).put("regressedCounters", regressed)
++                .put("matchedCpuMs", available ? ticksToMs(totalTicks, hz) : JSONObject.NULL)
++                .put("processMinusMatchedCpuMs", available && processMs >= 0 && hz > 0
++                        ? processMs - totalTicks * (1000.0 / hz) : JSONObject.NULL)
++                .put("activeThreads", available ? new JSONArray(active) : JSONObject.NULL);
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveBenchmark.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveBenchmark.java
+index d602cd39ead4e58558dbd2335158245992367d70..56fe8ad5a4233ab3de22b17582e0ee9e105d1b70 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveBenchmark.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveBenchmark.java
+@@ -1,6 +1,7 @@
+ package com.particlesdevs.photoncamera.m9.render;
+ 
+ import android.content.Context;
++import android.hardware.camera2.CameraCaptureSession;
+ import android.hardware.camera2.CameraCharacteristics;
+ import android.hardware.camera2.CaptureRequest;
+ import android.hardware.camera2.CaptureResult;
+@@ -35,11 +36,18 @@ public final class M10RSaveBenchmark {
+     private static volatile Phase phase = Phase.IDLE;
+     private static volatile String message = "Ready";
+     private static volatile boolean cancelled;
++    private static boolean comparePreview;
++    private static CameraCaptureSession previewSeedSession;
+     private static long generation;
+ 
+-    public static synchronized boolean arm() {
++    public static synchronized boolean arm() { return arm(false); }
++
++    public static synchronized boolean armPreview() { return arm(true); }
++
++    private static boolean arm(boolean preview) {
+         if (phase != Phase.IDLE) return false;
+         generation++;
++        comparePreview = preview;
+         cancelled = false;
+         message = "Waiting for one 50 MP M10-R photo in Single drive, DNG + JPEG";
+         phase = Phase.ARMED;
+@@ -57,6 +65,10 @@ public final class M10RSaveBenchmark {
+         }
+     }
+ 
++    public static synchronized void cancelPreviewInFlight() {
++        if (comparePreview && running()) cancel();
++    }
++
+     public static String status() { return message; }
+     public static boolean active() { return phase != Phase.IDLE; }
+     public static boolean armed() { return phase == Phase.ARMED; }
+@@ -77,6 +89,10 @@ public final class M10RSaveBenchmark {
+                 || M10RJpegSettings.fromRequest(request).fileFormat != M10RFileFormat.DNG_JPG
+                 || M10RDrive.Mode.parse(snapshot.string(M10RDrivePreferences.MODE, "SINGLE")) != M10RDrive.Mode.SINGLE)
+             return 0;
++        if (comparePreview) {
++            var controller = PhotonCamera.getCaptureController();
++            previewSeedSession = controller == null ? null : controller.m10rBenchmarkSeedSession();
++        }
+         phase = Phase.CAPTURING;
+         message = "Saving the source photograph";
+         return generation;
+@@ -86,6 +102,8 @@ public final class M10RSaveBenchmark {
+     static synchronized boolean finishSeed(long token, ImageFrame frame, CameraCharacteristics camera,
+             CaptureResult result, CaptureRequest request, int rotation, ProfileCapture.Snapshot snapshot, boolean saved) {
+         if (token == 0 || token != generation || phase != Phase.CAPTURING) return false;
++        CameraCaptureSession seedSession = previewSeedSession;
++        previewSeedSession = null;
+         if (!saved || cancelled) {
+             message = cancelled ? "Cancelled" : "Source photograph could not be saved completely";
+             phase = Phase.IDLE;
+@@ -94,7 +112,7 @@ public final class M10RSaveBenchmark {
+         try {
+             Context context = PhotonCamera.getAppContext();
+             if (context == null) throw new IllegalStateException("Missing application context");
+-            Thread worker = new Thread(() -> runSession(context, frame, camera, result, request, rotation, snapshot),
++            Thread worker = new Thread(() -> runSession(context, frame, camera, result, request, rotation, snapshot, seedSession),
+                     "M10R-save-benchmark");
+             phase = Phase.RUNNING;
+             message = "Waiting for camera saves to finish";
+@@ -108,7 +126,8 @@ public final class M10RSaveBenchmark {
+     }
+ 
+     private static void runSession(Context context, ImageFrame frame, CameraCharacteristics camera,
+-            CaptureResult result, CaptureRequest request, int rotation, ProfileCapture.Snapshot snapshot) {
++            CaptureResult result, CaptureRequest request, int rotation, ProfileCapture.Snapshot snapshot,
++            CameraCaptureSession seedSession) {
+         String outcome = "Benchmark interrupted";
+         boolean runnerOwnsFrame = false;
+         try {
+@@ -130,14 +149,23 @@ public final class M10RSaveBenchmark {
+                             }
+                         }
+                     };
+-                    runnerOwnsFrame = true;
+-                    report = M10RBenchmarkRunner.run(context, frame, camera, result, request, rotation, snapshot, listener);
++                    if (comparePreview) {
++                        var controller = PhotonCamera.getCaptureController();
++                        if (controller == null) throw new IOException("Camera preview controller unavailable");
++                        var preview = controller.openM10RBenchmarkPreview(seedSession);
++                        runnerOwnsFrame = true;
++                        report = M10RBenchmarkRunner.run(context, frame, camera, result, request, rotation, snapshot, listener, preview);
++                    } else {
++                        runnerOwnsFrame = true;
++                        report = M10RBenchmarkRunner.run(context, frame, camera, result, request, rotation, snapshot, listener);
++                    }
+                 }
+             } catch (Exception | LinkageError | OutOfMemoryError failure) {
+                 report = new JSONObject().put("status", "error").put("error", failure.toString());
+                 if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+             }
+-            report.put("schema", M10RBenchmarkRunner.SCHEMA);
++            if (!report.has("schema")) report.put("schema", comparePreview ? M10RBenchmarkRunner.PREVIEW_SCHEMA : M10RBenchmarkRunner.SCHEMA);
++            report.put("benchmarkMode", comparePreview ? "viewfinder" : "save");
+             saveReport(context, report);
+             outcome = switch (report.getString("status")) {
+                 case "complete" -> "Complete · report ready";
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/M10RBenchmarkDialog.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/M10RBenchmarkDialog.java
+index 27f8b391bc4f82d6acbf25fbdaf77f92d7a92d1c..f3f3836f1ae098233d20d8c0201a8b5cd0bf02b1 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/M10RBenchmarkDialog.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/M10RBenchmarkDialog.java
+@@ -20,6 +20,7 @@ import com.particlesdevs.photoncamera.m10r.M10RDrive;
+ import com.particlesdevs.photoncamera.m10r.M10RDrivePreferences;
+ import com.particlesdevs.photoncamera.m10r.M10RFileFormat;
+ import com.particlesdevs.photoncamera.m9.render.M10RSaveBenchmark;
++import com.particlesdevs.photoncamera.m9.render.M10RBenchmarkRunner;
+ import com.particlesdevs.photoncamera.settings.PreferenceKeys;
+ import com.particlesdevs.photoncamera.util.SecureCameraHelper;
+ 
+@@ -35,6 +36,16 @@ import java.nio.file.Files;
+ public final class M10RBenchmarkDialog extends DialogFragment {
+     public static final String KEY = "pref_m10r_save_benchmark";
+ 
++    public static final String PREVIEW_KEY = "pref_m10r_preview_benchmark";
++
++    static M10RBenchmarkDialog forPreference(String key) {
++        Bundle args = new Bundle();
++        args.putBoolean(PREVIEW_KEY, PREVIEW_KEY.equals(key));
++        M10RBenchmarkDialog dialog = new M10RBenchmarkDialog();
++        dialog.setArguments(args);
++        return dialog;
++    }
++
+     public static boolean hasSeedSettings(Context context) {
+         return M10RDrivePreferences.mode(context) == M10RDrive.Mode.SINGLE
+                 && M10RFileFormat.fromSaveMode(PreferenceKeys.isSaveRaw()) == M10RFileFormat.DNG_JPG;
+@@ -44,9 +55,11 @@ public final class M10RBenchmarkDialog extends DialogFragment {
+         Activity activity = requireActivity();
+         File last = M10RSaveBenchmark.lastReport(activity);
+         boolean active = M10RSaveBenchmark.active();
++        boolean previewTest = getArguments() != null && getArguments().getBoolean(PREVIEW_KEY);
++        int details = previewTest ? R.string.m10r_preview_benchmark_details : R.string.m10r_benchmark_details;
+         MaterialAlertDialogBuilder dialog = new MaterialAlertDialogBuilder(activity)
+-                .setTitle(R.string.m10r_save_benchmark)
+-                .setMessage(active ? M10RSaveBenchmark.status() : getString(R.string.m10r_benchmark_details))
++                .setTitle(previewTest ? R.string.m10r_preview_benchmark : R.string.m10r_save_benchmark)
++                .setMessage(active ? M10RSaveBenchmark.status() : getString(details))
+                 .setNegativeButton(R.string.close, null);
+         if (active) {
+             dialog.setPositiveButton(R.string.m10r_benchmark_cancel, (d, which) -> M10RSaveBenchmark.cancel());
+@@ -56,7 +69,7 @@ public final class M10RBenchmarkDialog extends DialogFragment {
+                     Toast.makeText(activity, R.string.m10r_benchmark_setup, Toast.LENGTH_LONG).show();
+                     return;
+                 }
+-                if (M10RSaveBenchmark.arm()) activity.finish();
++                if (previewTest ? M10RSaveBenchmark.armPreview() : M10RSaveBenchmark.arm()) activity.finish();
+             });
+         }
+         if (last != null)
+@@ -67,7 +80,7 @@ public final class M10RBenchmarkDialog extends DialogFragment {
+                 String summary = lastSummary(activity, last);
+                 activity.runOnUiThread(() -> {
+                     if (getDialog() == alert)
+-                        alert.setMessage(activity.getString(R.string.m10r_benchmark_details) + "\n\n" + summary);
++                        alert.setMessage(activity.getString(details) + "\n\n" + summary);
+                 });
+             }, "M10R-report-summary").start();
+         }
+@@ -78,9 +91,17 @@ public final class M10RBenchmarkDialog extends DialogFragment {
+         try {
+             JSONObject report = new JSONObject(new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8));
+             String result = report.getString("status");
+-            String summary = context.getString(R.string.m10r_benchmark_last, result.replace('_', ' '));
++            boolean previewTest = M10RBenchmarkRunner.PREVIEW_SCHEMA.equals(report.optString("schema"));
++            String title = context.getString(previewTest ? R.string.m10r_preview_benchmark : R.string.m10r_save_benchmark);
++            String summary = context.getString(R.string.m10r_benchmark_last, title + " · " + result.replace('_', ' '));
+             if (!"complete".equals(result)) return summary;
+             JSONObject medians = report.getJSONObject("summary");
++            if (previewTest) {
++                JSONObject live = medians.getJSONObject("live"), paused = medians.getJSONObject("paused");
++                return summary + "\n" + context.getString(R.string.m10r_preview_benchmark_medians,
++                        live.getDouble("medianSecondJpegMs") / 1000, paused.getDouble("medianSecondJpegMs") / 1000,
++                        live.getDouble("medianBothDngsMs") / 1000, paused.getDouble("medianBothDngsMs") / 1000);
++            }
+             JSONObject serial = medians.getJSONObject("serial"), overlap = medians.getJSONObject("overlap");
+             return summary + "\n" + context.getString(R.string.m10r_benchmark_medians,
+                     serial.getDouble("medianSecondJpegMs") / 1000, overlap.getDouble("medianSecondJpegMs") / 1000,
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/SettingsActivity.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/SettingsActivity.java
+index de8b8cc98c33b282d4c7462e9cf66f7fbf606e98..bac1a8d769edad50861b2748088e0ecada6c9ad7 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/SettingsActivity.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/SettingsActivity.java
+@@ -1022,9 +1022,10 @@ public class SettingsActivity extends BaseActivity implements PreferenceFragment
+             // Log which preference was clicked
+             Log.d("SettingsFragment", "onPreferenceTreeClick: " + preference.getKey());
+ 
+-            if (M10RBenchmarkDialog.KEY.equals(preference.getKey())) {
++            String key = preference.getKey();
++            if (M10RBenchmarkDialog.KEY.equals(key) || M10RBenchmarkDialog.PREVIEW_KEY.equals(key)) {
+                 if (getParentFragmentManager().findFragmentByTag(M10RBenchmarkDialog.KEY) == null)
+-                    new M10RBenchmarkDialog().show(getParentFragmentManager(), M10RBenchmarkDialog.KEY);
++                    M10RBenchmarkDialog.forPreference(key).show(getParentFragmentManager(), M10RBenchmarkDialog.KEY);
+                 return true;
+             }
+             if ("pref_export_tracking_trace".equals(preference.getKey())) {
+diff --git a/app/src/main/res/values/m10r_save_benchmark.xml b/app/src/main/res/values/m10r_save_benchmark.xml
+index 2af5fdced4e45116ff45f7ee24b44944c44a1675..f2c4e8c2524927a0e6c0fed3426e1c67a50401ca 100644
+--- a/app/src/main/res/values/m10r_save_benchmark.xml
++++ b/app/src/main/res/values/m10r_save_benchmark.xml
+@@ -13,4 +13,8 @@
+     <string name="m10r_benchmark_report_error">Could not open the benchmark report.</string>
+     <string name="m10r_benchmark_no_share">Could not share the benchmark report.</string>
+     <string name="m10r_benchmark_armed">Benchmark ready. Take one 50 MP M10-R photo.</string>
++    <string name="m10r_preview_benchmark">50 MP viewfinder benchmark</string>
++    <string name="m10r_preview_benchmark_summary">Measure the effect of the live viewfinder on 50 MP save times.</string>
++    <string name="m10r_preview_benchmark_details">Select M10-R, 50 MP, RAW + JPEG and Single drive. Take one photo and keep the app open. After saving your photo, the app replays its RAW with the viewfinder running and paused. The viewfinder will freeze and resume several times. When the benchmark finishes, use Share last report.</string>
++    <string name="m10r_preview_benchmark_medians">Median times with the viewfinder running / paused\nSecond submission to second JPEG · %1$.2f / %2$.2f s\nFirst submission to both DNGs · %3$.2f / %4$.2f s</string>
+ </resources>
+diff --git a/app/src/main/res/xml/preferences_m10r.xml b/app/src/main/res/xml/preferences_m10r.xml
+index 1458550b8701ec2541a47e708becb2e4dd98c79b..8846eb264858cfa1a331c5fda7819255d777478f 100644
+--- a/app/src/main/res/xml/preferences_m10r.xml
++++ b/app/src/main/res/xml/preferences_m10r.xml
+@@ -54,6 +54,7 @@
+     <PreferenceCategory android:key="pref_m9_diagnostics_category" android:title="@string/m9_menu_diagnostics" android:layout="@layout/preference_category_layout">
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_save_diagnostic_files" android:title="@string/m9_save_diagnostic_files_title" android:summary="@string/m9_save_diagnostic_files_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_m10r_save_benchmark" android:title="@string/m10r_save_benchmark" android:summary="@string/m10r_benchmark_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
++      <Preference android:key="pref_m10r_preview_benchmark" android:title="@string/m10r_preview_benchmark" android:summary="@string/m10r_preview_benchmark_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_export_tracking_trace" android:title="@string/m9_export_tracking_trace" android:persistent="false" android:layout="@layout/preference_with_margin" />
+     </PreferenceCategory>
+     <PreferenceCategory android:layout="@layout/preference_category_layout" android:key="@string/pref_category_backup_restore" android:title="@string/backup_restore">
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/M10RBenchmarkPreviewTest.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/M10RBenchmarkPreviewTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d6e06525aa6b9d40d71f7f312b6637f7b77ad321
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/M10RBenchmarkPreviewTest.java
+@@ -0,0 +1,116 @@
++package com.particlesdevs.photoncamera.capture;
++
++import org.junit.Test;
++
++import java.io.IOException;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.TimeUnit;
++
++import static org.junit.Assert.*;
++
++public class M10RBenchmarkPreviewTest {
++    private static final class Camera implements M10RBenchmarkPreview.Session {
++        final M10RBenchmarkPreview preview = new M10RBenchmarkPreview(null, this, 700);
++        final CountDownLatch stopped = new CountDownLatch(1);
++        boolean current = true;
++        int resumes, releases, recoveries, rejectResumes;
++        boolean acknowledgeFrames = true;
++        public boolean current() { return current; }
++        public int stopAndFence() {
++            stopped.countDown();
++            return 17;
++        }
++        public void resume() throws Exception {
++            resumes++;
++            if (resumes <= rejectResumes) throw new IOException("Preview request rejected");
++            if (acknowledgeFrames) {
++                CompletableFuture.runAsync(preview::frameCompleted);
++            }
++        }
++        public void recover() { recoveries++; }
++        public void release() { releases++; }
++        CompletableFuture<Void> startPause() {
++            return CompletableFuture.runAsync(() -> {
++                try { preview.setPaused(true); } catch (Exception e) { throw new RuntimeException(e); }
++            });
++        }
++        void paused() throws Exception {
++            var operation = startPause();
++            assertTrue(stopped.await(2, TimeUnit.SECONDS));
++            preview.sequenceEnded(17, false);
++            preview.cameraReady();
++            operation.get(2, TimeUnit.SECONDS);
++        }
++    }
++
++    @Test public void pauseWaitsForItsOwnFenceAndSessionIdle() throws Exception {
++        var cam = new Camera();
++        var operation = cam.startPause();
++        assertTrue(cam.stopped.await(2, TimeUnit.SECONDS));
++        cam.preview.sequenceEnded(16, false);
++        cam.preview.cameraReady();
++        assertFalse(operation.isDone());
++        cam.preview.sequenceEnded(17, false);
++        operation.get(2, TimeUnit.SECONDS);
++        assertTrue(cam.preview.blocksRequests());
++        cam.preview.restore();
++        assertEquals(1, cam.resumes);
++        assertEquals(1, cam.releases);
++        assertEquals(0, cam.recoveries);
++        assertFalse(cam.preview.blocksRequests());
++        cam.preview.restore();
++        assertEquals(1, cam.releases);
++    }
++
++    @Test public void abortedFenceFailsAndStillRestores() throws Exception {
++        var cam = new Camera();
++        var operation = cam.startPause();
++        assertTrue(cam.stopped.await(2, TimeUnit.SECONDS));
++        cam.preview.sequenceEnded(17, true);
++        assertThrows(java.util.concurrent.ExecutionException.class, () -> operation.get(2, TimeUnit.SECONDS));
++        cam.preview.restore();
++        assertEquals(1, cam.resumes);
++    }
++
++    @Test public void restoreRetriesTransientRejectionAndVerifiesFrame() throws Exception {
++        var cam = new Camera();
++        cam.paused();
++        cam.rejectResumes = 1;
++        cam.preview.restore();
++        assertEquals(2, cam.resumes);
++        assertEquals(0, cam.recoveries);
++    }
++
++    @Test public void restoresAfterResumeWasAcceptedButFrameTimedOut() throws Exception {
++        var cam = new Camera();
++        cam.paused();
++        cam.acknowledgeFrames = false;
++        assertThrows(IOException.class, () -> cam.preview.setPaused(false));
++        cam.acknowledgeFrames = true;
++        cam.preview.restore();
++        assertEquals(2, cam.resumes);
++    }
++
++    @Test public void permanentRestoreFailureTriggersRecoveryAndRemainsReported() throws Exception {
++        var cam = new Camera();
++        cam.paused();
++        cam.rejectResumes = 2;
++        assertThrows(IOException.class, cam.preview::restore);
++        assertEquals(2, cam.resumes);
++        assertEquals(1, cam.recoveries);
++        assertEquals(1, cam.releases);
++    }
++
++    @Test public void obsoleteSessionCannotResumeOrModifyReplacement() throws Exception {
++        var cam = new Camera();
++        cam.paused();
++        cam.current = false;
++        cam.preview.cameraClosed();
++        assertThrows(IOException.class, cam.preview::frameCount);
++        assertThrows(IOException.class, cam.preview::restore);
++        assertEquals(0, cam.resumes);
++        assertEquals(0, cam.recoveries);
++        assertEquals(1, cam.releases);
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkRunnerTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkRunnerTest.java
+index f877515edddce6891fa78fdc3775b015d6c4df06..0f87e46df576e013d9396080a4c93214099d1264 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkRunnerTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkRunnerTest.java
+@@ -54,6 +54,30 @@ public class M10RBenchmarkRunnerTest {
+     private int fingerprints, warmupShots;
+     private long recoveryMs;
+     private boolean cancelDuringRecovery;
++    private FakePreview preview;
++
++    private final class FakePreview implements M10RBenchmarkRunner.Preview {
++        final List<Boolean> transitions = new ArrayList<>();
++        boolean paused, leakFrames, dropFrames, failTransition, failRestore, cancelAtObservation;
++        long frames;
++        int restores;
++
++        public void setPaused(boolean paused) throws Exception {
++            this.paused = paused;
++            transitions.add(paused);
++            if (failTransition) throw new java.io.IOException("Preview session lost");
++        }
++        public long frameCount() {
++            if (cancelAtObservation) cancelled.set(true);
++            if (leakFrames || (!paused && !dropFrames)) frames += 2;
++            return frames;
++        }
++        public void restore() throws Exception {
++            restores++;
++            paused = false;
++            if (failRestore) throw new java.io.IOException("Could not resume");
++        }
++    }
+ 
+     @Before public void setUp() {
+         context = spy(RuntimeEnvironment.getApplication());
+@@ -172,6 +196,104 @@ public class M10RBenchmarkRunnerTest {
+         assertClean();
+     }
+ 
++    @Test public void previewComparisonBalancesOrderAndKeepsOneDngScheduleForEveryPair() throws Exception {
++        preview = new FakePreview();
++        boolean[] measured = {false, true, true, false, true, false, false, true};
++        JSONObject report = replay(new boolean[]{false, true}, measured);
++        assertEquals(report.toString(), "complete", report.getString("status"));
++        assertEquals(M10RBenchmarkRunner.PREVIEW_SCHEMA, report.getString("schema"));
++        assertEquals(Arrays.asList(false, true, false, true, true, false, true, false, false, true), preview.transitions);
++        assertEquals(20, fingerprints);
++        assertEquals(20, arms.size());
++        assertFalse(arms.contains(false));
++        assertTrue(report.getBoolean("previewRestored"));
++        assertEquals(1, preview.restores);
++        assertFalse(report.has("recovery"));
++        JSONArray pairs = report.getJSONArray("pairs");
++        for (int i = 0; i < pairs.length(); i++) {
++            JSONObject pair = pairs.getJSONObject(i);
++            assertEquals(i < 2, pair.getBoolean("warmup"));
++            for (String phase : new String[]{"observation", "replay"}) {
++                JSONObject window = pair.getJSONObject(phase);
++                assertEquals(preview.transitions.get(i), Boolean.valueOf(window.getLong("previewFrames") == 0));
++                assertTrue(window.has("processCpuMs"));
++                assertTrue(window.has("threadCpu"));
++            }
++        }
++        JSONObject summary = report.getJSONObject("summary");
++        for (String arm : new String[]{"live", "paused"}) {
++            JSONObject numbers = summary.getJSONObject(arm);
++            assertEquals(4, numbers.getInt("measuredPairs"));
++            assertEquals(8, numbers.getInt("writerShots"));
++            assertEquals(0, numbers.getInt("fallbackShots"));
++        }
++        JSONArray blocks = summary.getJSONArray("balancedBlocks");
++        assertEquals(2, blocks.length());
++        for (int i = 0; i < blocks.length(); i++)
++            assertEquals(0.2, blocks.getJSONObject(i).getDouble("secondJpegLiveMinusPausedMs"), 0.000001);
++        assertClean();
++    }
++
++    @Test public void aFailedPreviewTransitionRestoresCameraAndSubmitsNothing() throws Exception {
++        preview = new FakePreview();
++        preview.failTransition = true;
++        JSONObject report = replay(new boolean[]{true}, new boolean[]{});
++        assertEquals("error", report.getString("status"));
++        assertEquals(1, preview.restores);
++        assertTrue(arms.isEmpty());
++        assertClean();
++    }
++
++    @Test public void pausedFramesOrStalledLiveFramesInvalidateThePair() throws Exception {
++        preview = new FakePreview();
++        preview.leakFrames = true;
++        JSONObject report = replay(new boolean[]{}, new boolean[]{true});
++        assertEquals("error", report.getString("status"));
++        assertEquals(1, preview.restores);
++        assertTrue(arms.isEmpty());
++        assertClean();
++    }
++
++    @Test public void silentLiveCameraIsNotASuccessfulBaseline() throws Exception {
++        preview = new FakePreview();
++        preview.dropFrames = true;
++        JSONObject report = replay(new boolean[]{}, new boolean[]{false});
++        assertEquals("error", report.getString("status"));
++        assertEquals(1, preview.restores);
++        assertTrue(arms.isEmpty());
++        assertClean();
++    }
++
++    @Test public void cancelDuringQuietObservationRestoresViewfinderBeforeAnyReplay() throws Exception {
++        preview = new FakePreview();
++        preview.cancelAtObservation = true;
++        JSONObject report = replay(new boolean[]{true}, new boolean[]{false});
++        assertEquals("cancelled", report.getString("status"));
++        assertEquals(1, preview.restores);
++        assertTrue(arms.isEmpty());
++        assertClean();
++    }
++
++    @Test public void mismatchedPausedOutputRestoresViewfinder() throws Exception {
++        preview = new FakePreview();
++        changedJpeg = 4;
++        JSONObject report = replay(new boolean[0], new boolean[]{false, true});
++        assertEquals("pixel_mismatch", report.getString("status"));
++        assertEquals(1, preview.restores);
++        assertClean();
++    }
++
++    @Test public void restorationFailureIsRecordedAndPreventsSuccessfulCompletion() throws Exception {
++        preview = new FakePreview();
++        preview.failRestore = true;
++        JSONObject report = replay(new boolean[0], new boolean[]{true});
++        assertEquals("error", report.getString("status"));
++        assertFalse(report.getBoolean("previewRestored"));
++        assertTrue(report.getString("previewRestoreError").contains("Could not resume"));
++        assertEquals(1, preview.restores);
++        assertClean();
++    }
++
+     private JSONObject replay(boolean[] warmups, boolean[] measured) throws Exception {
+         warmupShots = warmups.length * 2;
+         try (var saves = mockStatic(M10RSaveJob.class); var pixels = mockStatic(M10RBenchmarkPixels.class)) {
+@@ -207,14 +329,18 @@ public class M10RBenchmarkRunnerTest {
+                         .put("jpegExifSha256", "exif").put("reviewSha256", "review")
+                         .put("dngLookAndCalibrationSha256", "calibration");
+             });
+-            return M10RBenchmarkRunner.run(context, source, camera, result, request, 90, snapshot,
+-                    new M10RBenchmarkRunner.Listener() {
++            M10RBenchmarkRunner.Listener listener = new M10RBenchmarkRunner.Listener() {
+                         public void progress(String state) {
+                             progress.add(state);
+                             if (cancelDuringRecovery && state.startsWith("Pausing renders")) cancelled.set(true);
+                         }
+                         public boolean cancelled() { return cancelled.get(); }
+-                    }, 1L, warmups, measured, recoveryMs);
++                    };
++            if (preview != null)
++                return M10RBenchmarkRunner.run(context, source, camera, result, request, 90, snapshot,
++                        listener, preview, 1L, warmups, measured, 2L);
++            return M10RBenchmarkRunner.run(context, source, camera, result, request, 90, snapshot,
++                    listener, 1L, warmups, measured, recoveryMs);
+         }
+     }
+ 
+@@ -230,6 +356,7 @@ public class M10RBenchmarkRunnerTest {
+         boolean second = index % 2 == 0;
+         long start = pairStart + (second ? 1_000_000L : 0);
+         long render = start + 100_000L + (second && !overlap ? 2_000_000L : 0);
++        if (preview != null && !preview.paused && second) render += 200_000L;
+         long writer = Math.max(render + 600_000L, second ? pairStart + 3_000_000L : start);
+         long published = writer + 2_300_000L + (index <= warmupShots && second ? 12_000_000L : 0);
+         return CompletableFuture.completedFuture(new JSONObject()
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkThreadCpuTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkThreadCpuTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..14ffe4db8994dc14ee6ee475acc0bda2770f5265
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkThreadCpuTest.java
+@@ -0,0 +1,97 @@
++package com.particlesdevs.photoncamera.m9.render;
++
++import org.json.JSONArray;
++import org.json.JSONObject;
++import org.junit.Rule;
++import org.junit.Test;
++import org.junit.rules.TemporaryFolder;
++
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++
++import static org.junit.Assert.*;
++
++public class M10RBenchmarkThreadCpuTest {
++    @Rule public TemporaryFolder folder = new TemporaryFolder();
++
++    private Path base() { return folder.getRoot().toPath(); }
++
++    private void write(int tid, String name, long user, long system, long start) throws Exception {
++        String row = tid + " (" + name + ") R 0 0 0 0 0 0 0 0 0 0 " + user + " " + system
++                + " 0 0 0 0 0 0 " + start + " 0\n";
++        Path path = Files.createDirectories(base().resolve(Integer.toString(tid))).resolve("stat");
++        Files.write(path, row.getBytes(StandardCharsets.UTF_8));
++    }
++
++    private M10RBenchmarkThreadCpu.Sample at(long ms, long processMs, long hz) {
++        return M10RBenchmarkThreadCpu.read(base().toFile(), hz, ms * 1_000_000L, processMs);
++    }
++
++    @Test public void matchesStableIdentityAndRanksUserPlusSystemTicksAtKernelRate() throws Exception {
++        write(41, "GL )old", 20, 2, 1000);
++        write(42, "camera (io)", 10, 4, 1100);
++        write(43, "idle", 10, 5, 1100);
++        M10RBenchmarkThreadCpu.Sample first = at(100, 5000, 250);
++        write(41, "GL newer", 28, 9, 1000);
++        write(42, "camera (io)", 30, 7, 1100);
++        JSONObject result = M10RBenchmarkThreadCpu.between(first, at(500, 5250, 250));
++        assertTrue(result.getBoolean("available"));
++        assertEquals(3, result.getInt("matchedThreads"));
++        assertEquals(400.0, result.getDouble("wallMs"), 0);
++        assertEquals(250, result.getLong("processCpuMs"));
++        assertEquals(152.0, result.getDouble("matchedCpuMs"), 0);
++        assertEquals(98.0, result.getDouble("processMinusMatchedCpuMs"), 0);
++        JSONArray rows = result.getJSONArray("activeThreads");
++        assertEquals(2, rows.length());
++        assertEquals(42, rows.getJSONObject(0).getInt("tid"));
++        assertEquals("camera (io)", rows.getJSONObject(0).getString("name"));
++        assertEquals(92.0, rows.getJSONObject(0).getDouble("cpuMs"), 0);
++        assertEquals("GL )old", rows.getJSONObject(1).getString("nameAtStart"));
++        assertEquals("GL newer", rows.getJSONObject(1).getString("name"));
++        assertEquals(60.0, rows.getJSONObject(1).getDouble("cpuMs"), 0);
++    }
++
++    @Test public void reuseMissingThreadsAndUnreadableStatsNeverBecomeWorkForAnotherThread() throws Exception {
++        write(10, "same tid", 8, 0, 100);
++        write(11, "inconsistent counter", 7, 2, 10);
++        write(12, "stops", 10, 5, 9);
++        Files.createDirectories(base().resolve("13"));
++        M10RBenchmarkThreadCpu.Sample first = at(0, 90, 100);
++        write(10, "different process thread", 99, 3, 500);
++        write(11, "inconsistent counter", 6, 4, 10);
++        Files.delete(base().resolve("12/stat"));
++        Files.delete(base().resolve("12"));
++        write(14, "starts later", 4, 3, 400);
++        JSONObject delta = M10RBenchmarkThreadCpu.between(first, at(600, 145, 100));
++        assertEquals(4, delta.getInt("startListed"));
++        assertEquals(3, delta.getInt("startRead"));
++        assertEquals(1, delta.getInt("reusedTids"));
++        assertEquals(1, delta.getInt("regressedCounters"));
++        assertEquals(1, delta.getInt("startOnlyReadable"));
++        assertEquals(1, delta.getInt("endOnlyReadable"));
++        assertEquals(0, delta.getInt("matchedThreads"));
++        assertEquals(0, delta.getJSONArray("activeThreads").length());
++        assertEquals(55.0, delta.getDouble("processMinusMatchedCpuMs"), 0);
++    }
++
++    @Test public void missingHzRetainsTicksAndUnreadableScanRetainsProcessCpu() throws Exception {
++        write(15, "renderer", 1, 3, 600);
++        M10RBenchmarkThreadCpu.Sample first = at(0, 100, 0);
++        write(15, "renderer", 3, 7, 600);
++        JSONObject result = M10RBenchmarkThreadCpu.between(first, at(12, 110, 0));
++        assertTrue(result.isNull("clockTicksPerSecond"));
++        assertTrue(result.isNull("matchedCpuMs"));
++        assertTrue(result.isNull("processMinusMatchedCpuMs"));
++        assertEquals(6, result.getJSONArray("activeThreads").getJSONObject(0).getLong("cpuTicks"));
++        assertTrue(result.getJSONArray("activeThreads").getJSONObject(0).isNull("cpuMs"));
++        M10RBenchmarkThreadCpu.Sample missing = M10RBenchmarkThreadCpu.read(
++                base().resolve("missing").toFile(), 100, 50_000_000L, 140);
++        result = M10RBenchmarkThreadCpu.between(first, missing);
++        assertFalse(result.getBoolean("available"));
++        assertTrue(result.isNull("endListed"));
++        assertTrue(result.isNull("matchedCpuMs"));
++        assertTrue(result.isNull("activeThreads"));
++        assertEquals(40, result.getLong("processCpuMs"));
++    }
++}

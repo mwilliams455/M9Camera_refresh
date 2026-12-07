@@ -24,8 +24,17 @@ characterisation. Scenes:
 The test also covers portrait orientation, 2x digital zoom (both cameras) and an M9 exposure
 plan (automatic modes). Since 3.82 each camera also renders the colour chart from an 8192 x 6144
 RAW, the main camera's 50 MP full-resolution readout. It calls each renderer's `renderNativeSourceProduction1P`, the call the
-capture path makes, by reflection, so the app itself contains no test hooks. Look settings are
-at their first-run defaults.
+capture path makes, by reflection, so the app itself contains no test hooks. These scenes use
+the first-run look settings.
+
+Fourteen further M9 colour cases use the 3.94 renderer as their reference. Each RAW has
+a Camera2 noise profile, and the test checks that phase-noise processing changed RAW samples
+and that chroma preparation ran. A noisy colour ramp covers the four Bayer layouts, ISO
+50/800/1600/2500, four illuminants and four orientations. For each combination, the test
+renders three settings combinations. Saturation and contrast run at low, standard and high,
+with sharpness off, standard and high respectively. All three must give different pixels.
+Two full-size cases render the ramp at 4096 × 3072 and 8192 × 6144. Every case pins the
+dimensions and all ARGB pixels.
 
 The test also checks the harness itself:
 

@@ -1,0 +1,1079 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 4aa236906af887910e8557acd267e70e03b8c47c..83d9cff25f92419047a57060a13d5420a734aaf3 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27397
++        versionCode 27398
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '3.97-m10r-render-perf'
++        versionName '3.98-m10r-dng-handoff'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_3.97_M10RRenderPerf-${variant.name}.apk"
++            outputFileName = "M9Cam_3.98_M10RDngHandoff-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java
+index 18f4de20aa39da2d3a1e343ca6d11a59522da72d..9b1e61b9a44f4541c613aa865f5df5fc6e18604a 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java
+@@ -26,6 +26,8 @@ public final class M10RCaptureTiming {
+     long queued, worker, renderBegin, renderEnd, perspectiveBegin, perspectiveEnd;
+     long jpegReserveBegin, jpegBegin, jpegEncoded, jpegExifDone, jpegPublished;
+     long rawBegin, rawWriteBegin, rawWritten, profileDone, rawPublished, saveEnd;
++    long rawPrepared, dngOffered, dngWriterArrival, dngWriterBegin;
++    String dngExecution;
+ 
+     public synchronized void shutter(long dispatchNs, long admissionNs, long handlerNs) {
+         dispatch = dispatchNs;
+@@ -147,7 +149,10 @@ public final class M10RCaptureTiming {
+                 .put("jpegEncodeAndWrite", interval(jpegBegin, jpegEncoded))
+                 .put("jpegExif", interval(jpegEncoded, jpegExifDone))
+                 .put("jpegPublish", interval(jpegExifDone, jpegPublished))
+-                .put("dngPrepare", interval(rawBegin, rawWriteBegin))
++                .put("dngPrepare", interval(rawBegin, rawPrepared))
++                .put("dngHandoffWait", interval(dngOffered, dngWriterArrival))
++                .put("dngWriterTurnWait", interval(dngWriterArrival, dngWriterBegin))
++                .put("dngOpenStagingFile", interval(dngWriterBegin, rawWriteBegin))
+                 .put("dngWrite", interval(rawWriteBegin, rawWritten))
+                 .put("dngProfile", interval(rawWritten, profileDone))
+                 .put("dngPublish", interval(profileDone, rawPublished))
+@@ -162,6 +167,11 @@ public final class M10RCaptureTiming {
+                 .put("hostDispatchElapsedNs", dispatch > 0 ? dispatch : JSONObject.NULL)
+                 .put("admissionElapsedNs", admission > 0 ? admission : JSONObject.NULL)
+                 .put("stillHandlerElapsedNs", handler > 0 ? handler : JSONObject.NULL)
++                .put("renderBeginElapsedNs", renderBegin > 0 ? renderBegin : JSONObject.NULL)
++                .put("jpegPublishedElapsedNs", jpegPublished > 0 ? jpegPublished : JSONObject.NULL)
++                .put("dngWriterBeginElapsedNs", dngWriterBegin > 0 ? dngWriterBegin : JSONObject.NULL)
++                .put("dngPublishedElapsedNs", rawPublished > 0 ? rawPublished : JSONObject.NULL)
++                .put("dngExecution", value(dngExecution))
+                 .put("jpegRequested", outputs.jpeg).put("dngRequested", outputs.dng)
+                 .put("jpegSaved", jpegSaved).put("dngSaved", dngSaved).put("lookSaved", lookSaved)
+                 .put("queueRejected", queueRejected).put("error", value(error))
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java
+index 0c706edd2e115ee8bfda87b4bc6491e8b2664e63..4ed6c58bee19c2fea4739d31ba5c4a333547a9d6 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java
+@@ -40,11 +40,12 @@ public final class M10RSaveJob {
+             timing.prepare(rawPath, output, frame.width, frame.height, frame.timestamp, camera, result, snapshot.drive);
+             timing.queued = SystemClock.elapsedRealtimeNanos();
+         }
++        var save = new Photograph(frame, ticket, events, timing);
+         try {
+-            M9PrimaryRenderQueue.executeCameraRender(() -> {
++            M9PrimaryRenderQueue.executeCameraRender(slot -> {
+                 if (timing != null) timing.worker = SystemClock.elapsedRealtimeNanos();
+                 Bitmap bitmap = null;
+-                boolean jpgSaved = false, dngSaved = false, lookSaved = false, galleryNotified = true;
++                boolean handedOff = false;
+                 try (ProfileCapture.Scope ignored = snapshot.open()) {
+                     if (output.dng)
+                         frame.perspectiveDng = settings.perspective == M10RJpegSettings.Perspective.JPEG && guide != null
+@@ -64,8 +65,8 @@ public final class M10RSaveJob {
+                             if (timing != null) timing.perspectiveEnd = SystemClock.elapsedRealtimeNanos();
+                         }
+                         try {
+-                            galleryNotified = saveJpeg(rawPath, bitmap, settings, result, request, events, timing);
+-                            jpgSaved = true;
++                            save.galleryNotified = saveJpeg(rawPath, bitmap, settings, result, request, events, timing);
++                            save.jpgSaved = true;
+                         } catch (Exception failure) {
+                             Log.e("M10RSave", "JPEG publication failed", failure);
+                             if (timing != null) timing.error(failure.toString());
+@@ -74,35 +75,59 @@ public final class M10RSaveJob {
+                     }
+                     if (output.dng) {
+                         if (timing != null) timing.rawBegin = SystemClock.elapsedRealtimeNanos();
+-                        var raw = saveRaw(rawPath, frame, camera, result, request, rotation, rendered, bitmap, timing);
+-                        if (timing != null) timing.error(raw.lookFailure());
+-                        lookSaved = raw.profiled();
+-                        ticket.reason(M9SaveStatus.PROFILE, raw.lookFailure());
+-                        dngSaved = true;
+-                        galleryNotified &= announceSaved(events, raw.path(), false);
++                        save.prepareRaw(camera, result, request, rotation, rendered.dngProfile, bitmap);
++                        if (timing != null) timing.rawPrepared = SystemClock.elapsedRealtimeNanos();
++                        bitmap = null; // The JPEG and its embedded DNG review have consumed the pixels.
++                        long sensorSites = (long) frame.width * frame.height;
++                        save.writeTurn = M9PrimaryRenderQueue.reserveDngWrite(sensorSites);
++                        M10RDngLook look = rendered.dngLook;
++                        if (output.jpeg) {
++                            if (timing != null) timing.dngOffered = SystemClock.elapsedRealtimeNanos();
++                            handedOff = slot.tryHandoffDng(sensorSites, () -> {
++                                try (ProfileCapture.Scope writerScope = snapshot.open()) {
++                                    save.publishRaw(rawPath, look, "writer");
++                                } catch (Exception | LinkageError | OutOfMemoryError failure) {
++                                    save.failed(failure);
++                                } finally {
++                                    save.finish();
++                                }
++                            });
++                        }
++                        if (!handedOff)
++                            save.publishRaw(rawPath, look, output.jpeg ? "render_fallback" : "render_only");
+                     }
+                 } catch (Exception | LinkageError | OutOfMemoryError failure) {
+-                    if (timing != null) timing.error(failure.toString());
+-                    Log.e("M10RSave", "M10-R photograph failed", failure);
+-                    // SAVEREASON394: whichever requested output this left unsaved.
+-                    ticket.reason(M9SaveStatus.JPEG, failure).reason(M9SaveStatus.DNG, failure);
++                    save.failed(failure);
+                 } finally {
+-                    if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
+-                    try { frame.close(); }
+-                    finally {
+-                        ticket.complete(jpgSaved, dngSaved, lookSaved, false, galleryNotified);
+-                        if (timing != null) timing.finish(jpgSaved, dngSaved, lookSaved, false);
++                    if (!handedOff) {
++                        try {
++                            if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
++                        } finally {
++                            save.finish();
++                        }
+                     }
+                 }
+             });
+-            if (snapshot.drive != null) { snapshot.drive.cameraAvailable(); snapshot.drive.captured(); }
+         } catch (RejectedExecutionException full) {
+-            frame.close();
+-            ticket.fail(M9SaveStatus.QUEUE);
+-            if (snapshot.drive != null) snapshot.drive.failed();
+-            if (timing != null) {
+-                timing.error("Render queue rejected capture");
+-                timing.finish(false, false, false, true);
++            try {
++                frame.close();
++            } finally {
++                ticket.fail(M9SaveStatus.QUEUE);
++                if (timing != null) {
++                    timing.error("Render queue rejected capture");
++                    timing.finish(false, false, false, true);
++                }
++                if (snapshot.drive != null) snapshot.drive.failed();
++            }
++            return;
++        }
++        if (snapshot.drive != null) {
++            try {
++                snapshot.drive.cameraAvailable();
++                snapshot.drive.captured();
++            } catch (RuntimeException failure) {
++                // The queue already owns the RAW even if the drive UI is detached.
++                Log.e("M10RSave", "Could not notify drive of accepted capture", failure);
+             }
+         }
+     }
+@@ -161,63 +186,120 @@ public final class M10RSaveJob {
+         }
+     }
+ 
+-    private record SavedRaw(Path path, boolean profiled, String lookFailure) {}
++    /** Owned by the primary worker until a paired DNG handoff succeeds, then by its writer. */
++    private static final class Photograph {
++        final ImageFrame frame;
++        final M9SaveStatus.Ticket ticket;
++        final ProcessingEventsListener events;
++        final M10RCaptureTiming timing;
++        boolean jpgSaved, dngSaved, lookSaved;
++        boolean galleryNotified = true;
++        DngCreator creator;
++        M9PrimaryRenderQueue.DngWriteTurn writeTurn;
+ 
+-    private static SavedRaw saveRaw(Path target, ImageFrame frame, CameraCharacteristics camera, CaptureResult result,
+-            CaptureRequest request, int rotation, M10RNativeRenderer.Result rendered, Bitmap finished,
+-            M10RCaptureTiming timing) throws IOException {
+-        M10RPhotoDngProfile profile=rendered.dngProfile;
+-        if (profile == null || !profile.matches(frame.timestamp,result.get(CaptureResult.SENSOR_TIMESTAMP),result.getFrameNumber()))
+-            throw new IOException("M10-R RAW calibration does not match the exposure");
+-        frame.requireM10rRaw16();
+-        Parameters p = new Parameters();
+-        p.FillConstParameters(camera, new Point(frame.width, frame.height));
+-        p.FillDynamicParametersForSingleRaw(result, request, result.get(CaptureResult.SENSOR_SENSITIVITY));
+-        p.setCropDetails(frame.cropOriginX, frame.cropOriginY);
+-        p.cfaPattern = camera.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT).byteValue();
+-        p.cameraRotation = rotation;
+-        profile.apply(p);
+-        if (frame.perspectiveDng != null) frame.perspectiveDng.preparePreview(finished);
+-        // LARGERAW381: the JPEG and the DNG review above were the finished bitmap's last
+-        // readers. Free its pixels (4 bytes/pixel) before the uncompressed DNG is written.
+-        if (finished != null && !finished.isRecycled()) finished.recycle();
+-        Path staging = M9DngPublication.createStagingFile(target);
+-        try {
+-            if (timing != null) timing.rawWriteBegin = SystemClock.elapsedRealtimeNanos();
+-            var creator = new DngCreator();
+-            try (OutputStream out = Files.newOutputStream(staging)) {
+-                creator.setParameters(p);
+-                // ISOPUSH390: the RAW is stored as the sensor delivered it. A reader opens it at
+-                // the exposure the frame asked for, as the JPEG shows it.
+-                var push = com.particlesdevs.photoncamera.processing.RawSensitivityPush.of(request, result);
+-                if (push.applied()) {
+-                    creator.setBaselineExposure(push.baselineExposureEv());
+-                    // ISOTAG391: and reports the ISO the JPEG reports.
+-                    creator.setIso((short) push.recordedIso(p.iso));
++        Photograph(ImageFrame frame, M9SaveStatus.Ticket ticket, ProcessingEventsListener events,
++                M10RCaptureTiming timing) {
++            this.frame = frame;
++            this.ticket = ticket;
++            this.events = events;
++            this.timing = timing;
++        }
++
++        void failed(Throwable failure) {
++            if (timing != null) timing.error(failure.toString());
++            Log.e("M10RSave", "M10-R photograph failed", failure);
++            // SAVEREASON394: whichever requested output this left unsaved.
++            ticket.reason(M9SaveStatus.JPEG, failure).reason(M9SaveStatus.DNG, failure);
++        }
++
++        void finish() {
++            try {
++                try { releaseWriter(); } finally { frame.close(); }
++            } finally {
++                try { ticket.complete(jpgSaved, dngSaved, lookSaved, false, galleryNotified); }
++                finally { if (timing != null) timing.finish(jpgSaved, dngSaved, lookSaved, false); }
++            }
++        }
++
++        void releaseWriter() {
++            try {
++                if (creator != null) creator.close();
++            } finally {
++                creator = null;
++                if (writeTurn != null) {
++                    writeTurn.close();
++                    writeTurn = null;
+                 }
+-                creator.setCompression(false);
+-                creator.writeBuffer(out, frame.buffer.duplicate(), frame.width, frame.height, frame.perspectiveDng);
+-            } finally { creator.close(); }
+-            if (timing != null) timing.rawWritten = SystemClock.elapsedRealtimeNanos();
+-            boolean profiled=false;
+-            String lookFailure=null;
++            }
++        }
++
++        void prepareRaw(CameraCharacteristics camera, CaptureResult result, CaptureRequest request,
++                int rotation, M10RPhotoDngProfile profile, Bitmap finished) throws IOException {
++            if (profile == null || !profile.matches(frame.timestamp, result.get(CaptureResult.SENSOR_TIMESTAMP), result.getFrameNumber()))
++                throw new IOException("M10-R RAW calibration does not match the exposure");
++            frame.requireM10rRaw16();
++            Parameters p = new Parameters();
++            p.FillConstParameters(camera, new Point(frame.width, frame.height));
++            p.FillDynamicParametersForSingleRaw(result, request, result.get(CaptureResult.SENSOR_SENSITIVITY));
++            p.setCropDetails(frame.cropOriginX, frame.cropOriginY);
++            p.cfaPattern = camera.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT).byteValue();
++            p.cameraRotation = rotation;
++            profile.apply(p);
++            if (frame.perspectiveDng != null) frame.perspectiveDng.preparePreview(finished);
++            if (finished != null && !finished.isRecycled()) finished.recycle();
++
++            // Materialize native tags on the primary worker. Parameters.toString() can consult
++            // current camera settings, so the DNG writer must not defer this to the next shot.
++            creator = new DngCreator();
++            creator.setParameters(p);
++            var push = com.particlesdevs.photoncamera.processing.RawSensitivityPush.of(request, result);
++            if (push.applied()) {
++                creator.setBaselineExposure(push.baselineExposureEv());
++                creator.setIso((short) push.recordedIso(p.iso));
++            }
++            creator.setCompression(false);
++        }
++
++        void publishRaw(Path target, M10RDngLook look, String execution) throws IOException {
++            if (timing != null) {
++                timing.dngExecution = execution;
++                timing.dngWriterArrival = SystemClock.elapsedRealtimeNanos();
++            }
++            writeTurn.awaitTurn();
++            if (timing != null) timing.dngWriterBegin = SystemClock.elapsedRealtimeNanos();
++            Path staging = M9DngPublication.createStagingFile(target);
+             try {
+-                if(rendered.dngLook == null) throw new IOException("Missing M10-R DNG look");
+-                rendered.dngLook.writeTo(staging);
+-                profiled=true;
+-            } catch (M9DngProfileWriter.StagingNotRestoredException corrupt) {
+-                throw corrupt;
+-            } catch (Exception | OutOfMemoryError | LinkageError failure) {
+-                Log.e("M10RSave","Saving the recoverable sensor RAW after profile export failed",failure);
+-                lookFailure=failure.toString();
++                if (timing != null) timing.rawWriteBegin = SystemClock.elapsedRealtimeNanos();
++                try (OutputStream out = Files.newOutputStream(staging)) {
++                    creator.writeBuffer(out, frame.buffer.duplicate(), frame.width, frame.height, frame.perspectiveDng);
++                } finally { releaseWriter(); }
++                if (timing != null) timing.rawWritten = SystemClock.elapsedRealtimeNanos();
++                boolean profiled = false;
++                String lookFailure = null;
++                try {
++                    if (look == null) throw new IOException("Missing M10-R DNG look");
++                    look.writeTo(staging);
++                    profiled = true;
++                } catch (M9DngProfileWriter.StagingNotRestoredException corrupt) {
++                    throw corrupt;
++                } catch (Exception | OutOfMemoryError | LinkageError failure) {
++                    Log.e("M10RSave", "Saving the recoverable sensor RAW after profile export failed", failure);
++                    lookFailure = failure.toString();
++                }
++                if (timing != null) timing.profileDone = SystemClock.elapsedRealtimeNanos();
++                Path published = M9DngPublication.publishStagedDng(staging, target);
++                dngSaved = true;
++                lookSaved = profiled;
++                if (timing != null) {
++                    timing.rawPublished(published);
++                    timing.error(lookFailure);
++                }
++                ticket.reason(M9SaveStatus.PROFILE, lookFailure);
++                galleryNotified &= announceSaved(events, published, false);
++            } catch (IOException | RuntimeException | Error failure) {
++                Files.deleteIfExists(staging);
++                throw failure;
+             }
+-            if (timing != null) timing.profileDone = SystemClock.elapsedRealtimeNanos();
+-            Path published = M9DngPublication.publishStagedDng(staging, target);
+-            if (timing != null) timing.rawPublished(published);
+-            return new SavedRaw(published,profiled,lookFailure);
+-        } catch (IOException | RuntimeException | Error failure) {
+-            Files.deleteIfExists(staging);
+-            throw failure;
+         }
+     }
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
+index 7a265e9e307e21e43dbe55e2a84565769fcc8300..bd689690619e8d511c95581972931e77b005b67c 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
+@@ -21,12 +21,15 @@ import com.particlesdevs.photoncamera.util.Log;
+ import org.json.JSONObject;
+ 
+ import java.nio.file.Path;
++import java.util.ArrayList;
+ import java.util.concurrent.ArrayBlockingQueue;
+ import java.util.concurrent.RejectedExecutionException;
+ import java.util.concurrent.ThreadFactory;
+ import java.util.concurrent.ThreadPoolExecutor;
+ import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicInteger;
+ import java.util.concurrent.atomic.AtomicLong;
++import java.util.function.Consumer;
+ 
+ /**
+  * PRIMARY2.5 QUEUE1B + TIMINGFREEZE1A + DNGASYNC1A + EXIFASYNC1A finished-image processor.
+@@ -68,6 +71,10 @@ public final class M9PrimaryRenderQueue {
+     // active and only one may wait. A third attempted handoff falls back to the
+     // render worker rather than retaining another full RAW frame in memory.
+     private static final int DNG_MAX_PENDING = 1;
++    // Includes work accepted by the executor before its thread begins running.
++    private static final AtomicInteger DNG_IO_JOBS = new AtomicInteger();
++    // Native TIFF encoding can hold several full-size RAW buffers per writer.
++    private static final ArrayList<DngWriteTurn> DNG_WRITE_ORDER = new ArrayList<>();
+     private static final AtomicLong DNG_HANDOFF_FALLBACK_COUNT = new AtomicLong(0L);
+ 
+     private static final ThreadFactory THREAD_FACTORY = runnable -> {
+@@ -81,7 +88,14 @@ public final class M9PrimaryRenderQueue {
+             new ArrayBlockingQueue<>(MAX_PENDING), THREAD_FACTORY);
+ 
+     private static final ThreadFactory DNG_THREAD_FACTORY = runnable -> {
+-        Thread t = new Thread(runnable, "M9PrimaryDngIO");
++        Thread t = new Thread(() -> {
++            try {
++                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
++            } catch (IllegalArgumentException | SecurityException denied) {
++                Log.w(DNG_TAG, "Could not set DNG writer priority", denied);
++            }
++            runnable.run();
++        }, "M9PrimaryDngIO");
+         t.setDaemon(true);
+         return t;
+     };
+@@ -144,6 +158,7 @@ public final class M9PrimaryRenderQueue {
+     private static final class DngJob {
+         final Path dngPath;
+         final ImageFrame ownedFrame;
++        final DngWriteTurn writeTurn;
+         final CameraCharacteristics characteristics;
+         final CaptureResult captureResult;
+         final M9CaptureParameters captureParameters;
+@@ -226,6 +241,7 @@ public final class M9PrimaryRenderQueue {
+             this.dngQueueCapacity = dngQueueCapacity;
+             this.dngHandoffElapsedMs = -1L;
+             this.renderWorkerReleaseElapsedMs = -1L;
++            this.writeTurn = reserveDngWrite((long) ownedFrame.width * ownedFrame.height);
+         }
+     }
+ 
+@@ -469,14 +485,8 @@ public final class M9PrimaryRenderQueue {
+ 
+                 final long dngHandoffStartedNs = System.nanoTime();
+                 try {
+-                    // LARGERAW381: a large RAW never waits behind another DNG; it is written
+-                    // here instead, as the existing saturated-queue fallback already does.
+-                    if (!com.particlesdevs.photoncamera.capture.RawCaptureBudget.dngMayWait(
+-                            (long) ownedFrame.width * ownedFrame.height)
+-                            && (DNG_EXECUTOR.getActiveCount() > 0 || !DNG_EXECUTOR.getQueue().isEmpty()))
+-                        throw new RejectedExecutionException("LARGERAW381 large RAW keeps one DNG in flight");
+                     final DngJob acceptedDngJob = dngJob;
+-                    DNG_EXECUTOR.execute(() -> runAsyncDng(acceptedDngJob));
++                    submitDng((long) ownedFrame.width * ownedFrame.height, () -> runAsyncDng(acceptedDngJob));
+                     dngJob.dngHandoffElapsedMs =
+                             (System.nanoTime() - dngHandoffStartedNs) / 1_000_000L;
+                     frameTransferredToDngWorker = true;
+@@ -495,6 +505,7 @@ public final class M9PrimaryRenderQueue {
+                     runDngAndFinalize(dngJob, false, true, fallbackCount, 0L);
+                 }
+             } catch (Throwable t) {
++                if (dngJob != null && !frameTransferredToDngWorker) dngJob.writeTurn.close();
+                 // A submitted JPEG finalizer still owns file work even on a later handoff failure.
+                 if (jpegFinalizeTicket != null) jpegFinalizeTicket.awaitCompletion();
+                 else if (renderResult != null && renderResult.pendingJpeg != null) renderResult.pendingJpeg.recover(t);
+@@ -614,11 +625,11 @@ public final class M9PrimaryRenderQueue {
+         final long dngWorkerStartedNs = System.nanoTime();
+         final long dngQueueWaitMs = (dngWorkerStartedNs - job.dngQueuedAtNs) / 1_000_000L;
+         try {
+-            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+             Log.d(DNG_TAG, "DNGASYNC1A starting development DNG after " + dngQueueWaitMs
+                     + " ms DNG queue wait; dngPending=" + DNG_EXECUTOR.getQueue().size());
+             runDngAndFinalize(job, true, false, DNG_HANDOFF_FALLBACK_COUNT.get(), dngQueueWaitMs);
+         } catch (Throwable t) {
++            job.writeTurn.close();
+             job.saveTicket.reason(M9SaveStatus.PROCESSING, t).fail(M9SaveStatus.PROCESSING);
+             // runDngAndFinalize owns its own failure/timing/close path; this is a final guard.
+             Log.e(DNG_TAG, "DNGASYNC1A unexpected DNG worker failure", t);
+@@ -653,14 +664,18 @@ public final class M9PrimaryRenderQueue {
+                 // whole into a staging file for the profile, and renamed that copy back.
+                 Path staged = null;
+                 try {
+-                    staged = M9DngPublication.createStagingFile(job.dngPath);
+-                    boolean written = ImageSaver.Util.saveSingleRawM9PhysicalCfaStaged(
+-                            job.dngPath,
+-                            staged,
+-                            job.ownedFrame,
+-                            job.characteristics,
+-                            job.captureResult,
+-                            job.cameraRotation, job.saveUnfilteredDng);
++                    boolean written;
++                    try (DngWriteTurn turn = job.writeTurn) {
++                        turn.awaitTurn();
++                        staged = M9DngPublication.createStagingFile(job.dngPath);
++                        written = ImageSaver.Util.saveSingleRawM9PhysicalCfaStaged(
++                                job.dngPath,
++                                staged,
++                                job.ownedFrame,
++                                job.characteristics,
++                                job.captureResult,
++                                job.cameraRotation, job.saveUnfilteredDng);
++                    }
+                     if (written) {
+                         boolean publishable = true;
+                         try {
+@@ -725,6 +740,7 @@ public final class M9PrimaryRenderQueue {
+             error = appendError(error, t.toString());
+             Log.e(DNG_TAG, "DNGASYNC1A development DNG save failed", t);
+         } finally {
++            job.writeTurn.close(); // Also releases the turn if capture-scope setup failed.
+             // Preserve parent publication order even though JPEG EXIF now runs asynchronously:
+             // the JPEG finalizer performs its media-scan notification before this latch releases,
+             // so the DNG cannot be announced before the finalized JPEG. This wait is on the DNG
+@@ -900,9 +916,116 @@ public final class M9PrimaryRenderQueue {
+     public static long dngHandoffFallbackCount() {
+         return DNG_HANDOFF_FALLBACK_COUNT.get();
+     }
+-    public static void executeCameraRender(Runnable render) {
++
++    /** Reserve on the primary worker before handoff, so a late-starting writer keeps its turn. */
++    static DngWriteTurn reserveDngWrite(long sensorSites) {
++        DngWriteTurn turn = new DngWriteTurn(
++                com.particlesdevs.photoncamera.capture.RawCaptureBudget.isLarge(sensorSites));
++        synchronized (DNG_WRITE_ORDER) {
++            DNG_WRITE_ORDER.add(turn);
++        }
++        return turn;
++    }
++
++    /** Covers the native RAW write only. Publication and completion callbacks hold no turn. */
++    static final class DngWriteTurn implements AutoCloseable {
++        private final boolean large;
++
++        private DngWriteTurn(boolean large) {
++            this.large = large;
++        }
++
++        private boolean earlierWriteConflicts() {
++            for (DngWriteTurn earlier : DNG_WRITE_ORDER) {
++                if (earlier == this) return false;
++                if (large || earlier.large) return true;
++            }
++            return false;
++        }
++
++        void awaitTurn() {
++            boolean interrupted = false;
++            synchronized (DNG_WRITE_ORDER) {
++                while (earlierWriteConflicts()) {
++                    try {
++                        DNG_WRITE_ORDER.wait();
++                    } catch (InterruptedException blocked) {
++                        interrupted = true;
++                    }
++                }
++            }
++            if (interrupted) Thread.currentThread().interrupt();
++        }
++
++        @Override public void close() {
++            synchronized (DNG_WRITE_ORDER) {
++                if (DNG_WRITE_ORDER.remove(this)) DNG_WRITE_ORDER.notifyAll();
++            }
++        }
++    }
++
++    private static void submitDng(long sensorSites, Runnable save) {
++        final int writers = DNG_IO_JOBS.incrementAndGet();
++        try {
++            if (writers > 1 && !com.particlesdevs.photoncamera.capture.RawCaptureBudget.dngMayWait(sensorSites)) {
++                throw new RejectedExecutionException("LARGERAW381 large RAW keeps one DNG in flight");
++            }
++            DNG_EXECUTOR.execute(() -> {
++                try {
++                    save.run();
++                } finally {
++                    DNG_IO_JOBS.decrementAndGet();
++                }
++            });
++        } catch (RuntimeException | Error failure) {
++            DNG_IO_JOBS.decrementAndGet();
++            throw failure;
++        }
++    }
++
++    /** A single capture's admission slot. Only its render worker may attempt a handoff. */
++    static final class CameraRenderSlot {
++        private boolean transferred;
++
++        private CameraRenderSlot() {}
++
++        boolean tryHandoffDng(long sensorSites, Runnable save) {
++            if (transferred) throw new IllegalStateException("DNG already owns this frame");
++            try {
++                submitDng(sensorSites, () -> {
++                    try {
++                        save.run();
++                    } finally {
++                        IN_FLIGHT_COUNT.decrementAndGet();
++                    }
++                });
++            } catch (RejectedExecutionException busy) {
++                DNG_HANDOFF_FALLBACK_COUNT.incrementAndGet();
++                return false;
++            }
++            transferred = true;
++            return true;
++        }
++    }
++
++    static void executeCameraRender(Consumer<CameraRenderSlot> render) {
++        final CameraRenderSlot slot = new CameraRenderSlot();
+         IN_FLIGHT_COUNT.incrementAndGet();
+-        try { EXECUTOR.execute(() -> { try { render.run(); } finally { IN_FLIGHT_COUNT.decrementAndGet(); } }); }
+-        catch (RuntimeException e) { IN_FLIGHT_COUNT.decrementAndGet(); throw e; }
++        try {
++            EXECUTOR.execute(() -> {
++                try {
++                    render.accept(slot);
++                } finally {
++                    if (!slot.transferred) IN_FLIGHT_COUNT.decrementAndGet();
++                }
++            });
++        } catch (RuntimeException | Error failure) {
++            IN_FLIGHT_COUNT.decrementAndGet();
++            throw failure;
++        }
++    }
++
++    public static void executeCameraRender(Runnable render) {
++        executeCameraRender(slot -> render.run());
+     }
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/DngCreator.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/DngCreator.java
+index 32ce4ad8e0ad4e8b34df699cd837768392b4beb0..672c16d3c33e463377a090769dc53079f2479684 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/DngCreator.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/DngCreator.java
+@@ -437,9 +437,9 @@ public class DngCreator {
+ 
+         // Stream directly out of the native buffer: a full-size heap copy of
+         // the DNG (~128 MB at 64 MP) would spike memory right after merging.
+-        byte[] chunk = new byte[256 * 1024];
+         try {
+             if (correction != null && correction.write(java.nio.channels.Channels.newChannel(outputStream), dngData.duplicate())) return;
++            byte[] chunk = new byte[256 * 1024];
+             while (dngData.hasRemaining()) {
+                 int n = Math.min(chunk.length, dngData.remaining());
+                 dngData.get(chunk, 0, n);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDngHandoffTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDngHandoffTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f06ddbf5c3fe1073736b2aa77d9800dd76c52bb3
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDngHandoffTest.java
+@@ -0,0 +1,397 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.app.Application;
++import android.content.ContentResolver;
++import android.content.ContentValues;
++import android.content.Context;
++import android.graphics.Bitmap;
++import android.graphics.Point;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureRequest;
++import android.hardware.camera2.CaptureResult;
++import android.net.Uri;
++import android.os.ParcelFileDescriptor;
++import android.provider.MediaStore;
++import androidx.exifinterface.media.ExifInterface;
++
++import com.particlesdevs.photoncamera.api.ParseExif;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.capture.RawCaptureBudget;
++import com.particlesdevs.photoncamera.m9.M9SaveStatus;
++import com.particlesdevs.photoncamera.m9.M9OutputSettings;
++import com.particlesdevs.photoncamera.m9.M9DiagnosticBurstSpool;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import com.particlesdevs.photoncamera.m9.render.M10RSaveJob;
++import com.particlesdevs.photoncamera.m9.render.M9PrimaryRenderQueue;
++import com.particlesdevs.photoncamera.processing.DngCreator;
++import com.particlesdevs.photoncamera.processing.ImageFrame;
++import com.particlesdevs.photoncamera.processing.M10RDngLook;
++import com.particlesdevs.photoncamera.processing.ProcessingEventsListener;
++import com.particlesdevs.photoncamera.processing.render.Parameters;
++import com.particlesdevs.photoncamera.renderprofile.ProfileCapture;
++import com.particlesdevs.photoncamera.renderprofile.RenderProfile;
++
++import org.json.JSONException;
++import org.json.JSONObject;
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Rule;
++import org.junit.Test;
++import org.junit.rules.TemporaryFolder;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++import org.robolectric.annotation.Implementation;
++import org.robolectric.annotation.Implements;
++
++import java.io.FileDescriptor;
++import java.io.IOException;
++import java.io.OutputStream;
++import java.nio.ByteBuffer;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicInteger;
++import java.util.function.BooleanSupplier;
++
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++/** The normal capture/save entry point and both real executors, with a controllable DNG encoder. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class, shadows = {M10RDngHandoffTest.Renderer.class,
++        M10RDngHandoffTest.Encoder.class, M10RDngHandoffTest.Camera.class, M10RDngHandoffTest.RawParameters.class,
++        M10RDngHandoffTest.Exif.class, M10RDngHandoffTest.ExifParser.class})
++public class M10RDngHandoffTest {
++    @Rule public TemporaryFolder files = new TemporaryFolder();
++    private static final Map<CaptureRequest, Shot> requests = new ConcurrentHashMap<>();
++    private static final Map<M10RPerspectiveDng, Shot> writers = new ConcurrentHashMap<>();
++    private final ProcessingEventsListener gallery = mock(ProcessingEventsListener.class);
++    private boolean diagnostics;
++    private static final M9SaveStatus status = M9SaveStatus.INSTANCE;
++
++    @Before public void prepareMediaStore() throws Exception {
++        requests.clear();
++        writers.clear();
++        status.acknowledge(status.snapshot().revision);
++        ContentResolver resolver = mock(ContentResolver.class);
++        Camera.context = mock(Context.class);
++        when(Camera.context.getContentResolver()).thenReturn(resolver);
++        when(resolver.insert(any(Uri.class), any(ContentValues.class))).thenAnswer(call ->
++                Uri.parse("content://photos/" + call.<ContentValues>getArgument(1).getAsString(MediaStore.MediaColumns.DISPLAY_NAME)));
++        when(resolver.openOutputStream(any(Uri.class), eq("wt"))).thenAnswer(call ->
++                Files.newOutputStream(path(call.<Uri>getArgument(0).getLastPathSegment())));
++        when(resolver.openFileDescriptor(any(Uri.class), eq("rw"))).thenAnswer(call ->
++                ParcelFileDescriptor.open(path(call.<Uri>getArgument(0).getLastPathSegment()).toFile(),
++                        ParcelFileDescriptor.MODE_READ_WRITE));
++        when(resolver.update(any(Uri.class), any(ContentValues.class), isNull(), isNull())).thenReturn(1);
++    }
++
++    @After public void drainWorkers() throws Exception {
++        for (Shot shot : requests.values()) shot.release.countDown();
++        awaitIdle();
++        if (diagnostics) M9DiagnosticBurstSpool.setAppVisible(false);
++        RawCaptureBudget.configure(0, 0);
++    }
++
++    @Test public void secondLargeJpegCommitsWhileFirstDngIsWritingAndThirdCaptureIsBackpressured() throws Exception {
++        enableDiagnostics();
++        int width = 8192, height = 6144;
++        RawCaptureBudget.configure(width, height);
++        // Two separately owned read-only views of the same RAW samples.
++        ByteBuffer raw = ByteBuffer.allocateDirect(2 * width * height);
++        Shot first = shot(1, raw, width, height), second = shot(2, raw, width, height);
++        enqueue(first);
++        await(first.writing);
++        assertTrue(M9PrimaryRenderQueue.preflightCaptureAdmission());
++        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(10));
++        long fallbacks = M9PrimaryRenderQueue.dngHandoffFallbackCount();
++        enqueue(second);
++        awaitUntil("Second JPEG never reached the DNG fallback", () -> M9PrimaryRenderQueue.dngHandoffFallbackCount() > fallbacks);
++        assertEquals(1, second.writing.getCount());
++        assertEquals(2, status.snapshot().pending);
++        assertFalse(M9PrimaryRenderQueue.preflightCaptureAdmission());
++        assertNotSame(first.renderThread, first.writeThread);
++        assertSame(first.renderThread, second.renderThread);
++        for (Shot shot : new Shot[]{first, second}) {
++            assertTrue(Files.size(shot.jpeg) > 0);
++            assertFalse(Files.exists(shot.dng));
++            assertTrue(shot.rendered.bitmap.isRecycled());
++            assertSame(shot.settings, shot.renderScope);
++            assertSame(shot.settings, shot.parameterScope);
++            assertSame(shot.renderThread, shot.parameterThread);
++            verify(gallery).notifyImageSavedStatus(true, shot.jpeg, true);
++            verify(shot.frame, never()).close();
++        }
++        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(10));
++        first.release.countDown();
++        await(second.writing);
++        assertTrue(first.writeExited < second.writeEntered);
++        assertSame(second.renderThread, second.writeThread);
++        awaitUntil("Completed first photo still holds its capture slot", M9PrimaryRenderQueue::preflightCaptureAdmission);
++        verify(first.frame).close();
++        verify(second.frame, never()).close();
++        second.release.countDown();
++        awaitIdle();
++        assertEquals(2, status.snapshot().saved);
++        assertCommitted(first);
++        assertCommitted(second);
++        verifyNoMoreInteractions(gallery);
++        JSONObject one = report(first), two = report(second);
++        assertEquals("writer", one.getString("dngExecution"));
++        assertEquals("render_fallback", two.getString("dngExecution"));
++        assertTrue(one.getLong("dngWriterBeginElapsedNs") < two.getLong("renderBeginElapsedNs"));
++        assertTrue(two.getLong("jpegPublishedElapsedNs") < one.getLong("dngPublishedElapsedNs"));
++        assertTrue(two.getJSONObject("timingMs").getDouble("dngWriterTurnWait") >= 0);
++    }
++
++    @Test public void smallRawQueuesOneDngThenSavesTheThirdInlineWhenTheWriterQueueIsFull() throws Exception {
++        RawCaptureBudget.configure(32, 24);
++        ByteBuffer raw = ByteBuffer.allocateDirect(2 * 32 * 24);
++        Shot first = shot(1, raw, 32, 24), second = shot(2, raw, 32, 24), third = shot(3, raw, 32, 24);
++        enqueue(first);
++        await(first.writing);
++        enqueue(second);
++        enqueue(third);
++        await(third.writing);
++        assertEquals(1, M9PrimaryRenderQueue.dngPendingCount());
++        assertEquals(1, second.writing.getCount());
++        assertFalse(M9PrimaryRenderQueue.preflightCaptureAdmission());
++        assertSame(third.renderThread, third.writeThread);
++        third.release.countDown();
++        awaitSaved(1);
++        first.release.countDown();
++        await(second.writing);
++        assertSame(first.writeThread, second.writeThread);
++        assertSame(second.settings, second.writeScope);
++        second.release.countDown();
++        awaitIdle();
++        for (Shot shot : new Shot[]{first, second, third}) assertCommitted(shot);
++        assertEquals(3, status.snapshot().saved);
++    }
++
++    @Test public void failedBackgroundWriteKeepsPublishedJpegAndDiscardsPartialDng() throws Exception {
++        Shot shot = shot(1, ByteBuffer.allocateDirect(2 * 32 * 24), 32, 24);
++        shot.failWrite = true;
++        enqueue(shot);
++        await(shot.writing);
++        assertNotSame(shot.renderThread, shot.writeThread);
++        assertTrue(Files.isRegularFile(shot.jpeg));
++        shot.release.countDown();
++        awaitIdle();
++        assertEquals(1, status.snapshot().failed);
++        assertEquals(M9SaveStatus.DNG, status.snapshot().issues);
++        assertTrue(status.snapshot().reasons.get(M9SaveStatus.DNG).contains("injected DNG write failure"));
++        verify(shot.frame).close();
++        assertEquals(1, shot.closeCount.get());
++        verify(gallery).notifyImageSavedStatus(true, shot.jpeg, true);
++        verifyNoMoreInteractions(gallery);
++        try (var paths = Files.list(files.getRoot().toPath())) {
++            assertEquals(java.util.List.of(shot.jpeg), paths.toList());
++        }
++    }
++
++    @Test public void failedLookAndGalleryCallbackKeepBothCommittedFilesAndReleaseTheWriter() throws Exception {
++        ByteBuffer raw = ByteBuffer.allocateDirect(2 * 32 * 24);
++        Shot failed = shot(1, raw, 32, 24);
++        doThrow(new IOException("Injected look failure")).when(failed.rendered.dngLook).writeTo(any());
++        doThrow(new IllegalStateException("Gallery unavailable")).when(gallery)
++                .notifyImageSavedStatus(true, failed.dng, false);
++        failed.release.countDown();
++        enqueue(failed);
++        awaitIdle();
++        assertEquals(M9SaveStatus.PROFILE | M9SaveStatus.PUBLICATION, status.snapshot().issues);
++        assertTrue(status.snapshot().reasons.get(M9SaveStatus.PROFILE).contains("Injected look failure"));
++        assertTrue(Files.size(failed.jpeg) > 0);
++        assertCommitted(failed);
++
++        Shot next = shot(2, raw, 32, 24);
++        next.release.countDown();
++        enqueue(next);
++        awaitIdle();
++        assertEquals(1, status.snapshot().failed);
++        assertEquals(1, status.snapshot().saved);
++        assertCommitted(next);
++    }
++
++    private void enableDiagnostics() throws InterruptedException {
++        diagnostics = true;
++        Camera.settings = mock(SettingsManager.class);
++        when(Camera.settings.getBoolean(SettingsManager.SCOPE_GLOBAL, M9OutputSettings.DIAGNOSTICS_KEY, false)).thenReturn(true);
++        when(Camera.context.getFilesDir()).thenReturn(files.getRoot());
++        M9DiagnosticBurstSpool.setAppVisible(true);
++        awaitUntil("Diagnostic spool unavailable", () -> M9DiagnosticBurstSpool.snapshotJson().optBoolean("spoolResetCompleted"));
++    }
++
++    private JSONObject report(Shot shot) throws Exception {
++        Path sidecar = path(shot.dng.getFileName().toString().replace(".dng", "_M10R_PRIMARY.json"));
++        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
++        JSONObject record;
++        while (true) {
++            try {
++                record = new JSONObject(new String(Files.readAllBytes(sidecar), StandardCharsets.UTF_8));
++                break;
++            } catch (IOException | JSONException incomplete) {
++                if (System.nanoTime() >= deadline)
++                    throw new AssertionError("Timing report did not finish for " + sidecar, incomplete);
++                Thread.sleep(5);
++            }
++        }
++        assertEquals(shot.id, record.getLong("frameNumber"));
++        assertTrue(record.getBoolean("jpegSaved"));
++        assertTrue(record.getBoolean("dngSaved"));
++        return record;
++    }
++
++    private Path path(String name) { return files.getRoot().toPath().resolve(name); }
++
++    private Shot shot(int id, ByteBuffer raw, int width, int height) {
++        Shot shot = new Shot();
++        shot.id = id;
++        shot.dng = path("IMG_20261206_12100" + id + "_m10r.dng");
++        shot.jpeg = path(shot.dng.getFileName().toString().replace(".dng", ".jpg"));
++        shot.frame = spy(ImageFrame.borrowedRaw16(raw, width, height, 123456789L + id));
++        M10RRawSaveTest.prepareCamera(shot.camera, shot.result, shot.request);
++        when(shot.result.get(CaptureResult.SENSOR_TIMESTAMP)).thenReturn(shot.frame.timestamp);
++        when(shot.result.getFrameNumber()).thenReturn((long) id);
++        shot.settings = new ProfileCapture.Snapshot(RenderProfile.M10R,
++                Map.of("pref_save_raw_key", "1", M9OutputSettings.DIAGNOSTICS_KEY, diagnostics ? "1" : "0"));
++        ProfileCapture.bind(shot.request, shot.settings);
++        var profile = mock(M10RPhotoDngProfile.class);
++        when(profile.matches(shot.frame.timestamp, shot.frame.timestamp, id)).thenReturn(true);
++        doAnswer(call -> { call.<Parameters>getArgument(0).iso = id; return null; }).when(profile).apply(any());
++        shot.rendered = new M10RNativeRenderer.Result(Bitmap.createBitmap(32, 24, Bitmap.Config.ARGB_8888),
++                new JSONObject(), profile, mock(M10RDngLook.class));
++        requests.put(shot.request, shot);
++        return shot;
++    }
++
++    private void enqueue(Shot shot) {
++        M10RSaveJob.enqueue(shot.dng, shot.frame, shot.camera, shot.result, shot.request, 0, shot.settings, gallery);
++    }
++
++    private void assertCommitted(Shot shot) throws IOException {
++        verify(shot.frame).close();
++        assertArrayEquals(new byte[]{(byte) shot.id}, Files.readAllBytes(shot.dng));
++        assertSame(shot.settings, shot.writeScope);
++        assertEquals(1, shot.closeCount.get());
++        var ordered = inOrder(gallery);
++        ordered.verify(gallery).notifyImageSavedStatus(true, shot.jpeg, true);
++        ordered.verify(gallery).notifyImageSavedStatus(true, shot.dng, false);
++    }
++
++    private static void await(CountDownLatch latch) throws InterruptedException {
++        assertTrue("Timed out waiting for the DNG writer", latch.await(10, TimeUnit.SECONDS));
++    }
++
++    private static void awaitSaved(int count) throws InterruptedException {
++        awaitUntil("Save did not complete", () -> status.snapshot().saved >= count);
++    }
++
++    private static void awaitIdle() throws InterruptedException {
++        awaitUntil("Save tickets still pending", () -> status.snapshot().pending == 0);
++    }
++
++    private static void awaitUntil(String message, BooleanSupplier condition) throws InterruptedException {
++        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
++        while (!condition.getAsBoolean() && System.nanoTime() < deadline) Thread.sleep(5);
++        assertTrue(message, condition.getAsBoolean());
++    }
++
++    private static class Shot {
++        final CameraCharacteristics camera = mock(CameraCharacteristics.class);
++        final CaptureRequest request = mock(CaptureRequest.class);
++        final CaptureResult result = mock(CaptureResult.class);
++        final CountDownLatch writing = new CountDownLatch(1), release = new CountDownLatch(1);
++        ImageFrame frame;
++        M10RNativeRenderer.Result rendered;
++        ProfileCapture.Snapshot settings, renderScope, parameterScope, writeScope;
++        Thread renderThread, parameterThread, writeThread;
++        long writeEntered, writeExited;
++        final AtomicInteger closeCount = new AtomicInteger();
++        Path dng, jpeg;
++        int id;
++        boolean failWrite;
++    }
++
++    @Implements(value = M10RNativeRenderer.class, isInAndroidSdk = false)
++    public static class Renderer {
++        @Implementation protected static M10RNativeRenderer.Result render(ImageFrame frame, CameraCharacteristics c,
++                CaptureResult result, CaptureRequest request, int rotation) {
++            Shot shot = requests.get(request);
++            shot.renderScope = ProfileCapture.current();
++            shot.renderThread = Thread.currentThread();
++            writers.put(frame.perspectiveDng, shot);
++            return shot.rendered;
++        }
++    }
++
++    @Implements(value = DngCreator.class, isInAndroidSdk = false)
++    public static class Encoder {
++        @Implementation protected static void __staticInitializer__() {}
++        @Implementation protected void __constructor__() {}
++        private Shot owner;
++        @Implementation protected void setParameters(Parameters p) {
++            owner = requests.values().stream().filter(shot -> shot.id == p.iso).findFirst().orElseThrow();
++            owner.parameterScope = ProfileCapture.current();
++            owner.parameterThread = Thread.currentThread();
++        }
++        @Implementation protected void setCompression(boolean compressed) {}
++        @Implementation protected void close() { owner.closeCount.incrementAndGet(); }
++        @Implementation protected void writeBuffer(OutputStream output, ByteBuffer raw, int width, int height,
++                M10RPerspectiveDng perspective) throws IOException {
++            Shot shot = writers.get(perspective);
++            if (shot != owner) throw new IOException("DNG metadata mixed between captures");
++            shot.writeEntered = System.nanoTime();
++            shot.writeThread = Thread.currentThread();
++            shot.writeScope = ProfileCapture.current();
++            shot.writing.countDown();
++            try {
++                if (!shot.release.await(30, TimeUnit.SECONDS)) throw new IOException("DNG writer barrier timed out");
++            } catch (InterruptedException interrupted) {
++                Thread.currentThread().interrupt();
++                throw new IOException(interrupted);
++            }
++            output.write(shot.id);
++            shot.writeExited = System.nanoTime();
++            if (shot.failWrite) throw new IOException("injected DNG write failure");
++        }
++    }
++
++    @Implements(value = PhotonCamera.class, isInAndroidSdk = false)
++    public static class Camera {
++        static Context context;
++        static SettingsManager settings;
++        @Implementation protected static SettingsManager getSettingsManagerStatic() { return settings; }
++        @Implementation protected static Context getAppContext() { return context; }
++    }
++
++    @Implements(value = Parameters.class, isInAndroidSdk = false)
++    public static class RawParameters {
++        @Implementation protected void __constructor__() {}
++        @Implementation protected void FillConstParameters(CameraCharacteristics c, Point size) {}
++        @Implementation protected void FillDynamicParametersForSingleRaw(CaptureResult r, CaptureRequest q, int iso) {}
++        @Implementation protected void setCropDetails(int x, int y) {}
++    }
++
++    @Implements(value = ExifInterface.class, isInAndroidSdk = false)
++    public static class Exif {
++        @Implementation protected void __constructor__(FileDescriptor descriptor) {}
++        @Implementation protected void setAttribute(String key, String value) {}
++        @Implementation protected void saveAttributes() {}
++    }
++
++    @Implements(value = ParseExif.class, isInAndroidSdk = false)
++    public static class ExifParser {
++        @Implementation protected static ParseExif.ExifData parse(CaptureResult r, CaptureRequest q) {
++            return new ParseExif.ExifData();
++        }
++        @Implementation protected static ExifInterface setAllAttributes(ExifInterface exif, ParseExif.ExifData data) {
++            return exif;
++        }
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRawSaveTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRawSaveTest.java
+index 6c91be0146f55f032c87e385e2d7aea94b567144..79532551b9fb90a2c8096149c3351375acdf9ff9 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRawSaveTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRawSaveTest.java
+@@ -24,6 +24,7 @@ import com.particlesdevs.photoncamera.m9.M9OutputSettings;
+ import com.particlesdevs.photoncamera.m9.M9SaveFeedback;
+ import com.particlesdevs.photoncamera.m9.M9SaveStatus;
+ import com.particlesdevs.photoncamera.m9.render.M10RSaveJob;
++import com.particlesdevs.photoncamera.m9.render.InlineCameraRender;
+ import com.particlesdevs.photoncamera.m9.render.M9PrimaryRenderQueue;
+ import com.particlesdevs.photoncamera.processing.DngCreator;
+ import com.particlesdevs.photoncamera.processing.ImageFrame;
+@@ -334,10 +335,7 @@ public class M10RRawSaveTest {
+     private M9SaveStatus.Snapshot save(Path target, ImageFrame shot) {
+         try (var queue = mockStatic(M9PrimaryRenderQueue.class); var feedback = mockStatic(M9SaveFeedback.class);
+              var parameters = mockConstruction(Parameters.class); var profiles = mockConstruction(M10RDngLook.class)) {
+-            queue.when(() -> M9PrimaryRenderQueue.executeCameraRender(any())).thenAnswer(task -> {
+-                task.<Runnable>getArgument(0).run();
+-                return null;
+-            });
++            InlineCameraRender.stub(queue);
+             M10RSaveJob.enqueue(target, shot, camera, result, request, 0, ProfileCapture.forRequest(request), events);
+             assertEquals(0, M9SaveStatus.INSTANCE.snapshot().pending);
+             return M9SaveStatus.INSTANCE.snapshot();
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/render/InlineCameraRender.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/InlineCameraRender.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d140b36c7ee71e453edaf0174481f1bc1be07a82
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/InlineCameraRender.java
+@@ -0,0 +1,22 @@
++package com.particlesdevs.photoncamera.m9.render;
++
++import org.mockito.MockedStatic;
++import java.util.function.Consumer;
++
++import static org.mockito.ArgumentMatchers.anyLong;
++import static org.mockito.Mockito.mock;
++
++public final class InlineCameraRender {
++    private InlineCameraRender() {}
++
++    /** Run on the calling thread for tests that mock JNI and EXIF on that thread. */
++    public static void stub(MockedStatic<M9PrimaryRenderQueue> queue) {
++        queue.when(() -> M9PrimaryRenderQueue.reserveDngWrite(anyLong())).thenCallRealMethod();
++        var slot = mock(M9PrimaryRenderQueue.CameraRenderSlot.class); // false handoff uses the inline writer.
++        queue.when(() -> M9PrimaryRenderQueue.executeCameraRender(
++                org.mockito.ArgumentMatchers.<Consumer<M9PrimaryRenderQueue.CameraRenderSlot>>any())).thenAnswer(job -> {
++            job.<Consumer<M9PrimaryRenderQueue.CameraRenderSlot>>getArgument(0).accept(slot);
++            return null;
++        });
++    }
++}

@@ -324,9 +324,16 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in ('M9JPEGPERF349_UNSYNCHRONIZED_64K_READER', 'JPEGPERF349_jpeg_encode_thread',
                        'mediaStoreReserveElapsedMs', 'indexedByMediaStore'):
             assert marker.encode() in dex, marker
+    if version_number(version) >= 395:
+        for marker in (b'M9PHASENOISE395', b'M9CHROMAPREP395'):
+            assert marker in dex, marker
+    else:
+        assert b'M9PHASENOISEPERF1D_DYNAMIC_EXACT' in dex
+    if version_number(version) >= 396:
+        assert b'm9cam.m10r.primary_timing.v1' in dex, 'M10-R timing exporter missing'
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
-                   'M9PHASENOISEPERF1D_DYNAMIC_EXACT', 'dynamic_tiles_chunk1', 'AutomaticSubjectSelection',
+                   'dynamic_tiles_chunk1', 'AutomaticSubjectSelection',
                    'SubjectAnchorPolicy', 'HumanSubjectFocusController', 'PetFocusController',
                    'M9DIAGINDEX1A_BOUNDED', 'M9DngProfileWriter']:
         assert marker.encode() in dex, marker
@@ -395,6 +402,12 @@ for profile in ('m9', 'monochrom'):
                    'pref_focus_tracking_identity', 'pref_focus_auto_eye_enabled', 'pref_focus_subject_pet',
                    'pref_export_tracking_trace'):
         assert marker in menu, (profile, marker)
+if version_number(version) >= 396:
+    menu_files['m10r'] = resource_file('xml/preferences_m10r')
+    menu = subprocess.check_output([str(bt / 'aapt2'), 'dump', 'xmltree', '--file',
+                                    menu_files['m10r'], str(final)], text=True)
+    assert 'pref_m9_save_diagnostic_files' in menu, 'M10-R diagnostic switch missing'
+
 with zipfile.ZipFile(final) as signed:
     assert signed.testzip() is None
     actual = {n: sha(signed.read(n)) for n in signed.namelist() if not signing(n)}

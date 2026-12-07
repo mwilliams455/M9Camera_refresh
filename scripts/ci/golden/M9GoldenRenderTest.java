@@ -275,6 +275,8 @@ public class M9GoldenRenderTest {
             flipped.recycle();
         }
 
+        M9GoldenLookCases.addHashes(actual, sizes);
+
         JSONObject record = new JSONObject().put("revision", REVISION).put("width", W).put("height", H)
                 .put("java", System.getProperty("java.version")).put("opencv", org.opencv.core.Core.VERSION);
         JSONObject hashes = new JSONObject();

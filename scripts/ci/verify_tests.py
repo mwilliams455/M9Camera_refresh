@@ -110,6 +110,21 @@ if __name__ == "__main__":
         SUITES["M9DngProfileStagingTest"] = 3
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/processing/M10RDngLookTest.java").is_file():
         SUITES.update(M10RDngLookTest=3, M10RRawSaveTest=8)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/renderprofile/M10RDiagnosticPreferenceTest.java").is_file():
+        SUITES.update(M10RDiagnosticPreferenceTest=1, M10RRawSaveTest=10)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDngHandoffTest.java").is_file():
+        SUITES["M10RDngHandoffTest"] = 4
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkRunnerTest.java").is_file():
+        SUITES.update(M10RDngHandoffTest=6, M10RBenchmarkRunnerTest=6,
+                      M10RSaveBenchmarkTest=3, M10RBenchmarkPixelsTest=3)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkResourcesTest.java").is_file():
+        SUITES.update(M10RBenchmarkResourcesTest=3, M10RBenchmarkRunnerTest=9)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M10RBenchmarkThreadCpuTest.java").is_file():
+        SUITES.update(
+            M10RBenchmarkPreviewTest=6,
+            M10RBenchmarkRunnerTest=16,
+            M10RBenchmarkThreadCpuTest=3,
+        )
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/CameraStartupTest.java").is_file():
         SUITES["CameraStartupTest"] = 7
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/StillRawResolutionTest.java").is_file():
@@ -202,6 +217,35 @@ if __name__ == "__main__":
         memory_text = memory_suite.read_text()
         SUITES["M9MeterMemoryTest"] = (13 if "wanderingPhoneExposureStillHoldsOnceTheAimIsSteady" in memory_text
                                        else 12 if "tenHertzHandTremorStillCountsAsSettled" in memory_text else 11)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/ui/camera/M10RBenchmarkInferenceTest.java").is_file():
+        SUITES.update(
+            M10RBenchmarkInferenceTest=6,
+            M10RBenchmarkRunnerTest=23,
+            M10RDngHandoffTest=6,
+            M10RSaveBenchmarkTest=5,
+            M10RTrackingPreviewTest=6,
+        )
+    if (args.source / "app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M10RSceneSearchCadence.java").is_file():
+        SUITES.update(
+            M10RBenchmarkRunnerTest=29,
+            M10RDngHandoffTest=6,
+            M10RHeadSearchLoadTest=5,
+            M10RSaveBenchmarkTest=6,
+            M10RSceneSearchCadenceTest=4,
+            M10RTrackingPreviewTest=7,
+        )
+    if (args.source / "app/src/main/java/com/particlesdevs/photoncamera/control/subject/SceneSearchRejection.java").is_file():
+        SUITES.update(M10RBenchmarkRunnerTest=33, M10RSceneSearchCadenceTest=7)
+    if (args.source / "app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RPairMemory.java").is_file():
+        SUITES.update(
+            M10RBenchmarkRunnerTest=41,
+            M10RDngHandoffTest=13,
+            M10RSaveBenchmarkTest=7,
+            M10RJpegBenchmarkUiTest=5,
+        )
+    handoff_tests = args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDngHandoffTest.java"
+    if handoff_tests.is_file() and "fullDngOnlyFollowerDoesNotActivateLiveJpegOverlap" in handoff_tests.read_text():
+        SUITES.update(M10RDngHandoffTest=28)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
