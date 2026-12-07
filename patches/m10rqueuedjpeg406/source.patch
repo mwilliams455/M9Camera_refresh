@@ -1,0 +1,863 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index b24df17637c4ff315fbebd45fc53e7641b684379..f8b258b68109a5403bd2b3b74b94eb81bf20cab0 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27405
++        versionCode 27406
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.05-m10r-jpeg-overlap'
++        versionName '4.06-m10r-queued-jpeg'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.05_M10RJpegOverlap-${variant.name}.apk"
++            outputFileName = "M9Cam_4.06_M10RQueuedJpeg-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java
+index beb26a0409fd7b32a4a6590435ef51f1a3947f84..5154d849bafbf89f497ec7ca222399052a503135 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java
+@@ -132,10 +132,6 @@ public final class M10RCaptureTiming {
+         try {
+             result.complete(json(renderer)
+                     .put("queuedElapsedNs", queued)
+-                    .put("renderEndElapsedNs", renderEnd)
+-                    .put("jpegBeginElapsedNs", jpegBegin)
+-                    .put("jpegEncodedElapsedNs", jpegEncoded)
+-                    .put("jpegExecution", jpegExecution)
+                     .put("finishedElapsedNs", saveEnd)
+                     .put("renderResources", renderResources));
+         } catch (JSONException malformed) {
+@@ -198,6 +194,10 @@ public final class M10RCaptureTiming {
+                 .put("admissionElapsedNs", admission > 0 ? admission : JSONObject.NULL)
+                 .put("stillHandlerElapsedNs", handler > 0 ? handler : JSONObject.NULL)
+                 .put("renderBeginElapsedNs", renderBegin > 0 ? renderBegin : JSONObject.NULL)
++                .put("renderEndElapsedNs", renderEnd > 0 ? renderEnd : JSONObject.NULL)
++                .put("jpegBeginElapsedNs", jpegBegin > 0 ? jpegBegin : JSONObject.NULL)
++                .put("jpegEncodedElapsedNs", jpegEncoded > 0 ? jpegEncoded : JSONObject.NULL)
++                .put("jpegExecution", jpegExecution)
+                 .put("jpegPublishedElapsedNs", jpegPublished > 0 ? jpegPublished : JSONObject.NULL)
+                 .put("dngWriterBeginElapsedNs", dngWriterBegin > 0 ? dngWriterBegin : JSONObject.NULL)
+                 .put("dngPublishedElapsedNs", rawPublished > 0 ? rawPublished : JSONObject.NULL)
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java
+index 6c717311bdf5ca54f9d7774baf79373464bfb5cc..1fb8446f96aa2c1c50a772bc60b56be8ee9a62e2 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java
+@@ -26,13 +26,18 @@ import java.nio.file.Path;
+ import java.util.concurrent.CompletableFuture;
+ import java.util.concurrent.RejectedExecutionException;
+ import java.util.concurrent.atomic.AtomicBoolean;
++import java.util.function.Consumer;
+ import org.json.JSONObject;
+ 
+ /** The host owns RAW acquisition, queue capacity, file publication and capture feedback. */
+ public final class M10RSaveJob {
+     private M10RSaveJob() {}
+ 
+-    // One additional full rendered bitmap across all diagnostic pairs, including queued work.
++    // One additional full rendered bitmap across live and diagnostic work.
++    // Only the single primary worker reads or installs these references. Writers signal their
++    // own futures on success or failure. Neither completed future retains the raster or RAW.
++    private static CompletableFuture<Void> pendingLiveJpeg;
++    private static CompletableFuture<Void> pendingLiveDng;
+     private static final AtomicBoolean OVERLAP_BITMAP_IN_USE = new AtomicBoolean();
+ 
+     /** Private replay only. The pair submits in order and releases the second JPEG after the first. */
+@@ -124,8 +129,14 @@ public final class M10RSaveJob {
+         var captureOwner = output.jpeg && StillRawResolution.isFull(frame.width, frame.height)
+                 ? PhotonCamera.getCaptureController() : null;
+         var sourceSession = captureOwner == null ? null : captureOwner.m10rBenchmarkSeedSession();
++        boolean liveFullJpeg = benchmark == null && output.jpeg && snapshot.profile == RenderProfile.M10R
++                && StillRawResolution.isFull(frame.width, frame.height) && save.seed == null;
+         try {
+-            M9PrimaryRenderQueue.executeCameraRender(slot -> {
++            Consumer<M9PrimaryRenderQueue.CameraRenderSlot> renderJob = slot -> {
++                if (benchmark == null && output.dng) {
++                    if (pendingLiveDng != null && pendingLiveDng.isDone()) pendingLiveDng = null;
++                    save.earlierDngPublication = pendingLiveDng;
++                }
+                 if (timing != null) timing.worker = SystemClock.elapsedRealtimeNanos();
+                 Bitmap bitmap = null;
+                 boolean handedOff = false;
+@@ -158,46 +169,64 @@ public final class M10RSaveJob {
+                             bitmap = M10RPerspectiveJpeg.apply(bitmap, frame, guide, rotation, rendered.diagnostics);
+                             if (timing != null) timing.perspectiveEnd = SystemClock.elapsedRealtimeNanos();
+                         }
++                        // Overlap the follower's render only. Publication and gallery callbacks stay in shutter order.
++                        if (benchmark == null && pendingLiveJpeg != null) {
++                            pendingLiveJpeg.join();
++                            pendingLiveJpeg = null;
++                        }
+                         if (!first && pair != null) pair.firstJpegFinished.join();
+                         if (first && allowHandoff && bitmap != null && OVERLAP_BITMAP_IN_USE.compareAndSet(false, true)) {
++                            save.jpegFence = pair.firstJpegFinished;
+                             save.deferredJpeg = bitmap;
+-                        } else {
+-                            if (pair != null) timing.jpegExecution = first ? "render_fallback" : "render";
++                        } else if (liveFullJpeg && slot.nextIsLiveFullM10rPair()) {
++                            save.deferLiveJpeg(bitmap, result, request, output.dng);
++                        }
++                        if (save.deferredJpeg == null) {
++                            if (timing != null && (benchmark == null || pair != null))
++                                timing.jpegExecution = first ? "render_fallback" : "render";
+                             save.publishJpeg(rawPath, bitmap, settings, result, request);
+                             if (first) pair.firstJpegFinished.complete(null);
+                         }
+                     }
+-                    if (output.dng) {
+-                        M10RDngLook look = rendered.dngLook;
++                    if (output.dng || save.deferredJpeg != null) {
++                        M10RDngLook look = output.dng ? rendered.dngLook : null;
+                         try {
+-                            if (timing != null) timing.rawBegin = SystemClock.elapsedRealtimeNanos();
+-                            save.prepareRaw(camera, result, request, rotation, rendered.dngProfile, bitmap);
+-                            if (timing != null) timing.rawPrepared = SystemClock.elapsedRealtimeNanos();
+-                            bitmap = null; // prepareRaw recycled it or deferredJpeg owns it.
+                             long sensorSites = (long) frame.width * frame.height;
+-                            save.writeTurn = M9PrimaryRenderQueue.reserveDngWrite(sensorSites);
++                            if (output.dng) {
++                                if (timing != null) timing.rawBegin = SystemClock.elapsedRealtimeNanos();
++                                save.prepareRaw(camera, result, request, rotation, rendered.dngProfile, bitmap);
++                                if (timing != null) timing.rawPrepared = SystemClock.elapsedRealtimeNanos();
++                                save.writeTurn = M9PrimaryRenderQueue.reserveDngWrite(sensorSites);
++                            } else {
++                                // JPEG-only work needs only its finished raster and capture metadata.
++                                save.closeFrame(false);
++                            }
++                            bitmap = null; // Recycled after review preparation or owned by deferredJpeg.
+                             if (output.jpeg && allowHandoff) {
+-                                if (timing != null) timing.dngOffered = SystemClock.elapsedRealtimeNanos();
+-                                handedOff = slot.tryHandoffDng(sensorSites, () -> {
++                                if (timing != null && output.dng) timing.dngOffered = SystemClock.elapsedRealtimeNanos();
++                                Runnable publish = () -> {
+                                     try (ProfileCapture.Scope writerScope = snapshot.open()) {
+                                         if (save.deferredJpeg != null)
+-                                            save.publishDeferredJpeg(rawPath, settings, result, request, pair, "writer");
+-                                        save.publishRaw(rawPath, look, "writer");
++                                            save.publishDeferredJpeg(rawPath, settings, result, request, "writer");
++                                        if (output.dng) save.publishRaw(rawPath, look, "writer");
+                                     } catch (Exception | LinkageError | OutOfMemoryError failure) {
+                                         save.failed(failure);
+                                     } finally {
+                                         try {
+-                                            if (save.deferredJpeg != null) save.releaseDeferredJpeg(pair);
++                                            if (save.deferredJpeg != null) save.releaseDeferredJpeg();
+                                         } finally { save.finish(); }
+                                     }
+-                                });
++                                };
++                                handedOff = save.frozenExif != null
++                                        ? slot.tryHandoffDngIfIdle(sensorSites, publish)
++                                        : slot.tryHandoffDng(sensorSites, publish);
+                             }
+                         } finally {
+                             // Keep the finished JPEG when DNG preparation or worker admission fails.
+                             if (!handedOff && save.deferredJpeg != null)
+-                                save.publishDeferredJpeg(rawPath, settings, result, request, pair, "render_fallback");
++                                save.publishDeferredJpeg(rawPath, settings, result, request, "render_fallback");
+                         }
+-                        if (!handedOff) {
++                        if (!handedOff && output.dng) {
+                             String execution = !allowHandoff ? "render_serial" : output.jpeg ? "render_fallback" : "render_only";
+                             save.publishRaw(rawPath, look, execution);
+                         }
+@@ -207,7 +236,7 @@ public final class M10RSaveJob {
+                 } finally {
+                     if (!handedOff) {
+                         try {
+-                            if (save.deferredJpeg != null) save.releaseDeferredJpeg(pair);
++                            if (save.deferredJpeg != null) save.releaseDeferredJpeg();
+                             if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
+                         } finally {
+                             if (first) pair.firstJpegFinished.complete(null);
+@@ -215,7 +244,9 @@ public final class M10RSaveJob {
+                         }
+                     }
+                 }
+-            });
++            };
++            if (liveFullJpeg) M9PrimaryRenderQueue.executeCameraRender(true, renderJob);
++            else M9PrimaryRenderQueue.executeCameraRender(renderJob);
+         } catch (RuntimeException | LinkageError | OutOfMemoryError failure) {
+             // The executor releases its capacity on any submission failure. A claimed seed must
+             // release its own RAW and coordinator state too, including a worker creation failure.
+@@ -258,6 +289,12 @@ public final class M10RSaveJob {
+ 
+     private static boolean saveJpeg(Path rawPath, Bitmap bitmap, M10RJpegSettings settings, CaptureResult result,
+             CaptureRequest request, ProcessingEventsListener events, M10RCaptureTiming timing, boolean privateOutput) throws IOException {
++        return saveJpeg(rawPath, bitmap, settings, result, request, events, timing, privateOutput, null);
++    }
++
++    private static boolean saveJpeg(Path rawPath, Bitmap bitmap, M10RJpegSettings settings, CaptureResult result,
++            CaptureRequest request, ProcessingEventsListener events, M10RCaptureTiming timing, boolean privateOutput,
++            ParseExif.ExifData frozenExif) throws IOException {
+         String name = rawPath.getFileName().toString();
+         Path dest = rawPath.resolveSibling(name.substring(0, name.lastIndexOf('.')) + ".jpg");
+         if (timing != null) timing.jpegReserveBegin = SystemClock.elapsedRealtimeNanos();
+@@ -272,7 +309,7 @@ public final class M10RSaveJob {
+             if (timing != null) timing.jpegEncoded = SystemClock.elapsedRealtimeNanos();
+             try (ParcelFileDescriptor fd = pending.openExifDescriptor()) {
+                 var exif = fd == null ? new ExifInterface(pending.legacyFile.toString()) : new ExifInterface(fd.getFileDescriptor());
+-                var data = ParseExif.parse(result, request);
++                var data = frozenExif != null ? frozenExif : ParseExif.parse(result, request);
+                 // ISOPUSH390: a frame rendered at the sensitivity it asked for and did not
+                 // receive reports that sensitivity, which is the exposure the photograph shows.
+                 var push = com.particlesdevs.photoncamera.processing.RawSensitivityPush.of(request, result);
+@@ -307,7 +344,7 @@ public final class M10RSaveJob {
+ 
+     /** Owned by the primary worker until a paired DNG handoff succeeds, then by its writer. */
+     private static final class Photograph {
+-        final ImageFrame frame;
++        ImageFrame frame;
+         final M9SaveStatus.Ticket ticket;
+         final ProcessingEventsListener events;
+         final M10RCaptureTiming timing;
+@@ -317,6 +354,8 @@ public final class M10RSaveJob {
+         boolean jpgSaved, dngSaved, lookSaved;
+         boolean galleryNotified = true;
+         Bitmap deferredJpeg;
++        ParseExif.ExifData frozenExif;
++        CompletableFuture<Void> jpegFence, liveDngPublication, earlierDngPublication;
+         DngCreator creator;
+         M9PrimaryRenderQueue.DngWriteTurn writeTurn;
+ 
+@@ -329,9 +368,29 @@ public final class M10RSaveJob {
+             this.timing = timing;
+         }
+ 
++        void deferLiveJpeg(Bitmap pixels, CaptureResult result, CaptureRequest request, boolean withDng) {
++            if (pixels == null || !OVERLAP_BITMAP_IN_USE.compareAndSet(false, true)) return;
++            try {
++                // ParseExif reads camera state and uses a shared date formatter. Freeze it on the
++                // primary thread before the next render or any deferred gallery publication.
++                ParseExif.ExifData exif = ParseExif.parse(result, request);
++                if (exif == null) return;
++                jpegFence = new CompletableFuture<>();
++                if (withDng) liveDngPublication = new CompletableFuture<>();
++                frozenExif = exif;
++                deferredJpeg = pixels;
++                pendingLiveJpeg = jpegFence;
++                if (withDng) pendingLiveDng = liveDngPublication;
++            } catch (RuntimeException | LinkageError | OutOfMemoryError failure) {
++                Log.w("M10RSave", "Could not prepare JPEG handoff", failure);
++            } finally {
++                if (deferredJpeg == null) OVERLAP_BITMAP_IN_USE.set(false);
++            }
++        }
++
+         void publishJpeg(Path path, Bitmap bitmap, M10RJpegSettings settings, CaptureResult result, CaptureRequest request) {
+             try {
+-                galleryNotified = saveJpeg(path, bitmap, settings, result, request, events, timing, benchmark != null);
++                galleryNotified = saveJpeg(path, bitmap, settings, result, request, events, timing, benchmark != null, frozenExif);
+                 jpgSaved = true;
+             } catch (Exception failure) {
+                 Log.e("M10RSave", "JPEG publication failed", failure);
+@@ -341,20 +400,21 @@ public final class M10RSaveJob {
+         }
+ 
+         void publishDeferredJpeg(Path path, M10RJpegSettings settings, CaptureResult result,
+-                CaptureRequest request, JpegOverlapPair pair, String execution) {
++                CaptureRequest request, String execution) {
+             try {
+-                timing.jpegExecution = execution;
++                if (timing != null) timing.jpegExecution = execution;
+                 publishJpeg(path, deferredJpeg, settings, result, request);
+-            } finally { releaseDeferredJpeg(pair); }
++            } finally { releaseDeferredJpeg(); }
+         }
+ 
+-        void releaseDeferredJpeg(JpegOverlapPair pair) {
++        void releaseDeferredJpeg() {
+             try {
+                 deferredJpeg.recycle();
+             } finally {
+                 deferredJpeg = null;
++                frozenExif = null;
+                 OVERLAP_BITMAP_IN_USE.set(false);
+-                pair.firstJpegFinished.complete(null);
++                jpegFence.complete(null);
+             }
+         }
+ 
+@@ -366,6 +426,9 @@ public final class M10RSaveJob {
+         }
+ 
+         void closeFrame(boolean saved) {
++            ImageFrame captured = frame;
++            if (captured == null) return;
++            frame = null;
+             if (seed != null) {
+                 try {
+                     if (seed.transfer(saved)) return;
+@@ -373,10 +436,12 @@ public final class M10RSaveJob {
+                     Log.e("M10RSave", "Could not hand the captured RAW to the diagnostic replay", failure);
+                 }
+             }
+-            frame.close();
++            captured.close();
+         }
+ 
+         void finish() {
++            // Publication and its gallery callback have returned, or the writer has failed.
++            if (liveDngPublication != null) liveDngPublication.complete(null);
+             // Both writer handoff and inline completion reach here. End the workload before signalling
+             // completion to a benchmark pair or allowing the next photo to claim the previous RAW.
+             if (headSearchLoad != null) headSearchLoad.close();
+@@ -470,6 +535,7 @@ public final class M10RSaveJob {
+                     lookFailure = failure.toString();
+                 }
+                 if (timing != null) timing.profileDone = SystemClock.elapsedRealtimeNanos();
++                if (earlierDngPublication != null) earlierDngPublication.join();
+                 Path published = M9DngPublication.publishStagedDng(staging, target);
+                 dngSaved = true;
+                 lookSaved = profiled;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
+index 19dcbd6cb4ebc90fbff09acfe56a636cf23e69ea..9b9d7927f34c221396299c9f492c1c767abdd05a 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
+@@ -965,7 +965,19 @@ public final class M9PrimaryRenderQueue {
+     }
+ 
+     private static void submitDng(long sensorSites, Runnable save) {
+-        final int writers = DNG_IO_JOBS.incrementAndGet();
++        submitDng(sensorSites, save, false);
++    }
++
++    private static synchronized void submitDng(long sensorSites, Runnable save, boolean onlyIfIdle) {
++        final int writers;
++        if (onlyIfIdle) {
++            if (!DNG_IO_JOBS.compareAndSet(0, 1)) {
++                throw new RejectedExecutionException("JPEG overlap requires an idle writer");
++            }
++            writers = 1;
++        } else {
++            writers = DNG_IO_JOBS.incrementAndGet();
++        }
+         try {
+             if (writers > 1 && !com.particlesdevs.photoncamera.capture.RawCaptureBudget.dngMayWait(sensorSites)) {
+                 throw new RejectedExecutionException("LARGERAW381 large RAW keeps one DNG in flight");
+@@ -984,12 +996,40 @@ public final class M9PrimaryRenderQueue {
+     }
+ 
+     /** A single capture's admission slot. Only its render worker may attempt a handoff. */
+-    static final class CameraRenderSlot {
++    static final class CameraRenderSlot implements Runnable {
++        private final boolean liveFullM10rJpeg;
++        private final Consumer<CameraRenderSlot> render;
+         private boolean transferred;
+ 
+-        private CameraRenderSlot() {}
++        private CameraRenderSlot(boolean liveFullM10rJpeg, Consumer<CameraRenderSlot> render) {
++            this.liveFullM10rJpeg = liveFullM10rJpeg;
++            this.render = render;
++        }
++
++        @Override public void run() {
++            try {
++                render.accept(this);
++            } finally {
++                if (!transferred) IN_FLIGHT_COUNT.decrementAndGet();
++            }
++        }
++
++        boolean nextIsLiveFullM10rPair() {
++            // This slot owns the single render worker. Only it can dequeue that FIFO head.
++            Runnable next = EXECUTOR.getQueue().peek();
++            return liveFullM10rJpeg && next instanceof CameraRenderSlot
++                    && ((CameraRenderSlot) next).liveFullM10rJpeg && DNG_IO_JOBS.get() == 0;
++        }
+ 
+         boolean tryHandoffDng(long sensorSites, Runnable save) {
++            return tryHandoffDng(sensorSites, save, false);
++        }
++
++        boolean tryHandoffDngIfIdle(long sensorSites, Runnable save) {
++            return tryHandoffDng(sensorSites, save, true);
++        }
++
++        private boolean tryHandoffDng(long sensorSites, Runnable save, boolean onlyIfIdle) {
+             if (transferred) throw new IllegalStateException("DNG already owns this frame");
+             try {
+                 submitDng(sensorSites, () -> {
+@@ -998,7 +1038,7 @@ public final class M9PrimaryRenderQueue {
+                     } finally {
+                         IN_FLIGHT_COUNT.decrementAndGet();
+                     }
+-                });
++                }, onlyIfIdle);
+             } catch (RejectedExecutionException busy) {
+                 DNG_HANDOFF_FALLBACK_COUNT.incrementAndGet();
+                 return false;
+@@ -1013,16 +1053,14 @@ public final class M9PrimaryRenderQueue {
+     }
+ 
+     static void executeCameraRender(Consumer<CameraRenderSlot> render) {
+-        final CameraRenderSlot slot = new CameraRenderSlot();
++        executeCameraRender(false, render);
++    }
++
++    static void executeCameraRender(boolean liveFullM10rJpeg, Consumer<CameraRenderSlot> render) {
++        final CameraRenderSlot slot = new CameraRenderSlot(liveFullM10rJpeg, render);
+         IN_FLIGHT_COUNT.incrementAndGet();
+         try {
+-            EXECUTOR.execute(() -> {
+-                try {
+-                    render.accept(slot);
+-                } finally {
+-                    if (!slot.transferred) IN_FLIGHT_COUNT.decrementAndGet();
+-                }
+-            });
++            EXECUTOR.execute(slot);
+         } catch (RuntimeException | Error failure) {
+             IN_FLIGHT_COUNT.decrementAndGet();
+             throw failure;
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDngHandoffTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDngHandoffTest.java
+index a9b37b05e455cffdd1c8e60412e9a4ac022c53ce..f33816528aa6bb8950c2470e4f0c42fd494d84c9 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDngHandoffTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDngHandoffTest.java
+@@ -77,6 +77,7 @@ public class M10RDngHandoffTest {
+     @Rule public TemporaryFolder files = new TemporaryFolder();
+     private static final Map<CaptureRequest, Shot> requests = new ConcurrentHashMap<>();
+     private static final Map<M10RPerspectiveDng, Shot> writers = new ConcurrentHashMap<>();
++    private static final Map<ParseExif.ExifData, Shot> jpegOwners = new ConcurrentHashMap<>();
+     private final ProcessingEventsListener gallery = mock(ProcessingEventsListener.class);
+     private boolean diagnostics;
+     private final java.util.List<CompletableFuture<JSONObject>> completions = new java.util.ArrayList<>();
+@@ -88,6 +89,7 @@ public class M10RDngHandoffTest {
+         when(Camera.controller.m10rBenchmarkSeedSession()).thenReturn(captureSession);
+         requests.clear();
+         writers.clear();
++        jpegOwners.clear();
+         status.acknowledge(status.snapshot().revision);
+         ContentResolver resolver = mock(ContentResolver.class);
+         Camera.context = mock(Context.class);
+@@ -106,6 +108,7 @@ public class M10RDngHandoffTest {
+         for (Shot shot : requests.values()) {
+             shot.release.countDown();
+             shot.permitJpeg.countDown();
++            shot.permitRender.countDown();
+         }
+         for (var job : completions) {
+             try { job.get(10, TimeUnit.SECONDS); }
+@@ -292,6 +295,333 @@ public class M10RDngHandoffTest {
+         verifyNoInteractions(gallery);
+     }
+ 
++    private static final int FULL_WIDTH = 8192, FULL_HEIGHT = 6144;
++    private static final int STANDARD_WIDTH = 4096, STANDARD_HEIGHT = 3072;
++
++    private Shot liveShot(int id, ByteBuffer raw, boolean full, int files) {
++        int width = full ? FULL_WIDTH : STANDARD_WIDTH, height = full ? FULL_HEIGHT : STANDARD_HEIGHT;
++        ByteBuffer samples = raw.duplicate();
++        samples.limit(2 * width * height);
++        Shot shot = shot(id, samples.slice(), width, height);
++        shot.settings = new ProfileCapture.Snapshot(RenderProfile.M10R, Map.of(
++                "pref_save_raw_key", Integer.toString(files), M9OutputSettings.DIAGNOSTICS_KEY, diagnostics ? "1" : "0"));
++        ProfileCapture.bind(shot.request, shot.settings);
++        return shot;
++    }
++
++    private ByteBuffer fullRaw() {
++        RawCaptureBudget.configure(FULL_WIDTH, FULL_HEIGHT);
++        return ByteBuffer.allocateDirect(2 * FULL_WIDTH * FULL_HEIGHT);
++    }
++
++    private void queueBehindFirstRender(Shot first, Shot second) throws Exception {
++        first.holdRender = true;
++        first.holdJpeg = true;
++        enqueue(first);
++        await(first.renderEntered);
++        enqueue(second);
++        first.permitRender.countDown();
++        await(first.jpegEntered);
++    }
++
++    private void releaseLivePair(Shot first, Shot second) throws Exception {
++        first.permitJpeg.countDown();
++        first.release.countDown();
++        second.release.countDown();
++        awaitIdle();
++        waitForSlotRelease();
++    }
++
++    @Test public void livePairTransfersTheFirstJpegAndKeepsGalleryAndDngInOrder() throws Exception {
++        enableDiagnostics();
++        ByteBuffer raw = fullRaw();
++        Shot first = liveShot(1, raw, true, 1), second = liveShot(2, raw, true, 1);
++        var firstLook = new CountDownLatch(1);
++        var finishFirstLook = new CountDownLatch(1);
++        var secondLook = new CountDownLatch(1);
++        var secondPublished = new CountDownLatch(1);
++        doAnswer(call -> { firstLook.countDown(); await(finishFirstLook); return null; })
++                .when(first.rendered.dngLook).writeTo(any());
++        doAnswer(call -> { secondLook.countDown(); return null; }).when(second.rendered.dngLook).writeTo(any());
++        doAnswer(call -> { secondPublished.countDown(); return null; })
++                .when(gallery).notifyImageSavedStatus(true, second.dng, false);
++        queueBehindFirstRender(first, second);
++        await(second.renderEntered);
++        assertNotSame(first.renderThread, first.jpegThread);
++        assertSame(first.renderThread, second.renderThread);
++        assertSame(first.settings, first.jpegScope);
++        assertSame("The first exposure's EXIF must be frozen before the next render", first.renderThread, first.exifSnapshotThread);
++        assertFalse(first.rendered.bitmap.isRecycled());
++        assertFalse("A third full capture must wait", M9PrimaryRenderQueue.preflightCaptureAdmission());
++        assertEquals(2, status.snapshot().pending);
++        assertFalse(second.jpegEntered.await(100, TimeUnit.MILLISECONDS));
++        verifyNoInteractions(gallery);
++        verify(first.frame, never()).close();
++        first.permitJpeg.countDown();
++        await(first.writing);
++        await(second.jpegEntered);
++        assertSame(second.settings, second.jpegScope);
++        assertSame(second.renderThread, second.jpegThread);
++        assertSame(first.jpegThread, first.writeThread);
++        assertTrue(first.rendered.bitmap.isRecycled());
++        verify(gallery).notifyImageSavedStatus(true, first.jpeg, true);
++        first.release.countDown();
++        try {
++            await(firstLook);
++            await(second.writing);
++            assertTrue(first.writeExited < second.writeEntered);
++            second.release.countDown();
++            await(secondLook);
++            assertFalse("Follower DNG published while the first DNG was still embedding its look",
++                    secondPublished.await(100, TimeUnit.MILLISECONDS));
++            assertFalse(Files.exists(second.dng));
++        } finally {
++            finishFirstLook.countDown();
++        }
++        awaitIdle();
++        waitForSlotRelease();
++        assertCommitted(first);
++        assertCommitted(second);
++        var ordered = inOrder(gallery);
++        ordered.verify(gallery).notifyImageSavedStatus(true, first.jpeg, true);
++        ordered.verify(gallery).notifyImageSavedStatus(true, second.jpeg, true);
++        ordered.verify(gallery).notifyImageSavedStatus(true, first.dng, false);
++        ordered.verify(gallery).notifyImageSavedStatus(true, second.dng, false);
++        verifyNoMoreInteractions(gallery);
++        assertEquals(2, status.snapshot().saved);
++        JSONObject leader = report(first), follower = report(second);
++        assertEquals("writer", leader.getString("jpegExecution"));
++        assertEquals("render", follower.getString("jpegExecution"));
++        assertTrue(leader.getLong("jpegEncodedElapsedNs") >= leader.getLong("jpegBeginElapsedNs"));
++        assertTrue(follower.getLong("jpegBeginElapsedNs") >= leader.getLong("jpegPublishedElapsedNs"));
++    }
++
++    @Test public void jpegOnlyLivePairReleasesRawAndKeepsEachJpegTicketUntilPublication() throws Exception {
++        checkJpegFormats(0, 0);
++    }
++
++    @Test public void jpegOnlyLeaderCanOverlapAFullRawPlusJpegFollower() throws Exception {
++        checkJpegFormats(0, 1);
++    }
++
++    @Test public void rawPlusJpegLeaderCanOverlapAFullJpegOnlyFollower() throws Exception {
++        checkJpegFormats(1, 0);
++    }
++
++    private void checkJpegFormats(int firstFiles, int secondFiles) throws Exception {
++        ByteBuffer raw = fullRaw();
++        Shot first = liveShot(1, raw, true, firstFiles), second = liveShot(2, raw, true, secondFiles);
++        queueBehindFirstRender(first, second);
++        await(second.renderEntered);
++        assertNotSame(first.renderThread, first.jpegThread);
++        assertEquals(2, status.snapshot().pending);
++        if (firstFiles == 0) verify(first.frame).close();
++        else verify(first.frame, never()).close();
++        verifyNoInteractions(gallery);
++        first.permitJpeg.countDown();
++        await(second.jpegEntered);
++        releaseLivePair(first, second);
++        int[] modes = {firstFiles, secondFiles};
++        for (Shot shot : new Shot[]{first, second}) {
++            assertTrue(shot.rendered.bitmap.isRecycled());
++            if (modes[shot.id - 1] == 1) assertCommitted(shot);
++            else {
++                verify(shot.frame).close();
++                verify(gallery).notifyImageSavedStatus(true, shot.jpeg, true);
++                assertFalse(Files.exists(shot.dng));
++                assertEquals(0, shot.closeCount.get());
++            }
++        }
++        var ordered = inOrder(gallery);
++        ordered.verify(gallery).notifyImageSavedStatus(true, first.jpeg, true);
++        ordered.verify(gallery).notifyImageSavedStatus(true, second.jpeg, true);
++        verifyNoMoreInteractions(gallery);
++        assertEquals(2, status.snapshot().saved);
++    }
++
++    @Test public void liveFollowerSubmittedAfterTheFirstJpegStartsCannotPromoteASingle() throws Exception {
++        ByteBuffer raw = fullRaw();
++        Shot first = liveShot(1, raw, true, 1), second = liveShot(2, raw, true, 1);
++        first.holdJpeg = true;
++        enqueue(first);
++        await(first.jpegEntered);
++        enqueue(second);
++        assertSame(first.renderThread, first.jpegThread);
++        assertFalse(second.renderEntered.await(100, TimeUnit.MILLISECONDS));
++        releaseLivePair(first, second);
++        assertSame(second.renderThread, second.jpegThread);
++        assertCommitted(first);
++        assertCommitted(second);
++    }
++
++    @Test public void twoStandardRawsDoNotMoveTheFirstJpegOffTheRenderWorker() throws Exception {
++        RawCaptureBudget.configure(STANDARD_WIDTH, STANDARD_HEIGHT);
++        ByteBuffer raw = ByteBuffer.allocateDirect(2 * STANDARD_WIDTH * STANDARD_HEIGHT);
++        assertInlinePair(liveShot(1, raw, false, 1), liveShot(2, raw, false, 1));
++    }
++
++    @Test public void aFullRawFollowedByStandardResolutionDoesNotOfferItsJpeg() throws Exception {
++        ByteBuffer raw = fullRaw();
++        assertInlinePair(liveShot(1, raw, true, 1), liveShot(2, raw, false, 1));
++    }
++
++    @Test public void aStandardRawFollowedByFullResolutionDoesNotOfferItsJpeg() throws Exception {
++        ByteBuffer raw = fullRaw();
++        assertInlinePair(liveShot(1, raw, false, 1), liveShot(2, raw, true, 1));
++    }
++
++    private void assertInlinePair(Shot first, Shot second) throws Exception {
++        queueBehindFirstRender(first, second);
++        assertSame(first.renderThread, first.jpegThread);
++        assertFalse(second.renderEntered.await(100, TimeUnit.MILLISECONDS));
++        releaseLivePair(first, second);
++        assertSame(second.renderThread, second.jpegThread);
++        assertCommitted(first);
++        assertCommitted(second);
++    }
++
++    @Test public void fullDngOnlyFollowerDoesNotActivateLiveJpegOverlap() throws Exception {
++        ByteBuffer raw = fullRaw();
++        Shot first = liveShot(1, raw, true, 1), second = liveShot(2, raw, true, 2);
++        queueBehindFirstRender(first, second);
++        assertSame(first.renderThread, first.jpegThread);
++        assertFalse(second.renderEntered.await(100, TimeUnit.MILLISECONDS));
++        releaseLivePair(first, second);
++        assertCommitted(first);
++        assertFalse(Files.exists(second.jpeg));
++        assertArrayEquals(new byte[]{2}, Files.readAllBytes(second.dng));
++        verify(second.frame).close();
++        verify(gallery).notifyImageSavedStatus(true, second.dng, false);
++        assertEquals(2, status.snapshot().saved);
++    }
++
++    @Test public void busyDngWriterKeepsBothNormalJpegsOnTheRenderWorker() throws Exception {
++        ByteBuffer raw = fullRaw();
++        // Model RAWs already delivered to the save queue while an older DNG owns the writer.
++        Shot busy = liveShot(3, raw, false, 1);
++        var privateSave = benchmark(busy, true);
++        completions.add(privateSave);
++        await(busy.writing);
++        Shot first = liveShot(1, raw, true, 1), second = liveShot(2, raw, true, 1);
++        queueBehindFirstRender(first, second);
++        assertSame(first.renderThread, first.jpegThread);
++        assertFalse(second.renderEntered.await(100, TimeUnit.MILLISECONDS));
++        busy.release.countDown();
++        done(privateSave);
++        releaseLivePair(first, second);
++        assertSame(second.renderThread, second.jpegThread);
++        assertCommitted(first);
++        assertCommitted(second);
++    }
++
++    @Test public void unrelatedQueueEntryPreventsLinkingTwoFullLivePhotos() throws Exception {
++        ByteBuffer raw = fullRaw();
++        Shot first = liveShot(1, raw, true, 1), second = liveShot(2, raw, true, 1);
++        first.holdRender = first.holdJpeg = true;
++        enqueue(first);
++        await(first.renderEntered);
++        var intervening = new CountDownLatch(1);
++        M9PrimaryRenderQueue.executeCameraRender(intervening::countDown);
++        enqueue(second);
++        first.permitRender.countDown();
++        await(first.jpegEntered);
++        assertSame(first.renderThread, first.jpegThread);
++        assertEquals(1, intervening.getCount());
++        releaseLivePair(first, second);
++        await(intervening);
++        assertCommitted(first);
++        assertCommitted(second);
++    }
++
++    @Test public void fullPrivateReplayCannotBeMistakenForAPublicFollower() throws Exception {
++        ByteBuffer raw = fullRaw();
++        Shot first = liveShot(1, raw, true, 1), second = liveShot(2, raw, true, 1);
++        first.holdRender = first.holdJpeg = true;
++        enqueue(first);
++        await(first.renderEntered);
++        var replay = benchmark(second, true);
++        completions.add(replay);
++        first.permitRender.countDown();
++        await(first.jpegEntered);
++        assertSame(first.renderThread, first.jpegThread);
++        releaseLivePair(first, second);
++        done(replay);
++        assertCommitted(first);
++        assertSaved(second);
++        verify(gallery, never()).notifyImageSavedStatus(true, second.jpeg, true);
++        verify(gallery, never()).notifyImageSavedStatus(true, second.dng, false);
++        assertEquals(1, status.snapshot().saved);
++    }
++
++    @Test public void badJpegInLiveWriterKeepsItsDngAndReleasesTheFollower() throws Exception {
++        ByteBuffer raw = fullRaw();
++        Shot first = liveShot(1, raw, true, 1), second = liveShot(2, raw, true, 1);
++        first.failJpeg = true;
++        queueBehindFirstRender(first, second);
++        await(second.renderEntered);
++        assertNotSame(first.renderThread, first.jpegThread);
++        releaseLivePair(first, second);
++        verify(first.frame).close();
++        assertEquals(1, first.closeCount.get());
++        assertTrue(first.rendered.bitmap.isRecycled());
++        assertArrayEquals(new byte[]{1}, Files.readAllBytes(first.dng));
++        verify(gallery, never()).notifyImageSavedStatus(true, first.jpeg, true);
++        verify(gallery).notifyImageSavedStatus(true, first.dng, false);
++        assertCommitted(second);
++        assertEquals(1, status.snapshot().failed);
++        assertEquals(1, status.snapshot().saved);
++    }
++
++    @Test public void aRejectedFollowerCannotLeaveAQueueRegistrationOrCaptureSlot() throws Exception {
++        ByteBuffer raw = fullRaw();
++        Shot first = liveShot(1, raw, true, 1), rejected = liveShot(2, raw, true, 1);
++        first.holdRender = first.holdJpeg = true;
++        enqueue(first);
++        await(first.renderEntered);
++        var intervening = new CountDownLatch(2);
++        M9PrimaryRenderQueue.executeCameraRender(intervening::countDown);
++        M9PrimaryRenderQueue.executeCameraRender(intervening::countDown);
++        enqueue(rejected);
++        verify(rejected.frame).close();
++        assertEquals(1, status.snapshot().failed);
++        assertEquals(1, rejected.renderEntered.getCount());
++        first.permitRender.countDown();
++        await(first.jpegEntered);
++        assertSame(first.renderThread, first.jpegThread);
++        first.permitJpeg.countDown();
++        first.release.countDown();
++        awaitIdle();
++        await(intervening);
++        waitForSlotRelease();
++        assertCommitted(first);
++        assertFalse(Files.exists(rejected.jpeg));
++        assertFalse(Files.exists(rejected.dng));
++
++        Shot next = liveShot(3, raw, true, 1);
++        next.release.countDown();
++        enqueue(next);
++        awaitIdle();
++        waitForSlotRelease();
++        assertSame(next.renderThread, next.jpegThread);
++        assertCommitted(next);
++    }
++
++    @Test public void rawPreparationFailureInLivePairPublishesRecoverableJpegAndUnblocksFollower() throws Exception {
++        ByteBuffer raw = fullRaw();
++        Shot first = liveShot(1, raw, true, 1), second = liveShot(2, raw, true, 1);
++        doThrow(new IllegalStateException("injected DNG tags failure")).when(first.rendered.dngProfile).apply(any());
++        queueBehindFirstRender(first, second);
++        releaseLivePair(first, second);
++        verify(first.frame).close();
++        assertTrue(first.rendered.bitmap.isRecycled());
++        assertEquals(0, first.closeCount.get());
++        verify(gallery).notifyImageSavedStatus(true, first.jpeg, true);
++        assertFalse(Files.exists(first.dng));
++        assertCommitted(second);
++        assertEquals(1, status.snapshot().failed);
++        assertEquals(1, status.snapshot().saved);
++    }
++
+     private ExperimentBridge makePair() { return new ExperimentBridge(); }
+ 
+     private CompletableFuture<JSONObject> replay(ExperimentBridge pair, Shot shot) {
+@@ -386,6 +716,7 @@ public class M10RDngHandoffTest {
+                 java.util.Arrays.equals(baselineJpeg[0], baselineJpeg[1]));
+         requests.clear();
+         writers.clear();
++        jpegOwners.clear();
+ 
+         ExperimentBridge pair = makePair();
+         Shot first = shot(1, raw, 32, 24), second = shot(2, raw, 32, 24);
+@@ -626,15 +957,20 @@ public class M10RDngHandoffTest {
+         DngCreator encoderUnderTest;
+         Path dng, jpeg;
+         int id;
+-        boolean failWrite, failJpeg, failRender, holdJpeg;
++        boolean failWrite, failJpeg, failRender, holdJpeg, holdRender;
++        final CountDownLatch permitRender = new CountDownLatch(1);
+         final CountDownLatch renderEntered = new CountDownLatch(1), jpegEntered = new CountDownLatch(1),
+                 permitJpeg = new CountDownLatch(1);
+-        Thread jpegThread;
++        Thread jpegThread, exifSnapshotThread;
+         ProfileCapture.Snapshot jpegScope;
+     }
+ 
+     @Implements(value = M10RNativeRenderer.class, isInAndroidSdk = false)
+     public static class Renderer {
++        @Implementation protected static M10RNativeRenderer.Result prepareDng(ImageFrame frame,
++                CameraCharacteristics c, CaptureResult result, CaptureRequest request) {
++            return render(frame, c, result, request, 0);
++        }
+         @Implementation protected static M10RNativeRenderer.Result renderForBenchmark(ImageFrame frame,
+                 CameraCharacteristics c, CaptureResult result, CaptureRequest request, int rotation) {
+             return render(frame, c, result, request, rotation);
+@@ -645,8 +981,15 @@ public class M10RDngHandoffTest {
+             shot.renderScope = ProfileCapture.current();
+             shot.renderThread = Thread.currentThread();
+             shot.renderEntered.countDown();
++            try {
++                if (shot.holdRender && !shot.permitRender.await(10, TimeUnit.SECONDS))
++                    throw new IllegalStateException("Renderer barrier timed out");
++            } catch (InterruptedException interrupted) {
++                Thread.currentThread().interrupt();
++                throw new IllegalStateException(interrupted);
++            }
+             if (shot.failRender) throw new IllegalStateException("injected render failure");
+-            writers.put(frame.perspectiveDng, shot);
++            if (frame.perspectiveDng != null) writers.put(frame.perspectiveDng, shot);
+             return shot.rendered;
+         }
+     }
+@@ -715,6 +1058,13 @@ public class M10RDngHandoffTest {
+     public static class ExifParser {
+         @Implementation protected static ParseExif.ExifData parse(CaptureResult r, CaptureRequest q) {
+             Shot shot = requests.get(q);
++            shot.exifSnapshotThread = Thread.currentThread();
++            ParseExif.ExifData data = new ParseExif.ExifData();
++            jpegOwners.put(data, shot);
++            return data;
++        }
++        @Implementation protected static ExifInterface setAllAttributes(ExifInterface exif, ParseExif.ExifData data) {
++            Shot shot = jpegOwners.remove(data);
+             shot.jpegScope = ProfileCapture.current();
+             shot.jpegThread = Thread.currentThread();
+             shot.jpegEntered.countDown();
+@@ -726,9 +1076,6 @@ public class M10RDngHandoffTest {
+                 throw new IllegalStateException(interrupted);
+             }
+             if (shot.failJpeg) throw new IllegalStateException("injected JPEG EXIF failure");
+-            return new ParseExif.ExifData();
+-        }
+-        @Implementation protected static ExifInterface setAllAttributes(ExifInterface exif, ParseExif.ExifData data) {
+             return exif;
+         }
+     }

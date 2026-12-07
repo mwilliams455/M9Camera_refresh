@@ -243,6 +243,9 @@ if __name__ == "__main__":
             M10RSaveBenchmarkTest=7,
             M10RJpegBenchmarkUiTest=5,
         )
+    handoff_tests = args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDngHandoffTest.java"
+    if handoff_tests.is_file() and "fullDngOnlyFollowerDoesNotActivateLiveJpegOverlap" in handoff_tests.read_text():
+        SUITES.update(M10RDngHandoffTest=28)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
