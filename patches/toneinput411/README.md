@@ -122,7 +122,13 @@ M9 golden render does not change.
 
 ## Tests
 
-- The 53 M10-R unit tests pass.
+- The 53 M10-R unit tests pass, and so do the 799 tests of CI's selected regression suites.
+- `host/tone_parity411.py` (CI step "against 4.10 (TONECAL1A removed)") builds the M10-R native
+  RAW reconstruction and colour kernel of 4.10 and of the candidate with the 3.97 fixtures.
+  RAW reconstruction must be identical. The colour output must differ, and must match 4.10 byte
+  for byte (21 MB over the 3.97 grid of sizes, matrix orders, saturation words and clipping
+  cases) once TONECAL1A is applied again to each pixel. The tone cache must no longer be used.
+  From 4.11 the 3.97 comparison covers 3.96 to 4.10, and this step covers 4.10 onwards.
 - The stage applies to the pinned 4.10 tree and gives the pinned 4.11 fingerprint.
 - CI builds the app with the stage, runs the regression suites and both golden renders. The
   native gate still compares only the libraries that existed in 3.64; the M10-R libraries are
