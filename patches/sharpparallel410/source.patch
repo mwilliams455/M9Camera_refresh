@@ -1,0 +1,284 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index d7ace68619f976510286b49d406b19cc8aa9acc8..33ec6cf95469b16c0cc91b34f2b732095cb41a72 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27409
++        versionCode 27410
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.09-tap-tracking'
++        versionName '4.10-sharp-parallel'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.09_TapTracking-${variant.name}.apk"
++            outputFileName = "M9Cam_4.10_SharpParallel-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/cpp/m9color_jni.cpp b/app/src/main/cpp/m9color_jni.cpp
+index 438ed0d76419beb1c60a9bc255f897c7d71b933f..9dadcec70f6ed55e82b585a510f54b0123aa7ffe 100644
+--- a/app/src/main/cpp/m9color_jni.cpp
++++ b/app/src/main/cpp/m9color_jni.cpp
+@@ -2726,6 +2726,7 @@ Java_com_particlesdevs_photoncamera_m9_render_M9NativeColorCore_renderBlockParal
+ }
+ 
+ #include "colourtrial1c/native.inc"
++#include "m9sharp410.inc"
+ 
+ // COLORPERF1A PERSISTENTBLOCKS: one worker team + one Bitmap lock for the full
+ // frame, while retaining the exact 384-row bounded scratch model and frozen
+diff --git a/app/src/main/cpp/m9sharp410.inc b/app/src/main/cpp/m9sharp410.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..75062c98c6fbec75b20b48b27ac3e1cf36e7ca65
+--- /dev/null
++++ b/app/src/main/cpp/m9sharp410.inc
+@@ -0,0 +1,198 @@
++// SHARPPAR410: the M9 Sharp kernel (m9_sharpness.cpp, M9SHARPNESSMENU1A) run by a worker team.
++//
++// The app ships libm9sharpness as the accepted 3.13 binary, which runs this kernel on one
++// thread. This copy is compiled into libm9color, which is rebuilt from source. Every output
++// sample and every statistic equals m9_sharp_rgb:
++//   - m9_sharp_rgb reads each row's green before it writes that row, so every green it reads is
++//     the original value. Here each band is a run of rows. The two rows that bound a band are
++//     converted to Q14 green and kept before any worker starts, so a band never reads a
++//     neighbour's written row.
++//   - The residual table is m9_sharp_coeff for every residual it can be asked for.
++//   - Counts are summed and the largest correction is taken over bands, in band order.
++// Bands are claimed one at a time, so a worker slowed by another thread takes fewer of them.
++// Host tests compile this file with M9SHARP410_HOST, which leaves out the JNI entry.
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdlib>
++#include <thread>
++#include <vector>
++#include "m9_sharpness_bank.h"
++
++namespace m9sharp410 {
++
++constexpr int kBorder = 18;   // accepted AMaZE/MHC boundary 16 + recovered Sharp support 2
++constexpr int kBandRows = 64;
++constexpr int kMaxWorkers = 8;
++
++static int arshift(int v, int n) { return v >= 0 ? v >> n : -(((-v) + (1 << n) - 1) >> n); }
++
++// m9_sharp_coeff(slot, level, residual) for residual in [-1024, 1024].
++static int coefficient(int slot, int level, int residual) {
++    if (level == 0) return 0;
++    int v = M9_SHARP_BASE[slot][1024 + residual];
++    switch (M9_SHARP_MODES[level][slot]) {
++        case 1: v = arshift(v, 2); break;
++        case 2: v = arshift(v, 1); break;
++        case 3: break;
++        case 4: v *= 2; break;
++        case 5: v *= 4; break;
++        case 6: v = arshift(v, 1) * 3; break;
++        case 7: v *= 3; break;
++        default: return 0;
++    }
++    return std::clamp(v, -2048, 2048);
++}
++
++static inline uint16_t q14(uint16_t v) { return uint16_t((uint32_t(v) * 16383u + 32767u) / 65535u); }
++
++static inline void greenRow(const uint16_t* rgb, int w, int y, uint16_t* out) {
++    const uint16_t* p = rgb + size_t(y) * size_t(w) * 3u + 1u;
++    for (int x = 0; x < w; ++x) out[x] = q14(p[3u * size_t(x)]);
++}
++
++struct BandTotals {
++    int64_t considered = 0;
++    int64_t changed = 0;
++    int64_t limited = 0;
++    int maxCorrection = 0;
++};
++
++static void sharpenRow(uint16_t* rgb, int w, int y, const uint16_t* prev, const uint16_t* cur,
++        const uint16_t* next, const int* table, BandTotals& totals) {
++    totals.considered += w - 2 * kBorder;
++    uint16_t* row = rgb + size_t(y) * size_t(w) * 3u;
++    for (int x = kBorder; x < w - kBorder; ++x) {
++        const int e = cur[x];
++        const int gaussian = (prev[x - 1] + 2 * prev[x] + prev[x + 1] + 2 * cur[x - 1] + 4 * e
++                + 2 * cur[x + 1] + next[x - 1] + 2 * next[x] + next[x + 1]) / 16;
++        const int s = std::clamp(e + table[1024 + std::clamp(e - gaussian, -1024, 1024)], 0, 16383);
++        if (s == e || e == 0) continue;
++        uint16_t* p = row + 3u * size_t(x);
++        uint64_t num = uint64_t(s), den = uint64_t(e);
++        const int peak = std::max({int(p[0]), int(p[1]), int(p[2])});
++        if (num * uint64_t(peak) > uint64_t(65535) * den) {
++            num = 65535;
++            den = uint64_t(peak);
++            totals.limited++;
++        }
++        bool changed = false;
++        for (int c = 0; c < 3; ++c) {
++            const uint16_t v = uint16_t((uint64_t(p[c]) * num + den / 2) / den);
++            totals.maxCorrection = std::max(totals.maxCorrection, std::abs(int(v) - int(p[c])));
++            changed |= v != p[c];
++            p[c] = v;
++        }
++        totals.changed += changed;
++    }
++}
++
++}  // namespace m9sharp410
++
++// Same arguments and stats[0..6] as m9_sharp_rgb. stats[7] = workers that ran, stats[8] = bands,
++// stats[9] = rows per band. Every allocation happens before the first write, so a negative
++// result leaves the frame untouched.
++extern "C" int m9_sharp410_rgb(uint16_t* rgb, int w, int h, int slot, int level, int workers,
++        double* stats) {
++    using m9sharp410::BandTotals;
++    using m9sharp410::kBandRows;
++    using m9sharp410::kBorder;
++    using m9sharp410::kMaxWorkers;
++    if (!rgb || !stats || w < 1 || h < 1 || w > 8192 || h > 8192 || slot < 0 || slot >= 13
++            || level < 0 || level > 4 || workers < 1) return -1;
++    std::fill(stats, stats + 10, 0.);
++    const auto start = std::chrono::steady_clock::now();
++    if (level == 0) return 0;
++    if (w <= 2 * kBorder || h <= 2 * kBorder) return 0;
++    const int first = kBorder, last = h - kBorder;   // rows written: [first, last)
++    const int bands = (last - first + kBandRows - 1) / kBandRows;
++    const int used = std::min({workers, kMaxWorkers, bands});
++    const size_t width = size_t(w);
++    try {
++        int table[2049];
++        for (int r = -1024; r <= 1024; ++r) table[1024 + r] = m9sharp410::coefficient(slot, level, r);
++        // above[b]: green of the row before band b. below[b]: green of the row after band b.
++        std::vector<uint16_t> above(size_t(bands) * width), below(size_t(bands) * width);
++        for (int b = 0; b < bands; ++b) {
++            const int y0 = first + b * kBandRows, y1 = std::min(last, y0 + kBandRows);
++            m9sharp410::greenRow(rgb, w, y0 - 1, above.data() + size_t(b) * width);
++            m9sharp410::greenRow(rgb, w, y1, below.data() + size_t(b) * width);
++        }
++        std::vector<uint16_t> scratch(size_t(used) * 3u * width);
++        std::vector<BandTotals> totals(bands);
++        std::atomic<int> nextBand{0};
++        auto run = [&](int worker) noexcept {
++            uint16_t* cur = scratch.data() + size_t(worker) * 3u * width;
++            uint16_t* next = cur + width;
++            uint16_t* spare = next + width;
++            for (int b = nextBand.fetch_add(1); b < bands; b = nextBand.fetch_add(1)) {
++                const int y0 = first + b * kBandRows, y1 = std::min(last, y0 + kBandRows);
++                const uint16_t* prev = above.data() + size_t(b) * width;
++                m9sharp410::greenRow(rgb, w, y0, cur);
++                for (int y = y0; y < y1; ++y) {
++                    const uint16_t* after;
++                    if (y + 1 < y1) {
++                        m9sharp410::greenRow(rgb, w, y + 1, next);
++                        after = next;
++                    } else {
++                        after = below.data() + size_t(b) * width;
++                    }
++                    m9sharp410::sharpenRow(rgb, w, y, prev, cur, after, table, totals[b]);
++                    // The finished row's green becomes the next row's "above": rotate buffers.
++                    uint16_t* finished = cur;
++                    cur = next;
++                    next = spare;
++                    spare = finished;
++                    prev = finished;
++                }
++                // Restore a fixed buffer layout for the next band.
++                cur = scratch.data() + size_t(worker) * 3u * width;
++                next = cur + width;
++                spare = next + width;
++            }
++        };
++        std::vector<std::thread> helpers;
++        helpers.reserve(size_t(used - 1));
++        try {
++            for (int i = 1; i < used; ++i) helpers.emplace_back(run, i);
++        } catch (const std::exception&) {
++            // Workers that did start, and this thread, take every remaining band.
++        }
++        run(0);
++        for (auto& helper : helpers) helper.join();
++        BandTotals total;
++        for (const auto& t : totals) {
++            total.considered += t.considered;
++            total.changed += t.changed;
++            total.limited += t.limited;
++            total.maxCorrection = std::max(total.maxCorrection, t.maxCorrection);
++        }
++        stats[0] = double(total.considered);
++        stats[1] = double(total.changed);
++        stats[2] = double(total.limited);
++        stats[3] = double(total.maxCorrection);
++        stats[4] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++        stats[5] = double((above.size() + below.size() + scratch.size()) * sizeof(uint16_t));
++        stats[6] = kBorder;
++        stats[7] = double(helpers.size() + 1);
++        stats[8] = bands;
++        stats[9] = kBandRows;
++    } catch (...) {
++        return -30;
++    }
++    return 0;
++}
++
++#ifndef M9SHARP410_HOST
++// M9SharpnessStage.applyParallelNative. libm9color is rebuilt from source; libm9sharpness is not.
++extern "C" JNIEXPORT jint JNICALL
++Java_com_particlesdevs_photoncamera_m9_render_M9SharpnessStage_applyParallelNative(JNIEnv* env, jclass,
++        jlong address, jint w, jint h, jint slot, jint level, jint workers, jdoubleArray output) {
++    if (!address || !output || env->GetArrayLength(output) < 10) return -1;
++    double stats[10] = {};
++    const int rc = m9_sharp410_rgb(reinterpret_cast<uint16_t*>(address), w, h, slot, level, workers, stats);
++    if (rc == 0) env->SetDoubleArrayRegion(output, 0, 10, stats);
++    return env->ExceptionCheck() ? -3 : rc;
++}
++#endif
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9SharpnessStage.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9SharpnessStage.java
+index 62b9bfd2ab42de5172d7779abc97d7289d62da62..3bf24a9ddca53e012eb47fd069d0cb7beeaeab6f 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9SharpnessStage.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9SharpnessStage.java
+@@ -5,16 +5,19 @@ import org.json.JSONObject;
+ /** Recovered Sharp kernel with colour-preserving transport onto accepted AMaZE. */
+ public final class M9SharpnessStage {
+     private M9SharpnessStage() {}
+-    private static final class Native {static {System.loadLibrary("m9sharpness");}static void ready(){}}
+-    private static native int applyNative(long rgb,int w,int h,int slot,int level,double[] stats);
++    // SHARPPAR410: the M9SHARPNESSMENU1A kernel run by a worker team. It lives in libm9color, which
++    // is rebuilt from source; the accepted libm9sharpness binary runs the same kernel on one thread.
++    private static final class Native {static {System.loadLibrary("m9color");}static void ready(){}}
++    static final int WORKERS=8;
++    private static native int applyParallelNative(long rgb,int w,int h,int slot,int level,int workers,double[] stats);
+     static JSONObject apply(long rgb,int w,int h,int choice,CaptureResult capture,
+             com.particlesdevs.photoncamera.processing.RawSensitivityPush push) throws Exception {
+         int level=M9Sharpness.normalize(choice);
+         // ISOPUSH390: a pushed RAW is sharpened for the sensitivity it stands for.
+         Integer measured=push.effectiveIso(capture==null?null:capture.get(CaptureResult.SENSOR_SENSITIVITY));
+         int iso=measured!=null&&measured>0?measured:160,slot=M9Sharpness.isoSlot(iso);
+-        double[] stats=new double[7];
+-        if(level!=0){Native.ready();int rc=applyNative(rgb,w,h,slot,level,stats);
++        double[] stats=new double[10];
++        if(level!=0){Native.ready();int rc=applyParallelNative(rgb,w,h,slot,level,WORKERS,stats);
+             if(rc!=0)throw new IllegalStateException("M9SHARPNESSMENU1A failed: "+rc);}
+         JSONObject d=new JSONObject();
+         d.put("revision","M9SHARPNESSMENU1A");d.put("level",level);d.put("name",M9Sharpness.name(level));
+@@ -30,6 +33,8 @@ public final class M9SharpnessStage {
+         d.put("consideredPixels",(long)stats[0]);d.put("changedPixels",(long)stats[1]);
+         d.put("jointHeadroomLimitedPixels",(long)stats[2]);d.put("maxCorrection16",(long)stats[3]);
+         d.put("elapsedMs",stats[4]);d.put("scratchBytes",(long)stats[5]);d.put("untouchedBorder",18);
++        d.put("parallelRevision","SHARPPAR410");d.put("workers",(int)stats[7]);
++        d.put("bands",(int)stats[8]);d.put("bandRows",(int)stats[9]);
+         d.put("previewPolicy","camera_ISP_preview_no_spatial_sharpness_simulation");
+         d.put("dngPolicy","reader_controls_spatial_detail_profile_is_colour_and_tone_only");
+         return d;
