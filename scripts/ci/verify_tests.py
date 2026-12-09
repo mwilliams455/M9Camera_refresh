@@ -251,6 +251,9 @@ if __name__ == "__main__":
     # TONEPLACEMENT412: the M9 colour exposure placement and the live measurement it reads.
     if (preview_tests / "M9TonePlacement412Test.java").is_file():
         SUITES.update(M9TonePlacement412Test=11, M9PreviewBrightnessTest=13)
+    # METERLEVEL413: the photo lands on the planned exposure (meter timing level).
+    if (preview_tests / "M9MeterLevel413Test.java").is_file():
+        SUITES.update(M9MeterLevel413Test=7)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
