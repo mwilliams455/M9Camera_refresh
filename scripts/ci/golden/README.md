@@ -8,6 +8,8 @@ code moved.
 
 The `golden-render` job of `verify-m9cam-current.yml` runs it on the newest version of every
 branch, in parallel with the build. If it fails, the workflow fails and no release is published.
+Since 4.10 the same job also checks the M10-R photo render end to end against
+`expected-m10r.json` ([M10-R golden render](#m10-r-golden-render-m10rgoldenrender410)).
 
 ## What it renders
 
@@ -80,6 +82,72 @@ accepted 3.13 binaries of `monocolor` and `m9sharpness`, while this check builds
 source. What the check proves is that the same code gives the same pixels from one version
 to the next.
 
+## M10-R golden render (M10RGOLDENRENDER410)
+
+`M10RGoldenRenderTest` pins the M10-R photo as the phone saves it. It calls
+`M10RNativeRenderer.render`, the call the capture path makes, so every step of the M10-R
+render is covered, in order:
+
+- the white balance it chooses from the RAW, including the tint guard;
+- the colour matrices it builds from the camera's calibration;
+- RAW reconstruction (AMaZE);
+- the tone, contrast, saturation and output tables;
+- detail and orientation.
+
+Before this check, CI compared only the M10-R's native reconstruction, colour and detail code with
+earlier versions. The Java steps that pick the white balance and build the colour matrices had
+only unit tests.
+
+It uses the M9 check's scenes and camera calibration, and adds what the M10-R needs: a RAW frame
+bound to a direct (non-logical) camera whose image, capture result and request agree, as on the
+phone, so automatic white balance takes the same-frame path a real photo takes. The capture
+settings (contrast, saturation, sharpness) travel with each render, as they do on the phone.
+
+Cases (26, each pinning the dimensions and every ARGB pixel):
+
+- **scenes:** patches, ramp, lowlight (ISO 3200), highcontrast (ISO 100) and midtones;
+- **settings:** contrast low and high, saturation low and high, sharpness low and high, all
+  three high and all three low;
+- **ISO:** one case in each band of the detail step (up to 160, up to 640, above 640), plain
+  and with high sharpness;
+- **white balance:**
+  - automatic on a bound frame;
+  - a tungsten-lit chart and a tungsten-lit dim scene;
+  - an unbound frame (the capture cannot prove which camera made the RAW) that falls back to
+    the camera's white;
+  - manual gains;
+- **orientation:** 90, 180 and 270 degrees;
+- **size:** the chart at 50 MP (8192 x 6144), with automatic and with manual white balance.
+
+`expected-m10r.json` also pins which white-balance path each case takes and why, for example
+`APPLIED/tintGuard` or `BASELINE/VENDOR_CAPTURE_RESULT/OUTSIDE_REFERENCE_RANGE`. The selector
+measures some scenes as outside its reference range or without a usable candidate and falls
+back, as it would on the phone.
+
+The test also checks the harness itself:
+
+- every bound chart takes the same-frame white balance with its tint guard;
+- the unbound and manual cases take their own paths;
+- every setting and condition changes the chart's pixels;
+- the 50 MP chart matches the 12.5 MP chart within 1 code value per patch when the white is
+  held fixed (0.28 at 4.10). The white is held fixed because the automatic selector reads
+  single RAW samples, and on this chart the noise alone moves it between about 4860 K and
+  5160 K at either size. At 12.5 MP the pinned noise lands at 5160 K, and at 50 MP at 4880 K.
+  On the smoother mid-tone scene it picks 4757 K at both sizes;
+- the first case renders identically again after all the others, so no state carries over;
+- a single flipped RAW bit changes the output;
+- no render is blank or flat.
+
+The pins come from 4.10. Rendering the same cases with 3.73, the version that added the M10-R,
+gives identical pixels and white-balance paths for all 26 cases. 3.73 predates `RawSensitivityPush`,
+so for that one comparison the M9 test's ISO-push lines were stubbed out; its scenes and
+calibration were unchanged. Raising the high saturation word by one fails exactly the two cases
+that use it. The standard saturation word changes nothing, because standard bypasses that stage.
+
+`build_m10r_natives.sh` builds the M10-R's native libraries from the version's own source, with
+the targets and photographic flags of its `CMakeLists.txt`, at the x86-64 baseline. `run_m10r.sh`
+runs the check as `run.sh` runs the M9 one.
+
 ## Running it locally
 
 Needs a full JDK (with AWT, for OpenCV's JNI detection), ant, cmake, g++ and the Android SDK:
@@ -90,13 +158,21 @@ python3 scripts/ci/prepare_382.py /tmp/m9
 bash scripts/ci/golden/run.sh /tmp/m9/PhotonCamera_382 ~/.cache/m9-golden-opencv/libopencv_java4130.so /tmp/golden-report
 ```
 
+The M10-R check takes the same arguments and needs a version that has the M10-R (3.73 or later):
+
+```sh
+python3 scripts/ci/prepare_410.py /tmp/m9
+bash scripts/ci/golden/run_m10r.sh /tmp/m9/PhotonCamera_410 ~/.cache/m9-golden-opencv/libopencv_java4130.so /tmp/golden-m10r-report
+```
+
 ## When the look changes on purpose
 
-Re-pin only for a deliberate change to how M9 colour or Monochrom render:
+Re-pin only for a deliberate change to how M9 colour, Monochrom or the M10-R render:
 
 1. Run the check.
 2. Look at the previews in the report.
-3. Copy the new hashes from `actual.json` into `expected.json`.
+3. Copy the new hashes from `actual.json` into `expected.json` (M10-R: the hashes and the
+   white-balance paths into `expected-m10r.json`).
 4. Say in the commit which renders changed and why.
 
 A refactor such as the camera registry must pass without re-pinning.
