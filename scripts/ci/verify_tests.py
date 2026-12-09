@@ -254,6 +254,9 @@ if __name__ == "__main__":
     # METERLEVEL413: the photo lands on the planned exposure (meter timing level).
     if (preview_tests / "M9MeterLevel413Test.java").is_file():
         SUITES.update(M9MeterLevel413Test=7)
+    # LIVEBIAS414: the live reading moved into the photo renderer's terms.
+    if (preview_tests / "M9LiveBias414Test.java").is_file():
+        SUITES.update(M9LiveBias414Test=6)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

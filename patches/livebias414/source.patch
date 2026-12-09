@@ -1,0 +1,201 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 20e05522148fa939fd9903f7638b2ee033a93f28..78b9e41b8bdd10f4a2c89bd29475c8acb79591dc 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27413
++        versionCode 27414
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.13-meter-level'
++        versionName '4.14-live-bias'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.13_MeterLevel-${variant.name}.apk"
++            outputFileName = "M9Cam_4.14_LiveBias-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewEvidence2E.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewEvidence2E.java
+index 8acfc6553fc54419609aafe580ff7c84db2e57c0..f2c110847c532335e858df05ef7d539ecea6f077 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewEvidence2E.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewEvidence2E.java
+@@ -77,7 +77,7 @@ public final class M9PreviewEvidence2E {
+         // plan.autoEv is the automatic lift alone; this placement travels beside it.
+         double autoEv=frame==null||frame.plan==null?0:frame.plan.autoEv;
+         double requested=e==null||!e.tc20.valid?Double.NaN
+-                :M9TonePlacement412.targetEv(e.tc20.weightedMedian,e.tc20.estimatedTail,autoEv);
++                :M9TonePlacement412.targetEvFromLive(e.tc20.weightedMedian,e.tc20.estimatedTail,autoEv);
+         double applied=placement.update(key,now,e==null?-1:e.submittedNs,energy,autoEv,
+                 frame==null||frame.plan==null?0:frame.plan.userEv,requested,contextSafe,paired);
+         if(frame!=null&&frame.plan!=null)
+@@ -305,7 +305,7 @@ public final class M9PreviewEvidence2E {
+                     .put("previewTc20SlewEvPerSample",M9PreviewTc20Math1A.MAX_SLEW_EV)
+                     .put("previewTc20DeadbandEv",M9PreviewTc20Math1A.DEADBAND_EV)
+                     .put("previewTc20PositiveReason","bounded_reconstructed_headroom_estimate_requires_live_source_contract")
+-                    .put("tonePlacementTargetEv",e.tc20.valid?M9TonePlacement412.targetEv(
++                    .put("tonePlacementTargetEv",e.tc20.valid?M9TonePlacement412.targetEvFromLive(
+                             e.tc20.weightedMedian,e.tc20.estimatedTail,p.autoEv):org.json.JSONObject.NULL)
+                     .put("tonePlacementShutterDecision",tonePlacementAtShutter(capture,shutterNs));
+             String[] names={"incomingOes","referenceRender","displayRender"};
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9TonePlacement412.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9TonePlacement412.java
+index 592ef6593b2bc48e7b2b8cfcd1e5e6bae668491a..d39846137d9cb63d9b193a888083ed85af953c1d 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9TonePlacement412.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9TonePlacement412.java
+@@ -22,9 +22,19 @@ import org.json.JSONObject;
+  *
+  * <p>The decision is made on the GL thread, which owns the measurement and its smoothing,
+  * and read by the camera thread when it builds the next plan.
++ *
++ * <p>LIVEBIAS414: the live probe reads scenes brighter than the photo renderer measures the
++ * same exposure: +0.25, +0.30 and +0.40 EV on three photos of two scenes (4.11 to 4.13
++ * sidecars, live neutral median against the renderer's median scaled to the phone's reference
++ * exposure). The band and the target come from photo-renderer measurements, so the live reading
++ * is moved into those terms ({@link #LIVE_READING_BIAS_EV}) before the decision. The highlight
++ * tail is left as read, which only keeps lifts conservative.
+  */
+ public final class M9TonePlacement412 {
+     public static final String REVISION = "M9TONEPLACEMENT412";
++    public static final String LIVE_BIAS_REVISION = "M9LIVEBIAS414";
++    /** The live probe's median, less this, is the photo renderer's median at the same exposure. */
++    public static final double LIVE_READING_BIAS_EV = 0.3;
+     public static final double TARGET = M9PreviewTc20Math1A.METER_TARGET;
+     /** The brightest real-M9 exposure seen sat +0.42 EV above the target; darken only beyond this. */
+     public static final double DARKEN_FROM_EV = 0.5;
+@@ -41,10 +51,21 @@ public final class M9TonePlacement412 {
+ 
+     private M9TonePlacement412() {}
+ 
++    /** The live probe's neutral median in the photo renderer's terms (LIVEBIAS414). */
++    public static double photoMedian(double liveMedian) {
++        return Double.isFinite(liveMedian) && liveMedian > 0
++                ? liveMedian * Math.pow(2.0, -LIVE_READING_BIAS_EV) : liveMedian;
++    }
++
++    /** {@link #targetEv} for a median read by the live view's linear probe. */
++    public static double targetEvFromLive(double liveMedian, double tail, double autoLiftEv) {
++        return targetEv(photoMedian(liveMedian), tail, autoLiftEv);
++    }
++
+     /**
+-     * EV to add to the capture for a neutral-reference median and highlight tail measured
+-     * in the live view's linear probe. {@code autoLiftEv} is the automatic lift already
+-     * planned; it uses up highlight headroom before this step may lift.
++     * EV to add to the capture for a neutral-reference median in the photo renderer's terms
++     * (see {@link #photoMedian}) and the live probe's highlight tail. {@code autoLiftEv} is the
++     * automatic lift already planned; it uses up highlight headroom before this step may lift.
+      */
+     public static double targetEv(double median, double tail, double autoLiftEv) {
+         if (!Double.isFinite(median) || median <= 0) return 0.0;
+@@ -80,6 +101,10 @@ public final class M9TonePlacement412 {
+                     .put("neutralMedian", finite(median)).put("neutralTail", finite(tail))
+                     .put("medianOffsetEv", median > 0 && Double.isFinite(median)
+                             ? log2(median / TARGET) : JSONObject.NULL)
++                    .put("liveBiasEv", LIVE_READING_BIAS_EV)
++                    .put("photoMedian", finite(photoMedian(median)))
++                    .put("photoMedianOffsetEv", median > 0 && Double.isFinite(median)
++                            ? log2(photoMedian(median) / TARGET) : JSONObject.NULL)
+                     .put("autoLiftEv", finite(autoLiftEv))
+                     .put("referenceEnergy", finite(referenceEnergy))
+                     .put("decisionAgeMs", (nowNs - publishedNs) / 1e6)
+@@ -112,7 +137,8 @@ public final class M9TonePlacement412 {
+             JSONObject o = new JSONObject().put("revision", REVISION).put("appliedEv", appliedEv)
+                     .put("reason", reason).put("target", TARGET)
+                     .put("darkenFromEv", DARKEN_FROM_EV).put("minEv", MIN_EV).put("maxEv", MAX_EV)
+-                    .put("photoTc20Retired", true);
++                    .put("photoTc20Retired", true)
++                    .put("liveBiasRevision", LIVE_BIAS_REVISION).put("liveBiasEv", LIVE_READING_BIAS_EV);
+             if (decision != null) o.put("decision", decision.toJson(nowNs));
+             record = o.toString();
+         } catch (JSONException invalid) {
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9LiveBias414Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9LiveBias414Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..54b4b1d1ea4303731d2646752a3023737b2aeac0
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9LiveBias414Test.java
+@@ -0,0 +1,72 @@
++package com.particlesdevs.photoncamera.m9.preview;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertTrue;
++
++import org.json.JSONObject;
++import org.junit.Test;
++
++/**
++ * LIVEBIAS414: the live probe's neutral median is moved into the photo renderer's terms before
++ * the M9 colour brightness decision. Cases are the three 4.11 to 4.13 sidecars.
++ */
++public class M9LiveBias414Test {
++    private static final double TOL = 1e-9;
++
++    private static double log2(double x) { return Math.log(x) / Math.log(2.0); }
++
++    @Test
++    public void liveReadingIsMovedByThreeTenthsOfAStop() {
++        assertEquals(0.3, M9TonePlacement412.LIVE_READING_BIAS_EV, TOL);
++        assertEquals(-0.3, log2(M9TonePlacement412.photoMedian(0.1) / 0.1), TOL);
++        assertTrue(Double.isNaN(M9TonePlacement412.photoMedian(Double.NaN)));
++        assertEquals(0.0, M9TonePlacement412.photoMedian(0.0), TOL);
++        assertEquals(0.0, M9TonePlacement412.targetEvFromLive(Double.NaN, 0.5, 0.0), TOL);
++    }
++
++    /** 4.12 star scene: live +0.73 EV, photo renderer +0.43 EV. Inside the band: left alone. */
++    @Test
++    public void starSceneIsNoLongerDarkened() {
++        assertEquals(-0.23, M9TonePlacement412.targetEv(0.14538796063172352, 0.42181356527045155, 0.25), 0.005);
++        assertEquals(0.0, M9TonePlacement412.targetEvFromLive(0.14538796063172352, 0.42181356527045155, 0.25), TOL);
++    }
++
++    /** 4.11 star scene: live +0.92 EV. Darkened to the band edge from +0.62 EV, by 0.12 EV. */
++    @Test
++    public void brighterStarSceneIsDarkenedLess() {
++        double ev = M9TonePlacement412.targetEvFromLive(0.1664, 0.5, 0.25);
++        double expected = M9TonePlacement412.DARKEN_FROM_EV - (log2(0.1664 / M9TonePlacement412.TARGET) - 0.3);
++        assertEquals(expected, ev, TOL);
++        assertEquals(-0.125, ev, 0.005);
++    }
++
++    /** 4.13 sofa scene: live -0.20 EV, photo renderer -0.60 EV. Lifted the full half stop. */
++    @Test
++    public void dimSofaSceneGetsTheFullLift() {
++        double live = 0.07629510948348212, tail = 0.5626919356069258, autoLift = 0.25;
++        assertEquals(0.20, M9TonePlacement412.targetEv(live, tail, autoLift), 0.005);
++        assertEquals(M9TonePlacement412.MAX_EV, M9TonePlacement412.targetEvFromLive(live, tail, autoLift), TOL);
++    }
++
++    @Test
++    public void tailIsNotCorrectedSoHeadroomStillLimitsTheLift() {
++        // Tail at 0.9: headroom log2(0.95/0.9) = 0.078 EV, less the 0.05 EV automatic lift.
++        double ev = M9TonePlacement412.targetEvFromLive(0.05, 0.9, 0.05);
++        assertEquals(log2(0.95 / 0.9) - 0.05, ev, TOL);
++    }
++
++    @Test
++    public void decisionAndSnapshotRecordBothReadings() throws Exception {
++        M9TonePlacement412.Decision d = new M9TonePlacement412.Decision("0|PHOTO", 1_000L, 900L, 0.5,
++                0.5, 0.0763, 0.56, 0.25, 3.2e10, "fresh_neutral_probe", 4);
++        JSONObject j = d.toJson(2_000L);
++        assertEquals(0.0763, j.getDouble("neutralMedian"), TOL);
++        assertEquals(0.3, j.getDouble("liveBiasEv"), TOL);
++        assertEquals(0.0763 * Math.pow(2, -0.3), j.getDouble("photoMedian"), 1e-12);
++        assertEquals(j.getDouble("medianOffsetEv") - 0.3, j.getDouble("photoMedianOffsetEv"), 1e-12);
++        JSONObject snap = new JSONObject(M9TonePlacement412.annotate("{}", d, 0.5, "viewfinder_decision", 2_000L))
++                .getJSONObject("tonePlacement412");
++        assertEquals("M9LIVEBIAS414", snap.getString("liveBiasRevision"));
++        assertEquals(0.3, snap.getDouble("liveBiasEv"), TOL);
++    }
++}
