@@ -138,11 +138,29 @@ The test also checks the harness itself:
 - a single flipped RAW bit changes the output;
 - no render is blank or flat.
 
-The pins come from 4.10. Rendering the same cases with 3.73, the version that added the M10-R,
-gives identical pixels and white-balance paths for all 26 cases. 3.73 predates `RawSensitivityPush`,
+The pins come from 4.11. Its tone change (TONEINPUT411, `patches/toneinput411/README.md`)
+changes the pixels of every case on purpose; every case keeps its white-balance path and size,
+and the 50 MP chart still matches the 12.5 MP chart (0.28). The 4.10 pins came from 4.10, and
+rendering the same cases with 3.73, the version that added the M10-R, gave identical pixels and
+white-balance paths for all 26 cases. 3.73 predates `RawSensitivityPush`,
 so for that one comparison the M9 test's ISO-push lines were stubbed out; its scenes and
 calibration were unchanged. Raising the high saturation word by one fails exactly the two cases
 that use it. The standard saturation word changes nothing, because standard bypasses that stage.
+
+### Exposure meter and live view
+
+A second test, added in 4.11, renders a grid of 64,000 colours (40 levels per channel) through the
+two contexts the M10-R builds besides the photo: the exposure meter's (`exposureContext1B`) and the
+live view's (`previewContext1A`). It does so at Low, Standard and High contrast, each with Standard
+and High saturation, and compares the 12 outputs with the `meter` and `liveView` pins in
+`expected-m10r.json`. It also writes them to `actual-meter.json`.
+
+- **meter** pins come from 4.10 and still hold in 4.11. The meter decides exposure, so these
+  should move only when a stage means to change how the M10-R meters.
+- **liveView** pins come from 4.11. The live view takes the photo look, so they move with the
+  photo pins.
+
+Run on 4.10, the test matches all six meter pins and fails all six live-view pins, as intended.
 
 `build_m10r_natives.sh` builds the M10-R's native libraries from the version's own source, with
 the targets and photographic flags of its `CMakeLists.txt`, at the x86-64 baseline. `run_m10r.sh`
@@ -161,8 +179,8 @@ bash scripts/ci/golden/run.sh /tmp/m9/PhotonCamera_382 ~/.cache/m9-golden-opencv
 The M10-R check takes the same arguments and needs a version that has the M10-R (3.73 or later):
 
 ```sh
-python3 scripts/ci/prepare_410.py /tmp/m9
-bash scripts/ci/golden/run_m10r.sh /tmp/m9/PhotonCamera_410 ~/.cache/m9-golden-opencv/libopencv_java4130.so /tmp/golden-m10r-report
+python3 scripts/ci/prepare_411.py /tmp/m9
+bash scripts/ci/golden/run_m10r.sh /tmp/m9/PhotonCamera_411 ~/.cache/m9-golden-opencv/libopencv_java4130.so /tmp/golden-m10r-report
 ```
 
 ## When the look changes on purpose
@@ -172,7 +190,8 @@ Re-pin only for a deliberate change to how M9 colour, Monochrom or the M10-R ren
 1. Run the check.
 2. Look at the previews in the report.
 3. Copy the new hashes from `actual.json` into `expected.json` (M10-R: the hashes and the
-   white-balance paths into `expected-m10r.json`).
+   white-balance paths into `expected-m10r.json`, and the `meter` and `liveView` hashes from
+   `actual-meter.json` when those change).
 4. Say in the commit which renders changed and why.
 
 A refactor such as the camera registry must pass without re-pinning.

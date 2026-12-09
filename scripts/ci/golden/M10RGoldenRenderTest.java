@@ -24,6 +24,7 @@ import com.particlesdevs.photoncamera.app.PhotonCamera;
 import com.particlesdevs.photoncamera.m10r.M10RNativeRenderer;
 import com.particlesdevs.photoncamera.m10r.M10RRawBinding4A;
 import com.particlesdevs.photoncamera.m10r.M10RRawCapabilities4A;
+import com.particlesdevs.photoncamera.m10r.M10RSaturation;
 import com.particlesdevs.photoncamera.processing.ImageFrame;
 import com.particlesdevs.photoncamera.renderprofile.ProfileCapture;
 import com.particlesdevs.photoncamera.renderprofile.RenderProfile;
@@ -42,10 +43,12 @@ import org.robolectric.annotation.Config;
 
 import java.io.File;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -79,6 +82,13 @@ import java.util.TreeSet;
  * (scripts/ci/golden/build_m10r_natives.sh). {@code M10R_GOLDEN_EXPECTED} is the pinned JSON to
  * compare with; {@code M10R_GOLDEN_RECORD} is where to write what this run produced, and
  * {@code M9_GOLDEN_PREVIEW} a directory for small previews.
+ *
+ * <p>A second check renders a grid of 64,000 colours through the contexts the exposure meter and the
+ * live view build (exposureContext1B and previewContext1A) at each contrast setting, with Standard
+ * and High saturation, and compares their output with the pins under "meter" and "liveView". The
+ * meter's pins date from 4.10 and must not move unless exposure decisions are meant to change; the
+ * live view's date from 4.11 (TONEINPUT411) and move with the photo look. It writes what it produced
+ * to actual-meter.json next to {@code M10R_GOLDEN_RECORD}.
  */
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 35, application = Application.class)
@@ -288,6 +298,99 @@ public class M10RGoldenRenderTest {
             compare(pinned.getJSONObject("sha256"), actual, "", problems);
             compare(pinned.getJSONObject("whiteBalance"), whites, "white balance ", problems);
             assertTrue("M10-R golden render changed:\n" + String.join("\n", problems), problems.isEmpty());
+        }
+    }
+
+    @Test
+    public void theExposureMeterAndLiveViewRenderAsPinned() throws Exception {
+        String natives = System.getenv("M10R_GOLDEN_NATIVES");
+        boolean present = natives != null;
+        for (String lib : LIBRARIES) present &= natives != null && new File(natives, lib).isFile();
+        assumeTrue("M10R_GOLDEN_NATIVES not set; M10-R meter and live-view check skipped", present);
+        assertTrue("OpenCV did not load", org.opencv.android.OpenCVLoader.initLocal());
+
+        CameraCharacteristics chars = characteristics(4096, 3072);
+        float[] n = M9GoldenRenderTest.NEUTRAL;
+        Map<CaptureResult.Key<?>, Object> v = new LinkedHashMap<>();
+        v.put(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT, new Rational[] {
+                new Rational(Math.round(n[0] * 1_000_000), 1_000_000), new Rational(1, 1),
+                new Rational(Math.round(n[2] * 1_000_000), 1_000_000)});
+        v.put(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP, M9GoldenRenderTest.shadingMap());
+        v.put(CaptureResult.SENSOR_SENSITIVITY, 200);
+        v.put(CaptureResult.SENSOR_EXPOSURE_TIME, 8_000_000L);
+        v.put(CaptureResult.SENSOR_TIMESTAMP, 1_000_000_000L);
+        v.put(CaptureResult.LENS_APERTURE, 1.63f);
+        v.put(CaptureResult.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO);
+        v.put(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL, new float[] {64, 64, 64, 64});
+        v.put(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL, 1023);
+        CaptureResult result = mock(CaptureResult.class);
+        CaptureRequest request = mock(CaptureRequest.class);
+        when(result.get(any())).thenAnswer(inv -> v.get(inv.getArgument(0)));
+        when(result.getFrameNumber()).thenReturn(7L);
+        when(result.getRequest()).thenReturn(request);
+        when(request.get(CaptureRequest.CONTROL_AWB_MODE)).thenReturn(CaptureRequest.CONTROL_AWB_MODE_AUTO);
+        CameraManager cameras = mock(CameraManager.class);
+        when(cameras.getCameraIdList()).thenReturn(new String[] {"0"});
+        when(cameras.getCameraCharacteristics("0")).thenReturn(chars);
+        M10RRawCapabilities4A.Snapshot inventory = M10RRawCapabilities4A.discover(cameras, Collections.singletonList("0"));
+        when(request.getTag()).thenReturn(new M10RRawBinding4A.CameraContext("0", "0", "0", "0", false, inventory));
+
+        // 40 levels per channel, spaced as a 2.2 gamma, on the 16-bit scale the contexts take.
+        int levels = 40;
+        short[] rgb = new short[levels * levels * levels * 3];
+        int[] lv = new int[levels];
+        for (int k = 0; k < levels; k++) lv[k] = (int) Math.round(65535 * Math.pow(k / (levels - 1.0), 2.2));
+        int p = 0;
+        for (int r = 0; r < levels; r++) for (int g = 0; g < levels; g++) for (int b = 0; b < levels; b++) {
+            rgb[p++] = (short) lv[r]; rgb[p++] = (short) lv[g]; rgb[p++] = (short) lv[b];
+        }
+        Class<?> levelClass = Class.forName("com.particlesdevs.photoncamera.m10r.M10RContrast4B$Level");
+        Method meter = M10RNativeRenderer.class.getDeclaredMethod("exposureContext1B",
+                CameraCharacteristics.class, CaptureResult.class, String.class, levelClass);
+        Method preview = M10RNativeRenderer.class.getDeclaredMethod("previewContext1A",
+                CameraCharacteristics.class, CaptureResult.class, String.class, levelClass);
+        meter.setAccessible(true);
+        preview.setAccessible(true);
+        Map<String, String> meterHashes = new TreeMap<>(), liveHashes = new TreeMap<>();
+        for (String contrast : new String[] {"LOW", "STANDARD", "HIGH"}) {
+            @SuppressWarnings({"unchecked", "rawtypes"})
+            Object level = Enum.valueOf((Class) levelClass, contrast);
+            for (Method m : new Method[] {meter, preview}) {
+                Object context = m.invoke(null, chars, result, "0", level);
+                Method render = context.getClass().getDeclaredMethod("render", short[].class, double.class, M10RSaturation.class);
+                render.setAccessible(true);
+                for (M10RSaturation sat : new M10RSaturation[] {M10RSaturation.STANDARD, M10RSaturation.HIGH}) {
+                    int[] out = (int[]) render.invoke(context, rgb, 1.0, sat);
+                    ByteBuffer bytes = ByteBuffer.allocate(out.length * 4).order(ByteOrder.LITTLE_ENDIAN);
+                    bytes.asIntBuffer().put(out);
+                    StringBuilder hex = new StringBuilder();
+                    for (byte x : MessageDigest.getInstance("SHA-256").digest(bytes.array())) hex.append(String.format("%02x", x));
+                    long sum = 0;
+                    for (int x : out) sum += ((x >> 16) & 255) + ((x >> 8) & 255) + (x & 255);
+                    String key = contrast.toLowerCase(Locale.ROOT) + "-contrast/" + sat.name().toLowerCase(Locale.ROOT) + "-saturation";
+                    (m == meter ? meterHashes : liveHashes).put(key, hex.toString());
+                    System.out.println(REVISION + " " + (m == meter ? "meter" : "live view") + " " + key + " " + hex
+                            + String.format(Locale.ROOT, " mean code %.3f", sum / (3.0 * out.length)));
+                }
+            }
+        }
+        assertNotEquals("the meter and the live view render alike; the check would not tell them apart",
+                meterHashes.get("standard-contrast/standard-saturation"), liveHashes.get("standard-contrast/standard-saturation"));
+
+        String recordPath = System.getenv("M10R_GOLDEN_RECORD");
+        if (recordPath != null) {
+            JSONObject record = new JSONObject().put("revision", REVISION).put("meter", new JSONObject(meterHashes))
+                    .put("liveView", new JSONObject(liveHashes));
+            File out = new File(new File(recordPath).getAbsoluteFile().getParentFile(), "actual-meter.json");
+            Files.write(out.toPath(), (record.toString(2) + "\n").getBytes(StandardCharsets.UTF_8));
+        }
+        String expectedPath = System.getenv("M10R_GOLDEN_EXPECTED");
+        if (expectedPath != null) {
+            JSONObject pinned = new JSONObject(new String(Files.readAllBytes(new File(expectedPath).toPath()), StandardCharsets.UTF_8));
+            List<String> problems = new ArrayList<>();
+            compare(pinned.getJSONObject("meter"), meterHashes, "exposure meter ", problems);
+            compare(pinned.getJSONObject("liveView"), liveHashes, "live view ", problems);
+            assertTrue("M10-R exposure meter or live view changed:\n" + String.join("\n", problems), problems.isEmpty());
         }
     }
 

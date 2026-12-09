@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # M10-R golden render check: render the golden scenes through the M10-R photo render of a
 # reconstructed source tree and compare every output pixel, and the white balance each case
-# takes, with expected-m10r.json.
+# takes, with expected-m10r.json. A second test renders a colour grid through the exposure meter's and
+# the live view's contexts and compares them with the "meter" and "liveView" pins in the same file.
 #   run_m10r.sh SOURCE_TREE OPENCV_JAVA_SO REPORT_DIR
-# REPORT_DIR receives the test report, what this run produced (actual.json) and small previews
+# REPORT_DIR receives the test report, what this run produced (actual.json, actual-meter.json) and small previews
 # (PPM). Fails if the check did not run, if any render differs from the pinned value, or if a
 # render is not repeatable or does not react to a one-bit RAW change.
 set -euo pipefail
@@ -59,6 +60,6 @@ for case in suite.iter('testcase'):
         node = case.find(kind)
         if node is not None:
             print(kind + ':', node.get('message') or '')
-if counts != {'tests': 1, 'failures': 0, 'errors': 0, 'skipped': 0}:
+if counts != {'tests': 2, 'failures': 0, 'errors': 0, 'skipped': 0}:
     sys.exit('M10-R golden render check failed or did not run')
 PY
