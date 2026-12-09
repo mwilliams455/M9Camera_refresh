@@ -1,0 +1,551 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 99fba7e3b8f1b032233f37bc83235dac7d39c17e..55afd5bdba4c13a0b459225ec9e32646d73dec00 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27411
++        versionCode 27412
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.11-tone-input'
++        versionName '4.12-tone-placement'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.11_ToneInput-${variant.name}.apk"
++            outputFileName = "M9Cam_4.12_TonePlacement-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewEvidence2E.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewEvidence2E.java
+index 99191602a7268c82e6f450bb5d62797714e2187d..8acfc6553fc54419609aafe580ff7c84db2e57c0 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewEvidence2E.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewEvidence2E.java
+@@ -8,10 +8,12 @@ import java.nio.Buffer;
+ import java.nio.ByteBuffer;
+ 
+ /**
+- * Paired preview evidence plus preview-only bounded TC20 prediction.
+- * M9PREVIEWTC20NEUTRAL1A makes TC20 a neutral-reference scene property so
+- * positive/negative exposure intent cannot move the tone predictor itself.
+- * Never feeds Auto, capture allocation or the still renderer.
++ * Paired preview evidence and the neutral-reference tone measurement.
++ * M9PREVIEWTC20NEUTRAL1A makes the measurement a neutral-reference scene property so
++ * positive/negative exposure intent cannot move it.
++ * TONEPLACEMENT412: the photo no longer applies TC20, so the viewfinder no longer
++ * predicts it. The same measurement now sets the capture placement before the shutter
++ * ({@link M9TonePlacement412}); the plan carries it, and the display gain stays at unity.
+  */
+ public final class M9PreviewEvidence2E {
+     public static final String LEGACY_EVIDENCE_REVISION="M9LIVEGL2E_PAIREDPIXELS";
+@@ -32,7 +34,8 @@ public final class M9PreviewEvidence2E {
+     private float pendingReferenceScale,pendingDisplayGain;
+     private volatile Evidence latest;
+     private volatile String unavailableReason="awaiting_gpu_evidence";
+-    private final M9PreviewToneContinuity1A toneContinuity=new M9PreviewToneContinuity1A();
++    private final M9PreviewToneContinuity1A placement=new M9PreviewToneContinuity1A(
++            M9TonePlacement412.MIN_EV,M9TonePlacement412.MAX_EV);
+     private volatile float appliedTc20Gain=1.0f;
+     private long historySampleNs=-1;
+     private String historyStatus="";
+@@ -41,8 +44,9 @@ public final class M9PreviewEvidence2E {
+     public boolean isBusy() { return fence != 0; }
+ 
+     /**
+-     * GL-thread call before the normal draw. TC20 is based only on the neutral
+-     * reference probe and changes by no more than 0.125 EV per fresh sample.
++     * GL-thread call before the normal draw. Updates the capture placement from the
++     * neutral reference probe (no more than 0.125 EV per fresh sample) and publishes it
++     * for the next plan. Returns unity: the photo applies no TC20 gain to predict.
+      */
+     public float predictedTc20Gain(M9PreviewFrameState1W frame) {
+         long now=SystemClock.elapsedRealtimeNanos();
+@@ -70,12 +74,19 @@ public final class M9PreviewEvidence2E {
+         double energy=frame==null||frame.plan==null?Double.NaN:
+                 M9ExposurePlan1A.energy(frame.plan.referenceIso,frame.plan.referenceExposureNs);
+         String key=frame==null||frame.plan==null?"":frame.plan.cameraId+"|"+frame.plan.mode;
+-        double applied=toneContinuity.update(key,now,e==null?-1:e.submittedNs,energy,
+-                frame==null||frame.plan==null?0:frame.plan.autoEv,
+-                frame==null||frame.plan==null?0:frame.plan.userEv,
+-                e==null?Double.NaN:e.tc20.boundedEv,contextSafe,paired);
+-        appliedTc20Gain=(float)Math.pow(2.0,applied);
+-        recordToneDecision(frame,e,now,toneContinuity.targetEv(),toneContinuity.reason(),energy);
++        // plan.autoEv is the automatic lift alone; this placement travels beside it.
++        double autoEv=frame==null||frame.plan==null?0:frame.plan.autoEv;
++        double requested=e==null||!e.tc20.valid?Double.NaN
++                :M9TonePlacement412.targetEv(e.tc20.weightedMedian,e.tc20.estimatedTail,autoEv);
++        double applied=placement.update(key,now,e==null?-1:e.submittedNs,energy,autoEv,
++                frame==null||frame.plan==null?0:frame.plan.userEv,requested,contextSafe,paired);
++        if(frame!=null&&frame.plan!=null)
++            M9TonePlacement412.publish(new M9TonePlacement412.Decision(key,now,
++                    e==null?-1:e.submittedNs,applied,placement.targetEv(),
++                    e==null?Double.NaN:e.tc20.weightedMedian,e==null?Double.NaN:e.tc20.estimatedTail,
++                    autoEv,energy,placement.reason(),placement.confirmations()));
++        appliedTc20Gain=1.0f;
++        recordToneDecision(frame,e,now,placement.targetEv(),placement.reason(),energy);
+         return appliedTc20Gain;
+     }
+ 
+@@ -89,9 +100,9 @@ public final class M9PreviewEvidence2E {
+         M9MeterDecisionHistory1A.tone(frame.plan.cameraId,frame.plan.mode,now,submitted,
+                 e==null?-1:e.textureNs,e==null||e.state==null?-1:e.state.resultTimestampNs,reason,
+                 e==null?Double.NaN:e.tc20.requestedEv,e==null?Double.NaN:e.tc20.guardGain,
+-                e==null?Double.NaN:e.tc20.estimatedTail,target,toneContinuity.appliedEv(),
++                e==null?Double.NaN:e.tc20.estimatedTail,target,placement.appliedEv(),
+                 e==null?Double.NaN:e.tc20.weightedMedian,frame.plan.autoEv,referenceEnergy,
+-                toneContinuity.confirmations());
++                placement.confirmations());
+     }
+ 
+     public void sample(M9PreviewFrameState1W frame,long textureNs,android.graphics.SurfaceTexture surface,
+@@ -218,7 +229,7 @@ public final class M9PreviewEvidence2E {
+ 
+     private void fail(RuntimeException error){
+         disabled=true;latest=null;unavailableReason=error.getMessage();
+-        toneContinuity.reset();appliedTc20Gain=1;
++        placement.reset();appliedTc20Gain=1;M9TonePlacement412.clear();
+         if(fence!=0)GLES30.glDeleteSync(fence);
+         fence=0;pending=null;
+         Log.w("M9PreviewEvidence2E","Paired preview evidence disabled for this surface: "+error);
+@@ -245,6 +256,8 @@ public final class M9PreviewEvidence2E {
+             o.put("revision",TC20_REVISION)
+                     .put("parentPreviewTc20Revision",PARENT_TC20_REVISION)
+                     .put("toneContinuityRevision",M9PreviewToneContinuity1A.REVISION)
++                    .put("tonePlacementRevision",M9TonePlacement412.REVISION)
++                    .put("previewTc20Retired",true)
+                     .put("pairedEvidenceRevision",LEGACY_EVIDENCE_REVISION)
+                     .put("available",false);
+             Evidence e=latest;
+@@ -291,7 +304,10 @@ public final class M9PreviewEvidence2E {
+                     .put("previewTc20AuthorityEv","[-0.5,+0.5]")
+                     .put("previewTc20SlewEvPerSample",M9PreviewTc20Math1A.MAX_SLEW_EV)
+                     .put("previewTc20DeadbandEv",M9PreviewTc20Math1A.DEADBAND_EV)
+-                    .put("previewTc20PositiveReason","bounded_reconstructed_headroom_estimate_requires_live_source_contract");
++                    .put("previewTc20PositiveReason","bounded_reconstructed_headroom_estimate_requires_live_source_contract")
++                    .put("tonePlacementTargetEv",e.tc20.valid?M9TonePlacement412.targetEv(
++                            e.tc20.weightedMedian,e.tc20.estimatedTail,p.autoEv):org.json.JSONObject.NULL)
++                    .put("tonePlacementShutterDecision",tonePlacementAtShutter(capture,shutterNs));
+             String[] names={"incomingOes","referenceRender","displayRender"};
+             org.json.JSONObject panels=new org.json.JSONObject();
+             for(int i=0;i<3;i++)panels.put(names[i],panel(e.rgba,i));
+@@ -301,6 +317,13 @@ public final class M9PreviewEvidence2E {
+         }catch(org.json.JSONException error){throw new IllegalStateException(error);}
+     }
+ 
++    /** Camera thread: read the published decision, never the GL thread's smoother. */
++    private static Object tonePlacementAtShutter(M9ExposurePlan1A capture,long shutterNs)
++            throws org.json.JSONException {
++        M9TonePlacement412.Decision d=M9TonePlacement412.current(capture.cameraId,capture.mode,shutterNs);
++        return d==null?org.json.JSONObject.NULL:d.toJson(shutterNs);
++    }
++
+     private static org.json.JSONObject panel(byte[] rgba,int index)throws org.json.JSONException{
+         int[] histogram=new int[256];int min=255,max=0;
+         char[] hex=new char[W*H*6];char[] digits="0123456789abcdef".toCharArray();int pos=0;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewTc20Math1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewTc20Math1A.java
+index ae1bf39867d86da58bfb80ee0a361efb7985305b..65d37bbf16c35b5241926230f29170806ac7497a 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewTc20Math1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewTc20Math1A.java
+@@ -139,8 +139,13 @@ public final class M9PreviewTc20Math1A {
+     }
+ 
+     public static double slewEv(double current,double target) {
+-        current=clamp(Double.isFinite(current)?current:0,MIN_EV,MAX_EV);
+-        target=clamp(Double.isFinite(target)?target:0,MIN_EV,MAX_EV);
++        return slewEv(current,target,MIN_EV,MAX_EV);
++    }
++
++    /** TONEPLACEMENT412: the same slew and deadband inside the caller's own bounds. */
++    public static double slewEv(double current,double target,double minEv,double maxEv) {
++        current=clamp(Double.isFinite(current)?current:0,minEv,maxEv);
++        target=clamp(Double.isFinite(target)?target:0,minEv,maxEv);
+         double delta=target-current;
+         if(Math.abs(delta)<=DEADBAND_EV)return current;
+         if(delta>MAX_SLEW_EV)return current+MAX_SLEW_EV;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewToneContinuity1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewToneContinuity1A.java
+index 14a6f797730adf8d4b05d27df02e20dc11c299e5..c8d01098c7d972743f356a9f86835e4463c6f707 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewToneContinuity1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewToneContinuity1A.java
+@@ -9,6 +9,10 @@ final class M9PreviewToneContinuity1A {
+     private double appliedEv,autoEv=Double.NaN,userEv=Double.NaN,trustedEnergy=Double.NaN;
+     private String owner="",reason="unity_no_qualified_tone";
+     private double targetEv;
++    /** TONEPLACEMENT412: the capture placement reuses this policy with its own EV bounds. */
++    private final double minEv,maxEv;
++    M9PreviewToneContinuity1A() { this(M9PreviewTc20Math1A.MIN_EV,M9PreviewTc20Math1A.MAX_EV); }
++    M9PreviewToneContinuity1A(double minEv,double maxEv) { this.minEv=minEv;this.maxEv=maxEv; }
+     void reset() {
+         rise.reset();consumedNs=trustedNs=-1;appliedEv=targetEv=0;
+         autoEv=userEv=trustedEnergy=Double.NaN;owner="";reason="unity_no_qualified_tone";
+@@ -43,11 +47,10 @@ final class M9PreviewToneContinuity1A {
+             appliedEv=targetEv=0;trustedNs=-1;
+             reason="unity_metadata_hold_expired";return appliedEv;
+         }
+-        targetEv=Math.max(M9PreviewTc20Math1A.MIN_EV,
+-                Math.min(M9PreviewTc20Math1A.MAX_EV,requestedEv));
++        targetEv=Math.max(minEv,Math.min(maxEv,requestedEv));
+         if(submittedNs>consumedNs) {
+             double qualified=rise.limit(appliedEv,targetEv,submittedNs,true);
+-            appliedEv=M9PreviewTc20Math1A.slewEv(appliedEv,qualified);
++            appliedEv=M9PreviewTc20Math1A.slewEv(appliedEv,qualified,minEv,maxEv);
+             consumedNs=submittedNs;trustedNs=submittedNs;trustedEnergy=referenceEnergy;
+         }
+         reason=targetEv>appliedEv+M9PreviewTc20Math1A.DEADBAND_EV&&!rise.approved()
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9TonePlacement412.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9TonePlacement412.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..592ef6593b2bc48e7b2b8cfcd1e5e6bae668491a
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9TonePlacement412.java
+@@ -0,0 +1,133 @@
++package com.particlesdevs.photoncamera.m9.preview;
++
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/**
++ * TONEPLACEMENT412: M9 colour brightness is set by the exposure, before the shutter.
++ *
++ * <p>Up to 4.11 the photo renderer pulled every frame's centre-weighted median towards a
++ * fixed grey after capture (TC20, bounded to +/-0.5 EV). Eleven Leica M9 DNG + JPEG pairs
++ * rendered through the ported pipeline matched the camera's own JPEGs (median dE 0.3-0.7)
++ * only without that step: their exposures placed the medians from -0.61 to +0.42 EV around
++ * TC20's target, the camera rendered each as exposed, and TC20 darkened six of them by
++ * 0.22-0.42 EV.
++ *
++ * <p>The live view's neutral-reference measurement now decides how far to move the capture
++ * exposure instead. Inside the band the real camera used, exposure is left alone. A scene
++ * metered more than 0.5 EV brighter than the target is brought down to that edge, by at
++ * most 1 EV. Lift keeps TC20's rule: towards the target, at most +0.5 EV, and never past
++ * the highlight headroom the automatic lift has already used. The photo renders the RAW
++ * as exposed, and the live view shows the same exposure through the shared plan.
++ *
++ * <p>The decision is made on the GL thread, which owns the measurement and its smoothing,
++ * and read by the camera thread when it builds the next plan.
++ */
++public final class M9TonePlacement412 {
++    public static final String REVISION = "M9TONEPLACEMENT412";
++    public static final double TARGET = M9PreviewTc20Math1A.METER_TARGET;
++    /** The brightest real-M9 exposure seen sat +0.42 EV above the target; darken only beyond this. */
++    public static final double DARKEN_FROM_EV = 0.5;
++    public static final double MIN_EV = -1.0;
++    public static final double MAX_EV = 0.5;
++    public static final double HEADROOM_TARGET = 0.95;
++    /**
++     * The viewfinder publishes on every drawn frame. A decision older than the evidence
++     * freshness limit (1 s) is not used, and the plan falls back to no placement.
++     */
++    public static final long PUBLISH_FRESH_NS = 1_000_000_000L;
++
++    private static volatile Decision latest;
++
++    private M9TonePlacement412() {}
++
++    /**
++     * EV to add to the capture for a neutral-reference median and highlight tail measured
++     * in the live view's linear probe. {@code autoLiftEv} is the automatic lift already
++     * planned; it uses up highlight headroom before this step may lift.
++     */
++    public static double targetEv(double median, double tail, double autoLiftEv) {
++        if (!Double.isFinite(median) || median <= 0) return 0.0;
++        double offset = log2(median / TARGET);
++        // The epsilon keeps a median exactly on the band edge from rounding into a darkening.
++        if (offset > DARKEN_FROM_EV + 1e-9) return Math.max(MIN_EV, DARKEN_FROM_EV - offset);
++        if (offset >= 0) return 0.0;
++        double headroom = Double.isFinite(tail) && tail > 0 ? log2(HEADROOM_TARGET / tail) : 0.0;
++        double used = Double.isFinite(autoLiftEv) ? Math.max(0.0, autoLiftEv) : 0.0;
++        return Math.max(0.0, Math.min(Math.min(MAX_EV, -offset), headroom - used));
++    }
++
++    /** One smoothed decision, as the viewfinder last applied it. */
++    public static final class Decision {
++        public final String key;
++        public final long publishedNs, sampleNs;
++        public final double appliedEv, targetEv, median, tail, autoLiftEv, referenceEnergy;
++        public final String reason;
++        public final int confirmations;
++
++        Decision(String key, long publishedNs, long sampleNs, double appliedEv, double targetEv,
++                double median, double tail, double autoLiftEv, double referenceEnergy,
++                String reason, int confirmations) {
++            this.key = key; this.publishedNs = publishedNs; this.sampleNs = sampleNs;
++            this.appliedEv = appliedEv; this.targetEv = targetEv; this.median = median;
++            this.tail = tail; this.autoLiftEv = autoLiftEv; this.referenceEnergy = referenceEnergy;
++            this.reason = reason; this.confirmations = confirmations;
++        }
++
++        JSONObject toJson(long nowNs) throws JSONException {
++            return new JSONObject().put("appliedEv", appliedEv).put("targetEv", targetEv)
++                    .put("reason", reason).put("confirmations", confirmations)
++                    .put("neutralMedian", finite(median)).put("neutralTail", finite(tail))
++                    .put("medianOffsetEv", median > 0 && Double.isFinite(median)
++                            ? log2(median / TARGET) : JSONObject.NULL)
++                    .put("autoLiftEv", finite(autoLiftEv))
++                    .put("referenceEnergy", finite(referenceEnergy))
++                    .put("decisionAgeMs", (nowNs - publishedNs) / 1e6)
++                    .put("sampleAgeMs", sampleNs > 0 ? (nowNs - sampleNs) / 1e6 : JSONObject.NULL);
++        }
++    }
++
++    static void publish(Decision decision) { latest = decision; }
++
++    /** Surface or evidence teardown: no older decision may reach a later plan. */
++    static void clear() { latest = null; }
++
++    /** The latest decision for this camera and mode, or null when none is fresh. */
++    public static Decision current(String cameraId, String mode, long nowNs) {
++        Decision d = latest;
++        if (d == null || cameraId == null || mode == null || !d.key.equals(cameraId + "|" + mode)
++                || nowNs < d.publishedNs || nowNs - d.publishedNs > PUBLISH_FRESH_NS) return null;
++        return d;
++    }
++
++    /**
++     * Adds this step's record to the automatic placement snapshot the plan carries to the
++     * shutter. The snapshot is a JSON object's text, so the field is spliced in without
++     * re-parsing it on every preview frame.
++     */
++    public static String annotate(String autoPlacementSnapshot, Decision decision,
++            double appliedEv, String reason, long nowNs) {
++        String record;
++        try {
++            JSONObject o = new JSONObject().put("revision", REVISION).put("appliedEv", appliedEv)
++                    .put("reason", reason).put("target", TARGET)
++                    .put("darkenFromEv", DARKEN_FROM_EV).put("minEv", MIN_EV).put("maxEv", MAX_EV)
++                    .put("photoTc20Retired", true);
++            if (decision != null) o.put("decision", decision.toJson(nowNs));
++            record = o.toString();
++        } catch (JSONException invalid) {
++            throw new IllegalStateException("Tone placement snapshot", invalid);
++        }
++        if (autoPlacementSnapshot == null || autoPlacementSnapshot.trim().isEmpty())
++            return "{\"tonePlacement412\":" + record + "}";
++        int end = autoPlacementSnapshot.lastIndexOf('}');
++        if (end < 0) return autoPlacementSnapshot;
++        String head = autoPlacementSnapshot.substring(0, end);
++        boolean empty = head.trim().endsWith("{");
++        return head + (empty ? "" : ",") + "\"tonePlacement412\":" + record + "}";
++    }
++
++    private static Object finite(double v) { return Double.isFinite(v) ? v : JSONObject.NULL; }
++
++    private static double log2(double x) { return Math.log(x) / Math.log(2.0); }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java
+index 9fcabdf32802b7d159b7a33f01bf5811c30e0430..cce543d07e5252c3b56f846a72353b0bdf77e1c9 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java
+@@ -4676,7 +4676,15 @@ public final class M9R35Renderer {
+                     ? toneBoundAppliedTc20Gain1A / toneBoundOriginalTc20Gain1A
+                     : 1.0;
+             final double toneBoundUnboundedEffectiveGain1A = meterParityRenderBaseGain;
+-            final double effectiveRenderGain = toneBoundUnboundedEffectiveGain1A * toneBoundScale1A;
++            // TONEPLACEMENT412: the photo renders the RAW as exposed. Brightness is decided
++            // before the shutter (M9TonePlacement412) and shown by the same live plan, so the
++            // self-metered photo no longer applies TC20. TC20 is still measured above and
++            // recorded below as what it would have done. Only an explicit edge-placement
++            // offset (no-plan routes) still scales the render.
++            final boolean tc20Retired412 = meterParitySelfMeter;
++            final double tc20WouldApplyGain412 = toneBoundUnboundedEffectiveGain1A * toneBoundScale1A;
++            final double effectiveRenderGain = tc20Retired412
++                    ? Math.pow(2.0, edgePlacementGainEv) : tc20WouldApplyGain412;
+ 
+             final JSONObject toneBound1AJson = new JSONObject();
+             toneBound1AJson.put("schema", "m9cam.tonebound.v1a.050ev");
+@@ -4689,7 +4697,8 @@ public final class M9R35Renderer {
+             if (exposurePlan1A != null) toneBound1AJson.put("exposurePlan1A",
+                     M9ExposurePlanDiagnostics1A.toJson(exposurePlan1A));
+             toneBound1AJson.put("policy", "clamp_TC20_EV_about_unity_preserve_composed_edge_factor");
+-            toneBound1AJson.put("photographicPixelChange", toneBoundEligible1A);
++            // TONEPLACEMENT412: the TC20 fields below record the decision, not the pixels.
++            toneBound1AJson.put("photographicPixelChange", toneBoundEligible1A && !tc20Retired412);
+             toneBound1AJson.put("captureExposureMutation", false);
+             toneBound1AJson.put("tc20MeterMutation", intentApplied1A);
+             toneBound1AJson.put("curve02Mutation", false);
+@@ -4717,6 +4726,9 @@ public final class M9R35Renderer {
+                     : toneBoundOriginalTc20Ev1A > toneBoundAppliedTc20Ev1A ? "limit_lift" : "limit_darken");
+             toneBound1AJson.put("unboundedEffectiveRenderGain", toneBoundUnboundedEffectiveGain1A);
+             toneBound1AJson.put("boundedEffectiveRenderGain", effectiveRenderGain);
++            toneBound1AJson.put("tc20Retired412", tc20Retired412);
++            toneBound1AJson.put("tc20WouldApplyGain412", tc20WouldApplyGain412);
++            toneBound1AJson.put("tc20WouldApplyEv412", toneLog2Positive1A(tc20WouldApplyGain412));
+             toneBound1AJson.put("effectiveScaleVersusFrozenTc20", toneBoundScale1A);
+ 
+             // Keep the read-only forensics block, but report the actual bounded render gain.
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/parameters/IsoExpoSelector.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/parameters/IsoExpoSelector.java
+index 97ac5987fbcdadf16730f29c011a2ee00137c3cf..2b14b05fdf22ba9741db9f1e056e9ac23f75d5dd 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/parameters/IsoExpoSelector.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/parameters/IsoExpoSelector.java
+@@ -181,7 +181,21 @@ public class IsoExpoSelector {
+                         android.os.SystemClock.elapsedRealtimeNanos(),
+                         M9ExposurePlan1A.energy(reference.iso, reference.exposure), ev,
+                         manualExposure, manualIso, feedback.appliedEv, eligible);
+-        PlanInput1A intendedInput = new PlanInput1A(iso, exposure, ev, placement2D.appliedEv,
++        // TONEPLACEMENT412: the M9 colour brightness decision is part of the exposure.
++        // It travels beside the automatic lift (plan.autoEv stays that lift alone) and
++        // moves the capture, not the rendered pixels. Full manual exposure is left alone.
++        long toneNowNs = android.os.SystemClock.elapsedRealtimeNanos();
++        boolean toneEligible = com.particlesdevs.photoncamera.renderprofile.RenderProfile.selected()
++                == com.particlesdevs.photoncamera.renderprofile.RenderProfile.M9
++                && !(manualExposure > 0 && manualIso > 0);
++        com.particlesdevs.photoncamera.m9.preview.M9TonePlacement412.Decision tone = toneEligible
++                ? com.particlesdevs.photoncamera.m9.preview.M9TonePlacement412.current(
++                        PhotonCamera.getSettings().mCameraID,
++                        PhotonCamera.getSettings().selectedMode.name(), toneNowNs) : null;
++        double toneEv = tone != null ? tone.appliedEv : 0.0;
++        String toneReason = !toneEligible ? "not_m9_colour_or_full_manual"
++                : tone == null ? "no_fresh_viewfinder_decision" : "viewfinder_decision";
++        PlanInput1A intendedInput = new PlanInput1A(iso, exposure, ev, placement2D.appliedEv + toneEv,
+                 manualExposure, manualIso, tripod, autoIso);
+         ExpoPair intended = generateExpoPair1A(-1, controller, intendedInput);
+         Integer boost = observation.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST);
+@@ -190,7 +204,9 @@ public class IsoExpoSelector {
+                 PhotonCamera.getSettings().mCameraID, PhotonCamera.getSettings().selectedMode.name(),
+                 iso, exposure, reference.iso, reference.exposure, intended.iso, intended.exposure,
+                 ev, placement2D.appliedEv, placement2D.reason, manualExposure, manualIso,
+-                boost != null ? boost : 100).withAutoPlacement2D(placement2D.diagnostics)
++                boost != null ? boost : 100).withAutoPlacement2D(
++                        com.particlesdevs.photoncamera.m9.preview.M9TonePlacement412.annotate(
++                                placement2D.diagnostics, tone, toneEv, toneReason, toneNowNs))
+                 .withAllocationSnapshot2G(allocationSnapshot2G(reference, intended))
+                 .withAutoIsoControls(autoIso.identity)
+                 .withAutoIsoRule359(intended.autoIsoRule359);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9TonePlacement412Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9TonePlacement412Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..97f58ea0923bc5bda520a8969eeb9fe9ca0cbd98
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9TonePlacement412Test.java
+@@ -0,0 +1,122 @@
++package com.particlesdevs.photoncamera.m9.preview;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertNotNull;
++import static org.junit.Assert.assertNull;
++import static org.junit.Assert.assertTrue;
++
++import org.json.JSONObject;
++import org.junit.After;
++import org.junit.Test;
++
++public class M9TonePlacement412Test {
++    private static final double T = M9TonePlacement412.TARGET;
++    private static final double CLIPPED_TAIL = 0.9922;
++
++    private static double median(double offsetEv) { return T * Math.pow(2.0, offsetEv); }
++
++    @After public void clear() { M9TonePlacement412.clear(); }
++
++    @Test public void exposureIsLeftAloneInsideTheRealM9Band() {
++        for (double offset : new double[]{0.0, 0.1, 0.25, 0.42, 0.5})
++            assertEquals(0.0, M9TonePlacement412.targetEv(median(offset), 0.3, 0.0), 0.0);
++    }
++
++    @Test public void realM9FramesWithClippedTailsAreUnchanged() {
++        // Neutral medians TC20 measured on the eleven real M9 frames (README).
++        double[] medians = {0.0822, 0.1152, 0.1084, 0.1018, 0.0664, 0.1022,
++                0.0576, 0.1170, 0.0777, 0.1031, 0.0712};
++        for (double m : medians)
++            assertEquals(0.0, M9TonePlacement412.targetEv(m, CLIPPED_TAIL, 0.0), 0.0);
++    }
++
++    @Test public void brightSceneIsBroughtDownToTheBandEdge() {
++        // The pale-wall photo from 4.11: neutral median 0.1546, about +0.82 EV.
++        double ev = M9TonePlacement412.targetEv(0.1546, 0.557, 0.15);
++        assertEquals(0.5 - Math.log(0.1546 / T) / Math.log(2.0), ev, 1e-12);
++        assertEquals(-0.318, ev, 0.002);
++    }
++
++    @Test public void darkeningStopsAtOneStop() {
++        assertEquals(-1.0, M9TonePlacement412.targetEv(median(2.5), 0.9, 0.0), 0.0);
++        assertEquals(-1.0, M9TonePlacement412.targetEv(median(1.5), 0.9, 0.0), 1e-12);
++        assertEquals(-0.75, M9TonePlacement412.targetEv(median(1.25), 0.9, 0.0), 1e-12);
++    }
++
++    @Test public void liftKeepsTc20RuleAndSharesHeadroomWithAutoLift() {
++        assertEquals(0.5, M9TonePlacement412.targetEv(median(-1.0), 0.2, 0.0), 0.0);
++        assertEquals(0.3, M9TonePlacement412.targetEv(median(-0.3), 0.2, 0.0), 1e-12);
++        double headroom = Math.log(0.95 / 0.2) / Math.log(2.0);
++        assertEquals(headroom - 2.0, M9TonePlacement412.targetEv(median(-1.0), 0.2, 2.0), 1e-12);
++        assertEquals(0.0, M9TonePlacement412.targetEv(median(-1.0), 0.2, 3.0), 0.0);
++        assertEquals(0.0, M9TonePlacement412.targetEv(median(-1.0), 0.97, 0.0), 0.0);
++        assertEquals(0.0, M9TonePlacement412.targetEv(median(-1.0), Double.NaN, 0.0), 0.0);
++    }
++
++    @Test public void invalidMeasurementsMoveNothing() {
++        assertEquals(0.0, M9TonePlacement412.targetEv(0.0, 0.3, 0.0), 0.0);
++        assertEquals(0.0, M9TonePlacement412.targetEv(Double.NaN, 0.3, 0.0), 0.0);
++        assertEquals(0.0, M9TonePlacement412.targetEv(-1.0, 0.3, 0.0), 0.0);
++        assertEquals(0.0, M9TonePlacement412.targetEv(Double.POSITIVE_INFINITY, 0.3, 0.0), 0.0);
++    }
++
++    @Test public void smootherReachesOneStopDownInEighthStopSteps() {
++        M9PreviewToneContinuity1A s = new M9PreviewToneContinuity1A(
++                M9TonePlacement412.MIN_EV, M9TonePlacement412.MAX_EV);
++        double ev = 0;
++        for (int i = 1; i <= 10; i++) {
++            ev = s.update("0|PHOTO", i * 250_000_000L, i * 250_000_000L, 1e9, 0, 0, -1.4, true, true);
++            assertEquals(Math.max(-1.0, -0.125 * i), ev, 1e-12);
++        }
++        assertEquals(-1.0, s.targetEv(), 0.0);
++    }
++
++    @Test public void smootherLiftsOnlyAfterFreshConfirmation() {
++        M9PreviewToneContinuity1A s = new M9PreviewToneContinuity1A(
++                M9TonePlacement412.MIN_EV, M9TonePlacement412.MAX_EV);
++        double ev = 0;
++        for (int i = 0; i < 3; i++)
++            ev = s.update("0|PHOTO", i * 250_000_000L + 1, i * 250_000_000L + 1, 1e9, 0, 0, 0.5, true, true);
++        assertEquals(0.0, ev, 0.0);
++        ev = s.update("0|PHOTO", 750_000_001L, 750_000_001L, 1e9, 0, 0, 0.5, true, true);
++        assertEquals(0.125, ev, 1e-12);
++    }
++
++    @Test public void previewTc20SlewKeepsItsOwnBounds() {
++        assertEquals(-0.5, M9PreviewTc20Math1A.slewEv(-0.5, -1.0), 0.0);
++        assertEquals(-0.625, M9PreviewTc20Math1A.slewEv(-0.5, -1.0, -1.0, 0.5), 0.0);
++        assertEquals(0.5, M9PreviewTc20Math1A.slewEv(0.5, 1.0, -1.0, 0.5), 0.0);
++    }
++
++    private static M9TonePlacement412.Decision decision(String key, long now, double ev) {
++        return new M9TonePlacement412.Decision(key, now, now - 1, ev, ev, 0.15, 0.5, 0.0, 1e9,
++                "fresh_neutral_probe", 0);
++    }
++
++    @Test public void onlyAFreshDecisionForTheSameCameraAndModeIsUsed() {
++        assertNull(M9TonePlacement412.current("0", "PHOTO", 1_000_000_000L));
++        M9TonePlacement412.publish(decision("0|PHOTO", 1_000_000_000L, -0.3));
++        assertNotNull(M9TonePlacement412.current("0", "PHOTO", 1_400_000_000L));
++        assertEquals(-0.3, M9TonePlacement412.current("0", "PHOTO", 2_000_000_000L).appliedEv, 0.0);
++        assertNull(M9TonePlacement412.current("0", "PHOTO", 2_000_000_001L));
++        assertNull(M9TonePlacement412.current("0", "PHOTO", 999_999_999L));
++        assertNull(M9TonePlacement412.current("1", "PHOTO", 1_100_000_000L));
++        assertNull(M9TonePlacement412.current("0", "MOTION", 1_100_000_000L));
++        M9TonePlacement412.clear();
++        assertNull(M9TonePlacement412.current("0", "PHOTO", 1_100_000_000L));
++    }
++
++    @Test public void snapshotRecordIsSplicedIntoValidJson() throws Exception {
++        M9TonePlacement412.Decision d = decision("0|PHOTO", 5L, -0.3);
++        JSONObject a = new JSONObject(M9TonePlacement412.annotate("{\"x\":1}", d, -0.3, "viewfinder_decision", 7L));
++        assertEquals(1, a.getInt("x"));
++        assertEquals(-0.3, a.getJSONObject("tonePlacement412").getDouble("appliedEv"), 0.0);
++        assertTrue(a.getJSONObject("tonePlacement412").getBoolean("photoTc20Retired"));
++        assertEquals(-0.3, a.getJSONObject("tonePlacement412").getJSONObject("decision")
++                .getDouble("targetEv"), 0.0);
++        JSONObject b = new JSONObject(M9TonePlacement412.annotate("{ }", null, 0.0, "none", 7L));
++        assertEquals("none", b.getJSONObject("tonePlacement412").getString("reason"));
++        JSONObject c = new JSONObject(M9TonePlacement412.annotate(null, null, 0.0, "none", 7L));
++        assertEquals(0.0, c.getJSONObject("tonePlacement412").getDouble("appliedEv"), 0.0);
++    }
++}

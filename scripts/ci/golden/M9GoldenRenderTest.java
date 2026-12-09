@@ -125,7 +125,8 @@ public class M9GoldenRenderTest {
         out.add(new Case("m9/patches-portrait", COLOUR, "patches", 90, 1.0));
         out.add(new Case("m9/patches-zoom2", COLOUR, "patches", 0, 2.0));
         out.add(new Case("monochrom/patches-zoom2", MONO, "patches", 0, 2.0));
-        // Automatic modes carry an M9 exposure plan; the colour core then meters to its intent.
+        // Automatic modes carry an M9 exposure plan. Up to 4.11 the colour core metered to its
+        // intent; from 4.12 the plan sets the exposure and the photo is rendered as exposed.
         // In a scene without highlights the meter, not the highlight guard, sets the exposure.
         out.add(new Case("m9/midtones-plan", COLOUR, "midtones", 0, 1.0, true));
         // LARGERAW382: the 50 MP readout through the same production cores.
@@ -259,8 +260,15 @@ public class M9GoldenRenderTest {
                     unpushed > 10 * PATCH_TOLERANCE_PUSH);
         }
 
-        // The exposure-plan path is exercised: its render-intent scale changes the picture.
-        assertNotEquals("exposure plan had no effect", actual.get("m9/midtones"), actual.get("m9/midtones-plan"));
+        // The exposure-plan path is exercised. Up to 4.11 its render-intent scale moved TC20 and
+        // so changed the picture. From 4.12 (TONEPLACEMENT412) the photo is rendered as exposed,
+        // so a plan that differs only in its intent must leave every pixel as it was.
+        if (tonePlacement412()) {
+            assertEquals("the plan's intent changed a photo rendered as exposed",
+                    actual.get("m9/midtones"), actual.get("m9/midtones-plan"));
+        } else {
+            assertNotEquals("exposure plan had no effect", actual.get("m9/midtones"), actual.get("m9/midtones-plan"));
+        }
 
         // The same input renders identically twice, for each camera.
         for (Case c : new Case[] {cases().get(0), cases().get(1)}) {
@@ -381,6 +389,16 @@ public class M9GoldenRenderTest {
         Field f = core.getClass().getDeclaredField("bitmap");
         f.setAccessible(true);
         return (Bitmap) f.get(core);
+    }
+
+    /** 4.12 and later: the photo no longer applies TC20 (patches/toneplacement412). */
+    private static boolean tonePlacement412() {
+        try {
+            Class.forName("com.particlesdevs.photoncamera.m9.preview.M9TonePlacement412");
+            return true;
+        } catch (ClassNotFoundException absent) {
+            return false;
+        }
     }
 
     /**

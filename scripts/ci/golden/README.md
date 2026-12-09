@@ -42,7 +42,8 @@ The test also checks the harness itself:
 
 - each camera renders the same input identically twice;
 - a single flipped RAW bit changes the output;
-- the exposure plan changes the mid-tone render;
+- the exposure plan's intent: up to 4.11 it must change the mid-tone render, because the colour
+  core metered to it. From 4.12 the photo is rendered as exposed, so it must not change a pixel;
 - no render is blank or flat, so a broken render is never pinned;
 - each camera's 50 MP chart matches its 12.5 MP chart: the mean colour of the middle of every
   patch differs by at most 1 code value (8-bit). At 3.82 the largest difference is 0.26 for M9
@@ -54,6 +55,17 @@ The test also checks the harness itself:
   asked for (3.90): with the push the camera applies (`RawSensitivityPush`), the mean colour of
   every patch is within 1 code value of the chart delivered as requested, and without it the
   chart is clearly darker. These renders are not pinned.
+
+### Where the M9 colour and Monochrom pins come from
+
+- **Monochrom:** 3.68, and the 50 MP case from 3.82. Unchanged since.
+- **M9 colour:** 4.12. Its tone change (TONEPLACEMENT412, `patches/toneplacement412/README.md`)
+  removes the TC20 brightness normaliser from the photo, so all 23 M9 colour cases change on
+  purpose and none changes size. On the previews, charts that TC20 used to darken come out about
+  0.55 EV brighter (+7.7 L* at the median), and the dim scene TC20 used to lift comes out darker.
+  The plan case now renders exactly like the same RAW without a plan. The 50 MP chart still
+  matches the 12.5 MP chart (0.36). Before 4.12 these pins came from 3.68, 3.82 (50 MP) and 3.94
+  (noise-profile and look-setting cases).
 
 ## How it runs on a desktop machine
 
