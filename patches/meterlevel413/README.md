@@ -44,8 +44,12 @@ the way after a dozen settled readings (1 − 0.92¹²), roughly 2.5–3 s.
 - **Unchanged while settled:** the slow alignment (`ALIGN` 0.08, `FAST_ALIGN` 0.5 beyond 1 EV)
   still runs, so the phone's AE wander does not move the picture. While the phone's AE is
   adjusting, the level is still held.
-- **Diagnostics:** `meterTiming356` reports revision `M9METERTIMING413`, `realignOnSettle`,
-  `settleRealigns` and `outsideEv` (user EV plus the brightness decision).
+- **Diagnostics:** `meterTiming356` keeps revision `M9METERTIMING358` (the installer check
+  requires it from 3.58 on) and adds `levelRevision` (`M9METERLEVEL413` for colour, null for
+  Monochrom), `realignOnSettle`, `settleRealigns` and `outsideEv` (user EV plus the brightness
+  decision).
+- **Installer check:** `patches/exactperf1a/package.py` requires `M9METERLEVEL413`,
+  `settleRealigns` and `realignOnSettle` in the app from 4.13 on.
 - **Version:** 4.13-meter-level, version code 27413.
 
 ## What does not change

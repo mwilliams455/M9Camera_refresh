@@ -331,6 +331,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         assert b'M9PHASENOISEPERF1D_DYNAMIC_EXACT' in dex
     if version_number(version) >= 396:
         assert b'm9cam.m10r.primary_timing.v1' in dex, 'M10-R timing exporter missing'
+    if version_number(version) >= 413:
+        # 4.13: M9 colour meter timing matches the plan once the phone's AE settles.
+        for marker in (b'M9METERLEVEL413', b'settleRealigns', b'realignOnSettle'):
+            assert marker in dex, marker
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
                    'dynamic_tiles_chunk1', 'AutomaticSubjectSelection',
