@@ -150,6 +150,29 @@ still a visible difference, short of a close match (about ΔE 3). So it fits the
 review camera was set to Medium high saturation, but doesn't prove it. If the reviewer used
 Standard, the data-sheet curves fit worse than today's matrix; if Medium high, better.
 
+## Follow-up: the review camera's contrast setting
+
+Contrast is unknown too. The M9's five contrast levels are firmware tone curves (curve00-04).
+Every contrast level was combined with Standard, Medium high and High saturation, for both
+sensor models. Contrast and lens flare both change how light and dark the patches come out, so
+the flare range was widened (0 to 0.08 of white) until the fit no longer hit its limit, except
+at High contrast, where it stopped at 0.08.
+
+Best median ΔE at each contrast level (the saturation level that gave it in brackets), and how
+well the four grey steps matched:
+
+| Contrast | Data-sheet curves | Single M9 matrix (app today) | Grey steps (ΔE) |
+|---|---|---|---|
+| Low | 6.8 (High) | 8.3 (Standard) | 2.5-2.8 |
+| Medium low | 5.8 (Medium high) | 7.4 (Medium high) | 1.7-2.1 |
+| Standard | **5.7 (Medium high)** | 6.6 (Medium high) | 1.4-1.7 |
+| Medium high | 6.0 (Medium high) | 7.4 (Medium high) | 1.4-1.9 |
+| High | 6.0 (Medium high) | 8.2 (Medium high) | 2.3-2.5 |
+
+No contrast level matches better than Standard. Standard and Medium high also reproduce the
+chart's grey steps best. So contrast does not account for the remaining difference. The closest
+match stays the data-sheet curves at Standard contrast and Medium high saturation, about ΔE 5.7.
+
 ## What this leaves
 
 - The app's M9 processing reproduces real M9 JPEGs from real M9 DNGs (ΔE 0.44 on 11 pairs).
@@ -157,7 +180,7 @@ Standard, the data-sheet curves fit worse than today's matrix; if Medium high, b
   most likely lies outside the sensor model. That rests on one review image and is unverified.
 - Remaining explanations, none confirmed:
   - the review camera's settings (its chart JPEGs carry no metadata). Medium high saturation
-    fits best of those tested;
+    with Standard contrast fits best of all 25 combinations, but leaves about ΔE 5.7;
   - the actual chart against the BabelColor average spectra;
   - the review's lamp against illuminant A.
 - The data-sheet curves are typical values. A particular M9 may differ.
