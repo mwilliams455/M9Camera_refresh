@@ -257,6 +257,8 @@ if __name__ == "__main__":
     # LIVEBIAS414: the live reading moved into the photo renderer's terms.
     if (preview_tests / "M9LiveBias414Test.java").is_file():
         SUITES.update(M9LiveBias414Test=6)
+    if (preview_tests.parent / "M9WhiteBalance415Test.java").is_file():
+        SUITES.update(M9WhiteBalance415Test=7)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
