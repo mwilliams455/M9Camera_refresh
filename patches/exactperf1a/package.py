@@ -228,7 +228,9 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
     if integrated:
         # The released 3.44 shader is the only optical asset changed since the native baseline.
         assert expected[preview_shader] == sha((root / 'app/src/main' / preview_shader).read_bytes())
-        assert expected[preview_shader] == '40f0123d6cf5a00df07ef4c06154cdd0429d639d43b09286148c298c0dd79231'
+        shader_hash = ('20aef985323eea03015506fef1f48ace444b2b2a60f34626340f05490fbbc43a'
+                       if version_number(version) >= 415 else '40f0123d6cf5a00df07ef4c06154cdd0429d639d43b09286148c298c0dd79231')
+        assert expected[preview_shader] == shader_hash
     for name, digest in manifest.items():
         if name in rebuilt:
             assert expected.get(name) not in (None, digest), f'Rebuilt library unchanged: {name}'
@@ -338,6 +340,9 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
     if version_number(version) >= 414:
         # 4.14: the live M9 colour reading is moved into the photo renderer's terms.
         for marker in (b'M9LIVEBIAS414', b'liveBiasEv', b'photoMedianOffsetEv'):
+            assert marker in dex, marker
+    if version_number(version) >= 415:
+        for marker in (b'pref_m9_white_balance', b'FLUORESCENT_1', b'FLUORESCENT_2', b'm9WhiteBalance'):
             assert marker in dex, marker
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
@@ -450,7 +455,7 @@ report = dict(status='PASS', version=version, versionCode=code, sha256=sha(final
 if later:
     report['stage'] = later_stage
 if integrated:
-    report['released344ShaderSha256'] = expected[preview_shader]
+    report['previewShaderSha256' if version_number(version) >= 415 else 'released344ShaderSha256'] = expected[preview_shader]
 if amaze350:
     report['amazePathByAbi'] = {'arm64-v8a': 'M9AMAZESIMD350_PORTABLE_VECTOR', 'armeabi-v7a': 'SCALAR'}
 if jpeg347:
