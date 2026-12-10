@@ -173,6 +173,38 @@ No contrast level matches better than Standard. Standard and Medium high also re
 chart's grey steps best. So contrast does not account for the remaining difference. The closest
 match stays the data-sheet curves at Standard contrast and Medium high saturation, about ΔE 5.7.
 
+## Follow-up: a colour correction fitted to the real chart
+
+The last test added a correction on top of the data-sheet curves, at Standard contrast. It is a
+3x3 matrix on the white-balanced M9 sensor values, with rows summing to 1 so whites and greys
+are unchanged. It was fitted to the real M9 tungsten chart through the app's M9 processing, in
+two linearised rounds, each rendered.
+
+- **Patches used:** only the 11 colour patches that are not clipped in the review JPEG. Clipped
+  patches (orange, yellow green, orange yellow, blue, red, yellow, cyan) can't be trusted as
+  targets.
+- **Overfitting check:** each patch was also scored with a correction fitted without it
+  (leave-one-out), so the "held out" figures measure the correction on colours it never saw.
+
+| Saturation level | No correction | With correction, held out | Correction matrix |
+|---|---|---|---|
+| Medium high | ΔE 5.8 | **ΔE 4.7** (round 1) | rows [1.046 -0.092 0.046], [-0.018 1.036 -0.019], [0.016 0.051 0.933] |
+| Standard | ΔE 9.5 | ΔE 5.1 (round 2) | rows [1.253 -0.222 -0.030], [-0.053 1.109 -0.056], [-0.017 0.011 1.006] |
+
+(Median ΔE over the 11 unclipped colour patches. At Medium high, the second round came out
+slightly worse when rendered, ΔE 5.5 held out, so round 1 is shown. The grey steps stayed
+within ΔE 1.1-3.6 throughout.)
+
+- **Held-out errors are close to the fitted ones,** so the correction isn't simply memorising
+  the patches.
+- **It doesn't reach a close match** (about ΔE 3).
+- **At Standard saturation the correction has to be large:** about 25% more red relative to
+  green. It does much the same job as the Medium high saturation setting.
+- **What a 3x3 can't fix:** foliage and purple stay about 15-25% too weak, dark skin and magenta
+  stay off by ΔE 5-8, and blue flower comes out up to 1.3x too strong.
+- **The only lever left is a per-hue adjustment.** With one photo and 11 usable patches, that
+  would mostly reproduce this one photo, so it was not tried.
+
 ## What this leaves
 
 - The app's M9 processing reproduces real M9 JPEGs from real M9 DNGs (ΔE 0.44 on 11 pairs).
