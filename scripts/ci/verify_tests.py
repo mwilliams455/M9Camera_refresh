@@ -259,6 +259,9 @@ if __name__ == "__main__":
         SUITES.update(M9LiveBias414Test=6)
     if (preview_tests.parent / "M9WhiteBalance415Test.java").is_file():
         SUITES.update(M9WhiteBalance415Test=7)
+    # DATASHEETCOLOUR416: optional M9 data-sheet sensor colour, off by default.
+    if (preview_tests.parent / "render/M9DataSheetColour416Test.java").is_file():
+        SUITES.update(M9DataSheetColour416Test=5)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
