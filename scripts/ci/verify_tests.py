@@ -262,6 +262,9 @@ if __name__ == "__main__":
     # DATASHEETCOLOUR416: optional M9 data-sheet sensor colour, off by default.
     if (preview_tests.parent / "render/M9DataSheetColour416Test.java").is_file():
         SUITES.update(M9DataSheetColour416Test=5)
+    # CHARTCOLOUR417: optional M10-R chart colour, off by default.
+    if (preview_tests.parent.parent / "m10r/M10RChartColour417Test.java").is_file():
+        SUITES.update(M10RChartColour417Test=5)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

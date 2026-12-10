@@ -348,6 +348,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # 4.16: optional M9 data-sheet sensor colour test, off by default.
         for marker in (b'pref_m9_datasheet_colour', b'M9DATASHEET416', b'm9DataSheetColour416'):
             assert marker in dex, marker
+    if version_number(version) >= 417:
+        # 4.17: optional M10-R chart colour test, off by default.
+        for marker in (b'pref_m10r_chart_colour', b'M10RCHARTCOLOUR417', b'm10rChartColour417'):
+            assert marker in dex, marker
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
                    'dynamic_tiles_chunk1', 'AutomaticSubjectSelection',
