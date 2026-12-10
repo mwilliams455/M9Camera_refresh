@@ -1,0 +1,138 @@
+# M9 sensor: Kodak KAF-18500 colour response
+
+Notes on the Leica M9's image sensor and its published colour response, and what a test
+with that response showed about the app's M9 colour. Written 2026-12-10, after stage 4.14.
+
+## The sensor
+
+- **Kodak KAF-18500**, now made by onsemi: a full-frame colour CCD, 5270 x 3516 photoactive
+  pixels, 6.8 µm square pixels, pigmented RGB Bayer filters with microlenses. The M9's DNGs are
+  5212 x 3472, a crop of that area.
+- **Colour variant:** the data sheet lists one colour part, "Special Color", with a sealed
+  IR-absorbing cover glass: Schott **S8612**, 0.8 mm, AR coated. The infrared cut is in
+  the sensor's own cover glass, not in a separate filter.
+- **Peak quantum efficiency** (data sheet Table 8): red 30%, green 45%, blue 40%.
+- **Source:** onsemi data sheet KAF-18500/D, Rev. 2, April 2015 (Semiconductor Components
+  Industries). The copy used was downloaded from Digi-Key
+  (`mm.digikey.com/.../KAF-18500_Rev2_Apr2015.pdf`), sha256
+  `e5dcd2157d8ecfb784e766c4dd53e2c956dea3cb6ae56f21b894bc17d983a4b3`. The PDF itself is not
+  in the repo.
+
+## The curves
+
+Figure 6 of the data sheet, "KAF-18500 Quantum Efficiency with S8612 (IR-cut) with MAR coating
+@ 0.8 mm thickness", is a vector graph. The values below were read from its drawing data, not
+traced by eye. The three peaks match the data sheet's stated 30/45/40%. They are **typical**
+values, not measurements of any particular camera, and they include the cover glass but not
+the lens.
+
+What stands out:
+
+- **Red is narrow and short.** It peaks at 590 nm and is above half its peak only from about
+  580 to 620 nm. It rises steeply from 570 to 590 nm, and the S8612 glass cuts deep red: from
+  660 nm it is below 0.04, about an eighth of its peak.
+- **Red has a second, violet response:** about 0.06-0.07 between 380 and 400 nm, roughly a
+  fifth of its peak. Under tungsten light this is only about 1.5% of the red signal from a
+  white surface, so it matters mainly for violet and purple objects.
+- **Green** peaks at 530 nm, above half its peak from about 500 to 580 nm, and still has
+  0.19-0.26 at 580-590 nm, where red is rising.
+- **Blue** peaks at 480 nm, above half its peak from about 410 to 520 nm.
+- **The two green pixel types** (Figure 7) differ by at most about 0.018 in absolute QE.
+
+Absolute QE, 10 nm steps:
+
+| nm | R | G | B |
+|---:|---:|---:|---:|
+| 350 | 0.026 | 0.017 | 0.017 |
+| 360 | 0.036 | 0.020 | 0.010 |
+| 370 | 0.050 | 0.018 | 0.014 |
+| 380 | 0.061 | 0.026 | 0.033 |
+| 390 | 0.068 | 0.029 | 0.101 |
+| 400 | 0.061 | 0.036 | 0.187 |
+| 410 | 0.045 | 0.039 | 0.236 |
+| 420 | 0.033 | 0.041 | 0.257 |
+| 430 | 0.025 | 0.050 | 0.292 |
+| 440 | 0.020 | 0.061 | 0.321 |
+| 450 | 0.015 | 0.074 | 0.346 |
+| 460 | 0.015 | 0.101 | 0.365 |
+| 470 | 0.018 | 0.155 | 0.396 |
+| 480 | 0.021 | 0.200 | 0.405 |
+| 490 | 0.021 | 0.219 | 0.381 |
+| 500 | 0.025 | 0.272 | 0.340 |
+| 510 | 0.033 | 0.351 | 0.292 |
+| 520 | 0.048 | 0.421 | 0.225 |
+| 530 | 0.058 | 0.450 | 0.160 |
+| 540 | 0.047 | 0.434 | 0.111 |
+| 550 | 0.041 | 0.408 | 0.071 |
+| 560 | 0.042 | 0.372 | 0.050 |
+| 570 | 0.060 | 0.318 | 0.039 |
+| 580 | 0.209 | 0.262 | 0.036 |
+| 590 | 0.298 | 0.193 | 0.031 |
+| 600 | 0.268 | 0.119 | 0.023 |
+| 610 | 0.212 | 0.061 | 0.017 |
+| 620 | 0.158 | 0.033 | 0.010 |
+| 630 | 0.123 | 0.023 | 0.009 |
+| 640 | 0.087 | 0.015 | 0.007 |
+| 650 | 0.061 | 0.010 | 0.005 |
+| 660 | 0.039 | 0.007 | 0.005 |
+| 670 | 0.026 | 0.005 | 0.004 |
+| 680 | 0.015 | 0.005 | 0.002 |
+| 690 | 0.010 | 0.004 | 0.002 |
+| 700 | 0.007 | 0.002 | 0.002 |
+| 710 | 0.004 | 0.002 | 0.001 |
+| 720 | 0.002 | 0.002 | 0.001 |
+| 730 | 0.002 | 0.001 | 0.001 |
+| 740 | 0.001 | 0.001 | 0.001 |
+| 750 | 0.001 | 0.001 | 0.001 |
+| 760 | 0.001 | 0.001 | 0.001 |
+| 770 | 0.001 | 0.001 | 0.001 |
+| 780 | 0.001 | 0.001 | 0.001 |
+| 790 | 0.001 | 0.001 | 0.001 |
+| 800 | 0.001 | 0.001 | 0.001 |
+
+## Test: does the published response explain the app's M9 colour difference?
+
+**No.** This was a pass-or-fail test, and it failed.
+
+Background: in the earlier chart test, the app's M9 colours under tungsten came out about ΔE 8
+from a real M9's ColorChecker JPEG, from the ePhotozine Leica M9 review. That held even with a
+perfectly accurate phone. Most colours came out weaker than the real M9's. The app models the M9
+sensor with one 3x3 matrix, the ColorMatrix pair from the M9's DNGs. The question was whether
+the real sensor's response, from its data sheet, would account for the gap.
+
+Method:
+
+1. Simulate the 24-patch ColorChecker (BabelColor average spectra) under CIE illuminant A, using
+   the data-sheet curves as the M9 sensor.
+2. Feed the result to the app's M9 processing, the part that reproduces real M9 JPEGs from real
+   M9 DNGs, with the tungsten guard off and standard saturation.
+3. Fit white balance, exposure and flare so the greys match the real M9 chart, then compare the
+   18 colour patches.
+4. Do the same with the single-matrix sensor model the app uses now, on the same grid.
+
+| Sensor model under tungsten | Median ΔE vs real M9 | Saturation vs real M9 (median) |
+|---|---|---|
+| Single M9 matrix (app today) | 8.0 | 92% |
+| Data-sheet curves | 10.4 | 85% |
+
+With the data-sheet curves the app's M9 colours move **further** from the real M9 chart, and
+less saturated. This is a property of the curves themselves: read back through the M9 matrix,
+the data-sheet sensor records the chart 4-30% less saturated than the matrix model assumes. The
+largest differences are yellow, yellow-green and green. The best possible single matrix for the
+data-sheet sensor would be about ΔE 3 from exact under tungsten (median), so the single-matrix
+simplification is not the main source of the gap either.
+
+The fluorescent chart from the same review could not be used: the lamp type is unknown, and in
+this run the greys did not fit (grey ΔE about 13, with the fit at the edge of its range).
+
+## What this leaves
+
+- The app's M9 processing reproduces real M9 JPEGs from real M9 DNGs (ΔE 0.44 on 11 pairs).
+  The real M9 chart JPEG is more saturated than either sensor model produces. So the difference
+  most likely lies outside the sensor model. That rests on one review image and is unverified.
+- Remaining explanations, none checked:
+  - the review camera's settings (its chart JPEGs carry no metadata);
+  - the actual chart against the BabelColor average spectra;
+  - the review's lamp against illuminant A.
+- The data-sheet curves are typical values. A particular M9 may differ.
+- Nothing in the app was changed because of this test.
