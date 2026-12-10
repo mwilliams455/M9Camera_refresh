@@ -92,7 +92,9 @@ Absolute QE, 10 nm steps:
 
 ## Test: does the published response explain the app's M9 colour difference?
 
-**No.** This was a pass-or-fail test, and it failed.
+**Not at the M9's Standard saturation setting.** This was a pass-or-fail test, and it failed at
+Standard. See the follow-up below: the result depends on the review camera's unknown saturation
+setting.
 
 Background: in the earlier chart test, the app's M9 colours under tungsten came out about ΔE 8
 from a real M9's ColorChecker JPEG, from the ePhotozine Leica M9 review. That held even with a
@@ -125,13 +127,37 @@ simplification is not the main source of the gap either.
 The fluorescent chart from the same review could not be used: the lamp type is unknown, and in
 this run the greys did not fit (grey ΔE about 13, with the fit at the edge of its range).
 
+## Follow-up: the review camera's saturation setting
+
+The review JPEGs carry no metadata, so the camera's saturation setting is unknown. The app has
+the M9's own five saturation levels (firmware matrices M00-M09), so the same test was repeated
+at the two levels above Standard:
+
+| Saturation level | Single M9 matrix (app today) | Data-sheet curves |
+|---|---|---|
+| Standard | ΔE 8.0, saturation 92% | ΔE 10.4, saturation 85% |
+| Medium high | ΔE 6.6, 106% | **ΔE 5.7, 96%** |
+| High | ΔE 9.1, 116% | ΔE 6.9, 107% |
+
+(Median ΔE over the 18 colour patches. Saturation is the median app/real chroma ratio.
+Medium high and High used a smaller white/exposure/flare grid around the Standard fit; the
+grey match was ΔE 1.4-1.7 in every case.)
+
+The closest match found is the **data-sheet curves at Medium high**: saturation within 4% of
+the real chart. The remaining differences are mostly in blues and cyans, which come out too
+strong (blue sky and blue flower about 1.3x) and with hue shifted by up to 16 degrees. That is
+still a visible difference, short of a close match (about ΔE 3). So it fits the idea that the
+review camera was set to Medium high saturation, but doesn't prove it. If the reviewer used
+Standard, the data-sheet curves fit worse than today's matrix; if Medium high, better.
+
 ## What this leaves
 
 - The app's M9 processing reproduces real M9 JPEGs from real M9 DNGs (ΔE 0.44 on 11 pairs).
   The real M9 chart JPEG is more saturated than either sensor model produces. So the difference
   most likely lies outside the sensor model. That rests on one review image and is unverified.
-- Remaining explanations, none checked:
-  - the review camera's settings (its chart JPEGs carry no metadata);
+- Remaining explanations, none confirmed:
+  - the review camera's settings (its chart JPEGs carry no metadata). Medium high saturation
+    fits best of those tested;
   - the actual chart against the BabelColor average spectra;
   - the review's lamp against illuminant A.
 - The data-sheet curves are typical values. A particular M9 may differ.
