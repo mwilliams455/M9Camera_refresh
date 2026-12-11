@@ -72,15 +72,30 @@ measurement). `MeasuredLV` is Leica's own brightness value, not EV100.
   (about +160 to +300 K, Duv +0.004 to +0.006), so with its own presets photos come out slightly
   warmer and less green than with darktable's. Whether release firmware kept the 0.922 values
   is unknown; darktable's source firmware is unknown too.
-- **Not in the firmware update.** The decrypted M9 1.216 update (hash-checked, see
-  `firmware/README.md`) has no table of these preset gains in any format searched: 16- and 32-bit
-  integers at 16384, 4096, 1024, 10000, 1000 and 65536 scales (gains and camera whites), 32- and
-  64-bit floats, either byte order, either preset set (fw 0.922 or darktable). It does hold the
-  white balance menu text and the Kelvin menu strings (2000 K to 13100 K), and a list of factory
-  data records: FFLAGS, GAINOFS, COLBAL, CCDDATA, PRODTST, CTRLBNR, CCDBNR, CCDNR, CAMNR,
-  AWBCALI, DULOUTP. That points to the colour balance and auto white calibration being stored
-  per camera at the factory, so each M9 would have its own preset gains, and the two sets above
-  may simply be two cameras. Not confirmed by tracing the code.
+- **The firmware's preset table (corrects an earlier note).** `LUTS/WBPARAM` in the M9 1.216
+  update (hash `8f2075…`, first found in `research/detail1a/WB_GAIN_AND_MAPPING.md`) starts its
+  integer block at offset 0x1d4 with a 7-entry preset table: count 7, red gains, green gains
+  (all 16384), blue gains, then nominal temperatures. Order by temperature and the menu text:
+
+  | Preset | Nominal | Table R, B | Read directly | 2009 camera vs table | darktable camera vs table |
+  |---|---|---|---|---|---|
+  | Tungsten | 3000 K | 31841, 32667 | 4099 K, Duv +0.019 | R ×0.722, B ×1.088 | R ×0.680, B ×1.042 |
+  | Fluorescent 1 | 4000 K | 37580, 25913 | 5224 K, +0.021 | – | R ×0.730, B ×1.173 |
+  | Daylight | 5600 K | 42935, 20915 | 6984 K, +0.019 | R ×0.813, B ×1.089 | R ×0.768, B ×1.069 |
+  | Flash | 5500 K | 42685, 21120 | 6875 K, +0.019 | – | R ×0.760, B ×1.033 |
+  | Shade | 8000 K | 46737, 17822 | 9574 K, +0.018 | R ×0.833, B ×1.097 | R ×0.789, B ×1.084 |
+  | Cloudy | 6000 K | 43800, 20170 | 7418 K, +0.019 | – | R ×0.803, B ×1.017 |
+  | Fluorescent 2 | 7000 K | 45502, 18782 | 8496 K, +0.019 | – | R ×0.801, B ×1.211 |
+
+  The table is not what cameras record: used as is it would be far too cool and green. Both
+  cameras' recorded gains are the table scaled in nearly the same pattern (red cut by 17-32%,
+  blue raised by 2-21%), and the 2009 camera's red is 5-6% above the darktable camera's in all
+  three shared presets. That fits a reference table corrected per camera, most likely by the
+  factory records named in the firmware (COLBAL, AWBCALI, GAINOFS). The correction itself is not
+  in the update and is not decoded, so there is no single "M9 preset": the two cameras bracket it.
+  The rest of `WBPARAM` holds a 120-step temperature list (2800-12400 K) with float curves and two
+  file references from a 2008 spectral measurement (`Spektralmessplatz\Messung\SB65`,
+  `SB65_BlackRGBab_mitTint.txt`); not decoded.
 - **Auto white at night.** The two floodlit-tower shots (MeasuredLV −3, auto) got 3470 K. The
   floodlights' real colour is unknown.
 - **Auto white in daylight.** 4800–7000 K, similar to the 11 firmware 1.176 photos.
