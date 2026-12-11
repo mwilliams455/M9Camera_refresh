@@ -273,6 +273,9 @@ if __name__ == "__main__":
     if lamp_tests.is_file():
         # LAMPWHITE420 adds the measured M9 fade and the brightness guard tests.
         SUITES.update(M9LampWhite419Test=12 if "aSunlitWarmSceneIsNotTakenForLampLight" in lamp_tests.read_text() else 10)
+    # KELVINTABLE421: optional M9 firmware Kelvin table for manual Kelvin white balance, off by default.
+    if (preview_tests.parent / "M9KelvinTable421Test.java").is_file():
+        SUITES.update(M9KelvinTable421Test=6)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

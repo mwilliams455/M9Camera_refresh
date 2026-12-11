@@ -369,6 +369,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # 4.20: the lamp white follows the M9's measured fade and keeps bright scenes on the phone's white.
         for marker in (b'M9LAMPWHITE420', b'bright_scene_phone_white', b'sceneEv100'):
             assert marker in dex, marker
+    if version_number(version) >= 421:
+        # 4.21: optional M9 Kelvin table for manual Kelvin white balance, off by default.
+        for marker in (b'pref_m9_kelvin_table', b'M9KELVINTABLE421', b'm9KelvinTable421'):
+            assert marker in dex, marker
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
                    'dynamic_tiles_chunk1', 'AutomaticSubjectSelection',
