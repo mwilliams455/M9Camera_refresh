@@ -377,6 +377,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # 4.22: optional learned phone tint correction for presets and Kelvin values, off by default.
         for marker in (b'pref_m9_phone_tint', b'M9PHONETINT422', b'm9PhoneTint422'):
             assert marker in dex, marker
+    if version_number(version) >= 423:
+        # 4.23: optional M9 oranges turn, off by default.
+        for marker in (b'pref_m9_oranges', b'M9ORANGES423', b'm9Oranges423'):
+            assert marker in dex, marker
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
                    'dynamic_tiles_chunk1', 'AutomaticSubjectSelection',

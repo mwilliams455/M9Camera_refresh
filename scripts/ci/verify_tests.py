@@ -279,6 +279,9 @@ if __name__ == "__main__":
     # PHONETINT422: optional learned phone tint correction for presets and Kelvin values, off by default.
     if (preview_tests.parent / "M9PhoneTint422Test.java").is_file():
         SUITES.update(M9PhoneTint422Test=8)
+    # ORANGES423: optional M9 oranges turn, off by default.
+    if (preview_tests.parent / "render/M9Oranges423Test.java").is_file():
+        SUITES.update(M9Oranges423Test=7)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
