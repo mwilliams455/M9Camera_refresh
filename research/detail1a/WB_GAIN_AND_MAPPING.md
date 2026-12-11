@@ -199,3 +199,64 @@ means a different light: through each sensor and the DNG matrices, 5000 K reads 
 13100 K reads 9902-10427 K, with Duv +0.003 to +0.008. A grey the M9 would render neutral at a given
 setting comes out of the app about b* +5 (a* -1 to -5) at 4000 K and above; below 3500 K the
 difference is within 3 units. No application change in this commit.
+
+## Auto white balance: final limit, and the phone's tint (11 December 2026)
+
+`wb_preset_kelvin_trace.py` (report schema v2) now also checks the last part of the auto white
+routine `0xab7bc`. The estimation stages before it (`0xa9af4` to `0xab1e8`) are not traced.
+
+**Smoothing.** The new estimate is a position pair on the same scale as the presets. It is
+blended with the previous one by a percentage weight. Each frame may move at most 90 positions
+in R and 50 in B.
+
+**Clamp (`0xab3f0`).** Six halfwords at block+0x1dc, copied into the auto white state at +0x152,
+define a polyline (0, 210) -> (150, 125) -> (230, 0). An estimate below it is pushed back onto it,
+then `0xab588` turns the position into gains as for a preset:
+- warmer than R position 150 and below B 125: set to the corner (150, 125);
+- warmer than 150 and below the first segment: R moved onto the segment;
+- cooler than 150 and below the second segment: B raised onto the segment;
+- anything else unchanged.
+
+Through the darktable camera and the M9 DNG matrices:
+
+| Point | Light |
+| --- | --- |
+| (0, 210) | 2235 K, Duv -0.024 |
+| (150, 125), the corner | 3016 K, Duv +0.001 |
+| (230, 0) | 3357 K, Duv +0.033 |
+
+So the M9's auto white can never choose a light warmer than about 3000 K. Under a 2800 K lamp
+this floor alone leaves about 26 mired of warmth; the real M9 tungsten chart shows about 50, so
+the estimation stage under-corrects as well. The green-side segment only stops very green
+estimates between about 3000 and 3400 K (it allows Duv +0.004 at 3050 K, +0.011 at 3130 K,
++0.03 at 3350 K). Nothing limits tint above about 3400 K, and nothing limits magenta at all.
+
+**The test phone's tint.** The 4.19 lamp-white grey estimate, read from the RAW and converted
+through the phone's own published colour calibration, gives:
+
+| Photos | Grey estimate | Phone's own auto white |
+| --- | --- | --- |
+| Three lamp-lit room photos | 3243-3375 K, Duv +0.0205 to +0.0207 | 3527-3685 K, Duv +0.017 to +0.021 |
+| Mixed window and lamp light | 4520 K, Duv +0.023 | 4990 K, Duv +0.024 |
+| Window daylight | 7585 K, Duv +0.037 | 7854 K, Duv +0.035 |
+
+The same estimator on the 11 real M9 RAWs, through the M9 DNG matrices, gives Duv -0.003 to
++0.006, and the M9's own chosen whites -0.001 to +0.003. Real daylight and lamps sit within
+about 0.005 of Duv 0.
+
+So this phone's published calibration reads ordinary light about Duv +0.02 to +0.04 too green.
+That is about +60 to +110 on Lightroom's tint scale; the user needed about +69 in Lightroom on
+an earlier room photo. The phone's own auto white agrees with the room's greys in tint within
+about 0.004, so the auto white neutral is not the source.
+
+Presets and Kelvin values are hit hardest, because the app turns their light into gains through
+that same calibration. Under the room lamps, a Kelvin 3300 white leaves a grey at about
+a* -14, b* +27 (yellow-green). With the phone's tint offset removed it would be about a* -1,
+b* +1.
+
+The M9's clamp would not fix this. Above about 3400 K it never limits tint, and the phone's
+error is in its calibration, not in where its auto white lands.
+
+The user's colour meter read the same room at 2750 K, while the phone's calibration puts it at
+3240-3380 K. If the meter is right, the calibration is also off by about 60-80 mired in colour
+temperature. A tint correction alone could not detect or fix that.

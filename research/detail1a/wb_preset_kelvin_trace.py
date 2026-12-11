@@ -3,7 +3,9 @@
 Reads a hash-verified decrypted 1.216 image that the user supplies; nothing from it is written
 to the repository. Disassembles two straight-line BF547 routines that fill the white balance
 objects with constants, rebuilds those objects, and applies the recovered estimate-to-gain
-formula (0xab588) to the preset and Kelvin positions. Prints a JSON report.
+formula (0xab588) to the preset and Kelvin positions. Also checks the auto white balance's
+final step (0xab7bc: temporal smoothing, then the position clamp 0xab3f0) and reports the
+clamp's boundary. Prints a JSON report.
 """
 from pathlib import Path
 import argparse
@@ -21,6 +23,8 @@ from m9_sharpness_gateb_control_trace import FW_SHA, BF_SHA, walk
 BASE = 0x20000                      # BF547 runtime address = file offset + 0x20000
 FALLBACK_REFS = (0xabd08, 0xabd78)  # writes the 16-byte reference pair when the stored record fails
 PARAMS = (0xabd78, 0xafa22)         # writes the parameter block at object+0x4300
+AUTO = (0xab7bc, 0xaba68)           # auto white balance: copies the clamp, smooths, clamps, gains
+CLAMP = (0xab3f0, 0xab588)          # clamps the auto white position to a two-segment boundary
 # Preset jump table at 0xf10a4 (dispatch 0xaba68, mode 1): slot -> (R position, B position) offsets.
 SLOTS = {'Daylight': (0x1f2, 0x200), 'Cloudy': (0x1f8, 0x206), 'Shade': (0x1f6, 0x204),
          'Tungsten': (0x1ec, 0x1fa), 'Fluorescent 1': (0x1ee, 0x1fc),
@@ -125,11 +129,29 @@ def main():
     kelvin = [dict(menu=k, position=[h(0xd6 + 2 * i), h(0x156 + 2 * i)],
                    fallback_neutral_rg_bg=neutral(h(0xd6 + 2 * i), h(0x156 + 2 * i)))
               for i, k in enumerate(kelvin_steps())]
-    report = dict(schema='m9.wb_preset_kelvin_trace.v1', firmware_sha256=FW_SHA, bf547_sha256=BF_SHA,
+    # Auto white: 0xab7bc copies six halfwords at block+0x1dc into its state (+0x152..+0x15d),
+    # blends the new estimate with the previous one (percent weight), limits each step to
+    # 90 (R) and 50 (B) positions, then 0xab3f0 pushes any estimate below the polyline
+    # (c0, c1) -> (c2, c3) -> (c4, c5) back onto it before 0xab588 turns it into gains.
+    auto = disassemble(a.objdump, bf, *AUTO)
+    for src, dst in zip(range(0x1dc, 0x1e8), range(0x152, 0x15e)):
+        assert f'R{0 if src % 2 else 1} = B[P4 + {src:#x}] (Z)' in auto, src
+        assert f'B[P5 + {dst:#x}] = R0' in auto, dst
+    for limit in ('R3 = 0x5a (X)', 'R3 = 0x32 (X)'):
+        assert limit in auto, limit
+    assert 'CALL 0x0xab3f0' in auto and 'CALL 0x0xab588' in auto
+    clamp = disassemble(a.objdump, bf, *CLAMP)
+    for off in range(0x152, 0x15e):
+        assert any(f'B[P5 + {off:#x}] (Z)' in ins for ins in clamp), off
+    auto_clamp = [h(o) for o in range(0x1dc, 0x1e8, 2)]
+    auto_clamp_points = [auto_clamp[0:2], auto_clamp[2:4], auto_clamp[4:6]]
+    report = dict(schema='m9.wb_preset_kelvin_trace.v2', firmware_sha256=FW_SHA, bf547_sha256=BF_SHA,
                   reference_positions=dict(r=[c1, c2], b=[c3, c4]),
                   fallback_reference_record=list(refs),
                   fallback_reference_neutrals=dict(a=[ra / 4096, ba / 4096], b=[rb / 4096, bb / 4096]),
                   presets=presets, kelvin=kelvin,
+                  auto_white=dict(step_limit_positions=dict(r=90, b=50), clamp_polyline=auto_clamp_points,
+                                  clamp_polyline_fallback_neutral_rg_bg=[neutral(*v) for v in auto_clamp_points]),
                   line_fit_max_error=dict(darktable_camera=fit_err(darktable), lenstip_2009_camera=fit_err(lenstip)))
     print(json.dumps(report, indent=1))
 
