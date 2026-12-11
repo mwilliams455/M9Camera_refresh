@@ -285,6 +285,9 @@ if __name__ == "__main__":
     # AUTOWHITE424: optional M9 auto white estimator, off by default.
     if (preview_tests.parent / "render/M9AutoWhite424Test.java").is_file():
         SUITES.update(M9AutoWhite424Test=11)
+    # AUTOSET425: lamp white self-check and the one-time auto white setup.
+    if (preview_tests.parent / "render/M9LampCheck425Test.java").is_file():
+        SUITES.update(M9LampCheck425Test=7)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

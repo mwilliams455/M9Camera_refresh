@@ -388,6 +388,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # 4.24: optional M9 auto white estimator (firmware 1.216), off by default.
         for marker in (b'pref_m9_auto_white', b'M9AUTOWHITE424', b'm9AutoWhite424'):
             assert marker in dex, marker
+    if version_number(version) >= 425:
+        # 4.25: lamp white self-check, and a one-time return to auto white with the lamp white on.
+        for marker in (b'M9LAMPCHECK425', b'estimate_cooler_than_phone', b'm9_auto_set425', b'selfCheck425'):
+            assert marker in dex, marker
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
                    'dynamic_tiles_chunk1', 'AutomaticSubjectSelection',
