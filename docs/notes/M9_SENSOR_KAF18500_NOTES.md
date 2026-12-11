@@ -217,3 +217,43 @@ within ΔE 1.1-3.6 throughout.)
   - the review's lamp against illuminant A.
 - The data-sheet curves are typical values. A particular M9 may differ.
 - Nothing in the app was changed because of this test.
+
+## Tungsten guard on top of the 4.16 switch (11 December 2026)
+
+The 4.16 correction was fitted with the tungsten guard off. This test adds the guard on the same
+simulated tungsten chart, rendered through the M9 code shipped in 4.17 (identical to 4.16),
+with the data-sheet sensor and correction on and Medium high saturation. The guard ran at weight
+0.996: the scene white read 3250 K. An idealised phone was assumed, as in the earlier tests.
+The switch-on, Standard contrast, guard-off render was byte-identical to the 4.16 result.
+
+Median ΔE76 over the 11 unclipped colour patches, against the real M9 tungsten chart:
+
+| Contrast | White | Guard off | Guard on |
+|---|---|---|---|
+| Standard | fixed (4.16 fit) | 5.00 | 6.30 |
+| Standard | re-matched to the greys for each case | 4.48 | 5.94 |
+| Medium high | fixed (4.16 fit) | 6.85 | 7.70 |
+| Medium high | re-matched to the greys for each case | 7.61 | 6.68 (all 18 patches: 6.16 off, 6.92 on; ΔE00 4.17 off, 4.04 on) |
+
+What the guard changes, whichever white is used:
+
+- skin hue turns 8-9° towards red (dark skin, light skin, orange, orange yellow);
+- yellows, greens and yellow green lose 13-20% chroma, foliage 22%, bluish green 14%;
+- blues, purples and magenta are unchanged.
+
+Against the real chart:
+
+- At Standard contrast, the setting the correction was fitted at, the guard takes the colours
+  further from the real M9.
+- At Medium high contrast it is roughly even overall. Medium high contrast adds about 8% chroma,
+  and the guard takes that back in skin and reds, while yellows, greens and foliage, already too
+  weak, lose more.
+- Dark skin is too red with the guard off (hue 38-42° against the real M9's 54°), and the guard
+  turns it further (31-34°).
+- Light skin hue depends on the white match by about 5-9°: guard off 40-46°, guard on 31-38°,
+  real M9 39°.
+
+Limits: one review image of unknown settings; idealised phone, so this doesn't show whether the
+phone itself still needs the guard under warm light; in the user's room the phone reads about
+3250-3700 K, where the guard runs at roughly 0.6-1.0. Nothing in the app was changed because of
+this test.
