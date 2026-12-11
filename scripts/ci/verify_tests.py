@@ -265,6 +265,9 @@ if __name__ == "__main__":
     # CHARTCOLOUR417: optional M10-R chart colour, off by default.
     if (preview_tests.parent.parent / "m10r/M10RChartColour417Test.java").is_file():
         SUITES.update(M10RChartColour417Test=5)
+    # GOLDENBROWNS418: optional M9 golden-browns adjustment, off by default.
+    if (preview_tests.parent / "render/M9GoldenBrowns418Test.java").is_file():
+        SUITES.update(M9GoldenBrowns418Test=7)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

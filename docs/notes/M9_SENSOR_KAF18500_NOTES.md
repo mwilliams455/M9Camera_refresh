@@ -292,3 +292,31 @@ Agreement with the ePhotozine tungsten chart:
   ePhotozine photo, possibly a Lightroom conversion; it cannot be checked.
 
 Only the dark skin difference is seen in both independent photos. Nothing in the app was changed.
+
+## Golden browns test switch (4.18, 11 December 2026)
+
+The one difference both real M9 charts share, dark skin rendered more golden, is now an optional
+switch, **Golden browns (test)**, off by default. It turns the shared chroma of each pixel pair
+towards yellow by up to 14° in the encoded BT.601 Cb/Cr plane, only for dark (pair luma up to
+90, gone by 125), moderately coloured (chroma radius 24-38, none below 16 or from 55)
+skin and brown hues (Cb/Cr angle 105-135°, gone below 90° and from 155°). Luma is unchanged.
+See `patches/goldenbrowns418/README.md`.
+
+Rendered through the 4.18 code with the sensor colour switch on and Medium high saturation:
+
+| Chart and settings | Dark skin hue off → on (real M9) | Dark skin ΔE76 off → on |
+|---|---|---|
+| ePhotozine tungsten, Medium high contrast, guard on | 34° → 52° (54°) | 12.0 → 6.3 |
+| ePhotozine tungsten, Medium high contrast, guard off | 41° → 57° (54°) | 9.1 → 6.4 |
+| ePhotozine tungsten, Standard contrast, guard off | 42° → 59° (54°) | 7.4 → 4.9 |
+| LeicaRumors D50, Medium high contrast | 43° → 64° (65°) | 15.1 → 13.4 |
+| LeicaRumors D50, Standard contrast | 46° → 66° (65°) | 14.8 → 14.1 |
+| LeicaRumors D65, Medium high contrast | 43° → 63° (65°) | 13.0 → 11.6 |
+
+No other patch moved by 0.5 ΔE or more. On the LeicaRumors chart the remaining dark skin
+difference is mostly chroma (the real patch is much paler, C* 16.6 against 26-29), which the
+switch does not change because the two charts disagree on it.
+
+The first design also turned the warm greys of the tungsten render (chroma radius 12-14 at
+about 130°) by up to 5 ΔE, which would have shifted shadows in warm light. The chroma floor of
+16 was added to leave them alone.
