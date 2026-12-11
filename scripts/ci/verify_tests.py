@@ -282,6 +282,9 @@ if __name__ == "__main__":
     # ORANGES423: optional M9 oranges turn, off by default.
     if (preview_tests.parent / "render/M9Oranges423Test.java").is_file():
         SUITES.update(M9Oranges423Test=7)
+    # AUTOWHITE424: optional M9 auto white estimator, off by default.
+    if (preview_tests.parent / "render/M9AutoWhite424Test.java").is_file():
+        SUITES.update(M9AutoWhite424Test=11)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

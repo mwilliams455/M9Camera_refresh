@@ -384,6 +384,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # 4.23: optional M9 oranges turn, off by default.
         for marker in (b'pref_m9_oranges', b'M9ORANGES423', b'm9Oranges423'):
             assert marker in dex, marker
+    if version_number(version) >= 424:
+        # 4.24: optional M9 auto white estimator (firmware 1.216), off by default.
+        for marker in (b'pref_m9_auto_white', b'M9AUTOWHITE424', b'm9AutoWhite424'):
+            assert marker in dex, marker
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
                    'dynamic_tiles_chunk1', 'AutomaticSubjectSelection',
