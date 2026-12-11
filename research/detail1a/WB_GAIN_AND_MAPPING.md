@@ -203,7 +203,8 @@ difference is within 3 units. No application change in this commit.
 ## Auto white balance: final limit, and the phone's tint (11 December 2026)
 
 `wb_preset_kelvin_trace.py` (report schema v2) now also checks the last part of the auto white
-routine `0xab7bc`. The estimation stages before it (`0xa9af4` to `0xab1e8`) are not traced.
+routine `0xab7bc`. The estimation stages before it (`0xa9af4` to `0xab1e8`) are traced in
+"Auto white balance: the estimator" below.
 
 **Smoothing.** The new estimate is a position pair on the same scale as the presets. It is
 blended with the previous one by a percentage weight. Each frame may move at most 90 positions
@@ -260,3 +261,99 @@ error is in its calibration, not in where its auto white lands.
 The user's colour meter read the same room at 2750 K, while the phone's calibration puts it at
 3240-3380 K. If the meter is right, the calibration is also off by about 60-80 mired in colour
 temperature. A tint correction alone could not detect or fix that.
+
+## Auto white balance: the estimator (11 December 2026)
+
+`wb_auto_estimator.py` (report schema `m9.wb_auto_estimator.v1`) models the eleven estimation
+stages of `0xab7bc` and the steps after them, rebuilding every table from the user's own firmware
+file. The caller (`0xaba68`, mode 0) passes 600 blocks of camera R, G, B means.
+
+**Stages.**
+
+1. `0xa9af4`: a block is left out if any channel is at or below a dark threshold (100, 300 or 500
+   by an exposure index) or above 13499.
+2. `0xa9c14`: each block's R/G and B/G become a position on the preset scale, through the camera's
+   two reference whites (the same line `0xab588` uses for presets).
+3. `0xa9ef4`: a zone map at block+0x208 (50 R bins, 325 cells) gives each block a class.
+   Along the locus: 1 lamp (about 2600-3200 K), 6 (3500-5000 K, with Daylight, Flash and
+   Fluorescent 2), 8 (6000-11000 K, Cloudy and Shade), 11 (12500 K), 13 (2500 K edge). Below the
+   locus (green): 3, 4, 5, 7. Above it (blue, magenta): 9, 10, 12. Class 0: outside every zone.
+4. `0xaa1a4`: a brightness weight per class from the scene Bv (APEX, 1/256 EV). Normally Bv is a
+   value the caller passes (header+0x21, presumably the metered Bv). When a header flag
+   (+0x1e) is 1, Bv is Av + Tv - Sv instead, and the difference from header+0x21 is kept for
+   step 11. The flag is most likely the flash case (see step 11); this is inferred, not traced.
+
+   | Class | Peak | Rises over | Full to | Gone by | Then |
+   | --- | --- | --- | --- | --- | --- |
+   | 1 lamp | 50 | -10 to -9 | Bv 2 | Bv 3.5 | -40 to 0 over Bv 7-8.5, -40 above |
+   | 3 | 40 | -10 to -9 | 2 | 3.5 | -40 to 0 over 4-5.5, -40 above |
+   | 6 | 80 | Bv 6 to 8 | 20 | 21 | 0 |
+   | 5, 7 | 40 | -10 to -9 | 2 | 4 | -50 to 0 over 4.5-6.5, -50 above |
+   | 8 | 60 | Bv 2.5 to 4.5 | 6 | 9 | 0 |
+   | 9 | 40 | -10 to -9 | 1.5 | 3.5 | -40 to 0 over 7-8.5, -40 above |
+   | 10 and others | 30 | -10 to -9 | 4.5 | 6.5 | -40 to 0 over 7-8.5, -40 above |
+
+   The last segment is literal: the code computes end - (Bv - b4) x end / (b5 - b4), so the weight
+   jumps back to the end value above b5. It reads like a slip for a ramp from 0 to the end value;
+   it only matters in very bright scenes, where lamp-type classes are pushed down either way.
+   So lamp-coloured blocks count only in dim scenes, and 3500-5000 K blocks only from about Bv 6.
+5. `0xaa368` (stage 5 for class 0, then stage 6 for each class): the mean position of a class's
+   blocks. With 1-10 blocks it is blended with the class's default position, (10 - n) : n; with
+   none, the default. Class 9 always uses its default (290, 360). Defaults: class 1 (115, 120),
+   3 (215, 115), 4 (280, 140), 5 (255, 160), 6 (270, 220), 7 (315, 210), 8 (310, 300),
+   9 (290, 360), 10 (230, 330).
+6. `0xaa5a0`: each class's share of the blocks, in percent.
+7. `0xaa7f8`: an area weight from each share: rising to 20 at 35 %, then steeply to 120 at 100 %.
+8. `0xaa974`: a fixed mix of the area weights adjusts each weighted class. For example the lamp
+   class loses 2 x (8 + 10) + 4 x 9 + 3 x 11 + 4 + 7 and gains 13: blue and cool blocks count
+   against lamp light. The 6000-11000 K class gains from 3500-5000 K, green (4) and 12500 K blocks.
+9. `0xaab6c`: each class's final weight is its brightness weight plus its area weight and
+   adjustment (half the brightness weight when that sum is negative), floored at 0.
+10. `0xaaf64`: the estimate is the weighted mean of the class means of classes 1, 3, 5, 6, 7, 8,
+    9 and 10. With every weight 0 it is class 6's default, (270, 220).
+11. `0xab1e8`: the share of usable blocks outside every zone. From 80 % to 90 % the estimate is
+    pulled up to 50 % towards those blocks' mean, by at most 90 (R) and 50 (B) positions.
+    When the header flag is 1 (`0xab2b0`), this is replaced by a pull towards the Flash preset
+    position (271, 245): 20 % when Av + Tv - Sv is less than 1 EV above header+0x21, rising to
+    100 % at 7 EV. Because it pulls towards the Flash preset, this is most likely the flash path.
+
+Then come the smoothing between live frames, the clamp `0xab3f0` and `0xab588`, as above.
+
+**Check on real M9 photos.** The 11 real M9 DNGs (firmware 1.176, Bv 4.8-7.9, no flash), cut into
+30 x 20 blocks, through the model with the firmware's fallback reference record:
+
+| Photo | M9's own choice | Model | Difference | Grey estimate (4.19) |
+| --- | --- | --- | --- | --- |
+| yl1000842 | 6994 K | 7009 K | 0 mired | -50 mired |
+| yl1000859 | 5613 K | 6141 K | -15 | +21 |
+| yl1000862 | 5192 K | 5250 K | -2 | +2 |
+| yl1000870 (brick wall) | 4561 K | 6097 K | -55 | +116 |
+| yl1000872 | 6349 K | 6613 K | -6 | +84 |
+| yl1000876 | 7231 K | 7106 K | +2 | -19 |
+| yl1000880 | 7024 K | 6528 K | +11 | +11 |
+| yl1000886 | 7181 K | 6811 K | +8 | +14 |
+| yl1000887 | 5935 K | 6037 K | -3 | -10 |
+| yl1000892 | 7564 K | 7732 K | -3 | -14 |
+| yl1000896 | 7205 K | 6986 K | +4 | -22 |
+
+Median miss 4 mired (grey estimate 19), and tint within about 0.004 Duv. So the decode is right in
+daylight. The brick wall had 79 % of its blocks outside every zone, just under the 80 % at which
+stage 11 starts to pull towards them; at about 25 % pull the model gives (250, 268) against the
+M9's (248, 229). A different calibration record or block layout could put that camera over the
+threshold; this is not proven.
+
+Not checked: lamp light (no real M9 RAW under lamps is available), flash, smoothing, and each
+camera's own calibration record.
+
+**What a phone port would need.**
+
+1. 30 x 20 block means from the phone's RAW (photo) or its RAW-derived live estimate (as the 4.19
+   lamp white already reads).
+2. Each block turned into M9 camera R/G and B/G: phone RGB to XYZ through the phone's own
+   calibration, then XYZ to M9 RGB through the M9 matrices. The phone's tint error (about +0.02
+   Duv on the test phone) moves blocks towards the green classes, which change the weights; the
+   4.22 learned lean would have to be removed from the blocks first.
+3. Bv from the phone's exposure (ISO, time, aperture). Phones' ISO can be about 1 EV apart, which
+   moves the brightness weights.
+4. The estimator, then the M9 position turned into a light (through the M9 matrices) and that
+   light into the phone's gains, as presets already are.
