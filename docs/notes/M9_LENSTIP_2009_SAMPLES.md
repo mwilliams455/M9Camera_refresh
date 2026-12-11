@@ -93,6 +93,9 @@ measurement). `MeasuredLV` is Leica's own brightness value, not EV100.
   three shared presets. That fits a reference table corrected per camera, most likely by the
   factory records named in the firmware (COLBAL, AWBCALI, GAINOFS). The correction itself is not
   in the update and is not decoded, so there is no single "M9 preset": the two cameras bracket it.
+  The preset path does not read this table at all: it is traced in
+  `research/detail1a/WB_GAIN_AND_MAPPING.md` ("Preset and Kelvin white balance"), where one
+  formula with each camera's two stored reference whites reproduces both cameras' presets.
   The rest of `WBPARAM` holds a 120-step temperature list (2800-12400 K) with float curves and two
   file references from a 2008 spectral measurement (`Spektralmessplatz\Messung\SB65`,
   `SB65_BlackRGBab_mitTint.txt`); not decoded.

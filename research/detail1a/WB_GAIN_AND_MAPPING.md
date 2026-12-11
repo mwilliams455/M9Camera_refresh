@@ -152,3 +152,50 @@ python3 research/detail1a/wb_mapping_replay.py \
   --header /absolute/path/m9_sharp_fulliso_bank.h \
   --out /absolute/path/wb_mapping
 ```
+
+## Preset and Kelvin white balance (11 December 2026)
+
+Traced in BF547 with a Blackfin objdump; `wb_preset_kelvin_trace.py` re-derives every number
+below from a hash-verified decrypted 1.216 image and writes nothing from it to the repository.
+
+**Formula.** The dispatch at `0xaba68` reads mode from packet+0x19. Mode 1 is a preset: the index
+at packet+0x1b (0-6) selects one of seven jump targets (table at `0xf10a4`), each loading two
+16-bit *positions* from the parameter object; mode 3 is a Kelvin value: the index at packet+0x1a
+loads its two positions from two 64-entry tables. Both then call `0xab588`, which is a per-channel
+straight line through the camera's two **reference whites**:
+
+    R/G = rb + (vR - 185) * (ra - rb) / (300 - 185)
+    B/G = bb + (vB - 149) * (ba - bb) / (280 - 149)        (Q12, then gain = 2^26 / value)
+
+`ra, ba` and `rb, bb` are this camera's own raw R/G and B/G under two reference lights, read from
+a 16-byte record at object+0x42f0 (`0xafeca` loads it from the camera's stored record; if that
+fails `0xabd08` writes a fallback). The positions and the 300/185/280/149 reference positions are
+constants written by `0xabd78` into object+0x4300; they do not come from `LUTS/WBPARAM`, whose
+7-entry table (see `docs/notes/M9_LENSTIP_2009_SAMPLES.md`) is not read on this path.
+
+**Positions.** Tungsten (116, 114), Fluorescent 1 (214, 142), Flash (271, 245), Daylight (276, 236),
+Fluorescent 2 (305, 230), Cloudy (295, 268), Shade (308, 292). Kelvin: 63 menu steps,
+2000 K (-71, 55) ... 2800 K (109, 111), 4000 K (220, 176), 5400 K (274, 233), 5600 K (279, 240),
+7400 K (308, 290), 13100 K (337, 364). On the camera each preset therefore equals a Kelvin setting:
+Tungsten about 2850 K, Daylight about 5500 K, Cloudy about 6450 K, Shade about 7500 K.
+
+**Check against real cameras.** With these positions, one straight line per channel reproduces all
+seven presets of the darktable M9 (largest error 0.00013 in R/G or B/G) and the three presets of the
+2009 LensTip M9 on pre-release firmware 0.922 (0.0002). The two cameras differ only in their
+reference whites, so preset gains are per camera by design:
+
+| Reference whites (R/G, B/G) | Light a (300, 280) | Light b (185, 149) |
+| --- | --- | --- |
+| Firmware fallback record | 0.446, 0.806 | 0.627, 0.528 |
+| darktable camera (fitted) | 0.458, 0.824 | 0.645, 0.554 |
+| 2009 LensTip camera (fitted) | 0.433, 0.812 | 0.608, 0.535 |
+
+Through the M9 DNG matrices, the fallback record's two lights read 6160 K and 3423 K (Duv +0.005).
+
+**What the app does now.** Presets come from the darktable camera, so they are exactly one real
+M9 (within the two cameras' spread; the fallback record would move them by Duv +0.0035, a* +2 to +3
+on a grey). Kelvin settings use the Planckian locus at the label. On the camera, the same label
+means a different light: through each sensor and the DNG matrices, 5000 K reads 4655-4886 K and
+13100 K reads 9902-10427 K, with Duv +0.003 to +0.008. A grey the M9 would render neutral at a given
+setting comes out of the app about b* +5 (a* -1 to -5) at 4000 K and above; below 3500 K the
+difference is within 3 units. No application change in this commit.
