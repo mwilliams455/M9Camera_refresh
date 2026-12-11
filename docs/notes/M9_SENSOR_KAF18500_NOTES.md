@@ -257,3 +257,38 @@ Limits: one review image of unknown settings; idealised phone, so this doesn't s
 phone itself still needs the guard under warm light; in the user's room the phone reads about
 3250-3700 K, where the guard runs at roughly 0.6-1.0. Nothing in the app was changed because of
 this test.
+
+## Second real M9 chart: LeicaRumors, April 2012
+
+Source: "Quick Leica M9 vs. Fuji X-Pro1 image comparison" (leicarumors.com, 11 April 2012), the
+image labelled "Leica M9" in its Colors section, `Leica-M9-f2.8-color-test.jpg`
+(sha256 e9a29579…e1f6e, 1200x799). The article gives ISO 200, f/2.8, 1/30 s. The file has no
+metadata, so the light, the JPEG settings and whether it is an in-camera JPEG or a Lightroom
+conversion are unknown. No patch is clipped. The chart stands rotated by 90°.
+
+Method: the BabelColor average ColorChecker simulated under D50 and D65 through the M9 code
+shipped in 4.17, with the white, exposure and flare fitted to the real greys (grey ΔE76 1.0-1.2
+at Standard contrast).
+
+| App setting | Median ΔE76 (18 colours) | ΔE00 | App chroma / real |
+|---|---|---|---|
+| Switch off, Standard saturation | 9.7-10.3 | 5.1-5.5 | 1.16-1.19 |
+| Switch off, Medium high | 14.5-15.9 | 6.3 | 1.33-1.38 |
+| Switch on, Medium high | 11.8-12.5 | 6.1-6.8 | 1.19-1.22 |
+
+Agreement with the ePhotozine tungsten chart:
+
+- **Dark skin agrees.** Both real M9 photos render dark skin more golden than the app: here hue
+  65° against the true chart colour's 46°; the app is 7-8° redder with the switch off and 19°
+  redder with it on. On the ePhotozine chart the switch-on app was 12-14° redder.
+- **Foliage does not.** Here the real M9 foliage is richer than the true colour (C* 34.6 against
+  25.5), as on the ePhotozine chart, but the app under daylight is as rich or richer (ratio
+  1.14-1.19).
+- **Overall saturation is the opposite.** This photo is slightly less saturated than the true
+  chart colours (median 0.94) and the app is 16-22% stronger than it; the ePhotozine chart was
+  stronger than the app. Light skin here is very pale (C* 12 against 25).
+- This photo also turns warm colours 15-20° towards yellow (orange 78° against 58°, orange
+  yellow 94° against 74°) and blues towards purple. That suggests different processing from the
+  ePhotozine photo, possibly a Lightroom conversion; it cannot be checked.
+
+Only the dark skin difference is seen in both independent photos. Nothing in the app was changed.
