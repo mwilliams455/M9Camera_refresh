@@ -373,6 +373,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # 4.21: optional M9 Kelvin table for manual Kelvin white balance, off by default.
         for marker in (b'pref_m9_kelvin_table', b'M9KELVINTABLE421', b'm9KelvinTable421'):
             assert marker in dex, marker
+    if version_number(version) >= 422:
+        # 4.22: optional learned phone tint correction for presets and Kelvin values, off by default.
+        for marker in (b'pref_m9_phone_tint', b'M9PHONETINT422', b'm9PhoneTint422'):
+            assert marker in dex, marker
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
                    'dynamic_tiles_chunk1', 'AutomaticSubjectSelection',

@@ -276,6 +276,9 @@ if __name__ == "__main__":
     # KELVINTABLE421: optional M9 firmware Kelvin table for manual Kelvin white balance, off by default.
     if (preview_tests.parent / "M9KelvinTable421Test.java").is_file():
         SUITES.update(M9KelvinTable421Test=6)
+    # PHONETINT422: optional learned phone tint correction for presets and Kelvin values, off by default.
+    if (preview_tests.parent / "M9PhoneTint422Test.java").is_file():
+        SUITES.update(M9PhoneTint422Test=8)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
