@@ -268,6 +268,9 @@ if __name__ == "__main__":
     # GOLDENBROWNS418: optional M9 golden-browns adjustment, off by default.
     if (preview_tests.parent / "render/M9GoldenBrowns418Test.java").is_file():
         SUITES.update(M9GoldenBrowns418Test=7)
+    # LAMPWHITE419: optional M9 lamp white for auto white balance, off by default.
+    if (preview_tests.parent / "render/M9LampWhite419Test.java").is_file():
+        SUITES.update(M9LampWhite419Test=10)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

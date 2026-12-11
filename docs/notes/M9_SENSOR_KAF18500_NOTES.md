@@ -320,3 +320,32 @@ switch does not change because the two charts disagree on it.
 The first design also turned the warm greys of the tungsten render (chroma radius 12-14 at
 about 130°) by up to 5 ΔE, which would have shifted shadows in warm light. The chroma floor of
 16 was added to leave them alone.
+
+## Lamp white test switch (4.19, 11 December 2026)
+
+See `patches/lampwhite419/README.md`.
+
+Under lamps, auto white balance used the phone's reported white, which rendered the user's room
+with a yellow-green cast. The only real M9 photo under lamp light, the ePhotozine tungsten
+chart, kept a mild orange warmth: its mid and dark greys sit at about a* +4.4, b* +10. The
+11 real M9 daylight JPEGs (auto white balance) keep whites close to neutral.
+
+Three of the user's RAWs from one room, rendered through the 4.19 code with the sensor colour
+and golden browns switches on, guard off, Standard contrast, Medium high saturation. The whites
+are the room's white and grey objects, as ΔE76 from that M9 lamp-light grey:
+
+| Photo | Estimate (phone calibration) | Weight | Phone's white | Lamp white |
+|---|---|---|---|---|
+| 06:38 | 3240 K | 0.997 | 4.6 | 2.5 |
+| 08:17 | 3336 K | 0.970 | 10.0 | 0.9 |
+| 08:22 | 3377 K | 0.949 | 11.7 | 3.5 |
+
+- The estimate, read from the RAW alone, was within about 5% of the white objects in all three
+  photos; the phone's white was 5-8% off in red and 12-28% off in blue.
+- The keep ratio (R ×1.1603, B ×0.8754) was fitted on these same three photos, so they are
+  where it should look best.
+- Blue wall: teal-green to near grey or blue-grey. Yellows: chroma 51 against 73 (chair) and
+  61 against 77 (toy). Skin: hue 50-51° against 61-62° with the phone's white; the real M9
+  dark skin patch is 54°. Reds unchanged. Fur lit by a screen came out pinkish in one photo.
+- Golden browns was not re-tuned: under this white skin lands 3-4° short of the real M9, on
+  the chart it lands 5° past it.
