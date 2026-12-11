@@ -72,6 +72,15 @@ measurement). `MeasuredLV` is Leica's own brightness value, not EV100.
   (about +160 to +300 K, Duv +0.004 to +0.006), so with its own presets photos come out slightly
   warmer and less green than with darktable's. Whether release firmware kept the 0.922 values
   is unknown; darktable's source firmware is unknown too.
+- **Not in the firmware update.** The decrypted M9 1.216 update (hash-checked, see
+  `firmware/README.md`) has no table of these preset gains in any format searched: 16- and 32-bit
+  integers at 16384, 4096, 1024, 10000, 1000 and 65536 scales (gains and camera whites), 32- and
+  64-bit floats, either byte order, either preset set (fw 0.922 or darktable). It does hold the
+  white balance menu text and the Kelvin menu strings (2000 K to 13100 K), and a list of factory
+  data records: FFLAGS, GAINOFS, COLBAL, CCDDATA, PRODTST, CTRLBNR, CCDBNR, CCDNR, CAMNR,
+  AWBCALI, DULOUTP. That points to the colour balance and auto white calibration being stored
+  per camera at the factory, so each M9 would have its own preset gains, and the two sets above
+  may simply be two cameras. Not confirmed by tracing the code.
 - **Auto white at night.** The two floodlit-tower shots (MeasuredLV −3, auto) got 3470 K. The
   floodlights' real colour is unknown.
 - **Auto white in daylight.** 4800–7000 K, similar to the 11 firmware 1.176 photos.
