@@ -361,7 +361,13 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
             assert marker in dex, marker
     if version_number(version) >= 419:
         # 4.19: optional M9 lamp-white test, off by default. The live-view shader is unchanged.
-        for marker in (b'pref_m9_lamp_white', b'M9LAMPWHITE419', b'm9LampWhite419'):
+        # 4.20 bumps the revision string to M9LAMPWHITE420 (checked below).
+        for marker in ((b'pref_m9_lamp_white', b'M9LAMPWHITE419', b'm9LampWhite419') if version_number(version) == 419
+                       else (b'pref_m9_lamp_white', b'm9LampWhite419')):
+            assert marker in dex, marker
+    if version_number(version) >= 420:
+        # 4.20: the lamp white follows the M9's measured fade and keeps bright scenes on the phone's white.
+        for marker in (b'M9LAMPWHITE420', b'bright_scene_phone_white', b'sceneEv100'):
             assert marker in dex, marker
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',

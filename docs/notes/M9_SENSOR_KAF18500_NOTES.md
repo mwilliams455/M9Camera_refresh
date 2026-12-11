@@ -349,3 +349,30 @@ are the room's white and grey objects, as ΔE76 from that M9 lamp-light grey:
   dark skin patch is 54°. Reds unchanged. Fur lit by a screen came out pinkish in one photo.
 - Golden browns was not re-tuned: under this white skin lands 3-4° short of the real M9, on
   the chart it lands 5° past it.
+
+## Lamp white fade and brightness guard (4.20, 11 December 2026)
+
+See `patches/lampwhite420/README.md`.
+
+The first 4.19 phone photo (10:15, mixed window and room light) read the light as 4503 K and
+got none of the lamp warmth, because 4.19's fade borrowed the tungsten guard's 4500 K cut-off.
+To replace that cut-off with the M9's own behaviour, the 11 real M9 DNG and JPEG pairs were
+measured: the light from each RAW with the same grey search, the M9's chosen white from the
+DNG's AsShotNeutral, and the leftover cast from the JPEG's near-grey surfaces.
+
+- The M9 left about half of the difference between the light and 6250 K uncorrected:
+  M9 white (mired) = 0.491 × light + 81.4 on 9 photos, residual 11 mired. Leaving one photo
+  out, the slope is 0.38-0.61 and the neutral point 6070-6540 K.
+- Near 5000 K the M9 still left greys warm (b* +6.5 and +0.7); in daylight near neutral
+  (b* +0.6 to +4.3); in shade bluish (b* −2.4 to −15.3).
+- In two photos a sunlit brick wall filled the frame. The grey search read the light as
+  2980 K and 4136 K; the M9 was not fooled (4561 K and 6349 K). Those two were left out of the
+  fit, and they are why 4.20 adds a scene-brightness guard: the M9 photos sit at EV 9.8-12.9,
+  the user's lamp-lit room at EV 2-5.
+
+4.20: weight = clamp(0.51 × (1e6/CCT − 160) / 50, 0, 1) × brightness guard (full at EV 8,
+none at EV 10). The user's three room RAWs are essentially unchanged; the 10:15 photo would get
+about 63% of the warmth (greys about a* +2.8, b* +6.3). That is warmer than the hand-made
+"middle panel" preview (about b* +3.3) the user preferred; the amount now comes from the M9
+data rather than a guess. Shade is left to the phone's white, and orange is not turned.
+

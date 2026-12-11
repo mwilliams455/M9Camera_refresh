@@ -269,8 +269,10 @@ if __name__ == "__main__":
     if (preview_tests.parent / "render/M9GoldenBrowns418Test.java").is_file():
         SUITES.update(M9GoldenBrowns418Test=7)
     # LAMPWHITE419: optional M9 lamp white for auto white balance, off by default.
-    if (preview_tests.parent / "render/M9LampWhite419Test.java").is_file():
-        SUITES.update(M9LampWhite419Test=10)
+    lamp_tests = preview_tests.parent / "render/M9LampWhite419Test.java"
+    if lamp_tests.is_file():
+        # LAMPWHITE420 adds the measured M9 fade and the brightness guard tests.
+        SUITES.update(M9LampWhite419Test=12 if "aSunlitWarmSceneIsNotTakenForLampLight" in lamp_tests.read_text() else 10)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
