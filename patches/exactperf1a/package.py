@@ -228,8 +228,11 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
     if integrated:
         # The released 3.44 shader is the only optical asset changed since the native baseline.
         assert expected[preview_shader] == sha((root / 'app/src/main' / preview_shader).read_bytes())
-        # 4.15 added the M9 white balance presets; 4.18 adds the optional golden browns turn.
-        shader_hash = ('4c0ea2c2e2cefeec92cfe63c68a8aa55e40b3715e5496c047347320f514e378d'
+        # 4.15 added the M9 white balance presets; 4.18 adds the optional golden browns turn;
+        # 4.23 adds the optional oranges turn.
+        shader_hash = ('26454120f8e493c60ed74cf6ba14c4bfa8045e0cb309d719994e1274db6056b9'
+                       if version_number(version) >= 423 else
+                       '4c0ea2c2e2cefeec92cfe63c68a8aa55e40b3715e5496c047347320f514e378d'
                        if version_number(version) >= 418 else
                        '20aef985323eea03015506fef1f48ace444b2b2a60f34626340f05490fbbc43a'
                        if version_number(version) >= 415 else '40f0123d6cf5a00df07ef4c06154cdd0429d639d43b09286148c298c0dd79231')
