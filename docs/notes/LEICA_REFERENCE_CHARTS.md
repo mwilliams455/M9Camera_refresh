@@ -21,6 +21,21 @@ No chart image is kept in this repository.
 
 | foto-now.de, "Leica M10-R" camera test (their standard box scene: Kodak Color Control Patches and Gray Scale, paints, threads) | Studio light, 1/24 s at f/5.6, ISO 100, auto white | **The camera's own JPEG:** creator recorded as firmware 10.20.27.20, no `crs:` settings, Photoshop 21.2 only re-saved it; full 7840 × 5184; EXIF contrast, saturation and sharpness all normal (Standard); Adobe RGB | **No colour references in it:** the Kodak patches, paints and threads have no published colour values, so the scene can't be rendered through the app for comparison. Greys come out neutral with a faint cool-green lean (a* −1 to −2.5, b* −1 to −2.4). |
 
+**foto-now grey scale test (12 Dec 2026):**
+- **Method:**
+  - The Kodak Gray Scale's 20 steps (nominal densities 0.05–1.95) were simulated for M10-R mode from the same phone as
+    the other chart tests.
+  - Exposure was matched on step M.
+  - Each run was compared step by step with the real JPEG.
+- **Results:**
+  - With no lens flare, no exposure fits: shadows come out 5–8 L darker than the real JPEG.
+  - With 2–3% flare, typical for a lit box like this with a semi-gloss grey scale, the whole scale matches within about
+    2 L (RMS 1.8–2.0).
+  - Greys are within about 2 a*/b* of the real ones. The real JPEG leans very slightly greener.
+- **Conclusion:** M10-R mode's tone and grey balance are consistent with a real M10-R at Standard settings. This agrees
+  with the five RAW pairs. The flare level had to be fitted, so a tone difference under about 2 L can't be ruled out.
+  Nothing was changed.
+
 **Shutterbug white balance clue:** white balance was left "As Shot", so it is the camera's own auto white choice (EXIF
 WhiteBalance 0). Camera Raw reads that as 2450 K, tint −2, and the chart's greys come out neutral to slightly cool
 (a* +3 to +4, b* −5 to −10). So under very warm indoor light this M10-R's auto white removed all of the lamp warmth. The
