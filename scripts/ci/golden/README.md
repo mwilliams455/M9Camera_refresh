@@ -113,9 +113,18 @@ earlier versions. The Java steps that pick the white balance and build the colou
 only unit tests.
 
 It uses the M9 check's scenes and camera calibration, and adds what the M10-R needs: a RAW frame
-bound to a direct (non-logical) camera whose image, capture result and request agree, as on the
-phone, so automatic white balance takes the same-frame path a real photo takes. The capture
-settings (contrast, saturation, sharpness) travel with each render, as they do on the phone.
+bound to a direct (non-logical) camera whose image, capture result and request agree, so
+automatic white balance takes the same-frame path. The capture settings (contrast, saturation,
+sharpness) travel with each render, as they do on the phone.
+
+**The phone never takes that bound path.** The test attaches a camera record
+(`M10RRawBinding4A.CameraContext`) to each request; nothing in the app creates one, so on the
+phone every M10-R photo is unbound (`IMAGE_AND_RENDERER_RESULT_BOUND_SOURCE_UNPROVEN`) and keeps
+the phone's white (`BASELINE/VENDOR_CAPTURE_RESULT/NO_USABLE_STREAM_PROFILE`). Up to 4.29 this
+README said the bound frame was "as on the phone"; that was wrong. Of the white-balance cases,
+only **white-unbound** matches what the phone does. The bound cases still pin the selector and
+tint guard code, which would run if the app ever created the record
+(`patches/m10rlookfixed430/README.md`).
 
 Cases (26, each pinning the dimensions and every ARGB pixel):
 
@@ -152,9 +161,13 @@ The test also checks the harness itself:
 - a single flipped RAW bit changes the output;
 - no render is blank or flat.
 
-The pins come from 4.11. Its tone change (TONEINPUT411, `patches/toneinput411/README.md`)
-changes the pixels of every case on purpose; every case keeps its white-balance path and size,
-and the 50 MP chart still matches the 12.5 MP chart (0.28). The 4.10 pins came from 4.10, and
+The pins come from 4.30. M10-R chart colour (M10RCHARTCOLOUR417), an optional switch off by
+default from 4.17 to 4.29, is always on since 4.30 (M10RLOOKFIXED430,
+`patches/m10rlookfixed430/README.md`), so the pixels of every case change on purpose. Every case
+keeps its white-balance path and size, and the 50 MP chart still matches the 12.5 MP chart (0.26).
+4.11 to 4.29 rendered every case identically. 4.11's tone change (TONEINPUT411,
+`patches/toneinput411/README.md`) changed every case on purpose, with the 50 MP match at 0.28.
+The 4.10 pins came from 4.10, and
 rendering the same cases with 3.73, the version that added the M10-R, gave identical pixels and
 white-balance paths for all 26 cases. 3.73 predates `RawSensitivityPush`,
 so for that one comparison the M9 test's ISO-push lines were stubbed out; its scenes and
@@ -169,10 +182,11 @@ live view's (`previewContext1A`). It does so at Low, Standard and High contrast,
 and High saturation, and compares the 12 outputs with the `meter` and `liveView` pins in
 `expected-m10r.json`. It also writes them to `actual-meter.json`.
 
-- **meter** pins come from 4.10 and still hold in 4.11. The meter decides exposure, so these
-  should move only when a stage means to change how the M10-R meters.
-- **liveView** pins come from 4.11. The live view takes the photo look, so they move with the
-  photo pins.
+- **meter** pins come from 4.10 and still hold in 4.30. The meter decides exposure, so these
+  should move only when a stage means to change how the M10-R meters. The meter keeps the
+  uncorrected colour matrix, so chart colour doesn't move it.
+- **liveView** pins come from 4.30. The live view takes the photo look, so they move with the
+  photo pins: 4.11 (tone input) and 4.30 (chart colour always on) each changed all six.
 
 Run on 4.10, the test matches all six meter pins and fails all six live-view pins, as intended.
 

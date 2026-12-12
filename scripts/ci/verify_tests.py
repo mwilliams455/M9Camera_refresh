@@ -263,8 +263,10 @@ if __name__ == "__main__":
     if (preview_tests.parent / "render/M9DataSheetColour416Test.java").is_file():
         SUITES.update(M9DataSheetColour416Test=5)
     # CHARTCOLOUR417: optional M10-R chart colour, off by default.
-    if (preview_tests.parent.parent / "m10r/M10RChartColour417Test.java").is_file():
-        SUITES.update(M10RChartColour417Test=5)
+    chart_tests = preview_tests.parent.parent / "m10r/M10RChartColour417Test.java"
+    if chart_tests.is_file():
+        # M10RLOOKFIXED430: always on; its two switch tests moved to M10RLookFixed430Test.
+        SUITES.update(M10RChartColour417Test=5 if "offByDefaultAndWhenUnreadable" in chart_tests.read_text() else 3)
     # GOLDENBROWNS418: optional M9 golden-browns adjustment, off by default.
     golden_tests = preview_tests.parent / "render/M9GoldenBrowns418Test.java"
     if golden_tests.is_file():
@@ -298,6 +300,9 @@ if __name__ == "__main__":
     # LOOKFIXED428: M9 sensor colour, golden browns and oranges always on, no switches.
     if (preview_tests.parent / "render/M9LookFixed428Test.java").is_file():
         SUITES.update(M9LookFixed428Test=2)
+    # M10RLOOKFIXED430: M10-R chart colour always on, no switch.
+    if (preview_tests.parent.parent / "m10r/M10RLookFixed430Test.java").is_file():
+        SUITES.update(M10RLookFixed430Test=2)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
