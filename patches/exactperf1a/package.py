@@ -392,6 +392,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # 4.25: lamp white self-check, and a one-time return to auto white with the lamp white on.
         for marker in (b'M9LAMPCHECK425', b'estimate_cooler_than_phone', b'm9_auto_set425', b'selfCheck425'):
             assert marker in dex, marker
+    if version_number(version) >= 426:
+        # 4.26: auto white chosen by the scene (lamp white, M9 estimator, phone white); no switches.
+        for marker in (b'M9SCENEWHITE426', b'm9SceneWhite426', b'm9Share'):
+            assert marker in dex, marker
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
                    'dynamic_tiles_chunk1', 'AutomaticSubjectSelection',

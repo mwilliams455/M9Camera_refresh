@@ -288,6 +288,9 @@ if __name__ == "__main__":
     # AUTOSET425: lamp white self-check and the one-time auto white setup.
     if (preview_tests.parent / "render/M9LampCheck425Test.java").is_file():
         SUITES.update(M9LampCheck425Test=7)
+    # SCENEWHITE426: auto white chosen by the scene.
+    if (preview_tests.parent / "render/M9SceneWhite426Test.java").is_file():
+        SUITES.update(M9SceneWhite426Test=8)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
