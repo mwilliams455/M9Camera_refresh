@@ -1,5 +1,7 @@
 # M10-R chart colour test (4.17)
 
+> **Removed in 4.31 (`patches/m10rchartoff431/README.md`).** The Fstoppers chart was not the camera's JPEG: its metadata shows a Lightroom Classic render with white balance set by hand (4850 K, tint +11), taken at 23:57 under artificial light. On five real M10-R RAW files compared with the camera's own JPEGs, this correction made every colour group worse (median ΔE 1.03 to 1.41). The tables below compare against that Lightroom render, not against the M10-R.
+
 An optional switch in the M10-R image settings, **M10-R chart colour (test)**, off by default. With it off, M10-R photos and the live view are computed exactly as in 4.16.
 
 With it on, a 3×3 correction is applied to the virtual M10-R sensor values after white balance, before the M10-R firmware colour processing. The correction keeps white white (each row sums to one). It was fitted so that a simulated X-Rite ColorChecker Digital SG, rendered through this renderer, matches one published M10-R photo of that chart (Fstoppers, "There's Something Magical About Leica: M10-R vs Fuji X-T3 and Sony a7R III"). The fit assumed D50 daylight, Standard contrast and Standard saturation.

@@ -1,5 +1,7 @@
 # M10-R fixed look (4.30)
 
+> **Superseded by 4.31 (`patches/m10rchartoff431/README.md`).** The chart this correction was fitted to turned out to be a Lightroom render with a hand-set white balance, and on five real M10-R RAW files the correction moved every colour group away from the camera's own JPEGs. 4.31 removes it. The section on M10-R automatic white balance below still holds.
+
 **M10-R chart colour** (4.17) is now always on in M10-R mode, and its switch is gone from the M10-R image settings. Photos and the live view both use it. The exposure meter keeps the uncorrected matrix, as before. M9 and Monochrom are unchanged.
 
 What stays a setting in M10-R mode: contrast, saturation and sharpness.

@@ -420,9 +420,13 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # 4.29: golden browns at half strength (7 degrees) in the photo, fallback and live view.
         for marker in (b'M9GOLDENHALF429', b'm9GoldenBrownsStrength', b'm9GoldenBrownsDegrees'):
             assert marker in dex, marker
-    if version_number(version) >= 430:
+    if version_number(version) == 430:
         # 4.30: M10-R chart colour always on; its switch removed.
         for marker in (b'M10RLOOKFIXED430', b'm10rLookRevision'):
+            assert marker in dex, marker
+    if version_number(version) >= 431:
+        # 4.31: M10-R chart colour never applied, no switch.
+        for marker in (b'M10RCHARTOFF431', b'm10rLookRevision'):
             assert marker in dex, marker
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',

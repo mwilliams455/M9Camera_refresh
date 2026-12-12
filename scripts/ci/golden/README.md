@@ -161,12 +161,13 @@ The test also checks the harness itself:
 - a single flipped RAW bit changes the output;
 - no render is blank or flat.
 
-The pins come from 4.30. M10-R chart colour (M10RCHARTCOLOUR417), an optional switch off by
-default from 4.17 to 4.29, is always on since 4.30 (M10RLOOKFIXED430,
-`patches/m10rlookfixed430/README.md`), so the pixels of every case change on purpose. Every case
-keeps its white-balance path and size, and the 50 MP chart still matches the 12.5 MP chart (0.26).
-4.11 to 4.29 rendered every case identically. 4.11's tone change (TONEINPUT411,
-`patches/toneinput411/README.md`) changed every case on purpose, with the 50 MP match at 0.28.
+The pins come from 4.11 and hold again from 4.31. 4.11's tone change (TONEINPUT411,
+`patches/toneinput411/README.md`) changed every case on purpose; every case kept its white-balance
+path and size, and the 50 MP chart still matched the 12.5 MP chart (0.28). 4.11 to 4.29 rendered
+every case identically. 4.30 made M10-R chart colour (M10RCHARTCOLOUR417) always on and re-pinned
+every case (50 MP match 0.26); 4.31 removed it (M10RCHARTOFF431,
+`patches/m10rchartoff431/README.md`), because on real M10-R RAW files it moved colours away from
+the camera's own JPEGs, so the 4.11 pins apply again.
 The 4.10 pins came from 4.10, and
 rendering the same cases with 3.73, the version that added the M10-R, gave identical pixels and
 white-balance paths for all 26 cases. 3.73 predates `RawSensitivityPush`,
@@ -182,11 +183,12 @@ live view's (`previewContext1A`). It does so at Low, Standard and High contrast,
 and High saturation, and compares the 12 outputs with the `meter` and `liveView` pins in
 `expected-m10r.json`. It also writes them to `actual-meter.json`.
 
-- **meter** pins come from 4.10 and still hold in 4.30. The meter decides exposure, so these
+- **meter** pins come from 4.10 and still hold in 4.31. The meter decides exposure, so these
   should move only when a stage means to change how the M10-R meters. The meter keeps the
-  uncorrected colour matrix, so chart colour doesn't move it.
-- **liveView** pins come from 4.30. The live view takes the photo look, so they move with the
-  photo pins: 4.11 (tone input) and 4.30 (chart colour always on) each changed all six.
+  uncorrected colour matrix, so chart colour never moved it.
+- **liveView** pins come from 4.11 and hold again from 4.31. The live view takes the photo look,
+  so they move with the photo pins: 4.30 (chart colour always on) changed all six, and 4.31
+  restored them.
 
 Run on 4.10, the test matches all six meter pins and fails all six live-view pins, as intended.
 

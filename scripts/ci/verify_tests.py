@@ -265,7 +265,7 @@ if __name__ == "__main__":
     # CHARTCOLOUR417: optional M10-R chart colour, off by default.
     chart_tests = preview_tests.parent.parent / "m10r/M10RChartColour417Test.java"
     if chart_tests.is_file():
-        # M10RLOOKFIXED430: always on; its two switch tests moved to M10RLookFixed430Test.
+        # M10RLOOKFIXED430 and M10RCHARTOFF431: no switch; its two switch tests were removed in 4.30.
         SUITES.update(M10RChartColour417Test=5 if "offByDefaultAndWhenUnreadable" in chart_tests.read_text() else 3)
     # GOLDENBROWNS418: optional M9 golden-browns adjustment, off by default.
     golden_tests = preview_tests.parent / "render/M9GoldenBrowns418Test.java"
@@ -303,6 +303,9 @@ if __name__ == "__main__":
     # M10RLOOKFIXED430: M10-R chart colour always on, no switch.
     if (preview_tests.parent.parent / "m10r/M10RLookFixed430Test.java").is_file():
         SUITES.update(M10RLookFixed430Test=2)
+    # M10RCHARTOFF431: M10-R chart colour never applied, no switch (replaces M10RLookFixed430Test).
+    if (preview_tests.parent.parent / "m10r/M10RChartOff431Test.java").is_file():
+        SUITES.update(M10RChartOff431Test=3)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
