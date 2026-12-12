@@ -378,7 +378,9 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
             assert marker in dex, marker
     if version_number(version) >= 422:
         # 4.22: optional learned phone tint correction for presets and Kelvin values, off by default.
-        for marker in (b'pref_m9_phone_tint', b'M9PHONETINT422', b'm9PhoneTint422'):
+        # 4.27 removes its switch (the correction is always applied).
+        for marker in ((b'M9PHONETINT422', b'm9PhoneTint422') if version_number(version) >= 427
+                       else (b'pref_m9_phone_tint', b'M9PHONETINT422', b'm9PhoneTint422')):
             assert marker in dex, marker
     if version_number(version) >= 423:
         # 4.23: optional M9 oranges turn, off by default.
@@ -395,6 +397,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
     if version_number(version) >= 426:
         # 4.26: auto white chosen by the scene (lamp white, M9 estimator, phone white); no switches.
         for marker in (b'M9SCENEWHITE426', b'm9SceneWhite426', b'm9Share'):
+            assert marker in dex, marker
+    if version_number(version) >= 427:
+        # 4.27: phone tint always applied to presets and Kelvin values, from three readings; no switch.
+        for marker in (b'M9PHONETINT427', b'minSamples'):
             assert marker in dex, marker
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',

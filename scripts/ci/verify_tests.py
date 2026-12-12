@@ -277,8 +277,10 @@ if __name__ == "__main__":
     if (preview_tests.parent / "M9KelvinTable421Test.java").is_file():
         SUITES.update(M9KelvinTable421Test=6)
     # PHONETINT422: optional learned phone tint correction for presets and Kelvin values, off by default.
-    if (preview_tests.parent / "M9PhoneTint422Test.java").is_file():
-        SUITES.update(M9PhoneTint422Test=8)
+    tint_tests = preview_tests.parent / "M9PhoneTint422Test.java"
+    if tint_tests.is_file():
+        # PHONETINT427: always on from three readings; adds the three-reading and menu tests.
+        SUITES.update(M9PhoneTint422Test=10 if "threeReadingsAreEnoughAndOneFooledReadingIsIgnored" in tint_tests.read_text() else 8)
     # ORANGES423: optional M9 oranges turn, off by default.
     if (preview_tests.parent / "render/M9Oranges423Test.java").is_file():
         SUITES.update(M9Oranges423Test=7)
