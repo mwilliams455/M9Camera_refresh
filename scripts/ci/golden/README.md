@@ -59,13 +59,13 @@ The test also checks the harness itself:
 ### Where the M9 colour and Monochrom pins come from
 
 - **Monochrom:** 3.68, and the 50 MP case from 3.82. Unchanged since.
-- **M9 colour:** 4.12. Its tone change (TONEPLACEMENT412, `patches/toneplacement412/README.md`)
-  removes the TC20 brightness normaliser from the photo, so all 23 M9 colour cases change on
-  purpose and none changes size. On the previews, charts that TC20 used to darken come out about
-  0.55 EV brighter (+7.7 L* at the median), and the dim scene TC20 used to lift comes out darker.
-  The plan case now renders exactly like the same RAW without a plan. The 50 MP chart still
-  matches the 12.5 MP chart (0.36). Before 4.12 these pins came from 3.68, 3.82 (50 MP) and 3.94
-  (noise-profile and look-setting cases).
+- **M9 colour:** 4.28. It makes M9 sensor colour, golden browns and oranges always on
+  (LOOKFIXED428, `patches/lookfixed428/README.md`), so all 23 M9 colour cases change on purpose
+  and none changes size. On the chart preview, greys are unchanged (ΔE 0 to 1.1) and colours move
+  by ΔE 1.6 to 18.8, mostly towards lower chroma. The 50 MP chart still matches the 12.5 MP chart
+  (0.266). From 4.12 to 4.27 these pins came from 4.12 (TONEPLACEMENT412,
+  `patches/toneplacement412/README.md`), which removed the TC20 brightness normaliser from the
+  photo; before 4.12 from 3.68, 3.82 (50 MP) and 3.94 (noise-profile and look-setting cases).
 
 ## How it runs on a desktop machine
 

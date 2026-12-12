@@ -352,7 +352,9 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
             assert marker in dex, marker
     if version_number(version) >= 416:
         # 4.16: optional M9 data-sheet sensor colour test, off by default.
-        for marker in (b'pref_m9_datasheet_colour', b'M9DATASHEET416', b'm9DataSheetColour416'):
+        # 4.28 makes it always on and removes its switch.
+        for marker in ((b'M9DATASHEET416', b'm9DataSheetColour416') if version_number(version) >= 428
+                       else (b'pref_m9_datasheet_colour', b'M9DATASHEET416', b'm9DataSheetColour416')):
             assert marker in dex, marker
     if version_number(version) >= 417:
         # 4.17: optional M10-R chart colour test, off by default.
@@ -360,7 +362,9 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
             assert marker in dex, marker
     if version_number(version) >= 418:
         # 4.18: optional M9 golden-browns test, off by default.
-        for marker in (b'pref_m9_golden_browns', b'M9GOLDENBROWNS418', b'm9GoldenBrowns418'):
+        # 4.28 makes it always on and removes its switch.
+        for marker in ((b'M9GOLDENBROWNS418', b'm9GoldenBrowns418') if version_number(version) >= 428
+                       else (b'pref_m9_golden_browns', b'M9GOLDENBROWNS418', b'm9GoldenBrowns418')):
             assert marker in dex, marker
     if version_number(version) >= 419:
         # 4.19: optional M9 lamp-white test, off by default. The live-view shader is unchanged.
@@ -384,7 +388,9 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
             assert marker in dex, marker
     if version_number(version) >= 423:
         # 4.23: optional M9 oranges turn, off by default.
-        for marker in (b'pref_m9_oranges', b'M9ORANGES423', b'm9Oranges423'):
+        # 4.28 makes it always on and removes its switch.
+        for marker in ((b'M9ORANGES423', b'm9Oranges423') if version_number(version) >= 428
+                       else (b'pref_m9_oranges', b'M9ORANGES423', b'm9Oranges423')):
             assert marker in dex, marker
     if version_number(version) >= 424:
         # 4.24: optional M9 auto white estimator (firmware 1.216), off by default.
@@ -401,6 +407,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
     if version_number(version) >= 427:
         # 4.27: phone tint always applied to presets and Kelvin values, from three readings; no switch.
         for marker in (b'M9PHONETINT427', b'minSamples'):
+            assert marker in dex, marker
+    if version_number(version) >= 428:
+        # 4.28: M9 sensor colour, golden browns and oranges always on; their switches removed.
+        for marker in (b'M9LOOKFIXED428', b'm9LookRevision'):
             assert marker in dex, marker
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',

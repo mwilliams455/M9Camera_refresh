@@ -293,6 +293,9 @@ if __name__ == "__main__":
     # SCENEWHITE426: auto white chosen by the scene.
     if (preview_tests.parent / "render/M9SceneWhite426Test.java").is_file():
         SUITES.update(M9SceneWhite426Test=8)
+    # LOOKFIXED428: M9 sensor colour, golden browns and oranges always on, no switches.
+    if (preview_tests.parent / "render/M9LookFixed428Test.java").is_file():
+        SUITES.update(M9LookFixed428Test=2)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
