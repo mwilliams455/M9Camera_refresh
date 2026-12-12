@@ -266,8 +266,10 @@ if __name__ == "__main__":
     if (preview_tests.parent.parent / "m10r/M10RChartColour417Test.java").is_file():
         SUITES.update(M10RChartColour417Test=5)
     # GOLDENBROWNS418: optional M9 golden-browns adjustment, off by default.
-    if (preview_tests.parent / "render/M9GoldenBrowns418Test.java").is_file():
-        SUITES.update(M9GoldenBrowns418Test=7)
+    golden_tests = preview_tests.parent / "render/M9GoldenBrowns418Test.java"
+    if golden_tests.is_file():
+        # GOLDENHALF429: half strength; adds the 7-degree tests for photo, fallback and live view.
+        SUITES.update(M9GoldenBrowns418Test=9 if "halfStrengthSince429InPhotoFallbackAndLiveView" in golden_tests.read_text() else 7)
     # LAMPWHITE419: optional M9 lamp white for auto white balance, off by default.
     lamp_tests = preview_tests.parent / "render/M9LampWhite419Test.java"
     if lamp_tests.is_file():

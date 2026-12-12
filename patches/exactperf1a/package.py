@@ -229,8 +229,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # The released 3.44 shader is the only optical asset changed since the native baseline.
         assert expected[preview_shader] == sha((root / 'app/src/main' / preview_shader).read_bytes())
         # 4.15 added the M9 white balance presets; 4.18 adds the optional golden browns turn;
-        # 4.23 adds the optional oranges turn.
-        shader_hash = ('26454120f8e493c60ed74cf6ba14c4bfa8045e0cb309d719994e1274db6056b9'
+        # 4.23 adds the optional oranges turn; 4.29 halves the golden browns turn.
+        shader_hash = ('c801ba3dd0f5f5b636ae4bc726fe3f5079f9b6f8d7354763fce6d0b6c3695215'
+                       if version_number(version) >= 429 else
+                       '26454120f8e493c60ed74cf6ba14c4bfa8045e0cb309d719994e1274db6056b9'
                        if version_number(version) >= 423 else
                        '4c0ea2c2e2cefeec92cfe63c68a8aa55e40b3715e5496c047347320f514e378d'
                        if version_number(version) >= 418 else
@@ -411,6 +413,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
     if version_number(version) >= 428:
         # 4.28: M9 sensor colour, golden browns and oranges always on; their switches removed.
         for marker in (b'M9LOOKFIXED428', b'm9LookRevision'):
+            assert marker in dex, marker
+    if version_number(version) >= 429:
+        # 4.29: golden browns at half strength (7 degrees) in the photo, fallback and live view.
+        for marker in (b'M9GOLDENHALF429', b'm9GoldenBrownsStrength', b'm9GoldenBrownsDegrees'):
             assert marker in dex, marker
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',

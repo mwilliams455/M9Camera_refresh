@@ -59,13 +59,15 @@ The test also checks the harness itself:
 ### Where the M9 colour and Monochrom pins come from
 
 - **Monochrom:** 3.68, and the 50 MP case from 3.82. Unchanged since.
-- **M9 colour:** 4.28. It makes M9 sensor colour, golden browns and oranges always on
-  (LOOKFIXED428, `patches/lookfixed428/README.md`), so all 23 M9 colour cases change on purpose
-  and none changes size. On the chart preview, greys are unchanged (ΔE 0 to 1.1) and colours move
-  by ΔE 1.6 to 18.8, mostly towards lower chroma. The 50 MP chart still matches the 12.5 MP chart
-  (0.266). From 4.12 to 4.27 these pins came from 4.12 (TONEPLACEMENT412,
-  `patches/toneplacement412/README.md`), which removed the TC20 brightness normaliser from the
-  photo; before 4.12 from 3.68, 3.82 (50 MP) and 3.94 (noise-profile and look-setting cases).
+- **M9 colour:** 4.29. It halves the golden browns turn to 7° (GOLDENHALF429,
+  `patches/goldenhalf429/README.md`), so all 23 M9 colour cases change on purpose and none
+  changes size. Only dark brown pixels move: 0 to 10.5% of each image, by up to 8 code values
+  (ΔE up to 6.3 on the chart preview); greys are unchanged. The 50 MP chart still matches the
+  12.5 MP chart (0.266). 4.28 (LOOKFIXED428, `patches/lookfixed428/README.md`) made M9 sensor
+  colour, golden browns and oranges always on. From 4.12 to 4.27 these pins came from 4.12
+  (TONEPLACEMENT412, `patches/toneplacement412/README.md`), which removed the TC20 brightness
+  normaliser from the photo; before 4.12 from 3.68, 3.82 (50 MP) and 3.94 (noise-profile and
+  look-setting cases).
 
 ## How it runs on a desktop machine
 
