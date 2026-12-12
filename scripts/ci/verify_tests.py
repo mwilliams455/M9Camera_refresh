@@ -32,12 +32,14 @@ SUITES = {
     "NoiseBoundaryTest": 9,
 }
 PHONE_CASE = "phoneReportMissingAeModeAndStateUsesMeasuredExposureAndAppliesEvOnce"
-# Robolectric discovery can emit empty XML reports for these unselected suites.
-EMPTY_FIXTURE_REPORTS = {
-    "com.particlesdevs.photoncamera.capture.AfContinuityTest",
-    "com.particlesdevs.photoncamera.ui.camera.views.viewfinder.IszSettleCounterTest",
-    "com.particlesdevs.photoncamera.ui.camera.views.M9LinearManualLifecycleTest",
-}
+# Robolectric discovery can emit empty XML reports for unselected suites, and which ones varies
+# between runs (AfContinuityTest, IszSettleCounterTest and M9LinearManualLifecycleTest were seen
+# first; M9LinearRulerSelectionTest and UltraHdrHeicGalleryUtilTest appeared on main's 4.31 run).
+# An unselected report is accepted only when it holds no tests at all; one that ran a test fails.
+
+
+def short_name(suite):
+    return suite.get("name", "").rsplit(".", 1)[-1]
 
 
 def verify(directory):
@@ -48,11 +50,13 @@ def verify(directory):
         if any(c.find(k) is not None for c in suite.findall("testcase")
                for k in ["failure", "error", "skipped"]):
             raise ValueError(f"Failing or skipped testcase in {suite.get('name')}")
-    empty = [s for s in suites if s.get("name") in EMPTY_FIXTURE_REPORTS]
-    if len({s.get("name") for s in empty}) != len(empty) or any(int(s.attrib["tests"]) != 0 or s.findall("testcase") for s in empty):
-        raise ValueError("Unexpected tests in the unselected AF fixture report")
-    suites = [s for s in suites if s.get("name") not in EMPTY_FIXTURE_REPORTS]
-    by_name = {s.get("name", "").rsplit(".", 1)[-1]: s for s in suites}
+    unselected = [s for s in suites if short_name(s) not in SUITES]
+    ran = sorted(s.get("name") for s in unselected if int(s.attrib["tests"]) != 0 or s.findall("testcase"))
+    if ran:
+        raise ValueError(f"Unselected suites ran tests: {ran}")
+    empty_reports = sorted({s.get("name") for s in unselected})
+    suites = [s for s in suites if short_name(s) in SUITES]
+    by_name = {short_name(s): s for s in suites}
     if set(by_name) != set(SUITES) or len(suites) != len(SUITES):
         raise ValueError(f"Expected all {len(SUITES)} suites exactly once; found {sorted(by_name)}")
     counts = {}
@@ -66,7 +70,7 @@ def verify(directory):
     if not any(c.get("name") == PHONE_CASE for s in suites for c in s.findall("testcase")):
         raise ValueError("Missing regression for the user's mono AE metadata report")
     return {"status": "PASS", "tests": sum(counts.values()), "failures": 0,
-            "errors": 0, "skipped": 0, "suites": counts}
+            "errors": 0, "skipped": 0, "suites": counts, "emptyUnselectedReports": empty_reports}
 
 
 if __name__ == "__main__":
