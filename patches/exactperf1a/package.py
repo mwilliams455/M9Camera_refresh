@@ -436,6 +436,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # 4.33: Monochrom daylight grey weights fitted on two real M Monochrom charts.
         for marker in (b'MONOGREY433', b'monoGrey433'):
             assert marker in dex, marker
+    if version_number(version) >= 434:
+        # 4.34: Monochrom meter timing realigns to the plan when the phone's AE settles.
+        for marker in (b'MONOMETERLEVEL434', b'levelRevision'):
+            assert marker in dex, marker
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
                    'dynamic_tiles_chunk1', 'AutomaticSubjectSelection',

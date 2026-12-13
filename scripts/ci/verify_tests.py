@@ -316,6 +316,9 @@ if __name__ == "__main__":
     # MONOGREY433: Monochrom daylight grey weights from two real M Monochrom charts.
     if (preview_tests.parent.parent / "monochrom/render/MonoGrey433Test.java").is_file():
         SUITES.update(MonoGrey433Test=5)
+    # MONOMETERLEVEL434: the Monochrom photo lands on its planned exposure (realign on settle).
+    if (preview_tests / "MonoMeterLevel434Test.java").is_file():
+        SUITES.update(MonoMeterLevel434Test=5)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
