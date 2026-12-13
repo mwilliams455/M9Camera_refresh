@@ -319,6 +319,9 @@ if __name__ == "__main__":
     # MONOMETERLEVEL434: the Monochrom photo lands on its planned exposure (realign on settle).
     if (preview_tests / "MonoMeterLevel434Test.java").is_file():
         SUITES.update(MonoMeterLevel434Test=5)
+    # MONOCENTREMETER435: Monochrom meters centre-weighted like the M9 body.
+    if (preview_tests / "MonoCentreMetering435Test.java").is_file():
+        SUITES.update(MonoCentreMetering435Test=5)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
