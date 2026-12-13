@@ -444,6 +444,9 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # 4.35: Monochrom meters centre-weighted like the M9 body.
         for marker in (b'MONOCENTREMETER435', b'centreMetering435'):
             assert marker in dex, marker
+    if version_number(version) >= 437:
+        for marker in (b'M10RSHADING437', b'lensShadingCrop437', b'applyDngParameters'):
+            assert marker in dex, marker
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
                    'dynamic_tiles_chunk1', 'AutomaticSubjectSelection',

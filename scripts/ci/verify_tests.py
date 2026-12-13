@@ -325,6 +325,8 @@ if __name__ == "__main__":
     pause_tests = preview_tests.parent.parent / "ui/camera/GalleryPauseLifecycleTest.java"
     if pause_tests.is_file() and "resumeReclaimsClearedControllerBeforePreview" in pause_tests.read_text():
         SUITES.update(GalleryPauseLifecycleTest=7)
+    if (preview_tests.parent.parent / "m10r/M10RShading437Test.java").is_file():
+        SUITES.update(M10RShading437Test=10)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
