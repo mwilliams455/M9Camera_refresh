@@ -313,6 +313,9 @@ if __name__ == "__main__":
     # M9LAMPWARMTH432: lamp warmth refitted on neutral grey-card patches.
     if (preview_tests.parent / "render/M9LampWarmth432Test.java").is_file():
         SUITES.update(M9LampWarmth432Test=3)
+    # MONOGREY433: Monochrom daylight grey weights from two real M Monochrom charts.
+    if (preview_tests.parent.parent / "monochrom/render/MonoGrey433Test.java").is_file():
+        SUITES.update(MonoGrey433Test=5)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

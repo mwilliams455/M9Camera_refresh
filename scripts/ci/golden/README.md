@@ -58,7 +58,12 @@ The test also checks the harness itself:
 
 ### Where the M9 colour and Monochrom pins come from
 
-- **Monochrom:** 3.68, and the 50 MP case from 3.82. Unchanged since.
+- **Monochrom:** 4.33. It makes the grey from weights fitted on two real M Monochrom
+  ColorChecker photos instead of eye brightness in daylight (MONOGREY433,
+  `patches/monogrey433/README.md`). The golden scenes are lit at about daylight, so all 7
+  Monochrom cases change on purpose; neutral greys and output sizes are unchanged. Lamp-lit
+  scenes (3500 K and below) would render as before. Up to 4.32 these pins came from 3.68, and
+  the 50 MP case from 3.82.
 - **M9 colour:** 4.29. It halves the golden browns turn to 7° (GOLDENHALF429,
   `patches/goldenhalf429/README.md`), so all 23 M9 colour cases change on purpose and none
   changes size. Only dark brown pixels move: 0 to 10.5% of each image, by up to 8 code values
