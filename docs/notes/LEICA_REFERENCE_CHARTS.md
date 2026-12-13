@@ -128,4 +128,39 @@ Monochrom mode makes grey from each phone's own eye-brightness (CIE Y) row. App 
   Using the daylight weights under lamps would leave reds about 11 L* too dark against that prediction.
 - **Filter shots** (#040, #090) are unused: their transmission curves are not known here.
 
-Nothing was changed on this chart alone.
+### Richard Greenstone on Steve Huff's site, May 2013
+
+- **Source:** https://www.stevehuffphoto.com/2013/05/27/color-photography-with-the-leica-m-monochrom-by-richard-greenstone/
+- **What it is:** a GretagMacbeth ColorChecker (turned on its side), Kodak grey scale, grey card and Kodak colour
+  patches, lit by 5000 K Solux lamps (filtered halogen made to look like daylight). One shot without a filter
+  (Greenstone1NormalNoFilter, ISO 320, 1/8 s) and one each through Wratten 25, 58 and 47.
+- **Processing:** DNGs opened in Camera Raw without adjustments, then Photoshop; tone only, as above. Web images are
+  680 px wide; patches sampled 15 px square. Light fall-off on the grey card is about 5% per 100 px; correcting it or
+  not changes results by under 0.2 L*. Lamp modelled as D50 and as a 5000 K black body: results within 0.3 L*.
+
+### Measured 13 Dec 2026, no-filter shot
+
+| Patch | App − real, this chart | App − real, Bottazzini chart |
+|---|---|---|
+| Blue | −7 | −17 |
+| Purplish blue | −7 | −12 |
+| Blue flower | −5 | −1 |
+| Cyan | −5 | −1 |
+| Yellow | +6 | +13 |
+| Orange yellow | +5 | +14 |
+| Yellow green | +5 | +12 |
+| Green | +5 | +1 |
+| Bluish green | 0 | +9 |
+| Skin, red, moderate red | within 2 | within 2 |
+
+- **Same direction, about half the size:** RMS 4.0–4.3 L* against 7.3–8.1 on the first chart.
+- **Cross-check between the two charts** (two-parameter fit on the data-sheet curves):
+  - fitted on the Bottazzini chart, predicting this one: RMS 1.7–2.2 (app 4.0–4.1);
+  - fitted on this chart, predicting the Bottazzini one: RMS 3.4–4.8 (app 7.1–8.1);
+  - fitted on both: red ×2.1–2.3, blue ×0.6–0.8; RMS 3.2–4.3 on the first chart, 1.2–1.4 on this one.
+- **Where the charts disagree** (bluish green, green, cyan, blue flower, orange) the joint fit splits the difference.
+  Possible causes: the lights, the strong fall-off in the first photo, or differences between ColorChecker batches.
+- **Joint fit as grey weights on white-balanced X, Y, Z** (sum 1): D65 0.12 / 0.53 / 0.35; D50 0.21 / 0.53 / 0.27;
+  illuminant A 0.61 / 0.34 / 0.06 (model only). The weights depend on the light, so one set cannot serve all scenes.
+
+Nothing was changed on these charts.
