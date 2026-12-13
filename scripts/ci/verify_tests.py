@@ -334,7 +334,7 @@ if __name__ == "__main__":
     if (preview_tests.parent.parent / "capture/ContinuousZoom440Test.java").is_file():
         SUITES.update(ContinuousZoom440Test=8, OpticalHandoff440Test=4, AutoLens439Test=5)
     if (preview_tests.parent.parent / "ui/camera/views/viewfinder/BlurTargetSizeTest.java").is_file():
-        SUITES.update(BlurTargetSizeTest=4)
+        SUITES.update(BlurTargetSizeTest=6)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
