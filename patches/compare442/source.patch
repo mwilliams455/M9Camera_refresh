@@ -1,0 +1,762 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index cf80b7678eff5221cbd8ae1581921572c4bfd1ef..dbb8089858bca779a371cb0d6ebbdd11ccd87b2b 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27441
++        versionCode 27442
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.41-viewfinder-blur'
++        versionName '4.42-gallery-compare'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.41_ViewfinderBlur-${variant.name}.apk"
++            outputFileName = "M9Cam_4.42_GalleryCompare-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/gallery/compare/ComparisonSync.java b/app/src/main/java/com/particlesdevs/photoncamera/gallery/compare/ComparisonSync.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..427a6dd216386d27cf4e167e0dfcf8cbfb1130d8
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/gallery/compare/ComparisonSync.java
+@@ -0,0 +1,102 @@
++package com.particlesdevs.photoncamera.gallery.compare;
++
++import android.graphics.PointF;
++import android.os.Handler;
++import android.os.Looper;
++import android.view.View;
++
++import com.particlesdevs.photoncamera.gallery.views.CustomSSIV;
++
++/** Coordinates the two visible pages for the lifetime of a single comparison view. */
++public final class ComparisonSync extends SSIVListener {
++    public interface Pane {
++        CustomSSIV getCurrentSSIV();
++        void updateScaleText();
++        void showCompareZoom(float ratio);
++    }
++
++    private final Pane first, second;
++    private final Handler handler = new Handler(Looper.getMainLooper());
++    private final Runnable refresh = this::refreshPanes;
++    private Pane source, target;
++    private ScaleAndPan sourceStart, targetStart, previous;
++    private boolean linked = true;
++    private boolean posted, disposed;
++
++    public ComparisonSync(Pane first, Pane second) {
++        this.first = first;
++        this.second = second;
++    }
++
++    public void setLinked(boolean enabled) {
++        linked = enabled;
++        reset();
++    }
++
++    @Override public void onImageReady() { reset(); }
++    @Override public void onPageSwitched() { reset(); }
++
++    public void dispose() {
++        disposed = true;
++        reset();
++    }
++
++    private void reset() {
++        handler.removeCallbacks(refresh);
++        posted = false;
++        source = target = null;
++        sourceStart = targetStart = previous = null;
++    }
++
++    @Override public void onTouched(int id) {
++        if (disposed || !linked || id == View.NO_ID) return;
++        CustomSSIV a = first.getCurrentSSIV();
++        CustomSSIV b = second.getCurrentSSIV();
++        if (a == null || b == null || a == b) return;
++        Pane touched = a.getId() == id ? first : b.getId() == id ? second : null;
++        if (touched == null || touched == source) return;
++        // Record both positions on touch, before the first pinch or pan callback.
++        reset();
++        ScaleAndPan left = ScaleAndPan.read(a);
++        ScaleAndPan right = ScaleAndPan.read(b);
++        if (left == null || right == null) return;
++        source = touched;
++        target = touched == first ? second : first;
++        previous = sourceStart = touched == first ? left : right;
++        targetStart = touched == first ? right : left;
++    }
++
++    @Override public void onScaleChanged(float scale, int origin) { schedule(); }
++    @Override public void onCenterChanged(PointF center, int origin) { schedule(); }
++
++    private void schedule() {
++        if (disposed || posted) return;
++        // SSIV sends scale and center separately for one gesture update.
++        posted = true;
++        handler.post(refresh);
++    }
++
++    private void refreshPanes() {
++        posted = false;
++        if (disposed) return;
++        if (!linked || source == null) {
++            first.updateScaleText();
++            second.updateScaleText();
++            return;
++        }
++        CustomSSIV other = target.getCurrentSSIV();
++        ScaleAndPan now = ScaleAndPan.read(source.getCurrentSSIV());
++        if (!sourceStart.sameImage(now) || !targetStart.sameImage(ScaleAndPan.read(other))) {
++            reset();
++            return;
++        }
++        // A callback from the follower must never feed back into the leader.
++        if (previous.samePosition(now)) return;
++        previous = now;
++        // setScaleAndCenter is deferred until draw. Reading back the target here
++        // would lose motion when several events arrive before the next frame.
++        float ratio = targetStart.followGesture(other, sourceStart, now);
++        source.updateScaleText();
++        target.showCompareZoom(ratio);
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/gallery/compare/SSIVListener.java b/app/src/main/java/com/particlesdevs/photoncamera/gallery/compare/SSIVListener.java
+index e90bd67d013ad7f2b468d6080de3d9102179f6de..9c30516da6c0c1e46b9482af05d4435d831911f1 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/gallery/compare/SSIVListener.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/gallery/compare/SSIVListener.java
+@@ -1,8 +1,22 @@
+ package com.particlesdevs.photoncamera.gallery.compare;
+
+ import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView;
+-import com.particlesdevs.photoncamera.gallery.adapters.ImageAdapter;
+ import com.particlesdevs.photoncamera.gallery.views.CustomSSIV;
+
+ public abstract class SSIVListener implements SubsamplingScaleImageView.OnStateChangedListener, CustomSSIV.TouchCallBack {
++    /**
++     * Called in compare mode after the current page's image finished loading
++     * (also after an HDR decoder swap): the pane's state may have jumped, so
++     * delta syncing must re-baseline instead of mirroring the jump.
++     */
++    public void onImageReady() {
++    }
++
++    /**
++     * Called in compare mode when the viewer's selected page changed: the
++     * freshly bound page starts at fit, so delta syncing must re-baseline
++     * instead of mirroring the reset.
++     */
++    public void onPageSwitched() {
++    }
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/gallery/compare/ScaleAndPan.java b/app/src/main/java/com/particlesdevs/photoncamera/gallery/compare/ScaleAndPan.java
+index c315cfcad2384198c05391a3aba4a76bed204c1f..65b3c51304bded7ee1127c78c84ecae2a6d2bc84 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/gallery/compare/ScaleAndPan.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/gallery/compare/ScaleAndPan.java
+@@ -2,51 +2,57 @@ package com.particlesdevs.photoncamera.gallery.compare;
+
+ import android.graphics.PointF;
+
+-import java.util.Observable;
+-
+-/**
+- * Simple observable class that stores current zoom and pan state
+- * <p>
+- * Created by Vibhor Srivastava 18 Jan 2021
+- */
+-public class ScaleAndPan extends Observable {
+-    private float scale;
+-    private PointF center;
+-    private int origin;
+-
+-    public ScaleAndPan() {
+-    }
+-
+-    public int getOrigin() {
+-        return origin;
+-    }
+-
+-    public void setOrigin(int origin) {
+-        this.origin = origin;
+-        notifyObservers();
+-    }
+-
+-    public float getScale() {
+-        return scale;
+-    }
+-
+-    public void setScale(float scale) {
+-        this.scale = scale;
+-        notifyObservers();
+-    }
+-
+-    public PointF getCenter() {
+-        return center;
+-    }
+-
+-    public void setCenter(PointF center) {
+-        this.center = center;
+-        notifyObservers();
+-    }
+-
+-    @Override
+-    public void notifyObservers() {
+-        setChanged();
+-        super.notifyObservers();
++import com.particlesdevs.photoncamera.gallery.views.CustomSSIV;
++
++/** Snapshot in units of the fitted image and fractions of its displayed bounds. */
++final class ScaleAndPan {
++    private final int id, width, height, rotation;
++    private final float fit, zoom, x, y;
++
++    private ScaleAndPan(CustomSSIV view, PointF center) {
++        id = view.getId();
++        rotation = view.getAppliedOrientation();
++        // SSIV's center is upright, but its public source dimensions are file dimensions.
++        boolean swap = rotation == 90 || rotation == 270;
++        width = swap ? view.getSHeight() : view.getSWidth();
++        height = swap ? view.getSWidth() : view.getSHeight();
++        fit = view.getMinScale();
++        zoom = view.getScale() / fit;
++        x = center.x / width;
++        y = center.y / height;
++    }
++
++    static ScaleAndPan read(CustomSSIV view) {
++        if (view == null || !view.isReady() || view.getSWidth() <= 0 || view.getSHeight() <= 0
++                || !(view.getMinScale() > 0f)) return null;
++        PointF center = view.getCenter();
++        if (center == null) return null;
++        ScaleAndPan state = new ScaleAndPan(view, center);
++        return state.zoom > 0f && Float.isFinite(state.zoom)
++                && Float.isFinite(state.x) && Float.isFinite(state.y) ? state : null;
++    }
++
++    boolean sameImage(ScaleAndPan other) {
++        return other != null && id == other.id && rotation == other.rotation
++                && width == other.width && height == other.height && fit == other.fit;
++    }
++
++    boolean samePosition(ScaleAndPan other) {
++        return zoom == other.zoom && x == other.x && y == other.y;
++    }
++
++    private static float bounded(float n) {
++        return Math.max(0f, Math.min(1f, n));
++    }
++
++    /** Apply the total gesture since both panes were anchored, including any manual offset. */
++    float followGesture(CustomSSIV target, ScaleAndPan start, ScaleAndPan now) {
++        float requested = fit * zoom * (now.zoom / start.zoom);
++        float scale = Math.min(target.getMaxScale(), Math.max(fit, requested));
++        float cx = width * bounded(x + (now.x - start.x));
++        float cy = height * bounded(y + (now.y - start.y));
++        // SSIV constrains the center to the visible range for this scale on its next draw.
++        target.setScaleAndCenter(scale, new PointF(cx, cy));
++        return scale / fit;
+     }
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/gallery/ui/fragments/ImageCompareFragment.java b/app/src/main/java/com/particlesdevs/photoncamera/gallery/ui/fragments/ImageCompareFragment.java
+index de8789b08ab4f6a77bc882976cc92a72e43e13b6..0126825d3e81a4eb3ba5fcac1fae549283d9404e 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/gallery/ui/fragments/ImageCompareFragment.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/gallery/ui/fragments/ImageCompareFragment.java
+@@ -5,7 +5,6 @@ import android.content.Context;
+ import android.content.Intent;
+ import android.graphics.Bitmap;
+ import android.graphics.Canvas;
+-import android.graphics.PointF;
+ import android.net.Uri;
+ import android.os.Process;
+ import android.os.*;
+@@ -20,11 +19,9 @@ import androidx.core.content.FileProvider;
+ import androidx.databinding.DataBindingUtil;
+ import androidx.fragment.app.Fragment;
+ import androidx.fragment.app.FragmentTransaction;
+-import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView;
+ import com.particlesdevs.photoncamera.R;
+ import com.particlesdevs.photoncamera.databinding.FragmentGalleryImageCompareBinding;
+-import com.particlesdevs.photoncamera.gallery.compare.SSIVListener;
+-import com.particlesdevs.photoncamera.gallery.compare.ScaleAndPan;
++import com.particlesdevs.photoncamera.gallery.compare.ComparisonSync;
+ import com.particlesdevs.photoncamera.ui.widget.FabPressSpring;
+
+ import java.io.File;
+@@ -32,7 +29,6 @@ import java.io.IOException;
+ import java.io.OutputStream;
+ import java.net.URLConnection;
+ import java.nio.file.Files;
+-import java.util.Observable;
+
+ import static com.particlesdevs.photoncamera.gallery.helper.Constants.*;
+
+@@ -40,10 +36,7 @@ import static com.particlesdevs.photoncamera.gallery.helper.Constants.*;
+  * Created by Vibhor Srivastava on 09-Jan-2021
+  */
+ public class ImageCompareFragment extends Fragment {
+-    private static boolean toSync = true;
+-    private final SSIVListenerImpl ssivListener = new SSIVListenerImpl();
+-    private final ImageViewerFragment fragment1 = new ImageViewerFragment();
+-    private final ImageViewerFragment fragment2 = new ImageViewerFragment();
++    private ComparisonSync sync;
+     private File imagesDir;
+     private FragmentGalleryImageCompareBinding binding;
+     private Context mContext;
+@@ -56,7 +49,6 @@ public class ImageCompareFragment extends Fragment {
+     @Override
+     public void onCreate(@Nullable Bundle savedInstanceState) {
+         super.onCreate(savedInstanceState);
+-        setRetainInstance(true);
+         this.mContext = getContext();
+         createDir();
+     }
+@@ -77,32 +69,38 @@ public class ImageCompareFragment extends Fragment {
+     public void onViewCreated(@NonNull View view, @Nullable Bundle savedInstanceState) {
+         FabPressSpring.attach(binding.screenShareButton);
+         Bundle b = getArguments();
+-        if (b != null) {
+-            toSync = true;
+-            binding.setOnSyncClick(this::onSyncClick);
+-            binding.setOnShare(this::onShareClick);
+-            FragmentTransaction trans = getChildFragmentManager().beginTransaction();
+-
+-            Bundle b1 = new Bundle();
+-            b1.putString(MODE_KEY, COMPARE);
+-            b1.putInt(IMAGE_POSITION_KEY, b.getInt(IMAGE1_KEY));
+-            fragment1.setArguments(b1);
+-            fragment1.setSsivListener(ssivListener);
+-            trans.add(R.id.image_container1, fragment1, "image_container1");
+-
+-            Bundle b2 = new Bundle();
+-            b2.putString(MODE_KEY, COMPARE);
+-            b2.putInt(IMAGE_POSITION_KEY, b.getInt(IMAGE2_KEY));
+-            fragment2.setArguments(b2);
+-            fragment2.setSsivListener(ssivListener);
+-            trans.add(R.id.image_container2, fragment2, "image_container2");
+-
+-            trans.commit();
+-        }
++        if (b == null) return;
++        binding.setOnSyncClick(this::onSyncClick);
++        binding.setOnShare(this::onShareClick);
++        FragmentTransaction trans = getChildFragmentManager().beginTransaction();
++        ImageViewerFragment first = pane(trans, R.id.image_container1, "image_container1", b.getInt(IMAGE1_KEY));
++        ImageViewerFragment second = pane(trans, R.id.image_container2, "image_container2", b.getInt(IMAGE2_KEY));
++        sync = new ComparisonSync(first, second);
++        first.setSsivListener(sync);
++        second.setSsivListener(sync);
++        if (!trans.isEmpty()) trans.commit();
++    }
++
++    private ImageViewerFragment pane(FragmentTransaction trans, int container, String tag, int position) {
++        // Android restores the two viewers and their selected pages after rotation.
++        Fragment existing = getChildFragmentManager().findFragmentByTag(tag);
++        if (existing instanceof ImageViewerFragment) return (ImageViewerFragment) existing;
++        ImageViewerFragment viewer = new ImageViewerFragment();
++        Bundle args = new Bundle();
++        args.putString(MODE_KEY, COMPARE);
++        args.putInt(IMAGE_POSITION_KEY, position);
++        viewer.setArguments(args);
++        trans.add(container, viewer, tag);
++        return viewer;
++    }
++
++    @Override public void onViewStateRestored(@Nullable Bundle savedInstanceState) {
++        super.onViewStateRestored(savedInstanceState);
++        if (sync != null) sync.setLinked(binding.sync.isChecked());
+     }
+
+     private void onSyncClick(View view) {
+-        toSync = ((ToggleButton) view).isChecked();
++        if (sync != null) sync.setLinked(((ToggleButton) view).isChecked());
+     }
+
+     private void onShareClick(View view) {
+@@ -150,51 +148,10 @@ public class ImageCompareFragment extends Fragment {
+     }
+
+     @Override
+-    public void onDestroy() {
+-        super.onDestroy();
+-        getParentFragmentManager().beginTransaction().remove(fragment1).remove(fragment2).commitAllowingStateLoss();
++    public void onDestroyView() {
++        if (sync != null) sync.dispose();
++        sync = null;
+         binding = null;
+-    }
+-
+-    private class SSIVListenerImpl extends SSIVListener {
+-        private final ScaleAndPan scaleAndPan = new ScaleAndPan();
+-        private final Handler mainHandler = new Handler(Looper.getMainLooper());
+-        private int idTouched = 0;
+-
+-        SSIVListenerImpl() {
+-            scaleAndPan.addObserver(this::update);
+-        }
+-
+-        @Override
+-        public void onScaleChanged(float newScale, int origin) {
+-            scaleAndPan.setOrigin(origin);
+-            scaleAndPan.setScale(newScale);
+-        }
+-
+-        @Override
+-        public void onCenterChanged(PointF newCenter, int origin) {
+-            scaleAndPan.setOrigin(origin);
+-            scaleAndPan.setCenter(newCenter);
+-        }
+-
+-        @Override
+-        public void onTouched(int id) {
+-            idTouched = id;
+-        }
+-
+-        public void update(Observable o, Object arg) {
+-            mainHandler.post(() -> {
+-                if (toSync) {
+-                    copyZoomPan(fragment1.getCurrentSSIV(), fragment2.getCurrentSSIV(), (ScaleAndPan) o);
+-                }
+-                fragment1.updateScaleText();
+-                fragment2.updateScaleText();
+-            });
+-        }
+-
+-        private void copyZoomPan(SubsamplingScaleImageView v1, SubsamplingScaleImageView v2, ScaleAndPan scaleAndPan) {
+-            if (v1.getId() == idTouched) v2.setScaleAndCenter(scaleAndPan.getScale(), scaleAndPan.getCenter());
+-            if (v2.getId() == idTouched) v1.setScaleAndCenter(scaleAndPan.getScale(), scaleAndPan.getCenter());
+-        }
++        super.onDestroyView();
+     }
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/gallery/ui/fragments/ImageViewerFragment.java b/app/src/main/java/com/particlesdevs/photoncamera/gallery/ui/fragments/ImageViewerFragment.java
+index 8864a1ab9bb8c21ed4a665fb08259ebbe992e168..4332720a7c307248fe5a7d7fd4c81556d86e4d17 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/gallery/ui/fragments/ImageViewerFragment.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/gallery/ui/fragments/ImageViewerFragment.java
+@@ -39,6 +39,7 @@ import com.particlesdevs.photoncamera.R;
+ import com.particlesdevs.photoncamera.databinding.FragmentGalleryImageViewerBinding;
+ import com.particlesdevs.photoncamera.gallery.adapters.ImageAdapter;
+ import com.particlesdevs.photoncamera.gallery.adapters.ImageGridAdapter;
++import com.particlesdevs.photoncamera.gallery.compare.ComparisonSync;
+ import com.particlesdevs.photoncamera.gallery.compare.SSIVListener;
+ import com.particlesdevs.photoncamera.gallery.files.GalleryFileOperations;
+ import com.particlesdevs.photoncamera.gallery.files.ImageFile;
+@@ -59,7 +60,7 @@ import java.util.Collections;
+ import java.util.List;
+ import java.util.Locale;
+
+-public class ImageViewerFragment extends Fragment implements ImageAdapter.HdrStateListener {
++public class ImageViewerFragment extends Fragment implements ImageAdapter.HdrStateListener, ComparisonSync.Pane {
+     private List<GalleryItem> galleryItems=new ArrayList<>(0);
+     private ExifDialogViewModel exifDialogViewModel;
+     private ViewPager2 viewPager;
+@@ -242,6 +243,7 @@ public class ImageViewerFragment extends Fragment implements ImageAdapter.HdrSta
+             adapter.setImageEventListener(new SubsamplingScaleImageView.DefaultOnImageEventListener() {
+                 @Override public void onReady() {
+                     updateScaleText();
++                    if (isCompareMode() && ssivListener != null) ssivListener.onImageReady();
+                     // The image just became ready: (re)anchor the backdrop tracking
+                     // if it was set up before the SSIV could map coordinates.
+                     scheduleExifBlurShow();
+@@ -322,6 +324,7 @@ public class ImageViewerFragment extends Fragment implements ImageAdapter.HdrSta
+             @Override public void onPageSelected(int position) {
+                 seek_position = position;
+                 updateScaleText();
++                if (isCompareMode() && ssivListener != null) ssivListener.onPageSwitched();
+                 linearRecyclerView.smoothScrollToPosition(position);
+                 onPageHdrSelected(position);
+                 viewPager.setUserInputEnabled(true);
+@@ -582,13 +585,29 @@ public class ImageViewerFragment extends Fragment implements ImageAdapter.HdrSta
+         navController.navigate(R.id.action_imageViewerFragment_to_gallerySettingsFragment);
+     }
+
+-    public void updateScaleText() {
++    @Override public void updateScaleText() {
+         SubsamplingScaleImageView view = getCurrentSSIV();
+-        if (view != null && fragmentGalleryImageViewerBinding != null) {
++        if (fragmentGalleryImageViewerBinding == null) return;
++        if (isCompareMode()) {
++            if (view == null || !view.isReady() || !(view.getMinScale() > 0f)) {
++                resetScaleText();
++                return;
++            }
++            showCompareZoom(view.getScale() / view.getMinScale());
++        } else if (view != null) {
+             fragmentGalleryImageViewerBinding.setScale(String.format(Locale.ROOT, "%.0f%%", (view.getScale() * 100)));
+         }
+     }
+
++    @Override public void showCompareZoom(float ratio) {
++        if (fragmentGalleryImageViewerBinding == null) return;
++        if (ratio > 0f && Float.isFinite(ratio)) {
++            fragmentGalleryImageViewerBinding.setScale(Math.round(ratio * 100f) + "%");
++        } else {
++            resetScaleText();
++        }
++    }
++
+     public void resetScaleText() { if (fragmentGalleryImageViewerBinding!=null) fragmentGalleryImageViewerBinding.setScale(""); }
+
+     private void updateExif() {
+diff --git a/app/src/main/res/layout-land/fragment_gallery_image_compare.xml b/app/src/main/res/layout-land/fragment_gallery_image_compare.xml
+index 261e5ad141028c5d6c3a665f086b786385708859..30ea552907db7e7382eb47676e1f5521dd0f50c8 100644
+--- a/app/src/main/res/layout-land/fragment_gallery_image_compare.xml
++++ b/app/src/main/res/layout-land/fragment_gallery_image_compare.xml
+@@ -3,6 +3,13 @@
+         xmlns:tools="http://schemas.android.com/tools"
+         xmlns:app="http://schemas.android.com/apk/res-auto">
+
++    <data>
++        <import type="android.view.View"/>
++        <variable name="on_sync_click" type="android.view.View.OnClickListener"/>
++        <variable name="on_share" type="android.view.View.OnClickListener"/>
++        <variable name="hide_buttons" type="boolean"/>
++    </data>
++
+     <FrameLayout
+             android:layout_width="match_parent"
+             android:layout_height="match_parent"
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/gallery/compare/ComparisonSyncTest.java b/app/src/test/java/com/particlesdevs/photoncamera/gallery/compare/ComparisonSyncTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3bbdbce738c0f65259e7bc2a6869bef7fb79ad67
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/gallery/compare/ComparisonSyncTest.java
+@@ -0,0 +1,223 @@
++package com.particlesdevs.photoncamera.gallery.compare;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertTrue;
++
++import android.app.Application;
++import android.graphics.Bitmap;
++import android.graphics.Canvas;
++import android.graphics.PointF;
++import android.os.Looper;
++import android.view.View;
++
++import com.davemorrissey.labs.subscaleview.ImageSource;
++import com.particlesdevs.photoncamera.gallery.views.CustomSSIV;
++
++import org.junit.Before;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.Shadows;
++import org.robolectric.annotation.Config;
++import org.robolectric.annotation.LooperMode;
++
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++@LooperMode(LooperMode.Mode.PAUSED)
++public class ComparisonSyncTest {
++    private static final float EPS = 0.001f;
++    private Display first, second;
++    private ComparisonSync sync;
++
++    // Use the actual SSIV coordinate system, bounds and deferred draw behaviour.
++    private static final class Display implements ComparisonSync.Pane {
++        final CustomSSIV view = new CustomSSIV(RuntimeEnvironment.getApplication());
++        final Canvas canvas = new Canvas(Bitmap.createBitmap(200, 150, Bitmap.Config.ARGB_8888));
++        float label;
++        int writes;
++
++        Display(int width, int height, int rotation) {
++            view.setId(View.generateViewId());
++            view.layout(0, 0, 200, 150);
++            view.setMaxScale(4f);
++            view.setOrientation(rotation);
++            view.setImage(ImageSource.bitmap(Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)));
++            draw();
++            assertTrue(view.isReady());
++        }
++
++        void draw() { view.draw(canvas); }
++
++        void move(float zoom, float cx, float cy) {
++            view.setScaleAndCenter(zoom * view.getMinScale(), new PointF(cx, cy));
++            draw();
++        }
++
++        void expect(float zoom, float x, float y) {
++            draw();
++            assertEquals(zoom, view.getScale() / view.getMinScale(), EPS);
++            assertEquals(x, view.getCenter().x, EPS);
++            assertEquals(y, view.getCenter().y, EPS);
++        }
++
++        @Override public CustomSSIV getCurrentSSIV() { return view; }
++        @Override public void updateScaleText() { label = view.getScale() / view.getMinScale(); }
++        @Override public void showCompareZoom(float ratio) { label = ratio; writes++; }
++    }
++
++    @Before public void createPanes() {
++        first = new Display(400, 300, 0);
++        second = new Display(800, 600, 0);
++        sync = new ComparisonSync(first, second);
++    }
++
++    private void touch(Display pane) { sync.onTouched(pane.view.getId()); }
++
++    private void queue(Display pane, float zoom, float cx, float cy) {
++        pane.move(zoom, cx, cy);
++        sync.onScaleChanged(pane.view.getScale(), 2);
++        sync.onCenterChanged(pane.view.getCenter(), 2);
++    }
++
++    private void flush() { Shadows.shadowOf(Looper.getMainLooper()).idle(); }
++
++    @Test public void differentResolutionsShowEqualMagnification() {
++        touch(first);
++        queue(first, 2f, 250f, 120f);
++        flush();
++        second.expect(2f, 500f, 240f);
++        assertEquals(2f, first.label, EPS);
++        assertEquals(2f, second.label, EPS);
++        assertEquals(1, second.writes);
++    }
++
++    @Test public void centerOnlyChangePansBothViews() {
++        first.move(2f, 200f, 150f);
++        second.move(2f, 400f, 300f);
++        touch(first);
++        first.move(2f, 240f, 180f);
++        sync.onCenterChanged(first.view.getCenter(), 2);
++        flush();
++        second.expect(2f, 480f, 360f);
++    }
++
++    @Test public void rotatedFilesUseDisplayedAxesInBothDirections() {
++        first = new Display(300, 400, 90);
++        second = new Display(600, 800, 270);
++        sync = new ComparisonSync(first, second);
++        touch(first);
++        queue(first, 2f, 250f, 120f);
++        flush();
++        second.expect(2f, 500f, 240f);
++        touch(second);
++        queue(second, 3f, 320f, 360f);
++        flush();
++        first.expect(3f, 160f, 180f);
++    }
++
++    @Test public void rotatedAndUprightCopyOfSameSceneStayAligned() {
++        second = new Display(600, 800, 90);
++        sync = new ComparisonSync(first, second);
++        touch(second);
++        queue(second, 2f, 480f, 330f);
++        flush();
++        first.expect(2f, 240f, 165f);
++    }
++
++    @Test public void linkingPreservesManualAlignmentAndRelativeZoom() {
++        sync.setLinked(false);
++        touch(first);
++        queue(first, 2f, 220f, 150f);
++        flush();
++        second.expect(1f, 400f, 300f);
++        second.move(3f, 320f, 360f);
++        sync.setLinked(true);
++        flush();
++        first.expect(2f, 220f, 150f);
++        second.expect(3f, 320f, 360f);
++        touch(first);
++        queue(first, 3f, 260f, 135f);
++        flush();
++        second.expect(4.5f, 400f, 330f);
++    }
++
++    @Test public void multipleUpdatesBeforeFollowerDrawDoNotLoseMotion() {
++        touch(first);
++        queue(first, 2f, 220f, 150f);
++        flush();
++        queue(first, 3f, 240f, 180f);
++        flush();
++        second.expect(3f, 480f, 360f);
++        assertEquals(2, second.writes);
++    }
++
++    @Test public void newLeaderDoesNotReplayOldMovement() {
++        touch(first);
++        queue(first, 2f, 250f, 120f);
++        flush();
++        second.expect(2f, 500f, 240f);
++        touch(second);
++        flush();
++        first.expect(2f, 250f, 120f);
++        queue(second, 3f, 420f, 330f);
++        flush();
++        first.expect(3f, 210f, 165f);
++    }
++
++    @Test public void followerClampsAndRecoversWithoutDrifting() {
++        second.view.setMaxScale(0.75f);
++        touch(first);
++        queue(first, 5f, 200f, 150f);
++        flush();
++        second.expect(3f, 400f, 300f);
++        assertEquals(3f, second.label, EPS);
++        queue(first, 2f, 200f, 150f);
++        flush();
++        second.expect(2f, 400f, 300f);
++    }
++
++    @Test public void pageChangeCancelsOldMotion() {
++        touch(first);
++        queue(first, 2f, 240f, 120f);
++        sync.onPageSwitched();
++        flush();
++        second.expect(1f, 400f, 300f);
++        assertEquals(0, second.writes);
++    }
++
++    @Test public void decoderSwapDoesNotMoveTheOtherPane() {
++        touch(first);
++        queue(first, 2f, 240f, 120f);
++        sync.onImageReady();
++        first.move(1f, 200f, 150f);
++        flush();
++        second.expect(1f, 400f, 300f);
++        assertEquals(0, second.writes);
++    }
++
++    @Test public void recycledPageAndUnmatchedTouchAreIgnored() {
++        sync.onTouched(View.generateViewId());
++        queue(first, 2f, 240f, 120f);
++        flush();
++        touch(first);
++        queue(first, 3f, 250f, 130f);
++        second.view.setId(View.generateViewId());
++        flush();
++        assertEquals(0, second.writes);
++    }
++
++    @Test public void unlinkAndDisposeCancelPendingWork() {
++        touch(first);
++        queue(first, 2f, 250f, 120f);
++        sync.setLinked(false);
++        flush();
++        assertEquals(0, second.writes);
++        sync.setLinked(true);
++        touch(first);
++        queue(first, 3f, 250f, 120f);
++        sync.dispose();
++        flush();
++        assertEquals(0, second.writes);
++    }
++}
