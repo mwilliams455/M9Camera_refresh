@@ -1,0 +1,853 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 891796552cdd50aa6ca10cb83d971ca04796bc72..8c0393558e81fc360bcb9c5e23ce4fb9eca20d3d 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27439
++        versionCode 27440
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.39-auto-lens'
++        versionName '4.40-continuous-zoom'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.39_AutoLens-${variant.name}.apk"
++            outputFileName = "M9Cam_4.40_ContinuousZoom-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/api/CameraManager2.java b/app/src/main/java/com/particlesdevs/photoncamera/api/CameraManager2.java
+index a1e9dbcf7247a4b1545780762c730083d775db0a..c41a564b60c517645313deaa8367c61df9fc6ef0 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/api/CameraManager2.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/api/CameraManager2.java
+@@ -315,6 +315,26 @@ public final class CameraManager2 {
+                 Log.w(TAG, "Could not list cameras during refresh", unavailable);
+             }
+         }
++        // Newly advertised IDs start at 1x. Recover their optical position from
++        // the same facing's wide reference without changing a saved profile.
++        for (Map.Entry<String, CameraLensData> entry : available.entrySet()) {
++            if (known.containsKey(entry.getKey())) continue;
++            CameraLensData lens = entry.getValue();
++            float mm = lens.getCamera35mmFocalLength();
++            CameraLensData reference = null;
++            for (CameraLensData other : available.values()) {
++                if (other.getFacing() != lens.getFacing() || isIszVirtual(other.getCameraId())
++                        || !(other.getCamera35mmFocalLength() > 0f)) continue;
++                if (known.containsKey(other.getCameraId()) && other.getZoomFactor() == 1f) {
++                    reference = other;
++                    break;
++                }
++                if (reference == null || Math.abs(other.getCamera35mmFocalLength() - 24f)
++                        < Math.abs(reference.getCamera35mmFocalLength() - 24f)) reference = other;
++            }
++            if (reference != null && mm > 0f && Float.isFinite(mm))
++                lens.setZoomFactor(mm / reference.getCamera35mmFocalLength());
++        }
+         return available;
+     }
+
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index f28c4d625ffc9de4e7f5ae611dcc5b182f11df26..5918d74c555b74159227cae2c1a3048edac337bb 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -634,7 +634,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     /** Digital zoom source of truth; drives both the preview and the captured crop. */
+     public final ZoomController zoomController = new ZoomController();
+     /** True when the camera is (re)opening because of a zoom-driven lens switch. */
+-    private boolean zoomDrivenLensSwitch = false;
++    private volatile boolean zoomDrivenLensSwitch = false;
+     /**
+      * The current state of camera state for taking pictures.
+      */
+@@ -1976,8 +1976,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+      * Updates the effective zoom (and pinch focus point), then re-submits the
+      * repeating preview request so the change is applied live. If the target
+      * crosses a physical-lens threshold, the lens switch is triggered and the
+-     * preview update is deferred until the new lens reopens. The pinch gesture
+-     * uses the sticky path.
++     * preview update is deferred until the new lens reopens. All still inputs
++     * resolve the displayed native stop before choosing a camera.
+      *
+      * @param ratio  target effective zoom ratio (may be &lt; 1.0 for ultra-wide)
+      * @param focusX normalized pinch focus X in [0,1]
+@@ -1988,7 +1988,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     }
+
+     /**
+-     * Updates the effective zoom with explicit control over lens stickiness,
++     * Updates the effective zoom on the shared optical range,
+      * then re-submits the repeating preview request so the change is applied
+      * live. If the target crosses a physical-lens threshold, the lens switch
+      * is triggered and the preview update is deferred until the new lens
+@@ -1997,16 +1997,23 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+      * @param ratio  target effective zoom ratio (may be &lt; 1.0 for ultra-wide)
+      * @param focusX normalized focus X in [0,1]
+      * @param focusY normalized focus Y in [0,1]
+-     * @param sticky true for detent snap + hysteresis (pinch), false for smooth zoom (slider).
+-     *               Stickiness is always bypassed in video mode.
++     * @param sticky legacy caller hint. Physical switching is identical across gestures.
+      */
+     public void setZoom(float ratio, float focusX, float focusY, boolean sticky) {
+         cancelLogicalZoom();
+-        String switchTo = zoomController.setTargetZoom(ratio, focusX, focusY, sticky && !isVideoMode());
++        boolean video = isVideoMode();
++        String switchTo = video
++                ? zoomController.setTargetZoom(ratio, focusX, focusY, false)
++                : zoomController.setStillTarget(ratio, focusX, focusY, stillScale440);
++        if (!video && switchTo == null && lensSwitchScheduler.needsZoomRedirect(zoomController.getActiveLensId()))
++            switchTo = zoomController.getActiveLensId();
+         if (switchTo != null) {
+             requestLensSwitch(switchTo);
+             return;
+         }
++        // Never send the incoming lens's crop to an outgoing sensor.
++        if (!video && lensSwitchScheduler.isActive() && !java.util.Objects.equals(
++                zoomController.getActiveLensId(), lensSwitchScheduler.inFlightId())) return;
+         if (mPreviewRequestBuilder != null) {
+             applyZoom(mPreviewRequestBuilder);
+             rebuildPreviewBuilder();
+@@ -2082,6 +2089,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+
+     /** M9ZOOMWHEEL363: 35 mm equivalent focal length of each lens, for the zoom wheel. */
+     private final Map<String, Float> zoomWheelLensMm = new HashMap<>();
++    private com.particlesdevs.photoncamera.m9.M9ZoomWheelScale stillScale440;
+
+     /**
+      * M9ZOOMWHEEL363: the lenses the zoom wheel shows, widest first. With zoom locked to the current
+@@ -2117,18 +2125,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         return out;
+     }
+
+-    /**
+-     * M9ZOOMWHEEL363: jump to a digital preset (50 mm / 2x). It may need another lens, so the zoom
+-     * lock is set aside for this one move, as a tap on a lens button would.
+-     */
++    /** The digital shortcut follows the same physical routing and lock as the wheel. */
+     public void zoomToPreset(float target) {
+-        boolean locked = zoomController.isLensSwitchLocked();
+-        if (locked) zoomController.setLensSwitchLocked(false);
+-        try {
+-            setZoom(target, 0.5f, 0.5f, false);
+-        } finally {
+-            if (locked) zoomController.setLensSwitchLocked(true);
+-        }
++        setZoom(target, 0.5f, 0.5f, false);
+     }
+
+     public void configureZoomLenses(Map<String, CameraLensData> lensDataMap, int activeFacing) {
+@@ -2145,7 +2144,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         if (lensDataMap != null) {
+             for (Map.Entry<String, CameraLensData> e : lensDataMap.entrySet()) {
+                 CameraLensData lens = e.getValue();
+-                if (lens.getFacing() != activeFacing) continue;
++                if (lens.getFacing() != activeFacing || !(lens.getZoomFactor() > 0f)
++                        || !Float.isFinite(lens.getZoomFactor())) continue;
+                 float maxDigital = readMaxDigitalZoom(e.getKey());
+                 // M9ZOOM361: every M9 still is cropped from one RAW; keep at least a usable image.
+                 if (M9Config.isCaptureTest())
+@@ -2156,6 +2156,14 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         }
+         zoomController.setLenses(entries);
+         zoomController.setActiveLens(PhotonCamera.getSettings().mCameraID);
++        stillScale440 = null;
++        if (!isVideoMode() && !entries.isEmpty() && zoomController.getFullMinZoom() > 0) {
++            stillScale440 = new com.particlesdevs.photoncamera.m9.M9ZoomWheelScale(
++                    getAllZoomWheelLenses(), getFullMinZoom(), getFullMaxZoom(),
++                    com.particlesdevs.photoncamera.m9.M9Zoom1A.wheelEnabled()
++                            && com.particlesdevs.photoncamera.m9.M9Zoom1A.wheelMillimetres(),
++                    m9DigitalCropAllowed361());
++        }
+     }
+
+     /**
+@@ -2453,7 +2461,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             lensSwitchScheduler.cancel();
+             return;
+         }
+-        PreferenceKeys.setCameraID(req.cameraId);
++        // A still sweep can supersede this request before any camera opens.
++        // Commit only the final optical ID when issuing the open.
++        if (!req.zoomDriven || isVideoMode()) PreferenceKeys.setCameraID(req.cameraId);
+         zoomDrivenLensSwitch = req.zoomDriven;
+         armOrCancelIszTransition();
+         CameraFragment.mSelectedMode = PhotonCamera.getSettings().selectedMode;
+@@ -2559,8 +2569,13 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         if (token != openToken.get() || !isCameraResumed) return;
+         LensSwitchScheduler.Request next = lensSwitchScheduler.pollSuperseding();
+         if (next != null) {
+-            // A newer target arrived during the settle window; skip this open.
+-            runLensSwitchCycle(next);
++            // The previous device is already closed and has settled. A continuous
++            // sweep can skip a lens without paying a second close and settle.
++            if (req.zoomDriven && next.zoomDriven && !isVideoMode() && mCameraDevice == null) {
++                openCameraDevice(token, next.cameraId, true);
++            } else {
++                runLensSwitchCycle(next);
++            }
+             return;
+         }
+         openCameraDevice(token, req.cameraId, req.zoomDriven);
+@@ -2570,6 +2585,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     private void openCameraDevice(final int token, String cameraId, boolean zoomDriven) {
+         if (token != openToken.get() || !isCameraResumed) return;
+         PreferenceKeys.setCameraID(cameraId);
++        // Output setup reads this cache before opening the requested physical ID.
++        // A delayed preference listener must not redirect it back to the old lens.
++        if (zoomDriven && !isVideoMode()) PhotonCamera.getSettings().mCameraID = cameraId;
+         zoomDrivenLensSwitch = zoomDriven;
+         armOrCancelIszTransition();
+         parseCameraIds(cameraId);
+@@ -3510,7 +3528,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             mMediaRecorder = new MediaRecorder();
+ //            setUpMediaRecorder();
+         }
++        final int characteristicsToken = openToken.get();
+         activity.runOnUiThread(() -> {
++            // An older open must not reset the target selected by a newer gesture.
++            if (characteristicsToken != openToken.get()) return;
+             //Preview drawing size changing
+             mPreviewSize = getTextureOutputSize(getSafeDisplay(), PhotonCamera.getSettings().selectedMode);
+             applyPreviewAspect();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/LensSwitchScheduler.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/LensSwitchScheduler.java
+index 6ef9f1e6a7f3e35fdf2e3555e16fd0db66e500e5..d477948783ede1ff2192329e8a3257d9c64bc45b 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/LensSwitchScheduler.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/LensSwitchScheduler.java
+@@ -65,6 +65,14 @@ public class LensSwitchScheduler {
+         return active;
+     }
+
++    /** During a reversal an arriving camera callback can re-anchor the model
++     * while a different lens is still pending. Compare with the last request. */
++    public synchronized boolean needsZoomRedirect(String desired) {
++        if (desired == null || !active) return false;
++        if (pendingId != null) return pendingZoomDriven && !pendingId.equals(desired);
++        return inFlightId != null && inFlightZoomDriven && !inFlightId.equals(desired);
++    }
++
+     /** The target currently being opened, or null. */
+     public synchronized String inFlightId() {
+         return inFlightId;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/ZoomController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/ZoomController.java
+index 34f3e68ad17013c67ae19e7b80f401f51b841ba0..76f32c3e2bde739f1827f7bfee322af0ee32f152 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/ZoomController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/ZoomController.java
+@@ -27,10 +27,8 @@ import java.util.List;
+  * camera is reopened the same target is re-expressed on the new lens.
+  * A small "detent" window around every lens's native zoom snaps the target so
+  * the lens lands exactly at native (digital = 1.0, no crop), making switches
+- * sticky and preventing overshoot. The sticky path is used by pinch-to-zoom;
+- * the zoom slider passes {@code sticky=false} to skip the detent and the
+- * hysteresis band so dragging stays smooth while still switching lenses
+- * exactly at the native boundary.
++ * sticky and preventing overshoot for legacy callers. Stills use
++ * {@link #setStillTarget} for the same optical boundary on every input.
+  */
+ public class ZoomController {
+     private static final String TAG = "ZoomController";
+@@ -237,6 +235,18 @@ public class ZoomController {
+
+     // --- Zoom queries used by the crop / preview / indicator ---
+
++    /**
++     * One optical axis for stills. Raw pinch increments accumulate separately in
++     * PinchZoom438. Applying the old 5% switch band here could leave e.g. a 3.1x
++     * crop on the wide even after crossing a 3x lens. Use only the displayed stop.
++     */
++    public String setStillTarget(float requested, float x, float y,
++            com.particlesdevs.photoncamera.m9.M9ZoomWheelScale scale) {
++        if (!Float.isFinite(requested) || requested <= 0f) return null;
++        float target = lensSwitchLocked || scale == null ? requested : scale.nativeTarget(requested);
++        return setTargetZoom(target, x, y, false);
++    }
++
+     /** Effective zoom (what the indicator and gesture operate on). */
+     public float getZoomRatio() {
+         return targetZoom;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/M9ZoomWheelScale.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/M9ZoomWheelScale.java
+index 7f3883b22c3554defd17bead54cc586a4d129461..28cf762c4d4d19f655fa69588b84a8c60879ac19 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/M9ZoomWheelScale.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/M9ZoomWheelScale.java
+@@ -187,6 +187,37 @@ public final class M9ZoomWheelScale {
+         return clamp(Math.exp(Math.log(startZoom) - dxPx * lnPerPx));
+     }
+
++    /**
++     * A small drag still follows the engraved ticks. A long sweep can cross the whole
++     * optical range without lifting or starting a new gesture on each lens.
++     */
++    public double sweepZoom(double start, double dx, double radius) {
++        if (!(radius > 0) || !Double.isFinite(dx) || lenses.size() < 2)
++            return dragZoom(start, dx, radius);
++        double travel = Math.abs(dx) / radius;
++        double extra = Math.max(0, travel - .15);
++        return dragZoom(start, dx + Math.copySign(radius * 4 * extra * extra, dx), radius);
++    }
++
++    /** Resolve a displayed native label to the actual unrounded optical ratio.
++     * Never keep a crop on the shorter lens while showing the next lens's label. */
++    public float nativeTarget(float requested) {
++        if (lenses.isEmpty() || !Float.isFinite(requested)) return requested;
++        double z = clamp(requested);
++        long label = millimetres ? Math.round(focalMm(z)) : Math.round(z * 10);
++        double nearest = z, distance = Double.POSITIVE_INFINITY;
++        for (Lens lens : lenses) {
++            if (lens.zoom < min || lens.zoom > max) continue;
++            if (Math.abs(z - lens.zoom) < 1e-6) return (float) lens.zoom;
++            long nativeLabel = millimetres ? Math.round(lens.mm) : Math.round(lens.zoom * 10);
++            if (nativeLabel == label && Math.abs(z - lens.zoom) < distance) {
++                nearest = lens.zoom;
++                distance = Math.abs(z - lens.zoom);
++            }
++        }
++        return (float) nearest;
++    }
++
+     /** The click stop within {@link #SNAP_LN} of {@code zoom}, or {@code zoom} itself. */
+     public double snap(double zoom) {
+         double best = zoom, bestDistance = SNAP_LN;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+index 8be2d376f11d1c1d3864cbd0c4a2880f76968079..535ad2737811ec856fd26e5716a2c8b02bb3f2d6 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+@@ -79,6 +79,9 @@ public class PreferenceKeys {
+         COMMON_KEYS.add(Key.KEY_SAVE_RAW.mValue);
+         COMMON_KEYS.add(Key.KEY_SAVE_HEIC.mValue);
+         COMMON_KEYS.add(Key.KEY_ZOOM_LOCK.mValue);
++        COMMON_KEYS.add(com.particlesdevs.photoncamera.m9.M9Zoom1A.KEY);
++        COMMON_KEYS.add(com.particlesdevs.photoncamera.m9.M9Zoom1A.WHEEL_KEY);
++        COMMON_KEYS.add(com.particlesdevs.photoncamera.m9.M9Zoom1A.WHEEL_LABELS_KEY);
+         COMMON_KEYS.add(Key.KEY_AUTO_ZOOM_SWITCH.mValue);
+         // Video settings are global: per-lens copies would resurrect another
+         // lens's resolution/bitrate/codec when switching lenses.
+@@ -239,6 +242,11 @@ public class PreferenceKeys {
+             if (com.particlesdevs.photoncamera.m9.M9AutoIsoSettings.MAX_ISO_KEY.equals(key)
+                     || com.particlesdevs.photoncamera.m9.M9AutoIsoSettings.SLOWEST_KEY.equals(key)) continue;
+             if (Key.KEY_COUNTDOWN_TIMER.mValue.equals(key)) continue;
++            // A camera change must not restore the previous lens's private zoom range or units.
++            if (Key.KEY_ZOOM_LOCK.mValue.equals(key) || Key.KEY_AUTO_ZOOM_SWITCH.mValue.equals(key)
++                    || com.particlesdevs.photoncamera.m9.M9Zoom1A.KEY.equals(key)
++                    || com.particlesdevs.photoncamera.m9.M9Zoom1A.WHEEL_KEY.equals(key)
++                    || com.particlesdevs.photoncamera.m9.M9Zoom1A.WHEEL_LABELS_KEY.equals(key)) continue;
+             Object value = e.getValue();
+             // Normalize boolean values to the "1"/"0" String convention used by
+             // SettingsManager/ManagedSwitchPreference. This also fixes up legacy
+@@ -529,7 +537,12 @@ public class PreferenceKeys {
+         preferenceKeys.settingsManager.set(SCOPE_GLOBAL, Key.KEY_ZOOM_LOCK, value);
+     }
+
+-    /** Master switch for auto lens-switch on zoom (separate from the pill lock). */
++    /** Photo modes share one lock. The legacy auto switch remains a video preference. */
++    public static boolean allowsLensSwitching(boolean video) {
++        return !video || isAutoZoomSwitchOn();
++    }
++
++    /** The stored Photon preference, including Off seeded by older builds. */
+     public static boolean isAutoZoomSwitchOn() {
+         return preferenceKeys.settingsManager.getBoolean(SCOPE_GLOBAL, Key.KEY_AUTO_ZOOM_SWITCH);
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
+index 7561b0e7831f4f3f74d4d56dfa1217943ce333bf..d0fa2be4ef5f1c365143dc31da75eb718d8add74 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
+@@ -205,6 +205,10 @@ public class CameraFragment extends Fragment {
+
+     private boolean zoomShortcutSwitch;
+
++    boolean selectNativeStop(String id) {
++        return lensZoomBarController != null && lensZoomBarController.selectNativeStop(id);
++    }
++
+     void onLensShortcut() {
+         zoomShortcutSwitch = lensZoomBarController != null && lensZoomBarController.isExpanded();
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraUIController.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraUIController.java
+index 02b4a327f5b4b8b5a316a2eaa839b165c2ccee16..ea5d129fbcfd1ec928c320f9aac99d1898e36ed3 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraUIController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraUIController.java
+@@ -251,6 +251,10 @@ final class CameraUIController implements CameraUIEventsListener,
+             cameraFragment.captureController.zoomToLogicalMember(id);
+             return;
+         }
++        if (cameraFragment.selectNativeStop(id)) {
++            resetTimer();
++            return;
++        }
+         cameraFragment.onLensShortcut();
+         setID(id);
+         this.restartCamera();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayController.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayController.java
+index d32ac472118926b181dc1e77a9af569e169dd3ab..7999d71e932da898b326896c8e7cf3bd0766cad7 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayController.java
+@@ -500,7 +500,7 @@ final class M9OverlayController implements AutoCloseable {
+                     public boolean displayAvailable() {
+                         return root.findViewById(R.id.m9_display_aids_button).getVisibility() == View.VISIBLE;
+                     }
+-                    public boolean autoSwitch() { return PreferenceKeys.isAutoZoomSwitchOn(); }
++                    public boolean autoSwitch() { return PreferenceKeys.allowsLensSwitching(fragment.captureController.isVideoMode()); }
+                     public boolean lockAvailable() {
+                         return autoSwitch() && fragment.cameraFragmentBinding.auxButtonsContainer.getChildCount() > 1
+                                 && root.findViewById(R.id.zoom_lock_button).hasOnClickListeners();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/LensZoomBarController.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/LensZoomBarController.java
+index 2e3b2b204fc4922678b9b6af64498b666c1b0078..f8b04cb91b93b9bb6ce95d7a7a8222386413dcc6 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/LensZoomBarController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/LensZoomBarController.java
+@@ -39,9 +39,7 @@ import com.particlesdevs.photoncamera.ui.camera.viewmodel.CameraFragmentViewMode
+  * transition.
+  *
+  * <p>The lens buttons stay clickable while expanded; the slider thumb tracks the
+- * live effective zoom, and dragging it drives the same zoom path as the pinch
+- * gesture but with {@code sticky=false} so it stays smooth and skips the lens
+- * detent snap and hysteresis.
++ * live effective zoom, and dragging it follows the same optical stops as pinching.
+  * The total-zoom indicator above the pill is driven by data binding; only its
+  * constraints are managed here.
+  */
+@@ -122,9 +120,7 @@ public class LensZoomBarController {
+             if (!fromUser || !expanded || CaptureController.isProcessing) return;
+             float zoom = ZoomSliderMapper.progressToZoom(Math.round(value), SLIDER_MAX,
+                     captureController.getMinZoom(), captureController.getMaxZoom());
+-            // The slider is smooth: it skips the pinch detent snap and
+-            // hysteresis so dragging feels continuous, but still
+-            // auto-switches lenses exactly at the native boundary.
++            // The slider, wheel and pinch use the same optical stops.
+             captureController.setZoom(zoom, 0.5f, 0.5f, false);
+             viewModel.setZoomRatio(captureController.getZoomRatio());
+             viewModel.setZoomOffNative(
+@@ -282,7 +278,25 @@ public class LensZoomBarController {
+     /** M9ZOOMWHEEL363: finger travel on the ring (or a held lens button) turns the wheel. */
+     private void wheelDrag(float dxPx) {
+         if (CaptureController.isProcessing || wheel == null || wheel.getScale() == null) return;
+-        applyWheelZoom(wheel.getScale().dragZoom(holdStartZoom, dxPx, wheel.radiusPx()));
++        com.particlesdevs.photoncamera.m9.M9ZoomWheelScale scale = wheel.getScale();
++        applyWheelZoom(captureController.isVideoMode()
++                ? scale.dragZoom(holdStartZoom, dxPx, wheel.radiusPx())
++                : scale.sweepZoom(holdStartZoom, dxPx, wheel.radiusPx()));
++    }
++
++    /** A physical button is an exact point on the same scale as the current gesture. */
++    public boolean selectNativeStop(String id) {
++        if (id == null || wheel == null || captureController.isVideoMode()
++                || captureController.isLensSwitchLocked() || CaptureController.isProcessing
++                || captureController.zoomController == null) return false;
++        for (com.particlesdevs.photoncamera.capture.ZoomController.LensEntry lens
++                : captureController.zoomController.getLensEntries()) {
++            if (!id.equals(lens.cameraId)) continue;
++            applyWheelZoom(lens.nativeZoom, true);
++            if (expanded) scheduleCollapse();
++            return true;
++        }
++        return false;
+     }
+
+     private void applyWheelZoom(double target) {
+@@ -315,9 +329,7 @@ public class LensZoomBarController {
+             auxButtons.setDigitalPreset(null, Float.NaN);
+             return;
+         }
+-        com.particlesdevs.photoncamera.m9.M9ZoomWheelScale full = new com.particlesdevs.photoncamera.m9.M9ZoomWheelScale(
+-                captureController.getAllZoomWheelLenses(), captureController.getFullMinZoom(),
+-                captureController.getFullMaxZoom(), com.particlesdevs.photoncamera.m9.M9Zoom1A.wheelMillimetres());
++        com.particlesdevs.photoncamera.m9.M9ZoomWheelScale full = buildScale();
+         double z = full.presetZoom();
+         // Matches the lens buttons: "50" beside 24/72 mm, "2x" beside 1x/3x.
+         String label = full.millimetres() ? full.presetLabel() : full.presetLabel() + "x";
+@@ -536,6 +548,7 @@ public class LensZoomBarController {
+     /** Called after the lens set or active camera changes (range may have changed). */
+     public void refreshZoomRange() {
+         syncEffectiveLockState();
++        updateLockIcon();
+         // M9ZOOMHOLD362: a lens switch during a hold or slider drag must not move the thumb
+         // under the finger or start the collapse timer.
+         if (!sliderTouched) syncSlider();
+@@ -655,7 +668,7 @@ public class LensZoomBarController {
+         // The lock pill follows the lens pill (a lock is meaningless with one lens),
+         // and stays hidden in video logical mode (member switches never reopen).
+         boolean show = !settingsHidden && (expanded || auxButtons.getChildCount() > 1);
+-        boolean showLock = show && !isVideoLogicalActive() && PreferenceKeys.isAutoZoomSwitchOn();
++        boolean showLock = show && !isVideoLogicalActive() && PreferenceKeys.allowsLensSwitching(captureController.isVideoMode());
+         if (show == barShown) {
+             // The lens pill is unchanged, but the lock pill may still need a
+             // visibility update (e.g. entering/leaving logical mode).
+@@ -774,23 +787,22 @@ public class LensZoomBarController {
+
+     private void toggleLock() {
+         boolean locked = !PreferenceKeys.isZoomLockOn();
+-        captureController.setLensSwitchLocked(locked);
+         PreferenceKeys.setZoomLock(locked);
+-        syncEffectiveLockState();
+-        updateLockIcon();
+-        // The zoom range changed (full facing range vs current lens window).
+         refreshZoomRange();
++        // Unlocking a wide lens at 3x must immediately hand off if 3x is optical.
++        if (!captureController.isLensSwitchLocked() && !captureController.isVideoMode()
++                && !CaptureController.isProcessing && wheel != null)
++            applyWheelZoom(captureController.getZoomRatio());
+     }
+
+     /**
+-     * Effective zoom-lock state: locked when the auto-switch setting is off
+-     * or the pill lock is on. Re-read on every open so Settings changes
+-     * apply without restart.
++     * Stills stay on the full range unless the user explicitly locks a lens.
++     * Re-read at each open, including returns from Capture settings.
+      */
+     private void syncEffectiveLockState() {
+         try {
+             captureController.setLensSwitchLocked(
+-                    !PreferenceKeys.isAutoZoomSwitchOn() || PreferenceKeys.isZoomLockOn());
++                    !PreferenceKeys.allowsLensSwitching(captureController.isVideoMode()) || PreferenceKeys.isZoomLockOn());
+         } catch (Exception e) {
+             // Controller not ready; init/refresh paths retry later.
+         }
+diff --git a/app/src/main/res/values/m9_shooting_controls.xml b/app/src/main/res/values/m9_shooting_controls.xml
+index 702e338bd41f1bf1df0748ab3204aa2d46a2e500..075e114ea4bba3e32c994d92aa8dd725a5899560 100644
+--- a/app/src/main/res/values/m9_shooting_controls.xml
++++ b/app/src/main/res/values/m9_shooting_controls.xml
+@@ -7,4 +7,5 @@
+     <string name="m9_shooting_fixed_lock">Auto-switch off</string>
+     <string name="m9_shooting_expand">Open shooting controls</string>
+     <string name="m9_shooting_collapse">Close shooting controls</string>
++    <string name="m9_lens_lock_summary">Keep zoom on the selected lens. Turn off to switch cameras automatically at their native focal lengths.</string>
+ </resources>
+diff --git a/app/src/main/res/xml/preferences_m10r.xml b/app/src/main/res/xml/preferences_m10r.xml
+index b7a69a6764f0ffba1576f3c5703f9236bef33c7c..ad070b772bbc8a2b2a773a403b84b17bd5987cd1 100644
+--- a/app/src/main/res/xml/preferences_m10r.xml
++++ b/app/src/main/res/xml/preferences_m10r.xml
+@@ -18,7 +18,7 @@
+     <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_zoom_wheel" android:title="@string/m9_zoom_wheel_title" android:summary="@string/m9_zoom_wheel_summary" android:defaultValue="true" android:layout="@layout/preference_with_margin" android:icon="@drawable/ic_exposure" />
+     <ListPreference android:key="pref_m9_zoom_wheel_labels" android:title="@string/m9_zoom_wheel_labels_title" android:dialogTitle="@string/m9_zoom_wheel_labels_title" android:layout="@layout/preference_with_margin" android:entries="@array/m9_zoom_wheel_labels_entries" android:entryValues="@array/m9_zoom_wheel_labels_values" android:defaultValue="mm" app:useSimpleSummaryProvider="true" android:icon="@drawable/ic_exposure" />
+     <ListPreference android:layout="@layout/preference_with_margin" android:key="@string/pref_af_mode_key" android:title="@string/af_mode" app:useSimpleSummaryProvider="true" android:icon="@drawable/ic_focus" android:entries="@array/af_mode_entries" android:entryValues="@array/af_mode_entryvalues" android:defaultValue="@string/pref_af_mode_default_value" />
+-    <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="@string/pref_auto_zoom_switch_key" android:defaultValue="@bool/pref_auto_zoom_switch_default" android:layout="@layout/preference_with_margin" android:title="@string/auto_zoom_lens_switch" android:summary="@string/auto_zoom_lens_switch_summary" android:icon="@drawable/ic_focus" />
++    <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="@string/pref_zoom_lock_key" android:defaultValue="@bool/pref_zoom_lock_default" android:layout="@layout/preference_with_margin" android:title="@string/m9_shooting_lens_lock" android:summary="@string/m9_lens_lock_summary" android:icon="@drawable/ic_focus" />
+     <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="@string/pref_preserve_manual_wb_key" android:defaultValue="false" android:layout="@layout/preference_with_margin" android:title="@string/preserve_manual_wb" android:summary="" android:icon="@drawable/ic_multi_lens" />
+     <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="@string/pref_camera_sounds_key" android:defaultValue="@bool/pref_camera_sounds_default" android:layout="@layout/preference_with_margin" android:title="@string/camera_sounds" android:summary="" android:icon="@drawable/ic_camera_sounds" />
+     <ListPreference android:key="pref_m10r_drive_mode" android:title="@string/m10r_drive_mode" android:dialogTitle="@string/m10r_drive_mode" android:entries="@array/m10r_drive_entries" android:entryValues="@array/m10r_drive_values" android:defaultValue="SINGLE" app:useSimpleSummaryProvider="true" android:layout="@layout/preference_with_margin" />
+diff --git a/app/src/main/res/xml/preferences_m9.xml b/app/src/main/res/xml/preferences_m9.xml
+index 5d6dcf42fea4671b4da01d6d15051859a86fd477..60f29fb8f628800f14593b74bc4825d28493b620 100644
+--- a/app/src/main/res/xml/preferences_m9.xml
++++ b/app/src/main/res/xml/preferences_m9.xml
+@@ -111,7 +111,7 @@
+         <ListPreference android:key="@string/pref_countdown_timer_key" android:title="@string/countdown_timer" android:layout="@layout/preference_with_margin" android:icon="@drawable/ic_timer" android:entries="@array/m9_menu_timer_entries" android:entryValues="@array/m9_menu_timer_indices" android:defaultValue="0" app:useSimpleSummaryProvider="true" />
+         <Preference android:key="m9_ae_lock_timer_info" android:title="@string/m9_ae_lock_title" android:summary="@string/m9_ae_lock_timer_info" android:layout="@layout/preference_m9_profile" android:selectable="false" android:persistent="false" />
+         <ListPreference android:layout="@layout/preference_with_margin" android:key="@string/pref_af_mode_key" android:title="@string/af_mode" app:useSimpleSummaryProvider="true" android:icon="@drawable/ic_focus" android:entries="@array/af_mode_entries" android:entryValues="@array/af_mode_entryvalues" android:defaultValue="@string/pref_af_mode_default_value" />
+-        <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="@string/pref_auto_zoom_switch_key" android:defaultValue="@bool/pref_auto_zoom_switch_default" android:layout="@layout/preference_with_margin" android:title="@string/auto_zoom_lens_switch" android:summary="@string/auto_zoom_lens_switch_summary" android:icon="@drawable/ic_focus" />
++        <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="@string/pref_zoom_lock_key" android:defaultValue="@bool/pref_zoom_lock_default" android:layout="@layout/preference_with_margin" android:title="@string/m9_shooting_lens_lock" android:summary="@string/m9_lens_lock_summary" android:icon="@drawable/ic_focus" />
+         <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="@string/pref_preserve_manual_wb_key" android:defaultValue="false" android:layout="@layout/preference_with_margin" android:title="@string/preserve_manual_wb" android:summary="" android:icon="@drawable/ic_multi_lens" />
+         <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="@string/pref_camera_sounds_key" android:defaultValue="@bool/pref_camera_sounds_default" android:layout="@layout/preference_with_margin" android:title="@string/camera_sounds" android:summary="" android:icon="@drawable/ic_camera_sounds" />
+     </PreferenceScreen>
+diff --git a/app/src/main/res/xml/preferences_monochrom.xml b/app/src/main/res/xml/preferences_monochrom.xml
+index a0954d590f13285b6d60c72c4efb616bead7ed37..cfef385478c868304ce5471fdc1463305ecdf5bd 100644
+--- a/app/src/main/res/xml/preferences_monochrom.xml
++++ b/app/src/main/res/xml/preferences_monochrom.xml
+@@ -89,7 +89,7 @@
+     <ListPreference android:key="@string/pref_countdown_timer_key" android:title="@string/countdown_timer" android:layout="@layout/preference_with_margin" android:icon="@drawable/ic_timer" android:entries="@array/m9_menu_timer_entries" android:entryValues="@array/m9_menu_timer_indices" android:defaultValue="0" app:useSimpleSummaryProvider="true" />
+     <Preference android:key="m9_ae_lock_timer_info" android:title="@string/m9_ae_lock_title" android:summary="@string/m9_ae_lock_timer_info" android:layout="@layout/preference_m9_profile" android:selectable="false" android:persistent="false" />
+     <ListPreference android:layout="@layout/preference_with_margin" android:key="@string/pref_af_mode_key" android:title="@string/af_mode" app:useSimpleSummaryProvider="true" android:icon="@drawable/ic_focus" android:entries="@array/af_mode_entries" android:entryValues="@array/af_mode_entryvalues" android:defaultValue="@string/pref_af_mode_default_value" />
+-    <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="@string/pref_auto_zoom_switch_key" android:defaultValue="@bool/pref_auto_zoom_switch_default" android:layout="@layout/preference_with_margin" android:title="@string/auto_zoom_lens_switch" android:summary="@string/auto_zoom_lens_switch_summary" android:icon="@drawable/ic_focus" />
++    <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="@string/pref_zoom_lock_key" android:defaultValue="@bool/pref_zoom_lock_default" android:layout="@layout/preference_with_margin" android:title="@string/m9_shooting_lens_lock" android:summary="@string/m9_lens_lock_summary" android:icon="@drawable/ic_focus" />
+     <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="@string/pref_preserve_manual_wb_key" android:defaultValue="false" android:layout="@layout/preference_with_margin" android:title="@string/preserve_manual_wb" android:summary="" android:icon="@drawable/ic_multi_lens" />
+     <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="@string/pref_camera_sounds_key" android:defaultValue="@bool/pref_camera_sounds_default" android:layout="@layout/preference_with_margin" android:title="@string/camera_sounds" android:summary="" android:icon="@drawable/ic_camera_sounds" />
+   </PreferenceScreen>
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/ContinuousZoom440Test.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/ContinuousZoom440Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..164a484982f75c78d557eebe37d8a9cf8d3e2cd6
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/ContinuousZoom440Test.java
+@@ -0,0 +1,143 @@
++package com.particlesdevs.photoncamera.capture;
++
++import com.particlesdevs.photoncamera.m9.M9ZoomWheelScale;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.List;
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++public class ContinuousZoom440Test {
++    private static final float[] MM = {14.8f, 24f, 72.2f, 99.1f};
++    private final ZoomController zoom = new ZoomController();
++    private final List<String> opens = new ArrayList<>();
++    private M9ZoomWheelScale scale;
++
++    private void configure(boolean millimetres, String active) {
++        List<ZoomController.LensEntry> physical = new ArrayList<>();
++        List<M9ZoomWheelScale.Lens> marks = new ArrayList<>();
++        String[] ids = {"3", "2", "4", "5"};
++        for (int i = 0; i < MM.length; i++) {
++            float z = MM[i] / MM[1];
++            physical.add(new ZoomController.LensEntry(ids[i], z, 4f));
++            marks.add(new M9ZoomWheelScale.Lens(z, MM[i], ids[i], 4f));
++        }
++        zoom.setLenses(physical);
++        zoom.setActiveLens(active);
++        scale = new M9ZoomWheelScale(marks, zoom.getFullMinZoom(), zoom.getFullMaxZoom(), millimetres);
++    }
++
++    private void move(double z) {
++        String next = zoom.setStillTarget((float) z, .5f, .5f, scale);
++        if (next != null) {
++            opens.add(next);
++            // Recreate the lens map like the characteristics callback after a physical open.
++            configure(scale.millimetres(), next);
++        }
++    }
++
++    private void nativeLens(String id) {
++        assertEquals(id, zoom.getActiveLensId());
++        assertEquals(1f, zoom.getDigitalZoom(), 0f);
++        assertFalse(zoom.isZoomed());
++    }
++
++    @Test public void roundedFocalLengthSelectsAnUncroppedPhysicalCamera() {
++        configure(true, "2");
++        move(50.0 / 24);
++        assertEquals("2", zoom.getActiveLensId());
++        assertEquals(50f / 24, zoom.getDigitalZoom(), .00001);
++        move(72.0 / 24);
++        nativeLens("4");
++        move(99.0 / 24);
++        nativeLens("5");
++        move(72.0 / 24);
++        nativeLens("4");
++        move(1);
++        nativeLens("2");
++        move(15.0 / 24);
++        nativeLens("3");
++        assertEquals(Arrays.asList("4", "5", "4", "2", "3"), opens);
++    }
++
++    @Test public void multiplierMatchesTheNativeLensInBothDirections() {
++        configure(false, "2");
++        move(3);
++        nativeLens("4");
++        move(4.1);
++        nativeLens("5");
++        move(3);
++        nativeLens("4");
++        move(.6);
++        nativeLens("3");
++    }
++
++    @Test public void overshootingAPinchBoundaryUsesTheTelephotoImmediately() {
++        configure(false, "2");
++        move(3.12);
++        assertEquals("4", zoom.getActiveLensId());
++        assertEquals(3.12 * 24 / MM[2], zoom.getDigitalZoom(), .00001);
++        move(2.88);
++        assertEquals("2", zoom.getActiveLensId());
++        assertEquals(2.88f, zoom.getDigitalZoom(), .00001);
++    }
++
++    @Test public void oneDragTraversesAllFourCamerasAndReturnsWithoutReanchoring() {
++        configure(true, "3");
++        double start = scale.min();
++        double last = start;
++        for (int dx = 0; dx <= 202; dx++) {
++            double z = scale.sweepZoom(start, -dx, 412 * .92);
++            move(z);
++            assertTrue(zoom.getZoomRatio() >= last);
++            last = zoom.getZoomRatio();
++        }
++        assertEquals(Arrays.asList("2", "4", "5"), opens);
++        for (int dx = 201; dx >= 0; dx--) move(scale.sweepZoom(start, -dx, 412 * .92));
++        nativeLens("3");
++        assertEquals(Arrays.asList("2", "4", "5", "4", "2", "3"), opens);
++    }
++
++    @Test public void stepsLandOnTheActualLensEvenWithNonIntegerMetadata() {
++        configure(true, "2");
++        for (int i = 0; i < 12 && !"4".equals(zoom.getActiveLensId()); i++)
++            move(scale.nextStep(zoom.getZoomRatio(), true));
++        nativeLens("4");
++        move(scale.nextStep(zoom.getZoomRatio(), false));
++        assertEquals("2", zoom.getActiveLensId());
++        assertEquals("60 mm", scale.readout(zoom.getZoomRatio()));
++    }
++
++    @Test public void lockIsTheOnlyWayToHoldTheWideAtTelephotoFraming() {
++        configure(true, "2");
++        zoom.setLensSwitchLocked(true);
++        move(3);
++        assertTrue(opens.isEmpty());
++        assertEquals(3f, zoom.getDigitalZoom(), 0);
++        zoom.setLensSwitchLocked(false);
++        move(zoom.getZoomRatio());
++        nativeLens("4");
++    }
++
++    @Test public void aNewerReversalSupersedesThePendingLens() {
++        LensSwitchScheduler queue = new LensSwitchScheduler();
++        assertTrue(queue.request("4", true));
++        queue.beginNext();
++        assertFalse(queue.request("5", true));
++        assertTrue(queue.needsZoomRedirect("4"));
++        queue.request("4", true);
++        assertNull(queue.pollSuperseding());
++        assertNull(queue.onSettled());
++        assertFalse(queue.needsZoomRedirect("2"));
++    }
++
++    @Test public void freshCropUsesOnlyTheNewLensesResidualAfterReopen() {
++        configure(true, "2");
++        move(90.0 / 24);
++        assertEquals("4", zoom.getActiveLensId());
++        assertEquals(90.0 / MM[2], zoom.getDigitalZoom(), .00001);
++        move(110.0 / 24);
++        assertEquals("5", zoom.getActiveLensId());
++        assertEquals(110.0 / MM[3], zoom.getDigitalZoom(), .00001);
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/OpticalHandoff440Test.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/OpticalHandoff440Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..73321a8b149977ee3f94c59be45169e2dd5ea173
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/OpticalHandoff440Test.java
+@@ -0,0 +1,89 @@
++package com.particlesdevs.photoncamera.capture;
++
++import android.app.Application;
++import android.graphics.Rect;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureRequest;
++import android.util.Range;
++import com.particlesdevs.photoncamera.m9.M9ZoomWheelScale;
++import java.util.Arrays;
++import org.junit.Before;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++import org.robolectric.shadow.api.Shadow;
++import org.robolectric.util.ReflectionHelpers;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++/** Exercise the controller and real scheduling queue without opening a device. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class OpticalHandoff440Test {
++    private final ZoomController zoom = new ZoomController();
++    private final LensSwitchScheduler queue = new LensSwitchScheduler();
++    private CaptureController camera;
++
++    @Before public void setup() {
++        camera = mock(CaptureController.class);
++        doCallRealMethod().when(camera).setZoom(anyFloat(), anyFloat(), anyFloat(), anyBoolean());
++        doCallRealMethod().when(camera).setZoom(anyFloat(), anyFloat(), anyFloat());
++        doCallRealMethod().when(camera).zoomToPreset(anyFloat());
++        zoom.setLenses(Arrays.asList(new ZoomController.LensEntry("2", 1, 4),
++                new ZoomController.LensEntry("4", 3.01f, 4), new ZoomController.LensEntry("5", 4.31f, 4)));
++        zoom.setActiveLens("2");
++        M9ZoomWheelScale scale = new M9ZoomWheelScale(Arrays.asList(
++                new M9ZoomWheelScale.Lens(1, 24, "wide"),
++                new M9ZoomWheelScale.Lens(3.01f, 72.24, "tele"),
++                new M9ZoomWheelScale.Lens(4.31f, 103.44, "long")), 1, 4.31f * 4, false);
++        ReflectionHelpers.setField(camera, "zoomController", zoom);
++        ReflectionHelpers.setField(camera, "lensSwitchScheduler", queue);
++        ReflectionHelpers.setField(camera, "stillScale440", scale);
++        queue.request("2", true);
++        queue.beginNext();
++    }
++
++    @Test public void wheelQueuesPhysicalLensAndClearsPreviousCrop() {
++        camera.setZoom(3f, .5f, .5f, false);
++        LensSwitchScheduler.Request request = queue.pollSuperseding();
++        assertNotNull(request);
++        assertEquals("4", request.cameraId);
++        zoom.setActiveLens(request.cameraId);
++        CameraCharacteristics sensor = mock(CameraCharacteristics.class);
++        when(sensor.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)).thenReturn(new Range<>(1f, 4f));
++        CaptureRequest.Builder preview = Shadow.newInstanceOf(CaptureRequest.Builder.class);
++        Rect active = new Rect(0, 0, 4096, 3072);
++        preview.set(CaptureRequest.SCALER_CROP_REGION, new Rect(1024, 768, 3072, 2304));
++        preview.set(CaptureRequest.CONTROL_ZOOM_RATIO, 2.8f);
++        PreviewZoom438.apply(preview, sensor, active, zoom);
++        assertEquals(Float.valueOf(1f), preview.get(CaptureRequest.CONTROL_ZOOM_RATIO));
++        assertEquals(active, preview.get(CaptureRequest.SCALER_CROP_REGION));
++        assertEquals(1f, zoom.getDigitalZoom(), 0f);
++    }
++
++    @Test public void pinchSweepSelectsTheLastRequestedSensor() {
++        camera.setZoom(3f, .5f, .5f);
++        camera.setZoom(4.3f, .5f, .5f);
++        assertEquals("5", queue.pollSuperseding().cameraId);
++        assertEquals(1f, zoom.getDigitalZoom(), 0f);
++        assertNull(queue.onSettled());
++    }
++
++    @Test public void staleOpenCannotOverrideAReversal() {
++        camera.setZoom(3f, .5f, .5f);
++        zoom.setActiveLens("2");
++        camera.setZoom(1f, .5f, .5f);
++        assertNull(queue.pollSuperseding());
++        assertNull(queue.onSettled());
++        assertEquals("2", zoom.getActiveLensId());
++    }
++
++    @Test public void presetCannotBypassTheLock() {
++        zoom.setLensSwitchLocked(true);
++        camera.zoomToPreset(3f);
++        assertNull(queue.pollSuperseding());
++        assertEquals("2", zoom.getActiveLensId());
++        assertEquals(3f, zoom.getDigitalZoom(), 0f);
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/settings/AutoLens439Test.java b/app/src/test/java/com/particlesdevs/photoncamera/settings/AutoLens439Test.java
+index c4af5cc27ed6adc55e4796596b95ed4773e22786..f6d1a041f3ca45b8e7af70d567b1fb7b5797a0e7 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/settings/AutoLens439Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/settings/AutoLens439Test.java
+@@ -19,6 +19,7 @@ import static org.mockito.Mockito.*;
+ @Config(sdk = 35, application = Application.class)
+ public class AutoLens439Test {
+     private Application context;
++    private SettingsManager manager;
+     private MockedStatic<PhotonCamera> app;
+
+     @Before public void start() {
+@@ -30,7 +31,7 @@ public class AutoLens439Test {
+                 .thenAnswer(call -> context.getString(call.getArgument(0)));
+         Settings settings = mock(Settings.class);
+         app.when(PhotonCamera::getSettings).thenReturn(settings);
+-        SettingsManager manager = new SettingsManager(context);
++        manager = new SettingsManager(context);
+         manager.getDefaultPreferences().edit().clear().commit();
+         app.when(PhotonCamera::getSettingsManagerStatic).thenReturn(manager);
+         PreferenceKeys.initialise(manager);
+@@ -60,4 +61,22 @@ public class AutoLens439Test {
+         assertFalse(PreferenceKeys.isZoomLockOn());
+         assertTrue(PreferenceKeys.isAutoZoomSwitchOn());
+     }
++
++    @Test public void legacyAutoOffDoesNotPartitionTheStillWheel() {
++        PreferenceKeys.setAutoZoomSwitch(false);
++        PreferenceKeys.setDefaults(context);
++        assertTrue(PreferenceKeys.allowsLensSwitching(false));
++        assertFalse(PreferenceKeys.allowsLensSwitching(true));
++        assertFalse(PreferenceKeys.isZoomLockOn());
++    }
++
++    @Test public void anOldPerCameraSnapshotCannotChangeTheZoomRangeOrUnits() {
++        PreferenceKeys.setZoomLock(false);
++        manager.set(SettingsManager.SCOPE_GLOBAL, "pref_m9_zoom_wheel_labels", "mm");
++        manager.set(PreferenceKeys.Key.PER_LENS_FILE_NAME.mValue, "settings_for_camera_4",
++                "{\"pref_zoom_lock_key\":\"1\",\"pref_m9_zoom_wheel_labels\":\"x\"}");
++        PreferenceKeys.loadSettingsForCamera("4");
++        assertFalse(PreferenceKeys.isZoomLockOn());
++        assertEquals("mm", manager.getDefaultPreferences().getString("pref_m9_zoom_wheel_labels", ""));
++    }
+ }

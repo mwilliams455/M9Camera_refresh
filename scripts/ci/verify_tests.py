@@ -331,6 +331,8 @@ if __name__ == "__main__":
         SUITES.update(ZoomSteps438Test=7, PinchZoom438Test=4, PreviewZoom438Test=5, ZoomWheelTouch438Test=4)
     if (preview_tests.parent.parent / "settings/AutoLens439Test.java").is_file():
         SUITES.update(AutoLens439Test=3)
+    if (preview_tests.parent.parent / "capture/ContinuousZoom440Test.java").is_file():
+        SUITES.update(ContinuousZoom440Test=8, OpticalHandoff440Test=4, AutoLens439Test=5)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

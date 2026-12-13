@@ -450,6 +450,9 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
     if version_number(version) >= 438:
         for marker in (b'PreviewZoom438', b'PinchZoom438', b'onWheelStep', b'nextStep'):
             assert marker in dex, marker
+    if version_number(version) >= 440:
+        for marker in (b'setStillTarget', b'nativeTarget', b'sweepZoom', b'needsZoomRedirect', b'selectNativeStop'):
+            assert marker in dex, marker
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
                    'dynamic_tiles_chunk1', 'AutomaticSubjectSelection',
