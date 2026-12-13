@@ -349,6 +349,7 @@ are the room's white and grey objects, as ΔE76 from that M9 lamp-light grey:
   dark skin patch is 54°. Reds unchanged. Fur lit by a screen came out pinkish in one photo.
 - Golden browns was not re-tuned: under this white skin lands 3-4° short of the real M9, on
   the chart it lands 5° past it.
+- 4.32: that keep ratio was refitted on a grey card's neutral patches (R ×1.1478, B ×0.8472). The room objects it was fitted on were not neutral, so it added the warmth at hue 53° (peach-pink) instead of the M9's 66°. See `patches/lampwarmth432/README.md`.
 
 ## Lamp white fade and brightness guard (4.20, 11 December 2026)
 

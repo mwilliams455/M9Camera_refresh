@@ -310,6 +310,9 @@ if __name__ == "__main__":
     # M10RCHARTOFF431: M10-R chart colour never applied, no switch (replaces M10RLookFixed430Test).
     if (preview_tests.parent.parent / "m10r/M10RChartOff431Test.java").is_file():
         SUITES.update(M10RChartOff431Test=3)
+    # M9LAMPWARMTH432: lamp warmth refitted on neutral grey-card patches.
+    if (preview_tests.parent / "render/M9LampWarmth432Test.java").is_file():
+        SUITES.update(M9LampWarmth432Test=3)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

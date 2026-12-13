@@ -428,6 +428,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # 4.31: M10-R chart colour never applied, no switch.
         for marker in (b'M10RCHARTOFF431', b'm10rLookRevision'):
             assert marker in dex, marker
+    if version_number(version) >= 432:
+        # 4.32: M9 lamp warmth refitted on neutral grey-card patches.
+        for marker in (b'M9LAMPWARMTH432', b'warmthRevision'):
+            assert marker in dex, marker
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
                    'dynamic_tiles_chunk1', 'AutomaticSubjectSelection',
