@@ -1,0 +1,818 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index b3e7819f1ec7d54ce29696190c79243e5e064602..c39c313a25c1b13459a639aa799a881e64b0d31a 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27437
++        versionCode 27438
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.37-m10r-shading'
++        versionName '4.38-zoom-steps'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.37_M10RShading-${variant.name}.apk"
++            outputFileName = "M9Cam_4.38_ZoomSteps-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index a4e6906e48949af06fed9f8cb065d2680500d7e8..f28c4d625ffc9de4e7f5ae611dcc5b182f11df26 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -1910,9 +1910,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     /**
+      * Applies the current zoom ratio to a capture request builder so the
+      * viewfinder (and any replay of the request) matches the crop that will be
+-     * taken out of the stored RAW buffer. Uses a scaled sensor crop region
+-     * because a {@code SCALER_CROP_REGION} in active-array coordinates is the
+-     * widest-compatible representation.
++     * taken out of the stored RAW buffer. The preview uses a single zoom
++     * mechanism. Still requests retain the full sensor for the renderer.
+      *
+      * @param builder the request builder to modify (preview or still capture)
+      */
+@@ -1938,17 +1937,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 applyZoomLogical(builder, zoomController.getZoomRatio());
+                 return;
+             }
+-            // SCALER_CROP_REGION is used for all API levels because it supports a
+-            // pinch focal point (CONTROL_ZOOM_RATIO always zooms centred) AND its
+-            // width/height are scaled by the same factor, so it preserves the
+-            // active-array aspect ratio. CONTROL_ZOOM_RATIO is also set on API 30+
+-            // so the HUD can read it back consistently.
+-            // The crop region uses the DIGITAL zoom (always >= 1.0); the effective
+-            // zoom is a combination of the physical lens and this digital crop.
+-            builder.set(CaptureRequest.SCALER_CROP_REGION, zoomController.computeSensorCrop(activeArray));
+-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+-                builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomController.getDigitalZoom());
+-            }
++            PreviewZoom438.apply(builder, chars, activeArray, zoomController);
+         } catch (IllegalArgumentException e) {
+             Log.d(TAG, "applyZoom: key not supported, skipping. " + e.getLocalizedMessage());
+         }
+@@ -2123,7 +2112,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             Float mm = zoomWheelLensMm.get(e.cameraId);
+             if (mm == null || !(mm > 0f) || !(e.nativeZoom > 0f)) continue;
+             String label = String.format(java.util.Locale.US, "%.1fx", e.nativeZoom).replace(".0", "");
+-            out.add(new com.particlesdevs.photoncamera.m9.M9ZoomWheelScale.Lens(e.nativeZoom, mm, label));
++            out.add(new com.particlesdevs.photoncamera.m9.M9ZoomWheelScale.Lens(e.nativeZoom, mm, label, e.maxDigitalZoom));
+         }
+         return out;
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/PreviewZoom438.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/PreviewZoom438.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a8446a2f9894cfd7b3698aa75d6868b0715518b5
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/PreviewZoom438.java
+@@ -0,0 +1,41 @@
++package com.particlesdevs.photoncamera.capture;
++
++import android.graphics.Rect;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureRequest;
++import android.os.Build;
++import android.util.Range;
++
++/** Adapt PhotonCamera 32d4d16 to reusable preview builders and crop-only devices. */
++final class PreviewZoom438 {
++    private PreviewZoom438() {}
++
++    static void apply(CaptureRequest.Builder builder, CameraCharacteristics camera,
++                      Rect active, ZoomController zoom) {
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
++            float digital = zoom.getDigitalZoom();
++            try {
++                Range<Float> range = camera.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
++                if (range != null && range.contains(digital)) {
++                    // A builder previously using crop fallback may still carry that crop.
++                    Rect previous = builder.get(CaptureRequest.SCALER_CROP_REGION);
++                    if (previous != null && !previous.equals(active))
++                        builder.set(CaptureRequest.SCALER_CROP_REGION, new Rect(active));
++                    builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, digital);
++                    return;
++                }
++            } catch (IllegalArgumentException unsupported) {
++                // Some physical cameras reject the logical device's ratio key.
++            }
++            Float previous;
++            try {
++                previous = builder.get(CaptureRequest.CONTROL_ZOOM_RATIO);
++            } catch (IllegalArgumentException unsupported) {
++                previous = null;
++            }
++            if (previous != null && previous != 1f)
++                builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, 1f);
++        }
++        builder.set(CaptureRequest.SCALER_CROP_REGION, zoom.computeSensorCrop(active));
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/control/PinchZoom438.java b/app/src/main/java/com/particlesdevs/photoncamera/control/PinchZoom438.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e799c0f96c40f35eaae6bfdb2795401e4ee1b590
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/control/PinchZoom438.java
+@@ -0,0 +1,19 @@
++package com.particlesdevs.photoncamera.control;
++
++/** Each detector movement is relative to the previous one. Keep the unsnapped
++ * request for the duration of a pinch even while the display sits at a lens stop. */
++final class PinchZoom438 {
++    private double requested = 1;
++
++    void begin(float current) {
++        requested = Float.isFinite(current) && current > 0 ? current : 1;
++    }
++
++    float advance(float factor, float min, float max) {
++        if (Float.isFinite(factor) && factor > 0) requested *= factor;
++        // Discard overscroll so a reversal at either limit responds immediately.
++        if (Float.isFinite(min) && min > 0 && Float.isFinite(max) && max >= min)
++            requested = Math.max(min, Math.min(max, requested));
++        return (float) requested;
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/control/Swipe.java b/app/src/main/java/com/particlesdevs/photoncamera/control/Swipe.java
+index 68fcbb939c9ab34f5febcd1286413715c058deec..f3b03423d446bcdb4ee54388d12d43968b714366 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/control/Swipe.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/control/Swipe.java
+@@ -141,13 +141,21 @@ public class Swipe {
+             }
+         });
+         scaleDetector = new ScaleGestureDetector(cameraFragment.getContext(), new ScaleGestureDetector.SimpleOnScaleGestureListener() {
++            private final PinchZoom438 pinch = new PinchZoom438();
++
++            @Override
++            public boolean onScaleBegin(ScaleGestureDetector detector) {
++                pinch.begin(captureController.getZoomRatio());
++                return true;
++            }
++
+             @Override
+             public boolean onScale(ScaleGestureDetector detector) {
+                 if (CaptureController.isProcessing) {
+                     return true;
+                 }
+-                float current = captureController.getZoomRatio();
+-                float newZoom = current * detector.getScaleFactor();
++                float newZoom = pinch.advance(detector.getScaleFactor(),
++                        captureController.getMinZoom(), captureController.getMaxZoom());
+                 // The crop is always centered (the HAL's CONTROL_ZOOM_RATIO, and
+                 // therefore the preview, zooms to sensor center), so pass the
+                 // centered focal point to keep the saved JPEG/RAW matching the
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/M9ZoomWheelScale.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/M9ZoomWheelScale.java
+index a7d788bb32403f1f97a4c8beb7bd784760686d64..7f3883b22c3554defd17bead54cc586a4d129461 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/M9ZoomWheelScale.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/M9ZoomWheelScale.java
+@@ -29,14 +29,25 @@ public final class M9ZoomWheelScale {
+     static final int PRESET_MM = 50;
+     static final double PRESET_X = 2.0;
+ 
++    // Discrete choices under the wheel. Keep the engraved labels and the drag snap
++    // list sparse so fine adjustments remain possible between neighbouring steps.
++    private static final int[] STEP_MM = {18, 21, 24, 28, 35, 40, 50, 60, 75, 90, 105, 120, 135,
++            160, 200, 250, 300, 400, 500, 600, 800};
++    private static final double[] STEP_X = {.6, .8, 1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40, 50, 60};
++
+     public static final int KIND_LENS = 0, KIND_FRAME = 1, KIND_PLAIN = 2, KIND_END = 3;
+ 
+     /** One physical lens: its zoom factor, 35 mm equivalent focal length and button label. */
+     public static final class Lens {
+-        public final double zoom, mm;
++        public final double zoom, mm, maxDigital;
+         public final String label;
+ 
+         public Lens(double zoom, double mm, String label) {
++            this(zoom, mm, label, Double.POSITIVE_INFINITY);
++        }
++
++        public Lens(double zoom, double mm, String label, double maxDigital) {
++            this.maxDigital = Math.max(1, maxDigital);
+             if (!(zoom > 0) || !(mm > 0)) throw new IllegalArgumentException("invalid_wheel_lens");
+             this.zoom = zoom;
+             this.mm = mm;
+@@ -63,8 +74,14 @@ public final class M9ZoomWheelScale {
+     private final boolean millimetres;
+     private final List<Mark> marks = new ArrayList<>();
+     private final List<Double> detents = new ArrayList<>();
++    private final List<Double> steps = new ArrayList<>();
+ 
+     public M9ZoomWheelScale(List<Lens> lensList, double minZoom, double maxZoom, boolean millimetres) {
++        this(lensList, minZoom, maxZoom, millimetres, true);
++    }
++
++    public M9ZoomWheelScale(List<Lens> lensList, double minZoom, double maxZoom,
++                            boolean millimetres, boolean digitalEnabled) {
+         if (!(minZoom > 0) || !(maxZoom >= minZoom)) throw new IllegalArgumentException("invalid_wheel_range");
+         if (lensList != null) lenses.addAll(lensList);
+         Collections.sort(lenses, (a, b) -> Double.compare(a.zoom, b.zoom));
+@@ -72,6 +89,52 @@ public final class M9ZoomWheelScale {
+         this.max = maxZoom;
+         this.millimetres = millimetres;
+         build();
++        buildSteps(digitalEnabled);
++    }
++
++    private void buildSteps(boolean digitalEnabled) {
++        if (lenses.isEmpty()) return;
++        // Native lenses have priority over nearly identical digital crops.
++        for (Lens lens : lenses) {
++            if (lens.zoom >= min && lens.zoom <= max && !steps.contains(lens.zoom)) steps.add(lens.zoom);
++        }
++        if (digitalEnabled) {
++            if (!steps.contains(min)) steps.add(min);
++            if (!steps.contains(max)) steps.add(max);
++            if (millimetres) {
++                for (int mm : STEP_MM) {
++                    double z = zoomForMm(mm);
++                    // Rounding of a lens's reported zoom factor must not produce a
++                    // different focal length on the other side of a lens change.
++                    if (Math.round(focalMm(z)) == mm) addStep(z);
++                }
++            } else {
++                for (double z : STEP_X) addStep(z);
++            }
++        }
++        Collections.sort(steps);
++    }
++
++    private void addStep(double z) {
++        if (!inside(z)) return;
++        Lens owner = lensFor(z);
++        if (owner == null || z > owner.zoom * owner.maxDigital + 1e-5) return;
++        for (double step : steps) {
++            if (Math.abs(Math.log(z / step)) < SNAP_LN) return;
++            if (millimetres ? Math.round(focalMm(step)) == Math.round(focalMm(z))
++                            : Math.round(step * 10) == Math.round(z * 10)) return;
++        }
++        steps.add(z);
++    }
++
++    /** Neighbour in the requested direction. A float round-trip must not repeat a stop. */
++    public double nextStep(double current, boolean longer) {
++        double z = clamp(current);
++        for (int i = 0; i < steps.size(); i++) {
++            double step = steps.get(longer ? i : steps.size() - 1 - i);
++            if (longer ? step > z * (1 + 1e-5) : step < z * (1 - 1e-5)) return step;
++        }
++        return z;
+     }
+ 
+     public double min() { return min; }
+@@ -139,11 +202,12 @@ public final class M9ZoomWheelScale {
+ 
+     /** True when moving from {@code from} to {@code to} passes or lands on a click stop. */
+     public boolean crossedDetent(double from, double to) {
+-        double a = Math.log(Math.min(from, to)), b = Math.log(Math.max(from, to));
+-        if (b - a < 1e-6) return false;
++        double a = Math.log(from), b = Math.log(to);
++        if (Math.abs(b - a) < 1e-6) return false;
+         for (double d : detents) {
+             double v = Math.log(d);
+-            if (v > a + 1e-6 && v <= b + 1e-6) return true;
++            if (b > a ? v > a + 1e-6 && v <= b + 1e-6
++                      : v < a - 1e-6 && v >= b - 1e-6) return true;
+         }
+         return false;
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/LensZoomBarController.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/LensZoomBarController.java
+index aeac5fbbffec0db66becff610eedef8ca828507d..2e3b2b204fc4922678b9b6af64498b666c1b0078 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/LensZoomBarController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/LensZoomBarController.java
+@@ -213,9 +213,16 @@ public class LensZoomBarController {
+             }
+ 
+             @Override
+-            public void onWheelTouchEnd() {
++            public void onWheelStep(double target) {
++                if (!wheelShown || CaptureController.isProcessing) return;
++                applyWheelZoom(target, true);
++                scheduleCollapse();
++            }
++
++            @Override
++            public void onWheelTouchEnd(boolean snap) {
+                 sliderTouched = false;
+-                snapWheel();
++                if (snap) snapWheel();
+                 scheduleCollapse();
+             }
+         });
+@@ -236,7 +243,8 @@ public class LensZoomBarController {
+     private com.particlesdevs.photoncamera.m9.M9ZoomWheelScale buildScale() {
+         return new com.particlesdevs.photoncamera.m9.M9ZoomWheelScale(captureController.getZoomWheelLenses(),
+                 captureController.getMinZoom(), captureController.getMaxZoom(),
+-                com.particlesdevs.photoncamera.m9.M9Zoom1A.wheelMillimetres());
++                com.particlesdevs.photoncamera.m9.M9Zoom1A.wheelMillimetres(),
++                com.particlesdevs.photoncamera.m9.M9Zoom1A.enabled());
+     }
+ 
+     private void showWheel() {
+@@ -278,13 +286,17 @@ public class LensZoomBarController {
+     }
+ 
+     private void applyWheelZoom(double target) {
++        applyWheelZoom(target, false);
++    }
++
++    private void applyWheelZoom(double target, boolean step) {
+         float before = captureController.getZoomRatio();
+         captureController.setZoom((float) target, 0.5f, 0.5f, false);
+         float now = captureController.getZoomRatio();
+         viewModel.setZoomRatio(now);
+         viewModel.setZoomOffNative(!captureController.isZoomOnNative(now));
+         com.particlesdevs.photoncamera.m9.M9ZoomWheelScale scale = wheel.getScale();
+-        if (scale != null && scale.crossedDetent(before, now)) wheel.tick();
++        if (step ? before != now : scale != null && scale.crossedDetent(before, now)) wheel.tick();
+         wheel.setZoom(now);
+         auxButtons.syncZoom(now);
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/M9ZoomWheelView.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/M9ZoomWheelView.java
+index 7ab51e88bbe895f0cb7004cdfed272c026905189..71306c84cb7b5444e9c28434967891867f089de6 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/M9ZoomWheelView.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/M9ZoomWheelView.java
+@@ -11,6 +11,8 @@ import android.graphics.Typeface;
+ import android.view.HapticFeedbackConstants;
+ import android.view.MotionEvent;
+ import android.view.View;
++import android.view.ViewConfiguration;
++import android.view.accessibility.AccessibilityNodeInfo;
+ 
+ import com.particlesdevs.photoncamera.m9.M9ZoomWheelScale;
+ 
+@@ -27,7 +29,9 @@ public class M9ZoomWheelView extends View {
+         /** Horizontal finger travel since the touch began, in pixels. */
+         void onWheelDrag(float dxPx);
+ 
+-        void onWheelTouchEnd();
++        void onWheelStep(double target);
++
++        void onWheelTouchEnd(boolean snap);
+     }
+ 
+     private static final int ENGRAVE = Color.rgb(236, 232, 222);
+@@ -47,11 +51,16 @@ public class M9ZoomWheelView extends View {
+     private M9ZoomWheelScale scale;
+     private double zoom = 1;
+     private Listener listener;
+-    private float downX;
++    private float downX, downY;
++    private final int slop;
++    private int pendingStep;
++    private boolean moved;
+     private boolean dragging;
+ 
+     public M9ZoomWheelView(Context context) {
+         super(context);
++        slop = ViewConfiguration.get(context).getScaledTouchSlop();
++        setFocusable(true);
+         dp = context.getResources().getDisplayMetrics().density;
+         stroke.setStyle(Paint.Style.STROKE);
+         stroke.setStrokeCap(Paint.Cap.BUTT);
+@@ -156,7 +165,8 @@ public class M9ZoomWheelView extends View {
+                 fill.setAlpha(alpha);
+                 canvas.drawCircle(0, 12 * dp, 1.8f * dp, fill);
+             }
+-            if (m.sub != null && !m.sub.isEmpty()) {
++            // Keep the small equivalent-focal-length text clear of the two step targets.
++            if (m.sub != null && !m.sub.isEmpty() && Math.abs(Math.sin(a) * lr) > 106 * dp) {
+                 text.setTextSize(9 * dp);
+                 text.setAlpha((int) (alpha * 0.7f));
+                 canvas.drawText(m.sub, 0, 23 * dp, text);
+@@ -181,6 +191,62 @@ public class M9ZoomWheelView extends View {
+         text.setTypeface(readout);
+         text.setTextSize(22 * dp);
+         canvas.drawText(selected, cx, top + 45 * dp, text);
++        drawStep(canvas, -1, now);
++        drawStep(canvas, 1, now);
++    }
++
++    /** Adjacent values occupy the existing lower band. The hit height is 48 dp. */
++    private void drawStep(Canvas canvas, int side, double now) {
++        double target = scale.nextStep(now, side > 0);
++        boolean enabled = target != now;
++        float x = getWidth() / 2f + side * 48 * dp, y = getHeight() - 24 * dp;
++        float half = 42 * dp, dy = 16 * dp;
++        fill.setColor(Color.argb(pendingStep == side && enabled ? 78 : 25, 255, 255, 255));
++        canvas.drawRoundRect(x - half, y - dy, x + half, y + dy, dy, dy, fill);
++        text.setTypeface(engraved);
++        text.setColor(ENGRAVE);
++        text.setAlpha(enabled ? 245 : 75);
++        text.setTextSize(18 * dp);
++        String sign = side < 0 ? "−" : "+";
++        canvas.drawText(sign, x + side * (enabled ? 28 : 0) * dp, y - (text.ascent() + text.descent()) / 2, text);
++        if (enabled) {
++            text.setTextSize(14 * dp);
++            canvas.drawText(scale.readout(target), x - side * 8 * dp, y - (text.ascent() + text.descent()) / 2, text);
++        }
++    }
++
++    private int stepSide(float x, float y) {
++        float dx = x - getWidth() / 2f;
++        if (Math.abs(dx) > 96 * dp || Math.abs(dx) < 2 * dp
++                || y < getHeight() - 48 * dp || y > getHeight()) return 0;
++        return dx < 0 ? -1 : 1;
++    }
++
++    private boolean step(boolean longer) {
++        if (scale == null || listener == null || !isEnabled() || getVisibility() != VISIBLE) return false;
++        double current = scale.clamp(zoom);
++        double target = scale.nextStep(current, longer);
++        if (target == current) return false;
++        listener.onWheelStep(target);
++        return true;
++    }
++
++    @Override public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
++        super.onInitializeAccessibilityNodeInfo(info);
++        if (scale == null) return;
++        double current = scale.clamp(zoom);
++        info.setClassName(android.widget.SeekBar.class.getName());
++        info.setScrollable(true);
++        if (scale.nextStep(current, false) < current)
++            info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD);
++        if (scale.nextStep(current, true) > current)
++            info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD);
++    }
++
++    @Override public boolean performAccessibilityAction(int action, android.os.Bundle args) {
++        if (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) return step(true);
++        if (action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) return step(false);
++        return super.performAccessibilityAction(action, args);
+     }
+ 
+     private void drawBandSector(Canvas canvas, float cx, float cy, float r, float band,
+@@ -217,17 +283,41 @@ public class M9ZoomWheelView extends View {
+                 if (!onRing(e.getX(), e.getY())) return false;
+                 dragging = true;
+                 downX = e.getRawX();
++                downY = e.getRawY();
++                moved = false;
++                pendingStep = stepSide(e.getX(), e.getY());
++                invalidate();
+                 if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+                 if (listener != null) listener.onWheelTouchStart();
+                 return true;
+-            case MotionEvent.ACTION_MOVE:
+-                if (dragging && listener != null) listener.onWheelDrag(e.getRawX() - downX);
++            case MotionEvent.ACTION_POINTER_DOWN:
++                pendingStep = 0;
++                invalidate();
+                 return dragging;
++            case MotionEvent.ACTION_MOVE:
++                if (!dragging) return false;
++                float dx = e.getRawX() - downX;
++                if (pendingStep != 0) {
++                    if (Math.hypot(dx, e.getRawY() - downY) <= slop) return true;
++                    pendingStep = 0;
++                    invalidate();
++                }
++                if (Math.abs(dx) > 0) moved = true;
++                if (moved && listener != null) listener.onWheelDrag(dx);
++                return true;
+             case MotionEvent.ACTION_UP:
+             case MotionEvent.ACTION_CANCEL:
+                 if (dragging) {
++                    boolean released = e.getActionMasked() == MotionEvent.ACTION_UP;
++                    int side = pendingStep;
+                     dragging = false;
+-                    if (listener != null) listener.onWheelTouchEnd();
++                    pendingStep = 0;
++                    invalidate();
++                    if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
++                    if (released && side != 0 && side == stepSide(e.getX(), e.getY())
++                            && Math.hypot(e.getRawX() - downX, e.getRawY() - downY) <= slop)
++                        step(side > 0);
++                    if (listener != null) listener.onWheelTouchEnd(released && moved);
+                     return true;
+                 }
+                 return false;
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/PreviewZoom438Test.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/PreviewZoom438Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd0c8435ab19603e010a04b4bc0374edeedef4ec
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/PreviewZoom438Test.java
+@@ -0,0 +1,68 @@
++package com.particlesdevs.photoncamera.capture;
++
++import android.app.Application;
++import android.graphics.Rect;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureRequest;
++import android.util.Range;
++import java.util.Collections;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++import static org.mockito.Mockito.*;
++
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk=35, application=Application.class)
++public class PreviewZoom438Test {
++    private final CameraCharacteristics camera = mock(CameraCharacteristics.class);
++    private final CaptureRequest.Builder builder = mock(CaptureRequest.Builder.class);
++    private final Rect sensor = new Rect(16,8,4112,3080);
++    private final Rect crop = new Rect(1040,776,3088,2312);
++
++    private void apply() {
++        ZoomController z = new ZoomController();
++        z.setLenses(Collections.singletonList(new ZoomController.LensEntry("tele", 3f, 4f)));
++        z.setActiveLens("tele");
++        z.setTargetZoom(6f, .5f, .5f, false);
++        PreviewZoom438.apply(builder, camera, sensor, z);
++    }
++
++    @Test public void ratioOnlyUsesDigitalPartOfSixTimesOnThreeTimesLens() {
++        when(camera.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)).thenReturn(new Range<>(1f,4f));
++        apply();
++        verify(builder).set(CaptureRequest.CONTROL_ZOOM_RATIO, 2f);
++        verify(builder, never()).set(eq(CaptureRequest.SCALER_CROP_REGION), any(Rect.class));
++    }
++
++    @Test public void resetsOldCropBeforeUsingRatio() {
++        when(camera.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)).thenReturn(new Range<>(1f,4f));
++        when(builder.get(CaptureRequest.SCALER_CROP_REGION)).thenReturn(crop);
++        apply();
++        var order = inOrder(builder);
++        order.verify(builder).set(CaptureRequest.SCALER_CROP_REGION, sensor);
++        order.verify(builder).set(CaptureRequest.CONTROL_ZOOM_RATIO, 2f);
++    }
++
++    @Test public void narrowRangeRestoresUnityBeforeCrop() {
++        when(camera.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)).thenReturn(new Range<>(1f,1.5f));
++        when(builder.get(CaptureRequest.CONTROL_ZOOM_RATIO)).thenReturn(1.5f);
++        apply();
++        var order = inOrder(builder);
++        order.verify(builder).set(CaptureRequest.CONTROL_ZOOM_RATIO, 1f);
++        order.verify(builder).set(CaptureRequest.SCALER_CROP_REGION, crop);
++    }
++
++    @Test public void unsupportedRatioFallsBackToOneCrop() {
++        when(camera.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)).thenReturn(new Range<>(1f,4f));
++        doThrow(new IllegalArgumentException()).when(builder).set(CaptureRequest.CONTROL_ZOOM_RATIO, 2f);
++        apply();
++        verify(builder).set(CaptureRequest.SCALER_CROP_REGION, crop);
++    }
++
++    @Test @Config(sdk=28) public void olderDeviceReceivesOnlySensorCrop() {
++        apply();
++        verify(builder).set(CaptureRequest.SCALER_CROP_REGION, crop);
++        verifyNoMoreInteractions(builder);
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/control/PinchZoom438Test.java b/app/src/test/java/com/particlesdevs/photoncamera/control/PinchZoom438Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..46e1670e8f52f705903d398a230c3030e50cc76e
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/control/PinchZoom438Test.java
+@@ -0,0 +1,58 @@
++package com.particlesdevs.photoncamera.control;
++
++import com.particlesdevs.photoncamera.capture.ZoomController;
++import java.util.Arrays;
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++public class PinchZoom438Test {
++    private final PinchZoom438 pinch = new PinchZoom438();
++    private final ZoomController camera = new ZoomController();
++
++    private void setup() {
++        camera.setLenses(Arrays.asList(new ZoomController.LensEntry("wide",1,4),
++                new ZoomController.LensEntry("tele",3,4)));
++        camera.setActiveLens("wide");
++        pinch.begin(1);
++    }
++
++    private void move(float factor) {
++        float target = pinch.advance(factor, camera.getMinZoom(), camera.getMaxZoom());
++        String switched = camera.setTargetZoom(target, .5f, .5f);
++        if (switched != null) camera.setActiveLens(switched);
++    }
++
++    @Test public void slowPinchEscapesTheNativeSnapWithoutLosingDistance() {
++        setup();
++        for (int i = 0; i < 20; i++) move(1.005f);
++        assertEquals(Math.pow(1.005,20), camera.getDigitalZoom(), 1e-5);
++    }
++
++    @Test public void fineReversalCanLeaveTheTeleLensDespiteHysteresis() {
++        setup();
++        move(3f);
++        assertEquals("tele",camera.getActiveLensId());
++        for (int i = 0; i < 12; i++) move(.995f);
++        assertEquals("wide",camera.getActiveLensId());
++        assertEquals(3*Math.pow(.995,12),camera.getZoomRatio(),1e-5);
++    }
++
++    @Test public void noAccumulatedOverscrollAtLockedLensLimits() {
++        setup();
++        camera.setLensSwitchLocked(true);
++        move(12);
++        assertEquals(4,camera.getZoomRatio(),0);
++        move(.95f);
++        assertEquals(3.8,camera.getZoomRatio(),1e-5);
++        assertEquals("wide",camera.getActiveLensId());
++    }
++
++    @Test public void newGestureReanchorsAndIgnoresInvalidFactors() {
++        pinch.begin(1);
++        pinch.advance(2,.6f,12);
++        pinch.begin(3);
++        assertEquals(3,pinch.advance(Float.NaN,.6f,12),0);
++        assertEquals(3,pinch.advance(0,.6f,12),0);
++        assertEquals(3.3,pinch.advance(1.1f,.6f,12),1e-5);
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/ZoomSteps438Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/ZoomSteps438Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..27cee26db3c9e9d78ccd269a61aba2fa352d4052
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/ZoomSteps438Test.java
+@@ -0,0 +1,77 @@
++package com.particlesdevs.photoncamera.m9;
++
++import com.particlesdevs.photoncamera.m9.M9ZoomWheelScale.Lens;
++import java.util.Arrays;
++import java.util.Collections;
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++public class ZoomSteps438Test {
++    private M9ZoomWheelScale scale(boolean mm, boolean enabled) {
++        return new M9ZoomWheelScale(Arrays.asList(new Lens(4.1, 99, "4.1x", 4),
++                new Lens(1, 24, "1x", 4), new Lens(.6, 14, "0.6x", 4),
++                new Lens(3, 72, "3x", 4)), .6, enabled ? 16.4 : 4.1, mm, enabled);
++    }
++
++    @Test public void mmButtonsGiveCommonFocalLengthsInBothDirections() {
++        M9ZoomWheelScale s = scale(true, true);
++        float z = 1;
++        for (int mm : new int[]{28,35,40,50,60,72}) {
++            z = (float) s.nextStep(z, true);
++            assertEquals(mm + " mm", s.readout(z));
++        }
++        for (int mm : new int[]{60,50,40,35,28,24}) {
++            z = (float) s.nextStep(z, false);
++            assertEquals(mm + " mm", s.readout(z));
++        }
++    }
++
++    @Test public void factorStepsPreferTheRealTelephoto() {
++        M9ZoomWheelScale s = scale(false, true);
++        float z = .6f;
++        for (double expected : new double[]{.8,1,1.2,1.5,2,2.5,3,4.1,5,6,8,10,12,15,16.4}) {
++            z = (float) s.nextStep(z, true);
++            assertEquals(expected, z, .00001);
++        }
++        assertEquals(z, s.nextStep(z, true), .00001);
++    }
++
++    @Test public void startsFromActualPositionBetweenStops() {
++        M9ZoomWheelScale s = scale(true, true);
++        assertEquals("35 mm", s.readout(s.nextStep(37.0/24, false)));
++        assertEquals("40 mm", s.readout(s.nextStep(37.0/24, true)));
++        assertEquals(37.0/24, s.snap(37.0/24), 0);
++    }
++
++    @Test public void lensLockRespectsLimitsAndSupportsTheEndOfTravel() {
++        M9ZoomWheelScale s = new M9ZoomWheelScale(Collections.singletonList(
++                new Lens(3, 72, "3x", 4)), 3, 12, true);
++        assertEquals(3, s.nextStep(3, false), 0);
++        assertEquals("90 mm", s.readout(s.nextStep(3, true)));
++        assertEquals(12, s.nextStep(11.5, true), 0);
++        assertEquals(12, s.nextStep(12, true), 0);
++    }
++
++    @Test public void digitalOffStepsOnlyBetweenRealLenses() {
++        M9ZoomWheelScale s = scale(true, false);
++        assertEquals(3, s.nextStep(1, true), 0);
++        assertEquals(.6, s.nextStep(1, false), 0);
++        assertEquals(4.1, s.nextStep(3, true), 0);
++    }
++
++    @Test public void neverOffersAnUnreachableDigitalCrop() {
++        M9ZoomWheelScale s = new M9ZoomWheelScale(Arrays.asList(
++                new Lens(1, 24, "wide", 1.5), new Lens(3, 72, "tele", 4)), 1, 12, false);
++        assertEquals(3, s.nextStep(1.5, true), 0);
++        assertEquals(1.5, s.nextStep(3, false), 0);
++    }
++
++    @Test public void stepDoesNotAddDragSnapsOrDoubleClickOnReversal() {
++        M9ZoomWheelScale s = scale(false, true);
++        assertEquals(1.51, s.snap(1.51), 0);
++        assertTrue(s.crossedDetent(2.15, 2));
++        assertFalse(s.crossedDetent(2, 1.95));
++        assertTrue(s.crossedDetent(1.95, 2));
++        assertFalse(s.crossedDetent(2, 2.15));
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/views/ZoomWheelTouch438Test.java b/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/views/ZoomWheelTouch438Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0566670d8561fa8fe76e420409e41b63658aa55c
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/views/ZoomWheelTouch438Test.java
+@@ -0,0 +1,89 @@
++package com.particlesdevs.photoncamera.ui.camera.views;
++
++import android.app.Application;
++import android.graphics.Bitmap;
++import android.graphics.Canvas;
++import android.view.MotionEvent;
++import android.view.accessibility.AccessibilityNodeInfo;
++import com.particlesdevs.photoncamera.m9.M9ZoomWheelScale;
++import java.util.Collections;
++import org.junit.Before;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.annotation.Config;
++import static org.junit.Assert.*;
++
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk=35, application=Application.class, qualifiers="mdpi")
++public class ZoomWheelTouch438Test {
++    private M9ZoomWheelView wheel;
++    private double zoom;
++    private int steps, drags;
++    private boolean snapped;
++
++    @Before public void open() {
++        wheel = new M9ZoomWheelView(RuntimeEnvironment.getApplication());
++        wheel.setScale(new M9ZoomWheelScale(Collections.singletonList(
++                new M9ZoomWheelScale.Lens(1,24,"wide",4)),1,4,true));
++        wheel.layout(0,0,360,112);
++        zoom = 35.0/24;
++        wheel.setZoom(zoom);
++        wheel.setListener(new M9ZoomWheelView.Listener() {
++            @Override public void onWheelTouchStart() {}
++            @Override public void onWheelDrag(float dx) { drags++; }
++            @Override public void onWheelStep(double target) {
++                steps++;
++                zoom = target;
++                wheel.setZoom(target);
++            }
++            @Override public void onWheelTouchEnd(boolean snap) { snapped = snap; }
++        });
++    }
++
++    private void touch(int action, float x, float y) {
++        MotionEvent e = MotionEvent.obtain(0, 10, action, x, y, 0);
++        try { assertTrue(wheel.onTouchEvent(e)); } finally { e.recycle(); }
++    }
++
++    @Test public void tapsMoveOneStepAndUpdateTheReadout() {
++        wheel.draw(new Canvas(Bitmap.createBitmap(360,112,Bitmap.Config.ARGB_8888)));
++        touch(MotionEvent.ACTION_DOWN,228,88);
++        touch(MotionEvent.ACTION_MOVE,229,89);
++        touch(MotionEvent.ACTION_UP,229,89);
++        assertEquals("40 mm",wheel.getContentDescription());
++        touch(MotionEvent.ACTION_DOWN,132,88);
++        touch(MotionEvent.ACTION_UP,132,88);
++        assertEquals("35 mm",wheel.getContentDescription());
++        assertEquals(2,steps);
++        assertEquals(0,drags);
++        assertFalse(snapped);
++    }
++
++    @Test public void dragStartingOnButtonRemainsContinuous() {
++        touch(MotionEvent.ACTION_DOWN,228,88);
++        touch(MotionEvent.ACTION_MOVE,120,88);
++        touch(MotionEvent.ACTION_UP,120,88);
++        assertEquals(0,steps);
++        assertEquals(1,drags);
++        assertTrue(snapped);
++    }
++
++    @Test public void cancellationDoesNotStepOrSnap() {
++        touch(MotionEvent.ACTION_DOWN,132,88);
++        touch(MotionEvent.ACTION_CANCEL,132,88);
++        assertEquals(0,steps);
++        assertFalse(snapped);
++    }
++
++    @Test public void accessibilityUsesTheSameStopsAndRespectsEnds() {
++        assertTrue(wheel.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD,null));
++        assertEquals("28 mm",wheel.getContentDescription());
++        assertTrue(wheel.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD,null));
++        assertEquals("35 mm",wheel.getContentDescription());
++        wheel.setZoom(4);
++        assertFalse(wheel.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD,null));
++        assertEquals(2,steps);
++    }
++}

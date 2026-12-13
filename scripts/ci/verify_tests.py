@@ -327,6 +327,8 @@ if __name__ == "__main__":
         SUITES.update(GalleryPauseLifecycleTest=7)
     if (preview_tests.parent.parent / "m10r/M10RShading437Test.java").is_file():
         SUITES.update(M10RShading437Test=10)
+    if (preview_tests.parent / "ZoomSteps438Test.java").is_file():
+        SUITES.update(ZoomSteps438Test=7, PinchZoom438Test=4, PreviewZoom438Test=5, ZoomWheelTouch438Test=4)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
