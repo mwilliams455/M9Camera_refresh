@@ -322,6 +322,9 @@ if __name__ == "__main__":
     # MONOCENTREMETER435: Monochrom meters centre-weighted like the M9 body.
     if (preview_tests / "MonoCentreMetering435Test.java").is_file():
         SUITES.update(MonoCentreMetering435Test=5)
+    pause_tests = preview_tests.parent.parent / "ui/camera/GalleryPauseLifecycleTest.java"
+    if pause_tests.is_file() and "resumeReclaimsClearedControllerBeforePreview" in pause_tests.read_text():
+        SUITES.update(GalleryPauseLifecycleTest=7)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
