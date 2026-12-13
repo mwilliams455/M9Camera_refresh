@@ -82,3 +82,50 @@ Nothing has been changed on this evidence.
   - The half-strength setting stays as a compromise between them.
 
 Nothing was changed on this pair alone.
+
+## M Monochrom (2012, CCD)
+
+### Vieri Bottazzini, "Colours with the Leica M Monochrom", January 2014
+
+- **Source:** https://www.vieribottazzini.com/2014/01/colours-with-the-leica-m-monochrom.html
+- **What it is:** a ColorChecker in diffused daylight from a window. MM_00360 has no filter (ISO 320, 1/8 s, −1/3 EV);
+  MM_00361 and MM_00362 use B+W #040 and #090 filters. A Nikon D800E shot of the same chart is included.
+- **Processing:** the Monochrom DNGs were developed in Capture One with its Leica M Monochrom "Film Standard" profile.
+  A Monochrom DNG holds one grey value per pixel, so software can only change tone, not which colours come out lighter
+  or darker. Greys were read relative to the chart's neutral row, so the profile's tone curve drops out.
+- **Limits:** one chart, daylight only, 900 px web images, strong light fall-off across the frame (corrected by fitting
+  it on the neutral row and the black frame), flare estimated. Results below held within about 2 L* for flare from 0
+  to 5%.
+
+### Measured 13 Dec 2026, no-filter shot (MM_00360)
+
+Monochrom mode makes grey from each phone's own eye-brightness (CIE Y) row. App minus real Monochrom, in L*:
+
+| Patch | App − real |
+|---|---|
+| Blue | −17 |
+| Purplish blue | −12 |
+| Purple | −5 |
+| Blue sky | −4 |
+| Yellow | +13 |
+| Orange yellow | +14 |
+| Yellow green | +12 |
+| Bluish green | +9 |
+| Foliage | +4 |
+| Dark skin / light skin | −2 / +1 |
+| Red / orange / moderate red | within 1 |
+
+- **RMS 7.3–8.1 L*.** Blues print much darker and yellows and yellow-greens much lighter than on the real camera, as if
+  a light yellow filter were on the lens. Skin, reds and oranges are already close.
+- **The KAF-18500 data-sheet model** gets blues and yellows right but makes reds and oranges 5–11 L* too dark, so the
+  real sensor and its glass pass more red than the data-sheet curves.
+- **A fitted response** (data-sheet curves with red ×3.9 and blue ×1.6; range ×3.2–4.5 and ×1.25–1.8 over the flare
+  cases) reaches RMS 3.8 L*, 4.2 with each patch held out. Worst remaining: bluish green +7, green −6, blue −6,
+  orange −5.
+- **As grey weights on white-balanced X, Y, Z** (sum 1): daylight ≈ 0.20 / 0.41 / 0.40, reproducing the fitted
+  response within 0.7 L*. Under illuminant A the fitted response predicts ≈ 0.71 / 0.22 / 0.07: reds, magentas and
+  skin 8–10 L* lighter than the app. That is a model extrapolation with no real Monochrom tungsten chart behind it.
+  Using the daylight weights under lamps would leave reds about 11 L* too dark against that prediction.
+- **Filter shots** (#040, #090) are unused: their transmission curves are not known here.
+
+Nothing was changed on this chart alone.
