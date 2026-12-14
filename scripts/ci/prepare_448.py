@@ -18,3 +18,10 @@ assert fingerprint(inventory(parent)) == pins['4.46B-gallery-logs'], 'Unexpected
 shutil.copytree(parent, candidate, ignore=shutil.ignore_patterns('.git'))
 apply_exposure_stage(candidate, dest / 'verification', stage.name, '4.48-adaptive-lens', '4.46B-gallery-logs')
 assert fingerprint(inventory(candidate)) == pins['4.48-adaptive-lens'], 'Unexpected 4.48 candidate'
+
+# 4.48A is a follow-up to the verified 4.48 adaptive switching stage.
+startup = REPO / 'patches/preview448a'
+startup_pins = json.loads((startup / 'source-fingerprints.json').read_text())
+assert startup_pins['4.48-adaptive-lens'] == pins['4.48-adaptive-lens'], 'Unexpected 4.48 base'
+apply_exposure_stage(candidate, dest / 'verification', startup.name, '4.48A-preview-startup', '4.48-adaptive-lens')
+assert fingerprint(inventory(candidate)) == startup_pins['4.48A-preview-startup'], 'Unexpected 4.48A candidate'

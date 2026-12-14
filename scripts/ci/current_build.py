@@ -51,6 +51,8 @@ def outputs(reports, apk_dir):
     # Select the matching patch release for the signed APK and verification report.
     if version == '4.46':
         version = '4.46B'
+    elif version == '4.48':
+        version = '4.48A'
     stage = [p for p in sorted(Path(reports).glob('*.json')) if stage_version(p).startswith(version + '-')]
     if len(stage) != 1:
         raise SystemExit(f'expected one {version} stage report in {reports}: {[p.name for p in stage]}')

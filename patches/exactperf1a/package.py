@@ -28,6 +28,8 @@ def version_number(name):
     major, minor = name.split('-', 1)[0].split('.')
     if major == '4' and minor in ('46A', '46B'):
         return 446
+    if major == '4' and minor == '48A':
+        return 448
     return int(major) * 100 + int(minor)
 
 
@@ -65,6 +67,9 @@ if later:
     if version.startswith('4.46B-') or version_number(version) > 446:
         code += 2
     elif version.startswith('4.46A-'):
+        code += 1
+    # The 4.48A installer occupies 27451.
+    if version.startswith('4.48A-') or version_number(version) > 448:
         code += 1
     prefix = 'M9Cam_' + version.split('-', 1)[0] + '_'
     assert built.name.startswith(prefix) and built.name.endswith('-debug.apk'), built.name
@@ -494,6 +499,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                        b'firstResultMs=', b'configuredMs='):
             assert marker in dex, marker
         assert b'Added custom resolution(' not in dex
+    if version.startswith('4.48A-'):
+        for marker in (b'api/VendorRangeKeys;', b'capture/SessionAudit448A;', b'capture/PreviewRestore448A;',
+                       b'M9LENS448A', b'configToSubmitMs=', b'submitToStartedMs=', b'startedToResultMs='):
+            assert marker in dex, marker
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
                    'dynamic_tiles_chunk1', 'AutomaticSubjectSelection',
