@@ -340,6 +340,8 @@ if __name__ == "__main__":
     if (preview_tests.parent.parent / "gallery/viewmodel/GalleryDetails443Test.java").is_file():
         SUITES.update(ExifDescriptionDecoderTest=4, GalleryDetails443Test=4, DngTagsTest=8,
                       ExifHistogramRequestTest=7, GalleryThumbnailThreadTest=9)
+    if (preview_tests.parent.parent / "crash/CrashRecoveryTest.java").is_file():
+        SUITES.update(CrashRecoveryTest=16)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

@@ -462,6 +462,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'gallery/viewmodel/GalleryExif;', b'closeCameraForGallery', b'loadInitialMedia',
                        b'ExifDescriptionDecoder;', b'setLoadingPreview', b'preloadNeighbors'):
             assert marker in dex, marker
+    if version_number(version) >= 444:
+        for marker in (b'crash/CrashActivity;', b'crash/CrashReports;', b'crash/CrashFileProvider;',
+                       b'M9RenderCrash1D;', b'CheckCrashReport', b'ShareCrashReport', b'lastNativeCrash'):
+            assert marker in dex, marker
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
                    'dynamic_tiles_chunk1', 'AutomaticSubjectSelection',
