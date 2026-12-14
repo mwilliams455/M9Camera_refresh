@@ -1,0 +1,912 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 4e76ed7f8794223aec6869217b3d8918f21ea49f..e381b6ecec06b4ae6e2da71c05eca6f79578fc70 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27451
++        versionCode 27452
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.48A-preview-startup'
++        versionName '4.48B-zoom-handoff'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.48A_PreviewStartup-${variant.name}.apk"
++            outputFileName = "M9Cam_4.48B_ZoomHandoff-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/AdaptiveLensSwitch.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/AdaptiveLensSwitch.java
+index d0e7a3f4bf181708bfea97edb458244c44f4016b..bc8e2c4a011bf46022ce70a5bd0546eef93eb1eb 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/AdaptiveLensSwitch.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/AdaptiveLensSwitch.java
+@@ -106,9 +106,17 @@ final class AdaptiveLensSwitch {
+         }
+     }
+ 
+-    synchronized void started(int owner, int session, long now) {
++    synchronized LensDraw448B draw(int session, Object texture) {
++        return new LensDraw448B(token, session, start, configured, texture);
++    }
++
++    synchronized boolean started(int owner, int session, long now) {
+         if (!complete && owner == token && configured != 0 && session == previewGeneration
+-                && firstStarted < 0) firstStarted = now;
++                && firstStarted < 0) {
++            firstStarted = now;
++            return true;
++        }
++        return false;
+     }
+ 
+     private long elapsed(long start, long end) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index b0be1c5f0db5c03255020cd225d8896ee3ddecb6..907d72562c1ca750c3ce3e71a7227029b78a4965 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -549,6 +549,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     private final Handler mMainHandler = new Handler(Looper.getMainLooper());
+     private final LensSizeHints lensSizeHints = new LensSizeHints();
+     private volatile AdaptiveLensSwitch lensTrace;
++    private final StillSweep448B sweep = new StillSweep448B();
++    private final Runnable commitSweep = this::commitZoomSweep;
+     private volatile PreviewRestore448A restoringPreview;
+     private volatile boolean earlyReopenDisabled;
+     private LensReopen pendingReopen; // main looper only
+@@ -990,8 +992,25 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         public void onCaptureStarted(@NonNull CameraCaptureSession session, @NonNull CaptureRequest request,
+                                      long timestamp, long frameNumber) {
+             AdaptiveLensSwitch trace = lensTrace;
+-            if (trace != null && !trace.complete && acceptsPreviewResult(session))
+-                trace.started(configuredOpenToken, configuredSessionGeneration, SystemClock.elapsedRealtime());
++            GLPreview view = mTextureView;
++            LensDraw448B frame = view == null ? null : view.lensDraw;
++            if ((trace == null || trace.complete) && (frame == null || frame.done)) return;
++            if (!acceptsPreviewResult(session)) return;
++            if (trace != null && trace.started(configuredOpenToken, configuredSessionGeneration,
++                    SystemClock.elapsedRealtime())) {
++                long now = SystemClock.elapsedRealtimeNanos();
++                boolean realtime = false;
++                try {
++                    Integer source = mCameraCharacteristics.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE);
++                    realtime = source != null && source == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME;
++                } catch (RuntimeException ignored) { }
++                Log.i(TAG, "M9LENS448B token=" + trace.token + " callbackLagMs="
++                        + LensDraw448B.callbackLag(realtime, timestamp, now));
++            }
++            if (frame != null && !frame.done) {
++                String line = frame.sensor(configuredOpenToken, configuredSessionGeneration, timestamp);
++                if (line != null) Log.i(TAG, line);
++            }
+         }
+ 
+         @Override
+@@ -1017,6 +1036,15 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                         SystemClock.elapsedRealtime());
+                 if (line != null) Log.i(TAG, line);
+             }
++            GLPreview drawView = mTextureView;
++            LensDraw448B draw = drawView == null ? null : drawView.lensDraw;
++            if (draw != null && !draw.done) {
++                Long ts = result.get(CaptureResult.SENSOR_TIMESTAMP);
++                if (ts != null) {
++                    String line = draw.sensor(configuredOpenToken, configuredSessionGeneration, ts);
++                    if (line != null) Log.i(TAG, line);
++                }
++            }
+             M10RBenchmarkPreview probe = m10rBenchmarkPreview;
+             if (probe != null && probe.owner == session) probe.frameCompleted();
+             if (CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode)) {
+@@ -1670,7 +1698,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     }
+ 
+     private void closeCamera(boolean idleGallery) {
++        cancelZoomSweep();
+         isCameraResumed = false;
++        stopLensDraw("superseded");
+         lensTrace = null;
+         if (lensSizeHints != null) lensSizeHints.clear();
+         M10RBenchmarkPreview probe = m10rBenchmarkPreview;
+@@ -2068,6 +2098,81 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+      * @param sticky legacy caller hint. Physical switching is identical across gestures.
+      */
+     public void setZoom(float ratio, float focusX, float focusY, boolean sticky) {
++        if (sweep != null && sweep.dragging && isCameraResumed && !isVideoMode()
++                && !zoomController.isLensSwitchLocked() && Float.isFinite(ratio) && ratio > 0) {
++            float target = zoomController.stillTarget(ratio, stillScale440);
++            String destination = zoomController.stillOwner(target);
++            String current = zoomController.getActiveLensId();
++            if (destination != null && current != null && !destination.equals(current)) {
++                long now = SystemClock.elapsedRealtime();
++                if (!sweep.pending()) Log.i(TAG, "M9LENS448B gesture from=" + current + " toward=" + destination);
++                sweep.offer(openToken.get(), destination, target, focusX, focusY, now);
++                commitZoomSweep();
++                return;
++            }
++        }
++        if (sweep != null && sweep.pending()) {
++            Log.i(TAG, "M9LENS448B reversal heldMs=" + sweep.held(SystemClock.elapsedRealtime()));
++            mMainHandler.removeCallbacks(commitSweep);
++            sweep.clear();
++        }
++        applyZoomTarget(ratio, focusX, focusY);
++    }
++
++    public void beginZoomSweep() {
++        if (sweep != null) sweep.begin();
++    }
++
++    public void endZoomSweep() {
++        if (sweep == null) return;
++        sweep.end();
++        if (sweep.pending()) commitZoomSweep();
++    }
++
++    private void cancelZoomSweep() {
++        if (sweep == null) return;
++        sweep.cancel();
++        if (mMainHandler != null) mMainHandler.removeCallbacks(commitSweep);
++    }
++
++    private void stopLensDraw(String reason) {
++        GLPreview view = mTextureView;
++        LensDraw448B frame = view == null ? null : view.lensDraw;
++        if (frame != null) {
++            String line = frame.stop(reason);
++            if (line != null) Log.i(TAG, line);
++            if (view.lensDraw == frame) view.lensDraw = null;
++        }
++    }
++
++    private void commitZoomSweep() {
++        mMainHandler.removeCallbacks(commitSweep);
++        if (!sweep.current(openToken.get(), isCameraResumed, zoomController.isLensSwitchLocked(), isVideoMode())) {
++            sweep.clear();
++            return;
++        }
++        long now = SystemClock.elapsedRealtime();
++        GLPreview view = mTextureView;
++        LensDraw448B frame = view == null ? null : view.lensDraw;
++        long warmUntil = frame == null ? 0 : frame.warmUntil(sweep.token);
++        long delay = sweep.delay(now, warmUntil);
++        if (delay > 0) {
++            mMainHandler.postDelayed(commitSweep, warmUntil > now ? Math.min(32, delay) : delay);
++            return;
++        }
++        if (activeStillCapture != null || burst || m10Drive != null || isProcessing) {
++            Log.i(TAG, "M9LENS448B gesture cancelled during capture");
++            sweep.clear();
++            return;
++        }
++        Log.i(TAG, "M9LENS448B commit ratio=" + sweep.ratio + " heldMs=" + sweep.held(now)
++                + " released=" + !sweep.dragging);
++        float target = sweep.ratio, x = sweep.x, y = sweep.y;
++        sweep.clear();
++        applyZoomTarget(target, x, y);
++    }
++
++    private void applyZoomTarget(float ratio, float focusX, float focusY) {
+         cancelLogicalZoom();
+         boolean video = isVideoMode();
+         String switchTo = video
+@@ -2090,7 +2195,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+ 
+     /** Effective zoom (what the indicator and pinch gesture operate on). */
+     public float getZoomRatio() {
+-        return zoomController.getZoomRatio();
++        float pending = sweep == null ? 0 : sweep.indicator;
++        return pending > 0 ? pending : zoomController.getZoomRatio();
+     }
+ 
+     /**
+@@ -2131,10 +2237,12 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     }
+ 
+     public void setLensSwitchLocked(boolean locked) {
++        if (locked) cancelZoomSweep();
+         zoomController.setLensSwitchLocked(locked);
+     }
+ 
+     public void resetZoom() {
++        cancelZoomSweep();
+         cancelLogicalZoom();
+         zoomController.resetToActiveLensNative();
+         if (mPreviewRequestBuilder != null) {
+@@ -2195,6 +2303,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+ 
+     /** The digital shortcut follows the same physical routing and lock as the wheel. */
+     public void zoomToPreset(float target) {
++        cancelZoomSweep();
+         setZoom(target, 0.5f, 0.5f, false);
+     }
+ 
+@@ -2461,6 +2570,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+      * close/open cycle.
+      */
+     public void restartCamera() {
++        cancelZoomSweep();
+         stopM9LivePreview1A();
+         Log.d(TAG, "restartCamera() called from \"" + Thread.currentThread().getName() + "\" Thread");
+         cancelLogicalZoom();
+@@ -2555,6 +2665,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         final boolean eligible = AdaptiveLensSwitch.eligible(req, from, idleStill,
+                 earlyReopenDisabled, start - lastCameraCloseMs);
+         final CameraDevice outgoing;
++        stopLensDraw("superseded");
+         lensTrace = null;
+         // A still sweep can supersede this request before any camera opens.
+         // Commit only the final optical ID when issuing the open.
+@@ -2680,6 +2791,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             earlyReopenDisabled = true;
+             Log.w(TAG, "M9LENS448 token=" + token + " reverting to 250ms after failure");
+         }
++        stopLensDraw("superseded");
+         lensTrace = null;
+     }
+ 
+@@ -3356,7 +3468,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             Log.d(TAG, "openCamera(): an open is already in flight, skipping");
+             return;
+         }
++        stopLensDraw("superseded");
+         lensTrace = null;
++        cancelZoomSweep();
+         // A cold open owns the device slot; drop any queued lens switch that
+         // would otherwise race with it. A pinch made during the open is queued
+         // again and picked up by handleCameraOpened().
+@@ -3908,6 +4022,18 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     boolean stillPreview = !isBurstSession && sessionRawPlan != null && !mIsRecordingVideo
+                             && !isVideoMode() && !benchmarkBlocksPreview(cameraCaptureSession);
+                     boolean measure = stillPreview && trace != null && !trace.complete && trace.token == sessionToken;
++                    stopLensDraw("reconfigured");
++                    GLPreview drawView = mTextureView;
++                    if (measure && trace.zoomRequest() && drawView != null) {
++                        LensDraw448B draw = trace.draw(sessionGeneration, texture);
++                        drawView.lensDraw = draw;
++                        mMainHandler.postDelayed(() -> {
++                            if (drawView.lensDraw != draw) return;
++                            String line = draw.stop("timeout");
++                            if (line != null) Log.i(TAG, line);
++                            if (drawView.lensDraw == draw) drawView.lensDraw = null;
++                        }, 2000L);
++                    }
+                     Runnable audit = null;
+                     if (M9Config.isCaptureTest() && !mIsRecordingVideo) {
+                         audit = M9CaptureRequestAudit1A.configured(cameraCaptureSession, sessionParams,
+@@ -3989,6 +4115,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                                     PreviewRestore448A batch = new PreviewRestore448A(cameraCaptureSession, sessionPreview);
+                                     restorePreviewSettings(batch);
+                                     trace.restored(sessionGeneration, SystemClock.elapsedRealtime(), batch.count());
++                                    Log.i(TAG, "M9LENS448B token=" + trace.token + " resetMs=" + batch.resetMs
++                                            + " controlsMs=" + batch.controlsMs + " unlockMs=" + batch.unlockMs);
+                                 } else {
+                                     restorePreviewSettings();
+                                     if (measure) trace.restored(sessionGeneration, SystemClock.elapsedRealtime(), 0);
+@@ -5554,15 +5682,20 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         mPreviewRequestBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER,
+                 CameraMetadata.CONTROL_AF_TRIGGER_IDLE);
+         if (batch != null) restoringPreview = batch;
++        long start = batch == null ? 0 : SystemClock.elapsedRealtime();
+         try {
+             reset3Aparams();
++            if (batch != null) batch.resetMs = SystemClock.elapsedRealtime() - start;
+             paramController.setupPreview();
++            if (batch != null) batch.controlsMs = SystemClock.elapsedRealtime() - start - batch.resetMs;
+         } catch (Exception e) {
+             Log.w(TAG, "AFCONTINUITY1A settings restoration failed", e);
+         } finally {
+             // unlockFocus sends any one-shot AF command and the final IDLE repeat.
+             if (batch != null && restoringPreview == batch) restoringPreview = null;
++            long unlock = batch == null ? 0 : SystemClock.elapsedRealtime();
+             unlockFocus();
++            if (batch != null) batch.unlockMs = SystemClock.elapsedRealtime() - unlock;
+         }
+     }
+ 
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/LensDraw448B.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/LensDraw448B.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c0708c7de18e867fe07fb6810fb5ee1c7784e26
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/LensDraw448B.java
+@@ -0,0 +1,61 @@
++package com.particlesdevs.photoncamera.capture;
++
++/** Reconcile GL and Camera2 in either delivery order. A submitted draw is not a
++ * display fence. Never count a retained frame just because it was drawn again. */
++public final class LensDraw448B {
++    private static final int LIMIT = 16;
++    private final int owner, generation;
++    private final long origin, configured;
++    private final Object texture;
++    private final long[] camera = new long[LIMIT], gl = new long[LIMIT], time = new long[LIMIT];
++    private int ci, gi;
++    public volatile boolean done;
++
++    LensDraw448B(int owner, int generation, long origin, long configured, Object texture) {
++        this.owner = owner;
++        this.generation = generation;
++        this.origin = origin;
++        this.configured = configured;
++        this.texture = texture;
++    }
++
++    long warmUntil(int token) {
++        return done || token != owner ? 0 : configured + 800L;
++    }
++
++    synchronized String sensor(int token, int session, long timestamp) {
++        if (done || timestamp <= 0 || owner != token || session != generation) return null;
++        for (int i = 0; i < LIMIT; i++) if (gl[i] == timestamp) return finish(time[i]);
++        for (long ts : camera) if (ts == timestamp) return null;
++        camera[ci++ % LIMIT] = timestamp;
++        return null;
++    }
++
++    public synchronized String drawn(Object surface, long timestamp, long now) {
++        if (done || surface == null || surface != texture || timestamp <= 0 || now < configured) return null;
++        for (long ts : camera) if (ts == timestamp) return finish(now);
++        for (long ts : gl) if (ts == timestamp) return null;
++        int slot = gi++ % LIMIT;
++        gl[slot] = timestamp;
++        time[slot] = now;
++        return null;
++    }
++
++    private String finish(long now) {
++        done = true;
++        return "M9LENS448B token=" + owner + " firstDrawMs=" + (now - origin)
++                + " configToDrawMs=" + (now - configured);
++    }
++
++    synchronized String stop(String reason) {
++        if (done) return null;
++        done = true;
++        return "M9LENS448B token=" + owner + " drawUnmatched=" + reason;
++    }
++
++    static long callbackLag(boolean realtime, long timestampNs, long nowNs) {
++        if (!realtime || timestampNs <= 0 || nowNs < timestampNs || nowNs - timestampNs > 10000000000L)
++            return -1;
++        return (nowNs - timestampNs) / 1000000L;
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/PreviewRestore448A.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/PreviewRestore448A.java
+index d2b97c55ba29d6c6ceff8a9e31c8352845a945a3..95d8651eb75940e05ff26260cecc4b0d6419e189 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/PreviewRestore448A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/PreviewRestore448A.java
+@@ -7,6 +7,7 @@ final class PreviewRestore448A {
+     private final Object session;
+     private final Object builder;
+     private int deferred;
++    long resetMs = -1, controlsMs = -1, unlockMs = -1;
+ 
+     PreviewRestore448A(Object session, Object builder) {
+         this.session = session;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/StillSweep448B.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/StillSweep448B.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a80cc17eeace03075deb3fcc6d71620e5050a149
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/StillSweep448B.java
+@@ -0,0 +1,51 @@
++package com.particlesdevs.photoncamera.capture;
++
++/** A gesture may change direction before leaving the displayed lens. Main thread only.
++ * Keep the original crop authoritative until the latest destination is committed. */
++final class StillSweep448B {
++    static final long QUIET_MS = 160;
++    static final long OWNER_MS = 400;
++    private String target;
++    private long last, since, ownerSince;
++    int token;
++    float ratio, x, y;
++    boolean dragging;
++    volatile float indicator;
++
++    void begin() { dragging = true; }
++    void end() { dragging = false; }
++    boolean pending() { return target != null; }
++    long held(long now) { return now - since; }
++
++    void offer(int generation, String id, float requested, float focusX, float focusY, long now) {
++        if (!pending() || token != generation) {
++            since = now;
++            ownerSince = now;
++        } else if (!id.equals(target)) ownerSince = now;
++        target = id;
++        token = generation;
++        last = now;
++        ratio = requested;
++        x = focusX;
++        y = focusY;
++        indicator = requested;
++    }
++
++    // Release takes priority. A slow continuous drag must still reach a native lens.
++    long delay(long now, long warmUntil) {
++        if (!pending() || !dragging) return 0;
++        long settle = Math.min(last + QUIET_MS, ownerSince + OWNER_MS);
++        return Math.max(0, Math.max(settle, warmUntil) - now);
++    }
++
++    boolean current(int generation, boolean resumed, boolean locked, boolean video) {
++        return pending() && generation == token && resumed && !locked && !video;
++    }
++
++    void clear() {
++        target = null;
++        indicator = 0;
++    }
++
++    void cancel() { clear(); end(); }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/ZoomController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/ZoomController.java
+index 76f32c3e2bde739f1827f7bfee322af0ee32f152..47e27e6ff4a2b2cdfa437b24cdfede53e2acc3a1 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/ZoomController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/ZoomController.java
+@@ -243,8 +243,18 @@ public class ZoomController {
+     public String setStillTarget(float requested, float x, float y,
+             com.particlesdevs.photoncamera.m9.M9ZoomWheelScale scale) {
+         if (!Float.isFinite(requested) || requested <= 0f) return null;
+-        float target = lensSwitchLocked || scale == null ? requested : scale.nativeTarget(requested);
+-        return setTargetZoom(target, x, y, false);
++        return setTargetZoom(stillTarget(requested, scale), x, y, false);
++    }
++
++    float stillTarget(float requested, com.particlesdevs.photoncamera.m9.M9ZoomWheelScale scale) {
++        return lensSwitchLocked || scale == null ? requested : scale.nativeTarget(requested);
++    }
++
++    // A read-only prediction using exactly the selection rule used by setTargetZoom.
++    String stillOwner(float target) {
++        if (lensSwitchLocked) return getActiveLensId();
++        int index = selectLensIndex(clamp(target, getMinZoom(), getMaxZoom()));
++        return index < 0 ? null : lensesAsc.get(index).cameraId;
+     }
+ 
+     /** Effective zoom (what the indicator and gesture operate on). */
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/control/Swipe.java b/app/src/main/java/com/particlesdevs/photoncamera/control/Swipe.java
+index f3b03423d446bcdb4ee54388d12d43968b714366..31baa82b1126e5ba28ac445c4a376db438c90aae 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/control/Swipe.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/control/Swipe.java
+@@ -146,9 +146,15 @@ public class Swipe {
+             @Override
+             public boolean onScaleBegin(ScaleGestureDetector detector) {
+                 pinch.begin(captureController.getZoomRatio());
++                captureController.beginZoomSweep();
+                 return true;
+             }
+ 
++            @Override
++            public void onScaleEnd(ScaleGestureDetector detector) {
++                captureController.endZoomSweep();
++            }
++
+             @Override
+             public boolean onScale(ScaleGestureDetector detector) {
+                 if (CaptureController.isProcessing) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/capture/LogicalRaw448B.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/capture/LogicalRaw448B.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..036b3e275598faf38359a5738aee7c4f7b92d603
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/capture/LogicalRaw448B.java
+@@ -0,0 +1,51 @@
++package com.particlesdevs.photoncamera.m9.capture;
++
++import android.graphics.ImageFormat;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.params.MultiResolutionStreamConfigurationMap;
++import android.hardware.camera2.params.MultiResolutionStreamInfo;
++import android.os.Build;
++
++/** Inventory only. A logical RAW capability alone does not identify its source. */
++final class LogicalRaw448B {
++    private LogicalRaw448B() { }
++
++    static void append(StringBuilder out, String id, CameraCharacteristics c) {
++        if (Build.VERSION.SDK_INT < 28) return;
++        try {
++            int[] caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
++            boolean logical = false, raw = false;
++            if (caps == null) return;
++            for (int cap : caps) {
++                logical |= cap == CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA;
++                raw |= cap == CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW;
++            }
++            if (!logical) return;
++            out.append(" logical=").append(id).append(" raw=").append(raw);
++            out.append(" members=").append(c.getPhysicalCameraIds());
++            out.append(" multiRaw=").append(Build.VERSION.SDK_INT < 31 ? "pre31" : Api31.outputs(c));
++        } catch (RuntimeException | LinkageError e) {
++            out.append(" unavailable=").append(id).append('/').append(e.getClass().getSimpleName());
++        }
++    }
++
++    @android.annotation.TargetApi(31)
++    private static final class Api31 {
++        static String outputs(CameraCharacteristics c) {
++            MultiResolutionStreamConfigurationMap map =
++                    c.get(CameraCharacteristics.SCALER_MULTI_RESOLUTION_STREAM_CONFIGURATION_MAP);
++            if (map == null) return "noMap";
++            for (int format : map.getOutputFormats()) {
++                if (format != ImageFormat.RAW_SENSOR) continue;
++                StringBuilder stream = new StringBuilder();
++                for (MultiResolutionStreamInfo info : map.getOutputInfo(format)) {
++                    if (stream.length() > 0) stream.append(',');
++                    stream.append(info.getPhysicalCameraId()).append('@')
++                            .append(info.getWidth()).append('x').append(info.getHeight());
++                }
++                return stream.length() > 0 ? stream.toString() : "empty";
++            }
++            return "noRawSensor";
++        }
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/capture/M9RawReadoutAudit1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/capture/M9RawReadoutAudit1A.java
+index dad4813dc38a4a2003785e75ae666976e1552221..111c7317807d92052afc28e58b3de28cbee89e21 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/capture/M9RawReadoutAudit1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/capture/M9RawReadoutAudit1A.java
+@@ -197,11 +197,13 @@ public final class M9RawReadoutAudit1A {
+             JSONArray records = new JSONArray(); int index = 0; int recordChars = 0; boolean budgetReached = false;
+             // A queue also visits physical members advertised by an accessible logical camera.
+             List<String> queue = new ArrayList<>(ids);
++            StringBuilder logicalRaw = new StringBuilder();
+             while (index < queue.size() && index < 16) {
+                 String id = queue.get(index++); JSONObject record = new JSONObject().put("cameraId", id);
+                 try {
+                     CameraCharacteristics c = manager.getCameraCharacteristics(id);
+                     record.put("capabilities", capabilities(c));
++                    LogicalRaw448B.append(logicalRaw, id, c);
+                     if (Build.VERSION.SDK_INT >= 28) for (String p : c.getPhysicalCameraIds())
+                         if (ids.add(p)) queue.add(p);
+                 } catch (Throwable e) { putError(record, e); }
+@@ -209,6 +211,8 @@ public final class M9RawReadoutAudit1A {
+                 if (recordChars + length > 49152) { budgetReached = true; break; }
+                 recordChars += length; records.put(record);
+             }
++            android.util.Log.i("M9SessionAudit", "M9LENS448B scanned=" + index
++                    + (logicalRaw.length() == 0 ? " logical=unreported" : logicalRaw.toString()));
+             out.put("cameras", records).put("discoveredCount", queue.size()).put("truncated", budgetReached || index < queue.size());
+             out.put("recordCharBudget", 49152).put("budgetReached", budgetReached);
+             out.put("scope", "public_enumeration_plus_session_ids_and_reported_physical_members_no_guessed_ids");
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/LensZoomBarController.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/LensZoomBarController.java
+index df3ac509bc1590c40b8501ae7abcc7a48352a7e2..6ac3d362675c3402334d4d62640ac16f50487981 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/LensZoomBarController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/LensZoomBarController.java
+@@ -135,6 +135,7 @@ public class LensZoomBarController {
+         slider.addOnSliderTouchListener(new Slider.OnSliderTouchListener() {
+             @Override
+             public void onStartTrackingTouch(@NonNull Slider seekBar) {
++                captureController.beginZoomSweep();
+                 // The user grabbed the slider: hold the expanded state while dragging.
+                 sliderTouched = true;
+                 handler.removeCallbacks(collapseRunnable);
+@@ -143,6 +144,7 @@ public class LensZoomBarController {
+ 
+             @Override
+             public void onStopTrackingTouch(@NonNull Slider seekBar) {
++                captureController.endZoomSweep();
+                 sliderTouched = false;
+                 scheduleCollapse();
+             }
+@@ -203,6 +205,7 @@ public class LensZoomBarController {
+         wheel.setListener(new M9ZoomWheelView.Listener() {
+             @Override
+             public void onWheelTouchStart() {
++                captureController.beginZoomSweep();
+                 sliderTouched = true;
+                 handler.removeCallbacks(collapseRunnable);
+                 holdStartZoom = captureController.getZoomRatio();
+@@ -224,6 +227,7 @@ public class LensZoomBarController {
+             public void onWheelTouchEnd(boolean snap) {
+                 sliderTouched = false;
+                 if (snap) snapWheel();
++                captureController.endZoomSweep();
+                 scheduleCollapse();
+             }
+         });
+@@ -498,6 +502,7 @@ public class LensZoomBarController {
+     boolean startHold() {
+         if (settingsHidden || CaptureController.isProcessing) return false;
+         if (!(captureController.getMaxZoom() > captureController.getMinZoom())) return false;
++        captureController.beginZoomSweep();
+         holding = true;
+         sliderTouched = true;
+         holdStartZoom = captureController.getZoomRatio();
+@@ -534,6 +539,7 @@ public class LensZoomBarController {
+         holding = false;
+         sliderTouched = false;
+         if (wheelShown) snapWheel();
++        captureController.endZoomSweep();
+         scheduleCollapse();
+     }
+ 
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/GLPreview.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/GLPreview.java
+index d955fe2c625904995d6cd3fdb9d4850610634c15..777ae23b9e4e99ab136ff835d92928a4857c32d9 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/GLPreview.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/GLPreview.java
+@@ -8,6 +8,7 @@ import android.graphics.Matrix;
+ import android.graphics.Paint;
+ import android.graphics.Point;
+ import android.graphics.SurfaceTexture;
++import com.particlesdevs.photoncamera.capture.LensDraw448B;
+ import android.opengl.GLSurfaceView;
+ import android.os.Handler;
+ import android.os.Looper;
+@@ -18,6 +19,15 @@ import com.particlesdevs.photoncamera.circularbarlib.api.ManualModeConsole;
+ 
+ public class GLPreview extends GLSurfaceView {
+     MainRenderer mRenderer;
++    public volatile LensDraw448B lensDraw;
++
++    void noteLensDraw(SurfaceTexture texture, long timestamp) {
++        LensDraw448B frame = lensDraw;
++        if (frame == null || frame.done || texture == null) return;
++        String line = frame.drawn(texture, timestamp > 0 ? timestamp : texture.getTimestamp(),
++                android.os.SystemClock.elapsedRealtime());
++        if (line != null) android.util.Log.i("M9Preview", line);
++    }
+     public Point cameraSize;
+     volatile float[] falloffWeights = {0.70710678f, 0.70710678f};
+ 
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/M10RViewfinder.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/M10RViewfinder.java
+index 2947e4b2fd177ab6a23401b44ad603d59fb5a14b..6a8bd8ac3cf8cb96f6e993fe9c0f83342fb7984b 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/M10RViewfinder.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/M10RViewfinder.java
+@@ -360,6 +360,7 @@ public final class M10RViewfinder extends MainRenderer implements GLSurfaceView.
+         m10rPreviewGl1A.bind(mSharpProgram,mSTexture.getTimestamp());
+         FocusMagnifier window = m10rStill ? focusMagnifier : FocusMagnifier.FULL;
+         drawFocusPreview(sharpLeft, sharpBottom, sharpWidth, sharpHeight, window, peaking, m10rStill);
++        if (mView != null) mView.noteLensDraw(mSTexture, 0);
+         boolean trackable = m10rStill && mSharpProgram != 0 && window.factor == 1
+                 && (mManualModeConsole == null || !mManualModeConsole.isManualFocusModeActive());
+         publishTrackingFrame(stream, trackable, mode, mirrored, sharpLeft, sharpBottom, sharpWidth, sharpHeight);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MainRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MainRenderer.java
+index 27ab1b84864b881e3e7368482a49b635f1c5eb46..0acb0fbdee882ed6b46c0d6ae167cb25293ca5db 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MainRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MainRenderer.java
+@@ -419,6 +419,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
+         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, hTex[0]);
+         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
++        if (mView != null) mView.noteLensDraw(mSTexture, textureTimestamp1W);
+         com.particlesdevs.photoncamera.control.tracking.TrackingGeometry meterGeometry = null;
+         if(frame1W.plan!=null && mM9CurveTex!=0 && frame1W.source2A.ready) {
+             GLES30.glGetIntegerv(GLES30.GL_VIEWPORT,m9TapViewport1A,0);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MonoRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MonoRenderer.java
+index 9fafa59788966027b19f005c699ff51657afd1b6..5074b6cf0af7d2eed6d9d06b9ebaefb5190b47d7 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MonoRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MonoRenderer.java
+@@ -309,6 +309,7 @@ public class MonoRenderer extends MainRenderer implements GLSurfaceView.Renderer
+         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, hTex[0]);
+         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
++        if (mView != null) mView.noteLensDraw(mSTexture, binding2A.textureTimestampNs);
+         long drawNs2A=android.os.SystemClock.elapsedRealtimeNanos();
+         if(planForDraw1A)exposureState1A.store.drawn(exposureState1A.plan,drawNs2A,binding2A.textureTimestampNs,exposureForDraw2A);
+         byte[] probe2A=probeMono2A(drawNs2A);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/LensDraw448BTest.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/LensDraw448BTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..007f1237265fb8cb899fd7b3eb2688d3cc42f8bb
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/LensDraw448BTest.java
+@@ -0,0 +1,60 @@
++package com.particlesdevs.photoncamera.capture;
++
++import static org.junit.Assert.*;
++import org.junit.Test;
++
++public class LensDraw448BTest {
++    private final Object texture = new Object();
++    private final LensDraw448B frame = new LensDraw448B(3, 8, 100, 380, texture);
++
++    @Test public void sensorThenDrawOnce() {
++        assertNull(frame.sensor(3, 8, 1000));
++        assertNull(frame.drawn(texture, 990, 460));
++        assertEquals("M9LENS448B token=3 firstDrawMs=540 configToDrawMs=260",
++                frame.drawn(texture, 1000, 640));
++        assertNull(frame.drawn(texture, 1000, 666));
++        assertNull(frame.stop("timeout"));
++        assertEquals(0, frame.warmUntil(3));
++    }
++
++    @Test public void glBeforeCallbackKeepsEarliestDraw() {
++        assertNull(frame.drawn(texture, 11, 590));
++        assertNull(frame.drawn(texture, 11, 650));
++        assertEquals("M9LENS448B token=3 firstDrawMs=490 configToDrawMs=210", frame.sensor(3, 8, 11));
++    }
++
++    @Test public void staleSurfaceSessionAndTokenDoNotMatch() {
++        assertNull(frame.sensor(4, 8, 17));
++        assertNull(frame.sensor(3, 9, 17));
++        assertNull(frame.drawn(texture, 17, 480));
++        assertNull(frame.sensor(3, 8, 0));
++        assertNull(frame.drawn(texture, 0, 500));
++        assertNull(frame.drawn(new Object(), 20, 550));
++        assertNull(frame.drawn(texture, 20, 370));
++        assertNull(frame.sensor(3, 8, 20));
++        assertFalse(frame.done);
++    }
++
++    @Test public void unmatchedFramesExpireWithoutBlockingZoom() {
++        assertEquals(1180, frame.warmUntil(3));
++        assertEquals(0, frame.warmUntil(2));
++        assertEquals("M9LENS448B token=3 drawUnmatched=timeout", frame.stop("timeout"));
++        assertNull(frame.sensor(3, 8, 12));
++        assertNull(frame.drawn(texture, 12, 700));
++        assertEquals(0, frame.warmUntil(3));
++    }
++
++    @Test public void timestampHistoryIsBounded() {
++        for (int i = 1; i <= 20; i++) assertNull(frame.sensor(3, 8, i));
++        assertNull(frame.drawn(texture, 1, 900));
++        assertTrue(frame.drawn(texture, 20, 910).contains("firstDrawMs=810"));
++    }
++
++    @Test public void callbackLagRequiresComparableClocks() {
++        assertEquals(42, LensDraw448B.callbackLag(true, 500000000L, 542900000L));
++        assertEquals(-1, LensDraw448B.callbackLag(false, 500000000L, 542900000L));
++        assertEquals(-1, LensDraw448B.callbackLag(true, 10L, 9L));
++        assertEquals(-1, LensDraw448B.callbackLag(true, 0L, 9L));
++        assertEquals(-1, LensDraw448B.callbackLag(true, 1L, 11000000000L));
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/OpticalHandoff440Test.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/OpticalHandoff440Test.java
+index 73321a8b149977ee3f94c59be45169e2dd5ea173..78ea0c6064266712f22b68b6849eda82a758197e 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/capture/OpticalHandoff440Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/OpticalHandoff440Test.java
+@@ -79,6 +79,62 @@ public class OpticalHandoff440Test {
+         assertEquals("2", zoom.getActiveLensId());
+     }
+ 
++    private void startGesture() {
++        doCallRealMethod().when(camera).beginZoomSweep();
++        doCallRealMethod().when(camera).endZoomSweep();
++        doCallRealMethod().when(camera).getZoomRatio();
++        doCallRealMethod().when(camera).setLensSwitchLocked(anyBoolean());
++        ReflectionHelpers.setField(camera, "sweep", new StillSweep448B());
++        ReflectionHelpers.setField(camera, "isCameraResumed", true);
++        ReflectionHelpers.setField(camera, "openToken", new java.util.concurrent.atomic.AtomicInteger(1));
++        ReflectionHelpers.setField(camera, "mMainHandler", new android.os.Handler(android.os.Looper.getMainLooper()));
++        ReflectionHelpers.setField(camera, "commitSweep", (Runnable) () ->
++                ReflectionHelpers.callInstanceMethod(camera, "commitZoomSweep"));
++        camera.beginZoomSweep();
++    }
++
++    @Test public void dragReversalLeavesPhysicalLensAndCropIntact() {
++        startGesture();
++        camera.setZoom(1.5f, .5f, .5f);
++        camera.setZoom(3f, .5f, .5f);
++        assertEquals(3.01f, camera.getZoomRatio(), .001f);
++        assertEquals(1.5f, zoom.getDigitalZoom(), .001f);
++        assertEquals("2", zoom.getActiveLensId());
++        camera.setZoom(1f, .5f, .5f);
++        camera.endZoomSweep();
++        assertNull(queue.pollSuperseding());
++        assertEquals(1f, zoom.getDigitalZoom(), 0f);
++    }
++
++    @Test public void releaseQueuesOnlyFinalOwner() {
++        startGesture();
++        camera.setZoom(3f, .5f, .5f);
++        camera.setZoom(4.3f, .5f, .5f);
++        assertNull(queue.pollSuperseding());
++        camera.endZoomSweep();
++        assertEquals("5", queue.pollSuperseding().cameraId);
++        assertEquals(1f, zoom.getDigitalZoom(), 0f);
++    }
++
++    @Test public void lockDiscardsUncommittedChange() {
++        startGesture();
++        camera.setZoom(3f, .5f, .5f);
++        camera.setLensSwitchLocked(true);
++        camera.endZoomSweep();
++        assertNull(queue.pollSuperseding());
++        assertEquals("2", zoom.getActiveLensId());
++        assertEquals(1f, camera.getZoomRatio(), 0f);
++    }
++
++    @Test public void presetSupersedesUnfinishedDrag() {
++        startGesture();
++        camera.setZoom(4.3f, .5f, .5f);
++        camera.zoomToPreset(3f);
++        assertEquals("4", queue.pollSuperseding().cameraId);
++        camera.endZoomSweep();
++        assertNull(queue.pollSuperseding());
++    }
++
+     @Test public void presetCannotBypassTheLock() {
+         zoom.setLensSwitchLocked(true);
+         camera.zoomToPreset(3f);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/StillSweep448BTest.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/StillSweep448BTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..31d7a111102ec86c9e41414c3d7663896a4deb38
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/StillSweep448BTest.java
+@@ -0,0 +1,74 @@
++package com.particlesdevs.photoncamera.capture;
++
++import static org.junit.Assert.*;
++import org.junit.Test;
++
++public class StillSweep448BTest {
++    private final StillSweep448B sweep = new StillSweep448B();
++
++    @Test public void continuousMotionKeepsLatestCoordinates() {
++        sweep.begin();
++        sweep.offer(1, "4", 3f, .1f, .4f, 0);
++        sweep.offer(1, "4", 3.75f, .7f, .2f, 140);
++        assertEquals(160, sweep.delay(140, 0));
++        assertEquals(0, sweep.delay(300, 0));
++        assertTrue(sweep.ratio == 3.75f && sweep.indicator == 3.75f && sweep.x == .7f && sweep.y == .2f);
++    }
++
++    @Test public void returningToWideClearsTargetWithoutEndingTouch() {
++        sweep.begin();
++        sweep.offer(1, "4", 3, .5f, .5f, 0);
++        sweep.clear();
++        assertFalse(sweep.pending());
++        assertTrue(sweep.dragging && sweep.indicator == 0);
++        assertFalse(sweep.current(1, true, false, false));
++    }
++
++    @Test public void releaseWinsOverQuietAndWarmup() {
++        sweep.begin();
++        sweep.offer(2, "5", 4.31f, .5f, .5f, 100);
++        assertEquals(750, sweep.delay(150, 900));
++        sweep.end();
++        assertEquals(0, sweep.delay(151, 900));
++        assertTrue(sweep.current(2, true, false, false));
++    }
++
++    @Test public void slowGestureStillChangesLenses() {
++        sweep.begin();
++        for (int t = 0; t <= 400; t += 20) sweep.offer(8, "4", 3 + t / 500f, .5f, .5f, t);
++        assertEquals(0, sweep.delay(400, 0));
++    }
++
++    @Test public void differentOwnerRestartsStabilityClock() {
++        sweep.begin();
++        sweep.offer(3, "4", 3f, .5f, .5f, 10);
++        sweep.offer(3, "5", 4.31f, .5f, .5f, 390);
++        assertEquals(140, sweep.delay(410, 0));
++        assertEquals(400, sweep.held(410));
++    }
++
++    @Test public void staleOrLockedTargetsCannotCommit() {
++        sweep.begin();
++        sweep.offer(1, "4", 3f, .5f, .5f, 10);
++        assertFalse(sweep.current(2, true, false, false));
++        assertFalse(sweep.current(1, false, false, false));
++        assertFalse(sweep.current(1, true, true, false));
++        assertFalse(sweep.current(1, true, false, true));
++        sweep.cancel();
++        assertFalse(sweep.pending());
++        assertFalse(sweep.dragging);
++    }
++
++    @Test public void repeatedFastReversalsCommitOnlyLastLens() {
++        sweep.begin();
++        int opens = 0;
++        for (int t = 0; t <= 400; t += 100) {
++            if (t % 200 == 0) sweep.offer(9, "4", 3, .5f, .5f, t);
++            else sweep.clear();
++            if (sweep.pending() && sweep.delay(t, 0) == 0) opens++;
++        }
++        sweep.end();
++        if (sweep.pending() && sweep.delay(410, 0) == 0) opens++;
++        assertEquals(1, opens);
++    }
++}

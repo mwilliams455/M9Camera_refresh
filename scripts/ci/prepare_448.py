@@ -25,3 +25,9 @@ startup_pins = json.loads((startup / 'source-fingerprints.json').read_text())
 assert startup_pins['4.48-adaptive-lens'] == pins['4.48-adaptive-lens'], 'Unexpected 4.48 base'
 apply_exposure_stage(candidate, dest / 'verification', startup.name, '4.48A-preview-startup', '4.48-adaptive-lens')
 assert fingerprint(inventory(candidate)) == startup_pins['4.48A-preview-startup'], 'Unexpected 4.48A candidate'
+
+handoff = REPO / 'patches/handoff448b'
+handoff_pins = json.loads((handoff / 'source-fingerprints.json').read_text())
+assert handoff_pins['4.48A-preview-startup'] == startup_pins['4.48A-preview-startup'], 'Unexpected 4.48A base'
+apply_exposure_stage(candidate, dest / 'verification', handoff.name, '4.48B-zoom-handoff', '4.48A-preview-startup')
+assert fingerprint(inventory(candidate)) == handoff_pins['4.48B-zoom-handoff'], 'Unexpected 4.48B candidate'
