@@ -469,6 +469,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
     if version_number(version) >= 445:
         for marker in (b'camera/M9Accent;', b'camera/M9AccentStrip;', b'setZoomAccent', b'setAccent'):
             assert marker in dex, marker
+    if version_number(version) >= 446:
+        for marker in (b'util/RecentLogBuffer;', b'util/log/LogBufferExport;', b'writeLogBuffer',
+                       b'pref_share_recent_logs', b'shareRecentLogs'):
+            assert marker in dex, marker
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
                    'dynamic_tiles_chunk1', 'AutomaticSubjectSelection',

@@ -1,0 +1,562 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 3a486c56429648d17c4e9966a43a7208801a40f4..d92a872ea050346c0acedd9d1c04ef85da509605 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27445
++        versionCode 27446
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.45-live-accents'
++        versionName '4.46-recent-logs'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.45_LiveAccents-${variant.name}.apk"
++            outputFileName = "M9Cam_4.46_RecentLogs-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/SettingsActivity.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/SettingsActivity.java
+index cdb2b71d9f292105f1eb7812fe1451c3fff5dff7..9b169680d1d39b83b343bdf6d63fef9792c41b16 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/SettingsActivity.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/SettingsActivity.java
+@@ -50,7 +50,9 @@ import com.particlesdevs.photoncamera.ui.settings.custompreferences.TunablePngPr
+ import com.particlesdevs.photoncamera.util.Log;
+ import com.particlesdevs.photoncamera.util.SecureCameraHelper;
+ import com.particlesdevs.photoncamera.util.log.FragmentLifeCycleMonitor;
++import com.particlesdevs.photoncamera.util.log.LogBufferExport;
+ 
++import java.io.IOException;
+ import java.text.SimpleDateFormat;
+ import java.util.Collections;
+ import java.util.Date;
+@@ -1016,6 +1018,37 @@ public class SettingsActivity extends BaseActivity implements PreferenceFragment
+ 
+         }
+ 
++        private void exportRecentLogs(Preference preference) {
++            Activity host = getActivity();
++            if (host == null || !isResumed() || !preference.isEnabled()
++                    || SecureCameraHelper.isDeviceLocked(host)) return;
++            preference.setEnabled(false);
++            new Thread(() -> {
++                try {
++                    Intent send = LogBufferExport.createShareIntent(host.getApplicationContext());
++                    host.runOnUiThread(() -> shareRecentLogs(host, preference, send));
++                } catch (IOException | RuntimeException e) {
++                    Log.e("SettingsFragment", "Could not prepare recent logs", e);
++                    host.runOnUiThread(() -> shareRecentLogs(host, preference, null));
++                }
++            }, "M9RecentLogs").start();
++        }
++
++        private void shareRecentLogs(Activity host, Preference preference, @Nullable Intent send) {
++            preference.setEnabled(true);
++            if (getActivity() != host || !isResumed() || host.isFinishing() || host.isDestroyed()
++                    || SecureCameraHelper.isDeviceLocked(host)) return;
++            if (send != null) {
++                try {
++                    startActivity(Intent.createChooser(send, getText(R.string.m9_share_recent_logs)));
++                    return;
++                } catch (android.content.ActivityNotFoundException | SecurityException e) {
++                    Log.e("SettingsFragment", "Could not open share sheet", e);
++                }
++            }
++            Toast.makeText(host, R.string.m9_share_recent_logs_error, Toast.LENGTH_LONG).show();
++        }
++
+         @Override
+         public boolean onPreferenceTreeClick(@NonNull Preference preference) {
+             // Log which preference was clicked
+@@ -1030,6 +1063,10 @@ public class SettingsActivity extends BaseActivity implements PreferenceFragment
+                     M10RBenchmarkDialog.forPreference(key).show(getParentFragmentManager(), M10RBenchmarkDialog.KEY);
+                 return true;
+             }
++            if ("pref_share_recent_logs".equals(key)) {
++                exportRecentLogs(preference);
++                return true;
++            }
+             if ("pref_export_tracking_trace".equals(preference.getKey())) {
+                 String time = new SimpleDateFormat("yyyyMMdd_HHmmss",Locale.US).format(new Date());
+                 trackingTraceLauncher.launch("M9_TRACKING_TRACE_" + time + ".txt");
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/util/Log.java b/app/src/main/java/com/particlesdevs/photoncamera/util/Log.java
+index f8a1e2d47ddd4a509dccf4f28668faa0f306ddf2..a832428cfdb593b796ee98b0f046e007396e0c86 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/util/Log.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/util/Log.java
+@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicLong;
+ 
+ /** M9LOG1E: logging has no per-entry provider calls or persistent SAF descriptors. */
+ public class Log {
++    private static final RecentLogBuffer recentLogs = new RecentLogBuffer();
+     private static volatile Context context;
+     private static volatile M9LocalLog1E journal;
+     private static volatile boolean visible,storageReady,logEnabled=true,stopped;
+@@ -80,12 +81,19 @@ public class Log {
+         }
+         return true;
+     }
++    /** Write a stable snapshot without holding the buffer lock during I/O. */
++    public static void writeLogBuffer(Writer out) throws IOException {
++        recentLogs.writeTo(out);
++    }
++
+     private static void writeToFile(String level,String tag,String text){
+-        if(!logEnabled||stopped||journal==null)return;
++        if(!logEnabled||stopped)return;
++        // Independent of the journal, storage permission and diagnostics preference.
++        final long timestamp=recentLogs.add(level,tag,text);
++        if(journal==null)return;
+         String message=String.valueOf(text);if(message.length()>MAX_ENTRY_CHARS)message=message.substring(0,MAX_ENTRY_CHARS)+" [M9LOG1E entry truncated]";
+         final String value=message;final int n=value.length()+String.valueOf(tag).length()+64;
+         if(queuedChars.addAndGet(n)>MAX_QUEUED_CHARS){queuedChars.addAndGet(-n);dropped.incrementAndGet();return;}
+-        final long timestamp=System.currentTimeMillis();
+         if(!writeHandler.post(()->{try{M9LocalLog1E j=journal;if(j!=null){
+             long loss=dropped.getAndSet(0);if(loss>0)j.append(timestamp,"W","M9LOG1E","log queue overflow; dropped entries="+loss);
+             j.append(timestamp,level,tag,value);if(!flushPending){flushPending=true;writeHandler.postDelayed(FLUSH,1000);}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/util/RecentLogBuffer.java b/app/src/main/java/com/particlesdevs/photoncamera/util/RecentLogBuffer.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..dfc0367e4353b448bcee90fb28df4577dbd05568
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/util/RecentLogBuffer.java
+@@ -0,0 +1,72 @@
++package com.particlesdevs.photoncamera.util;
++
++import java.io.IOException;
++import java.io.Writer;
++import java.text.SimpleDateFormat;
++import java.util.ArrayDeque;
++import java.util.Date;
++import java.util.Locale;
++
++/** Process-local history adapted from PhotonCamera ESD. Never retain a Throwable or Context. */
++final class RecentLogBuffer {
++    static final int MAX_ENTRIES = 4096;
++    static final int MAX_CHARS = 512 * 1024;
++    private static final int MAX_MESSAGE = 32 * 1024;
++
++    private static final class Entry {
++        final long timestamp;
++        final String level, tag, message;
++
++        Entry(String level, String tag, String message) {
++            this.level = limit(level, 8);
++            this.tag = limit(tag, 256);
++            this.message = limit(message, MAX_MESSAGE);
++            timestamp = System.currentTimeMillis();
++        }
++
++        int size() {
++            return level.length() + tag.length() + message.length() + 3;
++        }
++
++        private static String limit(String value, int max) {
++            if (value == null) return "null";
++            if (value.length() <= max) return value;
++            int end = max - 1;
++            if (Character.isHighSurrogate(value.charAt(end - 1))) end--;
++            return value.substring(0, end) + "…";
++        }
++    }
++
++    private final ArrayDeque<Entry> entries = new ArrayDeque<>();
++    private int chars;
++
++    // Keep existing immutable strings. Format the lines only on explicit export.
++    synchronized long add(String level, String tag, String message) {
++        Entry entry = new Entry(level, tag, message);
++        while (entries.size() >= MAX_ENTRIES || chars + entry.size() > MAX_CHARS) {
++            chars -= entries.removeFirst().size();
++        }
++        entries.addLast(entry);
++        chars += entry.size();
++        return entry.timestamp;
++    }
++
++    void writeTo(Writer out) throws IOException {
++        Entry[] snapshot;
++        synchronized (this) {
++            snapshot = entries.toArray(new Entry[0]);
++        }
++        if (snapshot.length == 0) throw new IOException("No recent log entries");
++        SimpleDateFormat time = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS Z", Locale.US);
++        for (Entry entry : snapshot) {
++            out.write(time.format(new Date(entry.timestamp)));
++            out.write(' ');
++            out.write(entry.level);
++            out.write('/');
++            out.write(entry.tag);
++            out.write(": ");
++            out.write(entry.message);
++            out.write('\n');
++        }
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/util/log/LogBufferExport.java b/app/src/main/java/com/particlesdevs/photoncamera/util/log/LogBufferExport.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4d2d9a1274fc0ee0bab2ccbda893f1837ac16939
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/util/log/LogBufferExport.java
+@@ -0,0 +1,69 @@
++package com.particlesdevs.photoncamera.util.log;
++
++import android.content.ClipData;
++import android.content.Context;
++import android.content.Intent;
++import android.net.Uri;
++import android.os.Build;
++
++import androidx.annotation.WorkerThread;
++import androidx.core.content.FileProvider;
++
++import com.particlesdevs.photoncamera.BuildConfig;
++import com.particlesdevs.photoncamera.util.Log;
++
++import java.io.BufferedWriter;
++import java.io.File;
++import java.io.IOException;
++import java.nio.file.Files;
++import java.text.SimpleDateFormat;
++import java.util.Arrays;
++import java.util.Comparator;
++import java.util.Date;
++import java.util.Locale;
++import java.util.concurrent.TimeUnit;
++
++/** Explicit, read-only shares through the existing app provider. */
++public final class LogBufferExport {
++    private static final int MAX_FILES = 8;
++
++    private LogBufferExport() {}
++
++    @WorkerThread
++    public static synchronized Intent createShareIntent(Context context) throws IOException {
++        File dir = new File(context.getCacheDir(), "shared-logs");
++        Files.createDirectories(dir.toPath());
++        String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
++        File file = File.createTempFile("M9Cam_LOG_" + stamp + "_", ".txt", dir);
++        try {
++            try (BufferedWriter out = Files.newBufferedWriter(file.toPath())) {
++                out.write("M9Cam " + BuildConfig.VERSION_NAME + " (" + BuildConfig.VERSION_CODE + ")\n");
++                out.write(Build.MANUFACTURER + " " + Build.MODEL + " / Android " + Build.VERSION.RELEASE
++                        + " (API " + Build.VERSION.SDK_INT + ")\n\n");
++                Log.writeLogBuffer(out);
++            }
++            Uri uri = FileProvider.getUriForFile(context, context.getPackageName() + ".provider", file);
++            Intent send = new Intent(Intent.ACTION_SEND).setType("text/plain")
++                    .putExtra(Intent.EXTRA_STREAM, uri)
++                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
++            send.setClipData(ClipData.newRawUri(file.getName(), uri));
++            prunePreviousShares(dir, file);
++            return send;
++        } catch (IOException | RuntimeException e) {
++            file.delete();
++            throw e;
++        }
++    }
++
++    // Keep recent attachments available for delayed reads. Only touch our own previous exports.
++    private static void prunePreviousShares(File dir, File current) {
++        File[] old = dir.listFiles(f -> !current.equals(f) && f.getName().startsWith("M9Cam_LOG_")
++                && f.getName().endsWith(".txt") && f.isFile());
++        if (old == null) return;
++        long cutoff = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(1);
++        Arrays.sort(old, Comparator.comparingLong(File::lastModified).reversed());
++        for (int i = 0; i < old.length; i++) {
++            if (i >= MAX_FILES - 1 || old[i].lastModified() < cutoff) old[i].delete();
++        }
++    }
++}
+diff --git a/app/src/main/res/values/m9_output.xml b/app/src/main/res/values/m9_output.xml
+index ee512ba4257d8f2879bc265c65a3c06265e5952b..1ac3482f90473baf46ea57afdcd6dd8f3a724307 100644
+--- a/app/src/main/res/values/m9_output.xml
++++ b/app/src/main/res/values/m9_output.xml
+@@ -8,4 +8,7 @@
+     <string name="m9_tracking_trace_empty">No tracking entries were retained. Enable Save diagnostic files before the next tracking recording.</string>
+     <string name="m9_tracking_trace_saved">Saved %1$d tracking entries.</string>
+     <string name="m9_tracking_trace_failed">Could not save the tracking trace. Choose a writable document and try again.</string>
++    <string name="m9_share_recent_logs">Share recent logs</string>
++    <string name="m9_share_recent_logs_summary">Share messages from this session, even when file saving is off. Logs may include device details and file paths.</string>
++    <string name="m9_share_recent_logs_error">Could not share recent logs. Please try again.</string>
+ </resources>
+diff --git a/app/src/main/res/xml/preferences.xml b/app/src/main/res/xml/preferences.xml
+index d38cfed6853de446323b8d01f5a37e6071a0a935..1e5ca2effffd5b4ad9d3d1df6679870b474f47fe 100644
+--- a/app/src/main/res/xml/preferences.xml
++++ b/app/src/main/res/xml/preferences.xml
+@@ -358,6 +358,7 @@
+                 android:summary="@string/m9_save_diagnostic_files_summary"
+                 android:defaultValue="false"
+                 android:layout="@layout/preference_with_margin"/>
++        <Preference android:key="pref_share_recent_logs" android:title="@string/m9_share_recent_logs" android:summary="@string/m9_share_recent_logs_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+         <Preference android:key="pref_export_tracking_trace" android:title="@string/m9_export_tracking_trace" android:persistent="false" android:layout="@layout/preference_with_margin" />
+         <com.particlesdevs.photoncamera.ui.settings.custompreferences.UniversalSeekBarPreference
+             android:key="pref_m9_lens_falloff" android:layout="@layout/preference_seekbar"
+diff --git a/app/src/main/res/xml/preferences_m10r.xml b/app/src/main/res/xml/preferences_m10r.xml
+index ad070b772bbc8a2b2a773a403b84b17bd5987cd1..7cfbc52ddd10a9f7b21dbd77a830c7b7691467cd 100644
+--- a/app/src/main/res/xml/preferences_m10r.xml
++++ b/app/src/main/res/xml/preferences_m10r.xml
+@@ -58,6 +58,7 @@
+       <Preference android:key="pref_m10r_preview_benchmark" android:title="@string/m10r_preview_benchmark" android:summary="@string/m10r_preview_benchmark_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_m10r_analysis_benchmark" android:title="@string/m10r_analysis_benchmark" android:summary="@string/m10r_analysis_benchmark_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_m10r_cadence_benchmark" android:title="@string/m10r_cadence_benchmark" android:summary="@string/m10r_cadence_benchmark_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
++      <Preference android:key="pref_share_recent_logs" android:title="@string/m9_share_recent_logs" android:summary="@string/m9_share_recent_logs_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_export_tracking_trace" android:title="@string/m9_export_tracking_trace" android:persistent="false" android:layout="@layout/preference_with_margin" />
+     </PreferenceCategory>
+     <PreferenceCategory android:layout="@layout/preference_category_layout" android:key="@string/pref_category_backup_restore" android:title="@string/backup_restore">
+diff --git a/app/src/main/res/xml/preferences_m9.xml b/app/src/main/res/xml/preferences_m9.xml
+index 60f29fb8f628800f14593b74bc4825d28493b620..ff33e94b14c9204e8cca07656649516a5a8258e8 100644
+--- a/app/src/main/res/xml/preferences_m9.xml
++++ b/app/src/main/res/xml/preferences_m9.xml
+@@ -138,6 +138,7 @@
+     <PreferenceScreen android:key="pref_m9_advanced_screen" android:title="@string/m9_menu_advanced" android:summary="@string/m9_menu_advanced_summary" android:layout="@layout/preference_with_margin" android:icon="@drawable/ic_tune_black_24dp" android:orderingFromXml="true">
+         <PreferenceCategory android:key="pref_m9_diagnostics_category" android:title="@string/m9_menu_diagnostics" android:layout="@layout/preference_category_layout">
+             <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_save_diagnostic_files" android:title="@string/m9_save_diagnostic_files_title" android:summary="@string/m9_save_diagnostic_files_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
++            <Preference android:key="pref_share_recent_logs" android:title="@string/m9_share_recent_logs" android:summary="@string/m9_share_recent_logs_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+             <Preference android:key="pref_export_tracking_trace" android:title="@string/m9_export_tracking_trace" android:persistent="false" android:layout="@layout/preference_with_margin" />
+             <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_save_unfiltered_dng" android:title="@string/m9_save_unfiltered_dng_title" android:summary="@string/m9_save_unfiltered_dng_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
+             <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_full_frame_sat_audit" android:defaultValue="false" android:layout="@layout/preference_with_margin" android:title="@string/m9_full_frame_sat_audit_title" android:summary="@string/m9_full_frame_sat_audit_summary" android:icon="@drawable/ic_developer" />
+diff --git a/app/src/main/res/xml/preferences_monochrom.xml b/app/src/main/res/xml/preferences_monochrom.xml
+index cfef385478c868304ce5471fdc1463305ecdf5bd..f555a2be3a4875077326b11aac4e3cf466ea5a85 100644
+--- a/app/src/main/res/xml/preferences_monochrom.xml
++++ b/app/src/main/res/xml/preferences_monochrom.xml
+@@ -116,6 +116,7 @@
+   <PreferenceScreen android:key="pref_m9_advanced_screen" android:title="@string/m9_menu_advanced" android:summary="@string/m9_menu_advanced_summary" android:layout="@layout/preference_with_margin" android:icon="@drawable/ic_tune_black_24dp" android:orderingFromXml="true">
+     <PreferenceCategory android:key="pref_m9_diagnostics_category" android:title="@string/m9_menu_diagnostics" android:layout="@layout/preference_category_layout">
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_save_diagnostic_files" android:title="@string/m9_save_diagnostic_files_title" android:summary="@string/m9_save_diagnostic_files_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
++      <Preference android:key="pref_share_recent_logs" android:title="@string/m9_share_recent_logs" android:summary="@string/m9_share_recent_logs_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_export_tracking_trace" android:title="@string/m9_export_tracking_trace" android:persistent="false" android:layout="@layout/preference_with_margin" />
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_save_unfiltered_dng" android:title="Original Sensor RAW" android:summary="Also save the untouched Bayer/color DNG from the phone sensor" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_full_frame_sat_audit" android:defaultValue="false" android:layout="@layout/preference_with_margin" android:title="@string/m9_full_frame_sat_audit_title" android:summary="@string/m9_full_frame_sat_audit_summary" android:icon="@drawable/ic_developer" />
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/util/RecentLogBufferTest.java b/app/src/test/java/com/particlesdevs/photoncamera/util/RecentLogBufferTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..53ac59665f46e8382d7af3468dc99698e4c3fd34
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/util/RecentLogBufferTest.java
+@@ -0,0 +1,94 @@
++package com.particlesdevs.photoncamera.util;
++
++import java.io.IOException;
++import java.io.StringWriter;
++import java.util.concurrent.*;
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++public class RecentLogBufferTest {
++    private final RecentLogBuffer buffer = new RecentLogBuffer();
++
++    private String snapshot() throws IOException {
++        StringWriter writer = new StringWriter();
++        buffer.writeTo(writer);
++        return writer.toString();
++    }
++
++    @Test(expected = IOException.class) public void emptySnapshotCannotBeShared() throws Exception {
++        snapshot();
++    }
++
++    @Test public void latestEntriesInOrderWithStableReads() throws Exception {
++        for (int i = 0; i < 4100; i++) buffer.add("I", "Lens", "zoom " + i);
++        String text = snapshot();
++        String[] lines = text.split("\\n");
++        assertEquals(4096, lines.length);
++        assertTrue(lines[0].endsWith(" I/Lens: zoom 4"));
++        assertTrue(lines[4095].endsWith(" I/Lens: zoom 4099"));
++        assertEquals(text, snapshot());
++    }
++
++    @Test public void combinedCharacterLimitAlsoEvictsOldest() throws Exception {
++        String message = "x".repeat(32768);
++        for (int i = 0; i < 16; i++) buffer.add("W", "T" + i, message);
++        String[] lines = snapshot().split("\\n");
++        assertEquals(15, lines.length);
++        assertTrue(lines[0].contains(" W/T1: "));
++        assertTrue(lines[14].contains(" W/T15: "));
++    }
++
++    @Test public void giantMessageCannotSplitEmojiOrEraseAllContext() throws Exception {
++        buffer.add("I", null, null);
++        buffer.add("E", "Preview", "x".repeat(32766) + "📷" + "y".repeat(600000));
++        String text = snapshot();
++        assertTrue(text.contains(" I/null: null\n"));
++        assertTrue(text.endsWith("x…\n"));
++        assertFalse(text.contains("\uD83D"));
++        assertTrue(text.length() < 33000);
++    }
++
++    @Test public void slowExportDoesNotBlockCameraOrChangeSnapshot() throws Exception {
++        buffer.add("I", "First", "in snapshot");
++        CountDownLatch writing = new CountDownLatch(1), resume = new CountDownLatch(1);
++        StringWriter sink = new StringWriter() {
++            @Override public void write(String text) {
++                writing.countDown();
++                try {
++                    if (!resume.await(10, TimeUnit.SECONDS)) throw new AssertionError("Timed out");
++                } catch (InterruptedException e) {
++                    throw new AssertionError(e);
++                }
++                super.write(text);
++            }
++        };
++        ExecutorService workers = Executors.newFixedThreadPool(2);
++        try {
++            Future<?> export = workers.submit(() -> { buffer.writeTo(sink); return null; });
++            assertTrue(writing.await(5, TimeUnit.SECONDS));
++            workers.submit(() -> buffer.add("I", "Second", "new")).get(3, TimeUnit.SECONDS);
++            resume.countDown();
++            export.get(5, TimeUnit.SECONDS);
++            assertFalse(sink.toString().contains("Second"));
++            assertTrue(snapshot().contains("Second"));
++        } finally {
++            resume.countDown();
++            workers.shutdownNow();
++        }
++    }
++
++    @Test public void failedWriteLeavesHistoryAvailable() throws Exception {
++        buffer.add("D", "Focus", "pending");
++        try {
++            buffer.writeTo(new java.io.Writer() {
++                public void write(char[] c, int start, int len) throws IOException { throw new IOException("full"); }
++                public void flush() {}
++                public void close() {}
++            });
++            fail("Expected a write error");
++        } catch (IOException expected) {
++            assertEquals("full", expected.getMessage());
++        }
++        assertTrue(snapshot().contains(" D/Focus: pending"));
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/util/RecentLogShareTest.java b/app/src/test/java/com/particlesdevs/photoncamera/util/RecentLogShareTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..be38750929519fdcb708a93be26f5f9ebcac14c0
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/util/RecentLogShareTest.java
+@@ -0,0 +1,115 @@
++package com.particlesdevs.photoncamera.util;
++
++import android.app.Application;
++import android.content.Intent;
++import android.content.res.XmlResourceParser;
++import android.net.Uri;
++import androidx.preference.Preference;
++import com.particlesdevs.photoncamera.BuildConfig;
++import com.particlesdevs.photoncamera.R;
++import com.particlesdevs.photoncamera.renderprofile.CameraPorts;
++import com.particlesdevs.photoncamera.ui.settings.SettingsActivity;
++import com.particlesdevs.photoncamera.util.log.LogBufferExport;
++import java.io.File;
++import java.io.StringWriter;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.annotation.Config;
++import static org.junit.Assert.*;
++
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class RecentLogShareTest {
++    private final Application app = RuntimeEnvironment.getApplication();
++
++    @Test public void noJournalOrDiagnosticSwitchRequired() throws Exception {
++        Log.d("Camera", "opening");
++        Log.v("Lens", "12 mm");
++        Log.i("Camera", "ready");
++        Log.w("Preview", "late");
++        Log.e("Capture", "error", new IllegalStateException("detail"));
++        Log.setLogEnabled(false);
++        try { Log.d("Test", "muted message"); }
++        finally { Log.setLogEnabled(true); }
++        StringWriter out = new StringWriter();
++        Log.writeLogBuffer(out);
++        String text = out.toString();
++        assertTrue(text.contains("D/Camera: opening"));
++        assertTrue(text.contains("V/Lens: 12 mm"));
++        assertTrue(text.contains("I/Camera: ready"));
++        assertTrue(text.contains("W/Preview: late"));
++        assertTrue(text.contains("E/Capture: error"));
++        assertTrue(text.contains("IllegalStateException: detail"));
++        assertFalse(text.contains("muted message"));
++    }
++
++    @Test public void sendsOneReadOnlyTextAttachmentWithBuildAndUnicode() throws Exception {
++        Log.i("Lens", "café → 35 mm");
++        Intent send = LogBufferExport.createShareIntent(app);
++        Uri uri = send.getParcelableExtra(Intent.EXTRA_STREAM);
++        assertNotNull(uri);
++        assertEquals("content", uri.getScheme());
++        assertEquals(app.getPackageName() + ".provider", uri.getAuthority());
++        assertEquals(Intent.ACTION_SEND, send.getAction());
++        assertEquals("text/plain", send.getType());
++        assertEquals(Intent.FLAG_GRANT_READ_URI_PERMISSION, send.getFlags());
++        assertEquals(1, send.getClipData().getItemCount());
++        assertEquals(uri, send.getClipData().getItemAt(0).getUri());
++        assertNull(send.getPackage());
++        assertNull(send.getComponent());
++        File dir = new File(app.getCacheDir(), "shared-logs");
++        File attachment = new File(dir, uri.getLastPathSegment());
++        assertTrue(attachment.getName().endsWith(".txt"));
++        String text = new String(Files.readAllBytes(attachment.toPath()), StandardCharsets.UTF_8);
++        assertTrue(text.contains(BuildConfig.VERSION_NAME));
++        assertTrue(text.contains("I/Lens: café → 35 mm"));
++    }
++
++    @Test public void prunesOldExportsAndLeavesOtherFilesAlone() throws Exception {
++        File dir = new File(app.getCacheDir(), "shared-logs");
++        Files.createDirectories(dir.toPath());
++        File stale = new File(dir, "M9Cam_LOG_stale.txt");
++        assertTrue(stale.createNewFile());
++        assertTrue(stale.setLastModified(1000L));
++        File other = new File(dir, "other.txt");
++        assertTrue(other.createNewFile());
++        assertTrue(other.setLastModified(1000L));
++        Log.i("Preview", "paused");
++        for (int i = 0; i < 10; i++) LogBufferExport.createShareIntent(app);
++        assertTrue(other.isFile());
++        assertFalse(stale.exists());
++        assertEquals(8, dir.listFiles(f -> f.getName().startsWith("M9Cam_LOG_")).length);
++    }
++
++    @Test public void actionAppearsOnceForEveryCameraAndFallback() throws Exception {
++        for (var port : CameraPorts.all()) checkMenu(port.settingsMenu);
++        checkMenu(R.xml.preferences);
++    }
++
++    private void checkMenu(int menu) throws Exception {
++        String ns = "http://schemas.android.com/apk/res/android";
++        int actions = 0;
++        try (XmlResourceParser xml = app.getResources().getXml(menu)) {
++            while (xml.next() != XmlResourceParser.END_DOCUMENT) {
++                if (xml.getEventType() == XmlResourceParser.START_TAG
++                        && "pref_share_recent_logs".equals(xml.getAttributeValue(ns, "key"))) {
++                    actions++;
++                    assertFalse(xml.getAttributeBooleanValue(ns, "persistent", true));
++                    assertNull(xml.getAttributeValue(ns, "dependency"));
++                }
++            }
++        }
++        assertEquals(1, actions);
++    }
++
++    @Test public void detachedScreenCannotLaunchShareSheet() {
++        Preference row = new Preference(app);
++        row.setKey("pref_share_recent_logs");
++        assertTrue(new SettingsActivity.SettingsFragment().onPreferenceTreeClick(row));
++        assertTrue(row.isEnabled());
++    }
++}

@@ -344,6 +344,8 @@ if __name__ == "__main__":
         SUITES.update(CrashRecoveryTest=16)
     if (switch_tests.parent / "M9AccentTest.java").is_file():
         SUITES.update(M9AccentTest=5, M9ShootingControlsTest=8)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/util/RecentLogBufferTest.java").is_file():
+        SUITES.update(RecentLogBufferTest=6, RecentLogShareTest=5)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
