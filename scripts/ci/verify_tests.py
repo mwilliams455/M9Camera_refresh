@@ -350,6 +350,8 @@ if __name__ == "__main__":
         SUITES.update(ConverterLoggingTest=3)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/app/GalleryLauncherTest.java").is_file():
         SUITES.update(GalleryLauncherTest=2, ExposureLoggingTest=2)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/AdaptiveLensSwitchTest.java").is_file():
+        SUITES.update(AdaptiveLensSwitchTest=10, RawSizeCompatibilityTest=33)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

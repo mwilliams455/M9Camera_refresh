@@ -480,15 +480,20 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'util/RecentLogBuffer;', b'util/log/LogBufferExport;', b'writeLogBuffer',
                        b'pref_share_recent_logs', b'shareRecentLogs'):
             assert marker in dex, marker
-    if version.startswith(('4.46A-', '4.46B-')):
+    if version.startswith(('4.46A-', '4.46B-')) or version_number(version) >= 448:
         assert b'Could not converge on interpolation factor' in dex
         for trace in (b'New interpolation factor: ', b'XYZ neutral color guess: ', b'CameraToXYZ chosen: '):
             assert trace not in dex, trace
-    if version.startswith('4.46B-'):
+    if version.startswith('4.46B-') or version_number(version) >= 448:
         assert b'com.particlesdevs.photoncamera.gallery.ui.GalleryActivityLauncher' in dex
         assert b'M9LIVEWYSIWYG1B_DISPLAYEDCAPTURELOCK exact displayed exposure' in dex
         for trace in (b'Dynamic AE Factor: ', b'ShutterPriorityCurve: energy='):
             assert trace not in dex, trace
+    if version_number(version) >= 448:
+        for marker in (b'capture/AdaptiveLensSwitch;', b'capture/LensSizeHints;', b'M9LENS448',
+                       b'firstResultMs=', b'configuredMs='):
+            assert marker in dex, marker
+        assert b'Added custom resolution(' not in dex
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
                    'dynamic_tiles_chunk1', 'AutomaticSubjectSelection',
@@ -507,7 +512,7 @@ badging = subprocess.check_output([str(bt / 'aapt2'), 'dump', 'badging', str(fin
 for required in ("name='com.m9project.m9cam.photon'", f"versionCode='{code}'", f"versionName='{version}'"):
     assert required in badging, required
 assert 'application-debuggable' not in badging, 'EXACTPERF1A installer must not be debuggable'
-if version.startswith('4.46B-'):
+if version.startswith('4.46B-') or version_number(version) >= 448:
     manifest = subprocess.check_output([str(bt / 'aapt2'), 'dump', 'xmltree', '--file',
                                         'AndroidManifest.xml', str(final)], text=True)
     assert 'com.particlesdevs.photoncamera.gallery.ui.GalleryActivityLauncher' in manifest

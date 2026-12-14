@@ -1,0 +1,709 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index b4d10c927ca5d3b894e510a8f6ec86938f7ffbcf..0f1307bb12d1a0a1431ee849d6ed1f054e9cf68c 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27448
++        versionCode 27450
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.46B-gallery-logs'
++        versionName '4.48-adaptive-lens'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.46B_GalleryLogs-${variant.name}.apk"
++            outputFileName = "M9Cam_4.48_AdaptiveLens-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/AdaptiveLensSwitch.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/AdaptiveLensSwitch.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f48b62cba0a4098b6c54db04125503c0e33e0f4
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/AdaptiveLensSwitch.java
+@@ -0,0 +1,96 @@
++package com.particlesdevs.photoncamera.capture;
++
++/** One lens change. The main thread owns the close gate and both wake-ups. */
++final class AdaptiveLensSwitch {
++    static final long FAST_MS = 100L;
++    static final long NORMAL_MS = 250L;
++    private static final long RAPID_MS = 750L;
++    static final long CANCELLED = -1L;
++
++    static boolean eligible(LensSwitchScheduler.Request request, String from,
++            boolean idleStill, boolean disabled, long sinceCloseMs) {
++        return idleStill && !disabled && request.zoomDriven && request.attempt == 0
++                && from != null && !from.isEmpty() && !from.equals(request.cameraId)
++                && sinceCloseMs >= RAPID_MS;
++    }
++
++    final int token, generation;
++    private final String from;
++    private final long start, closed;
++    private Object outgoing;
++    private long confirmed = -1L;
++    private boolean finished;
++    private String path;
++    private String target;
++    private long opening, requested, opened, configured;
++    private int previewGeneration;
++    volatile boolean complete;
++
++    AdaptiveLensSwitch(int token, int generation, String from, long start, long closed,
++            Object outgoing) {
++        this.token = token;
++        this.generation = generation;
++        this.from = from;
++        this.start = start;
++        this.closed = closed;
++        this.outgoing = outgoing;
++        path = outgoing == null ? "normal" : "timeout";
++    }
++
++    // The outgoing camera has the previous open token. Match its exact instance.
++    boolean confirm(Object device, long now) {
++        if (finished || outgoing == null || device != outgoing) return false;
++        confirmed = now;
++        outgoing = null;
++        return true;
++    }
++
++    /** Positive delay until the next check, zero for one open, negative to drop. */
++    long check(long now, int owner, int currentGeneration, boolean resumed, boolean redirected) {
++        if (finished || owner != token || currentGeneration != generation || !resumed) {
++            finished = true;
++            outgoing = null;
++            return CANCELLED;
++        }
++        long wait = now - closed;
++        boolean early = confirmed >= 0 && !redirected && wait < NORMAL_MS;
++        long remaining = (early ? FAST_MS : NORMAL_MS) - wait;
++        if (remaining > 0) return remaining;
++        finished = true;
++        outgoing = null;
++        if (early) path = "confirmed";
++        else if (redirected) path = "redirect";
++        else if (confirmed >= 0) path = "late";
++        opening = now;
++        return 0;
++    }
++
++    boolean accelerated() { return "confirmed".equals(path); }
++
++    // Only transitions are logged. Times are relative to runLensSwitchCycle
++    // except for the isolated wait between cleanup and reopening.
++    synchronized void request(String id, long now) {
++        target = id;
++        requested = now;
++    }
++
++    synchronized void opened(long now) { opened = now; }
++
++    synchronized String configured(int session, long now) {
++        configured = now;
++        previewGeneration = session;
++        return "M9LENS448 token=" + token + " from=" + from + " to=" + target
++                + " path=" + path + " closeMs=" + (closed - start)
++                + " onClosedMs=" + (confirmed < 0 ? -1 : confirmed - start)
++                + " waitMs=" + (opening - closed) + " setupMs=" + (requested - opening)
++                + " openMs=" + (opened - requested) + " sessionMs=" + (configured - opened)
++                + " configuredMs=" + (configured - start);
++    }
++
++    synchronized String firstResult(int owner, int session, long now) {
++        if (complete || owner != token || configured == 0 || session != previewGeneration) return null;
++        complete = true;
++        return "M9LENS448 token=" + token + " to=" + target + " firstResultMs=" + (now - start)
++                + " afterConfigMs=" + (now - configured);
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 3f1c1ba5269b31db735a06518d8a4d3988e5f059..fba1650530be1b2ac17d45bfb8d060ecc4bc525a 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -363,6 +363,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         if (owner == null) return false;
+         StillRawResolution.Recovery recovery = rawResolution.reject(owner);
+         if (recovery == StillRawResolution.Recovery.UNHANDLED) return false;
++        if (attempt == null) lensSwitchFailed(token);
+         rejectRawSizeTrial1A(trial, reason);
+         Log.w(TAG, "Still RAW " + owner.key + " " + owner.size + " " + reason + " " + recovery);
+         tellRawRecovery(owner, recovery);
+@@ -546,14 +547,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     private final LensSwitchScheduler lensSwitchScheduler = new LensSwitchScheduler();
+     /** Main-thread handler for deferred opens, settle delays and retries. */
+     private final Handler mMainHandler = new Handler(Looper.getMainLooper());
+-    /**
+-     * Minimum time between closing a camera device and opening the next one.
+-     * Some vendor HALs crash the camera service when a device is reopened
+-     * immediately after close, which is exactly what a fast pinch produces.
+-     * Only back-to-back switches pay this delay; an isolated switch after idle
+-     * opens immediately.
+-     */
+-    private static final long LENS_SWITCH_SETTLE_MS = 250L;
++    private final LensSizeHints lensSizeHints = new LensSizeHints();
++    private volatile AdaptiveLensSwitch lensTrace;
++    private volatile boolean earlyReopenDisabled;
++    private LensReopen pendingReopen; // main looper only
+     /** Poll interval while waiting for an in-flight cold open before switching. */
+     private static final long CYCLE_WAIT_MS = 50L;
+     /** Give up on starting a switch if the camera stays busy this long. */
+@@ -1005,6 +1002,12 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                                        @NonNull CaptureRequest request,
+                                        @NonNull TotalCaptureResult result) {
+             if (!acceptsPreviewResult(session)) return;
++            AdaptiveLensSwitch trace = lensTrace;
++            if (trace != null && !trace.complete) {
++                String line = trace.firstResult(configuredOpenToken, configuredSessionGeneration,
++                        SystemClock.elapsedRealtime());
++                if (line != null) Log.i(TAG, line);
++            }
+             M10RBenchmarkPreview probe = m10rBenchmarkPreview;
+             if (probe != null && probe.owner == session) probe.frameCompleted();
+             if (CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode)) {
+@@ -1133,6 +1136,17 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             public void onError(@NonNull CameraDevice cameraDevice, int error) {
+                 handleCameraError(cameraDevice, token, error);
+             }
++
++            @Override
++            public void onClosed(@NonNull CameraDevice device) {
++                // quitSafely drains queued device callbacks. Never block the closing
++                // worker waiting for main, which joins it before arming the timer.
++                mMainHandler.post(() -> {
++                    LensReopen pending = pendingReopen;
++                    if (pending != null && pending.gate.confirm(device, SystemClock.elapsedRealtime()))
++                        pending.run();
++                });
++            }
+         };
+     }
+ 
+@@ -1157,6 +1171,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         }
+         disconnectRecoveries.set(0);
+         mCameraDevice = cameraDevice;
++        AdaptiveLensSwitch trace = lensTrace;
++        if (trace != null && trace.token == token) trace.opened(SystemClock.elapsedRealtime());
+         mImageSaver = new ImageSaver(cameraEventsListener);
+         createCameraPreviewSession(false);
+     }
+@@ -1165,6 +1181,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         mCameraOpenCloseLock.release();
+         cameraDevice.close();
+         if (token != openToken.get()) return;
++        lensSwitchFailed(token);
+         previewSessionGeneration.incrementAndGet();
+         cancelPendingStill();
+         mCameraOpening.set(false);
+@@ -1186,6 +1203,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         mCameraOpenCloseLock.release();
+         cameraDevice.close();
+         if (token != openToken.get()) return;
++        lensSwitchFailed(token);
+         previewSessionGeneration.incrementAndGet();
+         cancelPendingStill();
+         mCameraOpening.set(false);
+@@ -1644,6 +1662,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+ 
+     private void closeCamera(boolean idleGallery) {
+         isCameraResumed = false;
++        lensTrace = null;
++        if (lensSizeHints != null) lensSizeHints.clear();
+         M10RBenchmarkPreview probe = m10rBenchmarkPreview;
+         if (probe != null) probe.cameraClosed();
+         com.particlesdevs.photoncamera.m9.render.M10RSaveBenchmark.cancelPreviewInFlight();
+@@ -2366,36 +2386,51 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 if (highResSizes != null && highResSizes.length > 0) {
+                     allTargets.addAll(Arrays.asList(highResSizes));
+                 }
+-                var keys = CameraReflectionApi.getCameraCharacteristicsKeys(characteristics, null, true);
+-                for (Object keyObj : keys == null ? new ArrayList<Object>() : keys) {
+-                    try {
+-                        if (keyObj instanceof CameraCharacteristics.Key<?>) {
+-                            CameraCharacteristics.Key<?> key = (CameraCharacteristics.Key<?>) keyObj;
+-                            if (key.getName().contains("raw.size")) {
+-                                rawSizeHints.add(characteristics.get(key));
+-                            }
+-                            if (key.getName().contains("StreamConfigurations")) {
+-                                Object res = characteristics.get(key);
+-                                int[] vals = (int[]) res;
+-                                if (vals.length % 4 != 0) continue;
+-                                for (int i = 0; i < vals.length; i += 4) {
+-                                    int format = vals[i];
+-                                    int width = vals[i + 1];
+-                                    int height = vals[i + 2];
+-                                    if (format == mTargetFormat) {
+-                                        if (manageStill) {
+-                                            if (vals[i + 3] == 0) rawSizeHints.add(new Size(width, height));
+-                                        } else {
+-                                            allTargets.add(new Size(width, height));
++                long scanStart = SystemClock.elapsedRealtime();
++                String key448 = rawSizeCameraKey1A();
++                List<Size> cached = manageStill && lensSizeHints != null
++                        ? lensSizeHints.get(key448, allTargets) : null;
++                if (cached != null) {
++                    rawSizeHints.addAll(cached);
++                } else {
++                    boolean scanComplete = true;
++                    var keys = CameraReflectionApi.getCameraCharacteristicsKeys(characteristics, null, true);
++                    for (Object keyObj : keys == null ? new ArrayList<Object>() : keys) {
++                        try {
++                            if (keyObj instanceof CameraCharacteristics.Key<?>) {
++                                CameraCharacteristics.Key<?> key = (CameraCharacteristics.Key<?>) keyObj;
++                                if (key.getName().contains("raw.size")) {
++                                    rawSizeHints.add(characteristics.get(key));
++                                }
++                                if (key.getName().contains("StreamConfigurations")) {
++                                    Object res = characteristics.get(key);
++                                    if (!(res instanceof int[])) continue;
++                                    int[] vals = (int[]) res;
++                                    if (vals.length % 4 != 0) continue;
++                                    for (int i = 0; i < vals.length; i += 4) {
++                                        int format = vals[i];
++                                        int width = vals[i + 1];
++                                        int height = vals[i + 2];
++                                        if (format == mTargetFormat) {
++                                            if (manageStill) {
++                                                if (vals[i + 3] == 0) rawSizeHints.add(new Size(width, height));
++                                            } else {
++                                                allTargets.add(new Size(width, height));
++                                            }
+                                         }
+-                                        Log.d(TAG, "Added custom resolution(" + key.getName() + "):" + width + " " + height);
+                                     }
+                                 }
+                             }
++                        } catch (Exception ignored) {
++                            scanComplete = false;
+                         }
+-                    } catch (Exception ignored) {
+                     }
++                    if (manageStill && scanComplete && lensSizeHints != null)
++                        lensSizeHints.put(key448, allTargets, rawSizeHints);
+                 }
++                if (manageStill) Log.i(TAG, "M9LENS448 sizes=" + key448
++                        + " cache=" + (cached == null ? "miss" : "hit")
++                        + " scanMs=" + (SystemClock.elapsedRealtime() - scanStart));
+             }
+         }
+         CameraMode rawSizeMode = PhotonCamera.getSettings().selectedMode;
+@@ -2493,11 +2528,23 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+      */
+     @SuppressLint("MissingPermission")
+     private void runLensSwitchCycle(LensSwitchScheduler.Request req) {
++        final long start = SystemClock.elapsedRealtime();
+         Log.d(TAG, "runLensSwitchCycle(" + req + ") from \"" + Thread.currentThread().getName() + "\"");
+         if (!isCameraResumed) {
+             lensSwitchScheduler.cancel();
+             return;
+         }
++        final String from = physicalID;
++        final boolean idleStill = req.zoomDriven && managesStillResolution()
++                && !mIsRecordingVideo && !isProcessing && !burst && m10Drive == null
++                && activeStillCapture == null && mState == STATE_PREVIEW
++                && acceptsPreviewResult(mCaptureSession) && Objects.equals(logicalID, physicalID)
++                && !LogicalCameraResolver.isMemberId(req.cameraId)
++                && !CameraManager2.isIszVirtual(req.cameraId) && !CameraManager2.isIszVirtual(from);
++        final boolean eligible = AdaptiveLensSwitch.eligible(req, from, idleStill,
++                earlyReopenDisabled, start - lastCameraCloseMs);
++        final CameraDevice outgoing;
++        lensTrace = null;
+         // A still sweep can supersede this request before any camera opens.
+         // Commit only the final optical ID when issuing the open.
+         if (!req.zoomDriven || isVideoMode()) PreferenceKeys.setCameraID(req.cameraId);
+@@ -2518,6 +2565,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 lensSwitchScheduler.cancel();
+                 return;
+             }
++            outgoing = eligible ? mCameraDevice : null;
+             closeCameraResourcesLocked();
+             stopBackgroundThread();
+             lastCameraCloseMs = SystemClock.elapsedRealtime();
+@@ -2537,7 +2585,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             }
+         }
+         startBackgroundThread();
+-        postDelayedOpen(token, req);
++        AdaptiveLensSwitch gate = new AdaptiveLensSwitch(token, lensSwitchScheduler.generation(),
++                from, start, lastCameraCloseMs, outgoing);
++        pendingReopen = new LensReopen(gate, req);
++        pendingReopen.run();
+     }
+ 
+     /** Closes the session, device, readers and surfaces. Caller holds the lock. */
+@@ -2582,24 +2633,43 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         }
+     }
+ 
+-    /**
+-     * Opens the queued target after the settle delay. The delay doubles as a
+-     * debounce window: a target queued meanwhile supersedes this open, so a
+-     * fast sweep across several lenses ends with a single device open.
+-     */
+-    private void postDelayedOpen(final int token, final LensSwitchScheduler.Request req) {
+-        long elapsed = SystemClock.elapsedRealtime() - lastCameraCloseMs;
+-        long delay = Math.max(0L, LENS_SWITCH_SETTLE_MS - elapsed);
+-        if (delay > 0) {
+-            Log.d(TAG, "postDelayedOpen(" + req.cameraId + "): settling for " + delay + "ms");
++    /** One main-thread timer. Missing callbacks keep the original 250 ms wait. */
++    private final class LensReopen implements Runnable {
++        final AdaptiveLensSwitch gate;
++        final LensSwitchScheduler.Request request;
++
++        LensReopen(AdaptiveLensSwitch gate, LensSwitchScheduler.Request request) {
++            this.gate = gate;
++            this.request = request;
+         }
+-        final int generation = lensSwitchScheduler.generation();
+-        mMainHandler.postDelayed(() -> {
+-            if (token != openToken.get() || generation != lensSwitchScheduler.generation() || !isCameraResumed) {
++
++        @Override public void run() {
++            if (pendingReopen != this) return;
++            mMainHandler.removeCallbacks(this);
++            long delay = gate.check(SystemClock.elapsedRealtime(), openToken.get(),
++                    lensSwitchScheduler.generation(), isCameraResumed, lensSwitchScheduler.hasRedirect());
++            if (delay > 0) {
++                mMainHandler.postDelayed(this, delay);
+                 return;
+             }
+-            issueLensSwitchOpen(token, req);
+-        }, delay);
++            pendingReopen = null;
++            if (delay == AdaptiveLensSwitch.CANCELLED) return;
++            lensTrace = gate;
++            issueLensSwitchOpen(gate.token, request);
++        }
++    }
++
++    private void lensSwitchFailed(int token) {
++        if (lensSizeHints == null && lensTrace == null) return;
++        if (token != openToken.get()) return;
++        if (lensSizeHints != null) lensSizeHints.clear();
++        AdaptiveLensSwitch trace = lensTrace;
++        if (trace == null || trace.token != token) return;
++        if (trace.accelerated() && !trace.complete) {
++            earlyReopenDisabled = true;
++            Log.w(TAG, "M9LENS448 token=" + token + " reverting to 250ms after failure");
++        }
++        lensTrace = null;
+     }
+ 
+     private void issueLensSwitchOpen(final int token, final LensSwitchScheduler.Request req) {
+@@ -2635,6 +2705,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         // session creation and strand the whole switch pipeline.
+         if (!setUpCameraOutputs(0, 0)) {
+             if (setupFailure == SetupFailure.CAMERA_MISSING) {
++                lensSwitchFailed(token);
+                 // End this cycle; the camera wait owns the next open.
+                 lensSwitchScheduler.cancel();
+                 waitForCamera(token);
+@@ -2655,6 +2726,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             } else {
+                 acquired = true;
+                 mCameraOpening.set(true);
++                AdaptiveLensSwitch trace = lensTrace;
++                if (trace != null && trace.token == token)
++                    trace.request(cameraId, SystemClock.elapsedRealtime());
+                 this.mCameraManager.openCamera(logicalID, makeStateCallback(token), mBackgroundHandler);
+                 issued = true;
+             }
+@@ -2922,6 +2996,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     /** Schedules a bounded retry after an open attempt failed. */
+     private void handleOpenFailure(final int token) {
+         if (token != openToken.get()) return;
++        lensSwitchFailed(token);
+         LensSwitchScheduler.Request retry = lensSwitchScheduler.onFailure();
+         if (retry == null) {
+             Log.e(TAG, "handleOpenFailure(): open retries exhausted");
+@@ -2987,6 +3062,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     /** Called when the preview session failed to configure. */
+     public void onPreviewConfigureFailed(int token) {
+         if (token != openToken.get()) return;
++        lensSwitchFailed(token);
+         if (mIsRecordingVideo) {
+             // The record session could not be built; do not leave the UI
+             // stuck in a recording state. Unwind and rebuild an idle preview.
+@@ -3269,6 +3345,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             Log.d(TAG, "openCamera(): an open is already in flight, skipping");
+             return;
+         }
++        lensTrace = null;
+         // A cold open owns the device slot; drop any queued lens switch that
+         // would otherwise race with it. A pinch made during the open is queued
+         // again and picked up by handleCameraOpened().
+@@ -3795,6 +3872,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                             || (sessionRawPlan != null && !rawResolution.owns(sessionRawPlan))) {
+                         cameraCaptureSession.close(); return;
+                     }
++                    AdaptiveLensSwitch trace = lensTrace;
++                    if (trace != null && !trace.complete && trace.token == sessionToken && !isBurstSession)
++                        Log.i(TAG, trace.configured(sessionGeneration, SystemClock.elapsedRealtime()));
+                     configuredOpenToken = sessionToken;
+                     configuredSessionGeneration = sessionGeneration;
+                     captureRecoveryPending = false;
+@@ -3917,6 +3997,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                             || (sessionRawPlan != null && !rawResolution.owns(sessionRawPlan))) {
+                         cameraCaptureSession.close(); return;
+                     }
++                    lensSwitchFailed(sessionToken);
+                     Log.d(TAG, "CameraCaptureSession onConfigureFailed()");
+                     if ((containsRaw && recoverStillResolution(sessionRawPlan, sessionRawSizeTrial,
+                             sessionToken, sessionAttempt, "session_configuration_rejected"))
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/LensSizeHints.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/LensSizeHints.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8dd6dabfccf48a86397aac5bb62f575498c1be29
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/LensSizeHints.java
+@@ -0,0 +1,43 @@
++package com.particlesdevs.photoncamera.capture;
++
++import android.util.Size;
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.LinkedHashSet;
++import java.util.List;
++
++/** Per-controller vendor hints only. Never retain a device, trial or chosen RAW size. */
++final class LensSizeHints {
++    private static final int LIMIT = 8;
++    private final LinkedHashMap<String, Entry> entries = new LinkedHashMap<>(LIMIT, .75f, true);
++
++    private static final class Entry {
++        final List<Size> baseline;
++        final List<Size> sizes;
++
++        Entry(List<Size> baseline, List<Size> sizes) {
++            this.baseline = new ArrayList<>(baseline);
++            this.sizes = new ArrayList<>(sizes);
++        }
++    }
++
++    synchronized List<Size> get(String key, List<Size> baseline) {
++        Entry entry = entries.get(key);
++        if (entry == null) return null;
++        if (!entry.baseline.equals(baseline)) {
++            entries.remove(key);
++            return null;
++        }
++        return new ArrayList<>(entry.sizes);
++    }
++
++    synchronized void put(String key, List<Size> baseline, List<Object> hints) {
++        LinkedHashSet<Size> sizes = new LinkedHashSet<>();
++        for (Object hint : hints) sizes.addAll(RawSizeCompatibility1A.parse(hint));
++        if (sizes.isEmpty()) return;
++        entries.put(key, new Entry(baseline, new ArrayList<>(sizes)));
++        if (entries.size() > LIMIT) entries.remove(entries.keySet().iterator().next());
++    }
++
++    synchronized void clear() { entries.clear(); }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/LensSwitchScheduler.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/LensSwitchScheduler.java
+index d477948783ede1ff2192329e8a3257d9c64bc45b..dac7b012c9192e97ca2b6ebda7d507927d454749 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/LensSwitchScheduler.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/LensSwitchScheduler.java
+@@ -73,6 +73,11 @@ public class LensSwitchScheduler {
+         return inFlightId != null && inFlightZoomDriven && !inFlightId.equals(desired);
+     }
+ 
++    /** Read-only check. The normal open path still owns promotion. */
++    synchronized boolean hasRedirect() {
++        return pendingId != null && (!pendingZoomDriven || !pendingId.equals(inFlightId));
++    }
++
+     /** The target currently being opened, or null. */
+     public synchronized String inFlightId() {
+         return inFlightId;
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/AdaptiveLensSwitchTest.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/AdaptiveLensSwitchTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ad2b7bdb829a3e2fa042087b60fba48a58265bd
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/AdaptiveLensSwitchTest.java
+@@ -0,0 +1,109 @@
++package com.particlesdevs.photoncamera.capture;
++
++import static org.junit.Assert.*;
++import org.junit.Test;
++
++public class AdaptiveLensSwitchTest {
++    private final Object device = new Object();
++    private final AdaptiveLensSwitch gate = new AdaptiveLensSwitch(3, 5, "2", 1000, 1085, device);
++
++    @Test public void onlyHealthyIdleOpticalChangesQualify() {
++        LensSwitchScheduler.Request zoom = new LensSwitchScheduler.Request("4", true, 0);
++        assertTrue(AdaptiveLensSwitch.eligible(zoom, "2", true, false, 750));
++        assertFalse(AdaptiveLensSwitch.eligible(zoom, "2", true, false, 749));
++        assertFalse(AdaptiveLensSwitch.eligible(zoom, "2", false, false, 999));
++        assertFalse(AdaptiveLensSwitch.eligible(zoom, "2", true, true, 999));
++        assertFalse(AdaptiveLensSwitch.eligible(zoom, "4", true, false, 999));
++        assertFalse(AdaptiveLensSwitch.eligible(new LensSwitchScheduler.Request("4", false, 0),
++                "2", true, false, 999));
++        assertFalse(AdaptiveLensSwitch.eligible(new LensSwitchScheduler.Request("4", true, 1),
++                "2", true, false, 999));
++    }
++
++    @Test public void confirmationShortensButDoesNotEliminateTheWait() {
++        assertEquals(250, gate.check(1085, 3, 5, true, false));
++        assertTrue(gate.confirm(device, 1088));
++        assertEquals(97, gate.check(1088, 3, 5, true, false));
++        assertEquals(1, gate.check(1184, 3, 5, true, false));
++        assertEquals(0, gate.check(1185, 3, 5, true, false));
++        assertTrue(gate.accelerated());
++        assertEquals(-1, gate.check(1335, 3, 5, true, false));
++    }
++
++    @Test public void staleDeviceCannotReleaseTheGate() {
++        assertFalse(gate.confirm(new Object(), 1100));
++        assertEquals(150, gate.check(1185, 3, 5, true, false));
++        assertEquals(0, gate.check(1335, 3, 5, true, false));
++        assertFalse(gate.accelerated());
++        assertFalse(gate.confirm(device, 1336));
++    }
++
++    @Test public void lateConfirmationOpensOnce() {
++        assertTrue(gate.confirm(device, 1231));
++        assertFalse(gate.confirm(device, 1232));
++        assertEquals(0, gate.check(1232, 3, 5, true, false));
++        assertEquals(-1, gate.check(1232, 3, 5, true, false));
++    }
++
++    @Test public void callbackAtTimeoutDoesNotCountAsAnEarlyOpen() {
++        assertTrue(gate.confirm(device, 1335));
++        assertEquals(0, gate.check(1335, 3, 5, true, false));
++        assertFalse(gate.accelerated());
++        assertEquals(-1, gate.check(1335, 3, 5, true, false));
++    }
++
++    @Test public void pauseCancelsEvenAnAlreadyConfirmedChange() {
++        assertTrue(gate.confirm(device, 1130));
++        assertEquals(-1, gate.check(1185, 3, 5, false, false));
++        assertEquals(-1, gate.check(1335, 3, 5, true, false));
++    }
++
++    @Test public void supersededTokenOrGenerationCannotReopen() {
++        assertEquals(-1, gate.check(1335, 4, 5, true, false));
++        AdaptiveLensSwitch another = new AdaptiveLensSwitch(3, 5, "2", 1000, 1085, device);
++        assertEquals(-1, another.check(1335, 3, 6, true, false));
++    }
++
++    @Test public void rapidReversalKeepsDebounceAndLastTarget() {
++        LensSwitchScheduler queue = new LensSwitchScheduler();
++        queue.request("4", true);
++        queue.beginNext();
++        queue.request("4", true);
++        assertFalse(queue.hasRedirect());
++        assertTrue(gate.confirm(device, 1100));
++        queue.request("5", true);
++        queue.request("2", true);
++        assertEquals(150, gate.check(1185, 3, 5, true, queue.hasRedirect()));
++        assertEquals(0, gate.check(1335, 3, 5, true, queue.hasRedirect()));
++        assertFalse(gate.accelerated());
++        assertEquals("2", queue.pollSuperseding().cameraId);
++        assertNull(queue.onSettled());
++    }
++
++    @Test public void sameLensRestartKeepsOriginalWait() {
++        LensSwitchScheduler queue = new LensSwitchScheduler();
++        queue.request("4", true);
++        queue.beginNext();
++        queue.request("4", false);
++        assertTrue(queue.hasRedirect());
++        AdaptiveLensSwitch normal = new AdaptiveLensSwitch(3, 5, "4", 1000, 1085, null);
++        assertFalse(normal.confirm(device, 1099));
++        assertEquals(150, normal.check(1185, 3, 5, true, false));
++        assertEquals(0, normal.check(1335, 3, 5, true, false));
++    }
++
++    @Test public void firstAcceptedResultAndConfigurationAreTimedSeparately() {
++        assertTrue(gate.confirm(device, 1100));
++        assertEquals(0, gate.check(1185, 3, 5, true, false));
++        gate.request("4", 1220);
++        gate.opened(1270);
++        assertNull(gate.firstResult(3, 7, 1280));
++        String log = gate.configured(7, 1340);
++        assertTrue(log.contains("path=confirmed closeMs=85 onClosedMs=100 waitMs=100"));
++        assertTrue(log.contains("setupMs=35 openMs=50 sessionMs=70 configuredMs=340"));
++        assertNull(gate.firstResult(2, 7, 1345));
++        assertNull(gate.firstResult(3, 6, 1350));
++        assertTrue(gate.firstResult(3, 7, 1450).contains("firstResultMs=450 afterConfigMs=110"));
++        assertNull(gate.firstResult(3, 7, 1460));
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/RawSizeCompatibilityTest.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/RawSizeCompatibilityTest.java
+index 148e22342baa6f32ffc708677f9feea856ae04bc..d50f5a630d6d5948024a6804075ad1df972b6c36 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/capture/RawSizeCompatibilityTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/RawSizeCompatibilityTest.java
+@@ -155,4 +155,57 @@ public class RawSizeCompatibilityTest {
+         org.mockito.InOrder ordered=inOrder(controller); ordered.verify(controller).failStillCapture(eq(attempt),anyString()); ordered.verify(controller).onPreviewSessionFailed(7);
+     }
+     @Test public void ordinarySessionsDoNotRunSupportProbe() { assertTrue(prepare(null)); verifyNoInteractions(device); }
++
++    @SuppressWarnings("unchecked")
++    private List<Size> managedTargets() throws Exception {
++        Method method = CaptureController.class.getDeclaredMethod("getAllTargets", boolean.class);
++        method.setAccessible(true);
++        return (List<Size>) method.invoke(controller, true);
++    }
++
++    @Test public void repeatedOpenUsesHintsButStillChecksRejectionsAndRecovery() throws Exception {
++        ReflectionHelpers.setField(controller, "lensSizeHints", new LensSizeHints());
++        assertEquals(Arrays.asList(standard, vendor), managedTargets());
++        policy.reject(cameraKey);
++        assertEquals(Collections.singletonList(standard), managedTargets());
++        policy.retry(cameraKey);
++        assertEquals(Arrays.asList(standard, vendor), managedTargets());
++        verify(chars, times(1)).get(rawKey);
++        verify(map, times(3)).getOutputSizes(ImageFormat.RAW_SENSOR);
++    }
++
++    @Test public void newLensOrPublicStreamListForcesAnotherScan() throws Exception {
++        ReflectionHelpers.setField(controller, "lensSizeHints", new LensSizeHints());
++        managedTargets();
++        ReflectionHelpers.setField(controller, "physicalID", "3");
++        managedTargets();
++        when(map.getHighResolutionOutputSizes(ImageFormat.RAW_SENSOR)).thenReturn(new Size[]{vendor});
++        assertEquals(Arrays.asList(standard, vendor), managedTargets());
++        verify(chars, times(3)).get(rawKey);
++    }
++
++    @Test public void emptyOrFailedHintsAreRetried() throws Exception {
++        ReflectionHelpers.setField(controller, "lensSizeHints", new LensSizeHints());
++        when(chars.get(rawKey)).thenThrow(new IllegalStateException("unavailable"))
++                .thenReturn(new int[]{101, 203}).thenReturn(new int[]{8000, 6000});
++        assertEquals(Collections.singletonList(standard), managedTargets());
++        assertEquals(Collections.singletonList(standard), managedTargets());
++        assertEquals(Arrays.asList(standard, vendor), managedTargets());
++    }
++
++    @Test public void hintsAreIsolatedBoundedAndCleared() {
++        LensSizeHints cache = new LensSizeHints();
++        List<Size> baseline = Collections.singletonList(standard);
++        List<Object> hints = Arrays.asList(vendor, new int[]{8000, 6000}, new Size(4001, 3000));
++        cache.put(cameraKey, baseline, hints);
++        assertNull(cache.get("2/2/35", baseline));
++        assertNull(cache.get("3/2/32", baseline));
++        cache.get(cameraKey, baseline).clear();
++        assertEquals(Collections.singletonList(vendor), cache.get(cameraKey, baseline));
++        for (int i = 0; i < 8; i++) cache.put("lens" + i, baseline, hints);
++        assertNull(cache.get(cameraKey, baseline));
++        assertNotNull(cache.get("lens7", baseline));
++        cache.clear();
++        assertNull(cache.get("lens7", baseline));
++    }
+ }
