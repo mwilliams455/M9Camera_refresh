@@ -1,0 +1,3629 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index dbb8089858bca779a371cb0d6ebbdd11ccd87b2b..04752f89f37b3f43158b874b71d0beb20c568f1e 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27442
++        versionCode 27443
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.42-gallery-compare'
++        versionName '4.43-gallery-exif'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.42_GalleryCompare-${variant.name}.apk"
++            outputFileName = "M9Cam_4.43_GalleryExif-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 5918d74c555b74159227cae2c1a3048edac337bb..3f1c1ba5269b31db735a06518d8a4d3988e5f059 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -1630,6 +1630,19 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+      * Closes the current {@link CameraDevice}.
+      */
+     public void closeCamera() {
++        closeCamera(false);
++    }
++
++    public void closeCameraForGallery() {
++        // Use the fast path only for an idle preview. Check before cancelling stills.
++        boolean idle = mState == STATE_PREVIEW && !isProcessing && !mIsRecordingVideo
++                && !burst && activeStillCapture == null && m10Drive == null
++                && com.particlesdevs.photoncamera.m9.render.M9PrimaryRenderQueue.pendingCount() == 0
++                && com.particlesdevs.photoncamera.m9.render.M9PrimaryRenderQueue.dngPendingCount() == 0;
++        closeCamera(idle);
++    }
++
++    private void closeCamera(boolean idleGallery) {
+         isCameraResumed = false;
+         M10RBenchmarkPreview probe = m10rBenchmarkPreview;
+         if (probe != null) probe.cameraClosed();
+@@ -1654,42 +1667,66 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         leaveStartReport();
+         stopWaitingForCamera();
+         openToken.incrementAndGet();
+-        try {
+-            mCameraOpenCloseLock.acquire();
+-            if (null != mCaptureSession) {
+-                mCaptureSession.close();
+-                mCaptureSession = null;
+-            }
+-            if (null != mCameraDevice) {
+-                mCameraDevice.close();
+-                mCameraDevice = null;
+-            }
+-            if (null != mImageReaderPreview) {
+-                if (!isProcessing) {
+-                    mImageReaderPreview.close();
+-                    mImageReaderPreview = null;
+-                }
++        boolean async = idleGallery && mCameraDevice != null && mCameraOpenCloseLock.tryAcquire();
++        if (!async) {
++            try {
++                mCameraOpenCloseLock.acquire();
++            } catch (InterruptedException interrupted) {
++                Thread.currentThread().interrupt();
++                return;
+             }
+-            if (null != mImageReaderRaw) {
+-                if (!isProcessing) {
+-                    mImageReaderRaw.close();
+-                    mImageReaderRaw = null;
++        }
++        // Detach before handing off. Reopening uses this same semaphore, and
++        // the release worker can only touch resources from the old session.
++        boolean handedOff = false;
++        try {
++            CameraCaptureSession session = mCaptureSession;
++            CameraDevice device = mCameraDevice;
++            MediaRecorder recorder = mMediaRecorder;
++            Surface previewSurface = surface;
++            ImageReader preview = isProcessing ? null : mImageReaderPreview;
++            ImageReader raw = isProcessing ? null : mImageReaderRaw;
++            mCaptureSession = null;
++            mCameraDevice = null;
++            mMediaRecorder = null;
++            surface = null;
++            if (preview != null) mImageReaderPreview = null;
++            if (raw != null) mImageReaderRaw = null;
++            mState = STATE_CLOSED;
++            Runnable release = () -> {
++                closeResource(session);
++                closeResource(device);
++                closeResource(preview);
++                closeResource(raw);
++                if (recorder != null) closeResource(recorder::release);
++                if (previewSurface != null) closeResource(previewSurface::release);
++            };
++            if (async) {
++                try {
++                    new Thread(() -> {
++                        try {
++                            release.run();
++                        } finally {
++                            mCameraOpenCloseLock.release();
++                        }
++                    }, "GalleryCameraClose").start();
++                    handedOff = true;
++                } catch (RuntimeException unavailable) {
++                    Log.e(TAG, "Falling back to inline camera close", unavailable);
+                 }
+             }
+-            if (null != mMediaRecorder) {
+-                mMediaRecorder.release();
+-                mMediaRecorder = null;
+-            }
+-            if (surface != null) {
+-                surface.release();
+-                surface = null;
+-            }
+-            mState = STATE_CLOSED;
+-        } catch (InterruptedException e) {
+-            Log.e(TAG, Log.getStackTraceString(e));
+-            Thread.currentThread().interrupt();
++            if (!handedOff) release.run();
+         } finally {
+-            mCameraOpenCloseLock.release();
++            if (!handedOff) mCameraOpenCloseLock.release();
++        }
++    }
++
++    private static void closeResource(AutoCloseable resource) {
++        if (resource == null) return;
++        try {
++            resource.close();
++        } catch (Exception e) {
++            Log.e(TAG, "Closing camera resource", e);
+         }
+     }
+
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/gallery/adapters/ImageAdapter.java b/app/src/main/java/com/particlesdevs/photoncamera/gallery/adapters/ImageAdapter.java
+index 99304581d2fef048390660788da2309aa0b53058..9cc39d887362e0ef116e02a31b8a909600980e55 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/gallery/adapters/ImageAdapter.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/gallery/adapters/ImageAdapter.java
+@@ -1,25 +1,28 @@
+ package com.particlesdevs.photoncamera.gallery.adapters;
+
+ import android.content.Context;
+-import android.content.ContentResolver;
+ import android.graphics.Bitmap;
+-import android.graphics.BitmapFactory;
+-import android.graphics.ImageDecoder;
+ import android.graphics.Point;
+ import android.graphics.drawable.Drawable;
+ import android.net.Uri;
+-import android.os.Build;
+-import android.util.LruCache;
++import android.os.Handler;
++import android.os.Looper;
++import android.view.LayoutInflater;
++import android.view.View;
+ import android.view.ViewGroup;
+
+ import androidx.annotation.NonNull;
+ import androidx.annotation.Nullable;
++import com.particlesdevs.photoncamera.gallery.helper.DngTags;
+ import androidx.recyclerview.widget.RecyclerView;
+
+-import com.bumptech.glide.Glide;
++import com.bumptech.glide.RequestManager;
++import com.bumptech.glide.RequestBuilder;
++import com.bumptech.glide.request.target.CustomViewTarget;
++import com.bumptech.glide.load.resource.bitmap.BitmapTransformation;
++import com.bumptech.glide.load.engine.bitmap_recycle.BitmapPool;
+ import com.bumptech.glide.load.DecodeFormat;
+ import com.bumptech.glide.load.engine.DiskCacheStrategy;
+-import com.bumptech.glide.request.RequestOptions;
+ import com.bumptech.glide.request.target.CustomTarget;
+ import com.bumptech.glide.request.target.Target;
+ import com.bumptech.glide.request.transition.Transition;
+@@ -28,17 +31,14 @@ import com.davemorrissey.labs.subscaleview.ImageSource;
+ import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView;
+ import com.davemorrissey.labs.subscaleview.decoder.SkiaPooledImageRegionDecoder;
+ import com.particlesdevs.photoncamera.gallery.compare.SSIVListener;
+-import com.particlesdevs.photoncamera.gallery.helper.DngTags;
+-import com.particlesdevs.photoncamera.gallery.helper.HdrTiledRegionDecoder;
++import com.particlesdevs.photoncamera.R;
+ import com.particlesdevs.photoncamera.gallery.helper.UltraHdrGalleryUtil;
+ import com.particlesdevs.photoncamera.gallery.model.GalleryItem;
+ import com.particlesdevs.photoncamera.gallery.views.CustomSSIV;
+-import com.particlesdevs.photoncamera.util.Log;
+
+ import org.apache.commons.io.FileUtils;
+
+-import java.io.IOException;
+-import java.io.InputStream;
++import java.security.MessageDigest;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.concurrent.ConcurrentHashMap;
+@@ -51,11 +51,10 @@ import java.util.concurrent.Future;
+  * All pages (SDR, HDR, DNG) use SubsamplingScaleImageView region tiling with sWidth = native dims:
+  *   - memory is O(viewport) ~12-15 MB, independent of page count (no full-page cached bitmaps);
+  *   - pan/zoom is full-image (no keyhole) because sWidth stays native;
+- *   - HDR tiles preserve the gainmap via ImageDecoder ALLOCATOR_HARDWARE (API 31+).
++ *   - HDR tiles use hardware bitmaps on gainmap-capable devices.
+  * This keeps baseline memory low on 4 GB devices and makes swipe seamless via ±1 tile warm-up.
+  */
+ public class ImageAdapter extends RecyclerView.Adapter<ImageAdapter.Holder> {
+-    private static final String TAG = "ImageAdapter";
+     // C: single shared pool (2 threads) vs 2×2 pools before — saves ~2 thread stacks (~2 MB) baseline and caps concurrency.
+     private static final ExecutorService GALLERY_EXECUTOR = Executors.newFixedThreadPool(2, r -> {
+         Thread t = new Thread(r, "GalleryBg");
+@@ -70,27 +69,12 @@ public class ImageAdapter extends RecyclerView.Adapter<ImageAdapter.Holder> {
+     private final boolean[] hdrChecked;
+     private final Map<Integer, Future<?>> pendingHdrTasks = new ConcurrentHashMap<>();
+     private final Map<Integer, Future<?>> pendingHeaderTasks = new ConcurrentHashMap<>();
+-    private final Map<Integer, Future<?>> pendingPreviewTasks = new ConcurrentHashMap<>();
++    private final Handler main = new Handler(Looper.getMainLooper());
+     private final Map<Integer, CustomSSIV> activeViews = new ConcurrentHashMap<>();
+-    private final Map<Integer, Target<Bitmap>> dngTargets = new ConcurrentHashMap<>();
+-    // Application context used to decode previews independent of view attach state (fixes first-bind).
++    // Preview requests belong to the viewer. Only the worker uses application context.
+     private Context appContext;
+-    // C: small preview + native dimensions per position – shown immediately under tiles so no black flash.
+-    // Capped to 3 entries and 360px to keep baseline low on 4GB devices (was 6×480px ~9 MB -> now 3×360px ~1.5 MB).
+-    private final LruCache<Integer, Bitmap> previewCache = new LruCache<>(3);
+-    private final LruCache<Integer, Point> dimsCache = new LruCache<>(3);
++    private RequestManager requests;
+     private static final int PREVIEW_SIDE = 360;
+-    // Phase1: DNG viewport cache for mixed scrolling OOM fix.
+-    // Full-res SIZE_ORIGINAL (50MP 8192x6144×4=192MB) OOMs with 2 entries (384MB).
+-    // Viewport 1080×1920×4≈8.3MB or 1920×1440×4≈11MB → 4-16× saving, still sharp at 1×,
+-    // soft only on deep zoom >2× (future Phase2 native tiled decoder will give true O(viewport) tiles).
+-    private final LruCache<Integer, Bitmap> dngBitmapCache = new LruCache<Integer, Bitmap>(2) {
+-        @Override
+-        protected int sizeOf(Integer key, Bitmap value) {
+-            return 1;
+-        }
+-    };
+-
+     private Point getViewportSize() {
+         if (appContext != null) {
+             try {
+@@ -131,8 +115,9 @@ public class ImageAdapter extends RecyclerView.Adapter<ImageAdapter.Holder> {
+     /**
+      * Bind the application context once so preview decode never depends on whether a view is attached.
+      */
+-    public void setAppContext(Context context) {
+-        if (context != null) this.appContext = context.getApplicationContext();
++    public void setImageLoader(Context context, RequestManager requests) {
++        this.appContext = context.getApplicationContext();
++        this.requests = requests;
+     }
+
+     private void prefetchHdrHeaders(Context context, int centerPos) {
+@@ -150,16 +135,15 @@ public class ImageAdapter extends RecyclerView.Adapter<ImageAdapter.Holder> {
+             final int pos = i;
+             Future<?> existing = pendingHeaderTasks.get(pos);
+             if (existing != null && !existing.isDone()) continue;
++            Uri uri = galleryItemList.get(pos).getFile().getFileUri();
+             Future<?> f = GALLERY_EXECUTOR.submit(() -> {
+-                boolean candidate = UltraHdrGalleryUtil.isUltraHdrImage(context.getApplicationContext(), galleryItemList.get(pos).getFile().getFileUri());
+-                CustomSSIV view = activeViews.get(pos);
++                boolean candidate = UltraHdrGalleryUtil.isUltraHdrImage(appContext, uri);
+                 Runnable update = () -> {
+                     pendingHeaderTasks.remove(pos);
+                     hdrChecked[pos] = true;
+                     hdrAvailable[pos] = candidate;
+                 };
+-                if (view != null) view.post(update);
+-                else update.run();
++                main.post(update);
+             });
+             pendingHeaderTasks.put(pos, f);
+         }
+@@ -178,14 +162,11 @@ public class ImageAdapter extends RecyclerView.Adapter<ImageAdapter.Holder> {
+     public void setHdrStateListener(HdrStateListener l) { this.hdrStateListener = l; }
+     public void setImageViewClickListener(ImageViewClickListener l) { this.imageViewClickListener = l; }
+
+-    public int getSsivId(int position) {
+-        return ViewGroup.generateViewId();
+-    }
+-
+     @NonNull
+     @Override
+     public Holder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
+         CustomSSIV ssiv = new CustomSSIV(parent.getContext());
++        ssiv.setId(View.generateViewId());
+         ssiv.setLayoutParams(new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+         return new Holder(ssiv);
+     }
+@@ -194,6 +175,10 @@ public class ImageAdapter extends RecyclerView.Adapter<ImageAdapter.Holder> {
+     public void onBindViewHolder(@NonNull Holder holder, int position) {
+         GalleryItem item = galleryItemList.get(position);
+         CustomSSIV ssiv = holder.ssiv;
++        clearRawTarget(holder);
++        requests.clear(ssiv);
++        ssiv.recycleIfNeeded();
++        ssiv.setTag(position);
+         com.particlesdevs.photoncamera.m9.preview.M9ShutterSurface1A.gallery(ssiv, item.getFile().getDisplayName(), () -> {
+             android.graphics.Rect visible = new android.graphics.Rect();
+             return holder.getBindingAdapterPosition() == position && ssiv.isShown()
+@@ -201,179 +186,40 @@ public class ImageAdapter extends RecyclerView.Adapter<ImageAdapter.Holder> {
+                     && visible.width() >= ssiv.getWidth() * 0.95
+                     && visible.height() >= ssiv.getHeight() * 0.95;
+         });
+-        String ext = "";
+-        try { ext = FileUtils.getExtension(item.getFile().getDisplayName()); } catch (Exception ignored) {}
+-        boolean isDng = "dng".equalsIgnoreCase(ext);
+-        // Fast-path for DNG memory cache: if we already have full-res bitmap, show instantly
+-        // without blanking/recycling. This fixes subsequent swipes staying low quality/rotated.
+-        if (isDng) {
+-            Bitmap cachedDng = dngBitmapCache.get(position);
+-            if (cachedDng != null && !cachedDng.isRecycled()) {
+-                // Cancel any stale Glide for old position but keep cached bitmap
+-                try {
+-                    Object oldTag = ssiv.getTag();
+-                    if (oldTag instanceof Integer) {
+-                        int oldPos = (Integer) oldTag;
+-                        if (oldPos != position) {
+-                            Target<Bitmap> oldTarget = dngTargets.remove(oldPos);
+-                            if (oldTarget != null) try { Glide.with(ssiv.getContext()).clear(oldTarget); } catch (Exception ignored) {}
+-                        }
+-                    }
+-                    Target<Bitmap> prev = dngTargets.remove(position);
+-                    if (prev != null) try { Glide.with(ssiv.getContext()).clear(prev); } catch (Exception ignored) {}
+-                } catch (Exception ignored) {}
+-                ssiv.setTag(position);
+-                ssiv.setId(ViewGroup.generateViewId());
+-                if (imageViewClickListener != null) ssiv.setOnClickListener(v -> imageViewClickListener.onImageViewClicked(v));
+-                if (ssivListener != null) { ssiv.setOnStateChangedListener(ssivListener); ssiv.setTouchCallBack(ssivListener); }
+-                ssiv.setOnImageEventListener(imageEventListener);
+-                ssiv.setRegionDecoderClass(SkiaPooledImageRegionDecoder.class);
+-                ssiv.setOrientation(SubsamplingScaleImageView.ORIENTATION_0);
+-                ssiv.setImage(ImageSource.cachedBitmap(cachedDng));
+-                prefetchHdrHeaders(ssiv.getContext(), position);
+-                return;
+-            }
++        if (imageViewClickListener != null) ssiv.setOnClickListener(imageViewClickListener::onImageViewClicked);
++        if (ssivListener != null) {
++            ssiv.setOnStateChangedListener(ssivListener);
++            ssiv.setTouchCallBack(ssivListener);
+         }
+-        // Cancel any in-flight Glide DNG for this recycled view before rebind.
+-        // Holder may have been used for oldPos ≠ position – clear that old target.
+-        try {
+-            Object oldTag = ssiv.getTag();
+-            if (oldTag instanceof Integer) {
+-                int oldPos = (Integer) oldTag;
+-                Target<Bitmap> oldTarget = dngTargets.remove(oldPos);
+-                if (oldTarget != null) try { Glide.with(ssiv.getContext()).clear(oldTarget); } catch (Exception ignored) {}
++        ssiv.setOnImageEventListener(imageEventListener);
++        previewRequest(item).into(new CustomViewTarget<CustomSSIV, Bitmap>(ssiv) {
++            @Override public void onResourceReady(@NonNull Bitmap bitmap, Transition<? super Bitmap> transition) {
++                ssiv.setLoadingPreview(bitmap);
+             }
+-            Target<Bitmap> prev = dngTargets.remove(position);
+-            if (prev != null) try { Glide.with(ssiv.getContext()).clear(prev); } catch (Exception ignored) {}
+-            // Also clear any view-bound target from previous bind (safety for view reuse)
+-            Glide.with(ssiv.getContext()).clear(ssiv);
+-        } catch (Exception ignored) {}
+-        // For DNG cache miss: show preview placeholder during swipe if available (fixes low quality during swipe)
+-        // Otherwise blank until Glide finishes (prevents stale JPEG tiles flash).
+-        if (isDng) {
+-            Bitmap preview = previewCache.get(position);
+-            Point dims = dimsCache.get(position);
+-            if (preview != null && dims != null && !preview.isRecycled()) {
+-                // Show preview instantly while full-res loads – avoids black flash and gives upright orientation via preview
+-                // Preview was decoded via decodePreview which already respects sampling; use it as placeholder
+-                ssiv.setTag(position);
+-                ssiv.setId(ViewGroup.generateViewId());
+-                if (imageViewClickListener != null) ssiv.setOnClickListener(v -> imageViewClickListener.onImageViewClicked(v));
+-                if (ssivListener != null) { ssiv.setOnStateChangedListener(ssivListener); ssiv.setTouchCallBack(ssivListener); }
+-                ssiv.setOnImageEventListener(imageEventListener);
+-                // Ensure preview dimensions path shows correctly – preview is small, will be replaced by full-res
+-                ssiv.setImage(ImageSource.cachedBitmap(preview));
+-                // Continue to load full-res in background (don't return) – fall through to Glide load after setup
+-                // But we must not recycle again; keep tag/id/listeners already set, reuse ssiv
+-                // So jump to Glide load with preview already shown
+-            } else {
+-                // No preview: reset stale tiled state/black placeholder so recycled JPEG tiles (with EXIF rotation)
+-                // don't flash before DNG Glide finishes. Use blank until correct bitmap arrives.
+-                ssiv.recycleIfNeeded();
+-                ssiv.setTag(position);
+-                ssiv.setId(ViewGroup.generateViewId());
+-                if (imageViewClickListener != null) ssiv.setOnClickListener(v -> imageViewClickListener.onImageViewClicked(v));
+-                if (ssivListener != null) { ssiv.setOnStateChangedListener(ssivListener); ssiv.setTouchCallBack(ssivListener); }
+-                ssiv.setOnImageEventListener(imageEventListener);
+-                // Warm preview for next swipe (also helps rotation: preview already has correct sampling)
+-                ensurePreview(position);
++            @Override protected void onResourceCleared(@Nullable Drawable placeholder) {
++                ssiv.setLoadingPreview(null);
+             }
+-        } else {
+-            ssiv.recycleIfNeeded();
+-            ssiv.setTag(position);
+-            ssiv.setId(ViewGroup.generateViewId());
+-            if (imageViewClickListener != null) ssiv.setOnClickListener(v -> imageViewClickListener.onImageViewClicked(v));
+-            if (ssivListener != null) { ssiv.setOnStateChangedListener(ssivListener); ssiv.setTouchCallBack(ssivListener); }
+-            ssiv.setOnImageEventListener(imageEventListener);
+-        }
+-
+-        if ("dng".equalsIgnoreCase(ext)) {
+-            // Phase1: DNG viewport single bitmap (≈8-12MB) vs SIZE_ORIGINAL 192MB for 50MP.
+-            // Gives O(viewport) memory like JPEG tiling (~12MB), sharp at 1×, soft >2× zoom
+-            // (Phase2 native DngTiledRegionDecoder will give true tiles). Avoids mixed scroll OOM.
+-            final int bindPos = position;
+-            ssiv.setRegionDecoderClass(SkiaPooledImageRegionDecoder.class);
++            @Override public void onLoadFailed(@Nullable Drawable error) {
++                ssiv.setLoadingPreview(null);
++            }
++        });
++        if ("RAW".equals(item.getMediaTypeTag())) {
+             ssiv.setOrientation(SubsamplingScaleImageView.ORIENTATION_0);
+-            final Uri dngUri = item.getFile().getFileUri();
+-            final String dngName = item.getFile().getDisplayName();
+-            final long dngModified = item.getFile().getLastModified();
+-            Target<Bitmap> prevDng = dngTargets.remove(bindPos);
+-            if (prevDng != null) try { Glide.with(ssiv.getContext()).clear(prevDng); } catch (Exception ignored) {}
+-            Point vp = getTargetViewportSize();
+-            final int reqW = vp.x;
+-            final int reqH = vp.y;
+-            CustomTarget<Bitmap> dngTarget = new CustomTarget<Bitmap>(reqW, reqH) {
+-                        @Override
+-                        public void onResourceReady(@NonNull Bitmap bitmap, Transition<? super Bitmap> transition) {
+-                            Bitmap out = bitmap;
+-                            // Always apply EXIF and cache even if view was recycled – ensures dngBitmapCache
+-                            // is populated for subsequent swipes (fixes rapid swipe never loads again).
+-                            try {
+-                                // FULLRES387: read only the orientation tag; ExifInterface on a
+-                                // stream copied a 50 MP DNG into memory here and froze the gallery.
+-                                int rotation = DngTags.rotationDegrees(
+-                                        DngTags.orientation(ssiv.getContext().getContentResolver(), dngUri));
+-                                boolean needRotate = false;
+-                                if ((rotation == 90 || rotation == 270) && out.getWidth() > out.getHeight()) needRotate = true;
+-                                if (needRotate) {
+-                                    android.graphics.Matrix m = new android.graphics.Matrix();
+-                                    m.postRotate(rotation);
+-                                    Bitmap rotated = Bitmap.createBitmap(out, 0, 0, out.getWidth(), out.getHeight(), m, true);
+-                                    if (rotated != out) out = rotated;
+-                                }
+-                            } catch (Exception ignored) {}
+-                            // Cache unconditionally – even if tag mismatched (view recycled during decode),
+-                            // next onBind will hit cache and show instantly.
+-                            if (out != null && !out.isRecycled()) dngBitmapCache.put(bindPos, out);
+-                            dngTargets.remove(bindPos, this);
+-                            Object tag2 = ssiv.getTag();
+-                            if (!(tag2 instanceof Integer) || (Integer) tag2 != bindPos) return;
+-                            ssiv.setImage(ImageSource.cachedBitmap(out));
+-                        }
+-
+-                        @Override
+-                        public void onLoadCleared(@Nullable Drawable placeholder) {
+-                            Object tag = ssiv.getTag();
+-                            if (tag instanceof Integer && (Integer) tag == bindPos) {
+-                                ssiv.recycleIfNeeded();
+-                            }
+-                            dngTargets.remove(bindPos, this);
+-                        }
+-                        @Override
+-                        public void onLoadFailed(@Nullable Drawable errorDrawable) {
+-                            dngTargets.remove(bindPos, this);
+-                        }
+-                    };
+-            dngTargets.put(bindPos, dngTarget);
+-            Glide.with(ssiv.getContext())
+-                    .asBitmap()
+-                    .load(dngUri)
+-                    .apply(new RequestOptions()
+-                            .signature(new ObjectKey(dngName + dngModified))
+-                            .override(reqW, reqH)
+-                            .diskCacheStrategy(DiskCacheStrategy.AUTOMATIC)
+-                            .skipMemoryCache(false)
+-                            .format(DecodeFormat.PREFER_ARGB_8888))
+-                    .into(dngTarget);
+-            // No tiling preview needed for DNG; keep HDR prefetch skip.
+-            prefetchHdrHeaders(ssiv.getContext(), position);
++            holder.rawTarget = new CustomTarget<Bitmap>() {
++                @Override public void onResourceReady(@NonNull Bitmap bitmap, Transition<? super Bitmap> transition) {
++                    if (holder.rawTarget == this && !bitmap.isRecycled()) ssiv.setImage(ImageSource.cachedBitmap(bitmap));
++                }
++
++                @Override public void onLoadCleared(@Nullable Drawable placeholder) {
++                    ssiv.recycleIfNeeded();
++                }
++            };
++            rawRequest(item).into(holder.rawTarget);
+             return;
+         }
+         // JPEG: restore EXIF orientation (DNG branch set ORIENTATION_0)
+         ssiv.setOrientation(SubsamplingScaleImageView.ORIENTATION_USE_EXIF);
+-        // Tiling (real gallery): HDR active -> HW gainmap tiles, HDR off but available -> SOFTWARE
+-        // tonemapped tiles, else/Skia for plain SDR. All keep sWidth = native -> full pan, O(viewport).
+-        if (hdrActive[position]) {
+-            ssiv.setRegionDecoderFactory(() -> new HdrTiledRegionDecoder(true));
+-        } else if (hdrAvailable[position]) {
+-            ssiv.setRegionDecoderFactory(() -> new HdrTiledRegionDecoder(false));
+-        } else if (hdrChecked[position]) {
+-            ssiv.setRegionDecoderClass(SkiaPooledImageRegionDecoder.class);
+-        } else {
+-            // Unknown yet – optimistic tonemapped to avoid clipped flash for HDR images.
+-            ssiv.setRegionDecoderFactory(() -> new HdrTiledRegionDecoder(false));
+-        }
+-        setImage(ssiv, item.getFile().getFileUri(), position);
++        loadTiledImage(ssiv, position, hdrActive[position]);
+         // Prefetch headers for the neighbors so the next swipe knows HDR availability instantly.
+         prefetchHdrHeaders(ssiv.getContext(), position);
+     }
+@@ -394,9 +240,9 @@ public class ImageAdapter extends RecyclerView.Adapter<ImageAdapter.Holder> {
+     public void onViewDetachedFromWindow(@NonNull Holder holder) {
+         super.onViewDetachedFromWindow(holder);
+         Object tag = holder.ssiv.getTag();
+-        if (tag instanceof Integer) activeViews.remove((Integer) tag);
++        if (tag instanceof Integer) activeViews.remove((Integer) tag, holder.ssiv);
+         int pos = holder.getBindingAdapterPosition();
+-        if (pos != RecyclerView.NO_POSITION) activeViews.remove(pos);
++        if (pos != RecyclerView.NO_POSITION) activeViews.remove(pos, holder.ssiv);
+     }
+
+     @Nullable
+@@ -404,278 +250,86 @@ public class ImageAdapter extends RecyclerView.Adapter<ImageAdapter.Holder> {
+         return activeViews.get(position);
+     }
+
+-    /**
+-     * Best available small bitmap for a position — the tiled-page preview, or
+-     * the cached DNG viewport bitmap. Used by the EXIF frosted-glass backdrop,
+-     * which blurs it entirely on the GPU.
+-     */
++    /** The bound preview also supplies the EXIF panel backdrop. */
+     @Nullable
+     public Bitmap getPreviewBitmap(int position) {
+-        if (!inBounds(position)) return null;
+-        Bitmap preview = previewCache.get(position);
+-        if (preview != null && !preview.isRecycled()) return preview;
+-        Bitmap dng = dngBitmapCache.get(position);
+-        if (dng != null && !dng.isRecycled()) return dng;
+-        return null;
++        CustomSSIV view = activeViews.get(position);
++        return view != null ? view.getLoadingPreview() : null;
+     }
+
+-    /** Kicks off the background preview decode for a position if it is not cached yet. */
+-    public void requestPreview(int position) {
+-        ensurePreview(position);
++    private RequestBuilder<Bitmap> previewRequest(GalleryItem item) {
++        return requests.asBitmap().load(item.getFile().getFileUri())
++                .signature(new ObjectKey(item.getFile().getLastModified() + ":" + item.getFile().getSize()))
++                .override(PREVIEW_SIDE).fitCenter().diskCacheStrategy(DiskCacheStrategy.RESOURCE);
+     }
+
+-    /**
+-     * Sets the tiled image for a position, passing a small preview + native dimensions (if cached) so
+-     * SSIV paints the preview immediately instead of black while the base tiles decode.
+-     */
+-    private void setImage(CustomSSIV ssiv, Uri uri, int position) {
+-        Bitmap preview = previewCache.get(position);
+-        Point dims = dimsCache.get(position);
+-        if (preview != null && dims != null && !preview.isRecycled()) {
+-            ssiv.setImage(
+-                    ImageSource.uri(uri).dimensions(dims.x, dims.y),
+-                    ImageSource.cachedBitmap(preview));
+-        } else {
+-            // Preview not ready yet – tiled image only. Prefetch the preview so future binds are instant.
+-            ssiv.setImage(ImageSource.uri(uri));
+-            ensurePreview(position);
+-        }
+-    }
+-
+-    /**
+-     * Eagerly decodes small preview bitmaps + native dimensions for the viewport window (center ± 2)
+-     * so incoming neighbor pages have a placeholder ready before a swipe. Uses the app context, so it
+-     * works regardless of view attach state (fixes the first-bind black flash).
+-     * Also preloads DNG full-res for neighbors (fixes first swipe low quality: ViewPager2 animates
+-     * neighboring holder before Glide finishes; with preload the full-res is already in dngBitmapCache
+-     * and onBind shows high quality instantly).
+-     */
+     public void preloadPreviews(int centerPos) {
+         if (appContext == null) return;
+-        int start = Math.max(0, centerPos - 2);
+-        int end = Math.min(galleryItemList.size() - 1, centerPos + 2);
+-        for (int i = start; i <= end; i++) {
+-            ensurePreview(i);
+-            preloadDngFull(i);
++        prefetchHdrHeaders(appContext, centerPos);
++        for (int i = Math.max(0, centerPos - 2); i <= Math.min(galleryItemList.size() - 1, centerPos + 2); i++) {
++            GalleryItem item = galleryItemList.get(i);
++            if (activeViews.containsKey(i)) continue;
++            previewRequest(item).preload(PREVIEW_SIDE, PREVIEW_SIDE);
++            if ("RAW".equals(item.getMediaTypeTag()) && Math.abs(centerPos - i) <= 1) {
++                rawRequest(item).preload();
++            }
+         }
+     }
+
+-    private void preloadDngFull(int position) {
+-        if (position < 0 || position >= galleryItemList.size()) return;
+-        GalleryItem item = galleryItemList.get(position);
+-        String ext = "";
+-        try { ext = FileUtils.getExtension(item.getFile().getDisplayName()); } catch (Exception ignored) {}
+-        if (!"dng".equalsIgnoreCase(ext)) return;
+-        if (dngBitmapCache.get(position) != null) return;
+-        if (dngTargets.containsKey(position)) return;
+-        try {
+-            Context ctx = appContext;
+-            Uri uri = item.getFile().getFileUri();
+-            String name = item.getFile().getDisplayName();
+-            long mod = item.getFile().getLastModified();
+-            final int pos = position;
+-            Point vp2 = getTargetViewportSize();
+-            final int pw = vp2.x;
+-            final int ph = vp2.y;
+-            CustomTarget<Bitmap> preloadTarget = new CustomTarget<Bitmap>(pw, ph) {
+-                @Override
+-                public void onResourceReady(@NonNull Bitmap bitmap, Transition<? super Bitmap> transition) {
+-                    Bitmap out = bitmap;
+-                    try {
+-                        // FULLRES387: header-only orientation read (see the bound DNG target above).
+-                        int rotation = DngTags.rotationDegrees(
+-                                DngTags.orientation(ctx.getContentResolver(), uri));
+-                        boolean needRotate = false;
+-                        if ((rotation == 90 || rotation == 270) && out.getWidth() > out.getHeight()) needRotate = true;
+-                        if (needRotate) {
+-                            android.graphics.Matrix m = new android.graphics.Matrix();
+-                            m.postRotate(rotation);
+-                            Bitmap rotated = Bitmap.createBitmap(out, 0, 0, out.getWidth(), out.getHeight(), m, true);
+-                            if (rotated != out) out = rotated;
+-                        }
+-                    } catch (Exception ignored) {}
+-                    dngBitmapCache.put(pos, out);
+-                    dngTargets.remove(pos, this);
+-                    CustomSSIV v = activeViews.get(pos);
+-                    if (v != null) {
+-                        Object tag = v.getTag();
+-                        if (tag instanceof Integer && (Integer) tag == pos) {
+-                            Bitmap finalOut = out;
+-                            v.post(() -> {
+-                                Object t2 = v.getTag();
+-                                if (t2 instanceof Integer && (Integer) t2 == pos) v.setImage(ImageSource.cachedBitmap(finalOut));
+-                            });
+-                        }
+-                    }
+-                }
+-                @Override public void onLoadCleared(@Nullable Drawable placeholder) { dngTargets.remove(pos, this); }
+-                @Override public void onLoadFailed(@Nullable Drawable errorDrawable) { dngTargets.remove(pos, this); }
+-            };
+-            dngTargets.put(pos, preloadTarget);
+-            Glide.with(ctx)
+-                    .asBitmap()
+-                    .load(uri)
+-                    .apply(new RequestOptions()
+-                            .signature(new ObjectKey(name + mod))
+-                            .override(pw, ph)
+-                            .diskCacheStrategy(DiskCacheStrategy.AUTOMATIC)
+-                            .format(DecodeFormat.PREFER_ARGB_8888))
+-                    .into(preloadTarget);
+-        } catch (Exception ignored) {}
++    private RequestBuilder<Bitmap> rawRequest(GalleryItem item) {
++        Point size = getTargetViewportSize();
++        Uri uri = item.getFile().getFileUri();
++        return requests.asBitmap().load(uri)
++                .signature(new ObjectKey(item.getFile().getLastModified() + ":" + item.getFile().getSize()))
++                .override(size.x, size.y).format(DecodeFormat.PREFER_ARGB_8888)
++                .transform(new DngOrientation(appContext, uri));
+     }
+
+-    /**
+-     * Decodes a small preview bitmap + native dimensions in the background so the page can show a
+-     * placeholder (instead of black) and provide .dimensions() for SSIV's preview-source requirement.
+-     * Skipped for DNG – DNG uses full-res dngBitmapCache + Glide, tiling preview would overwrite full-res.
+-     */
+-    private void ensurePreview(int position) {
+-        if (position < 0 || position >= galleryItemList.size()) return;
+-        if (appContext == null) return;
+-        // DNG never uses tiling preview – avoid clobbering full-res cachedBitmap with 360px tile
+-        try {
+-            String ext = FileUtils.getExtension(galleryItemList.get(position).getFile().getDisplayName());
+-            if ("dng".equalsIgnoreCase(ext)) return;
+-        } catch (Exception ignored) {}
+-        if (previewCache.get(position) != null || dimsCache.get(position) != null) return;
+-        if (pendingPreviewTasks.containsKey(position)) return;
+-        GalleryItem item = galleryItemList.get(position);
+-        Future<?> f = GALLERY_EXECUTOR.submit(() -> {
+-            try {
+-                ContentResolver cr = appContext.getContentResolver();
+-                Point dims = decodeBounds(cr, item.getFile().getFileUri());
+-                if (dims == null) return;
+-                Bitmap preview = decodePreview(cr, item.getFile().getFileUri(), dims);
+-                // Post to main thread to update caches and re-apply to a matching active view.
+-                CustomSSIV view = activeViews.get(position);
+-                Runnable apply = () -> {
+-                    pendingPreviewTasks.remove(position);
+-                    if (dims != null) dimsCache.put(position, dims);
+-                    if (preview != null) previewCache.put(position, preview);
+-                    CustomSSIV v = activeViews.get(position);
+-                    if (v != null) {
+-                        Object tag = v.getTag();
+-                        if (tag instanceof Integer && (Integer) tag == position) {
+-                            setImage(v, item.getFile().getFileUri(), position);
+-                        }
+-                    }
+-                };
+-                if (view != null) view.post(apply);
+-                else apply.run();
+-            } catch (Exception ignored) {
+-                pendingPreviewTasks.remove(position);
+-            }
+-        });
+-        pendingPreviewTasks.put(position, f);
++    private void clearRawTarget(Holder holder) {
++        if (holder.rawTarget == null) return;
++        requests.clear(holder.rawTarget);
++        holder.rawTarget = null;
+     }
+
+-    @Nullable
+-    private Point decodeBounds(ContentResolver cr, Uri uri) {
+-        // Try BitmapFactory first (fast for JPEG)
+-        try (InputStream is = cr.openInputStream(uri)) {
+-            if (is != null) {
+-                BitmapFactory.Options o = new BitmapFactory.Options();
+-                o.inJustDecodeBounds = true;
+-                BitmapFactory.decodeStream(is, null, o);
+-                if (o.outWidth > 0 && o.outHeight > 0) return new Point(o.outWidth, o.outHeight);
+-            }
+-        } catch (IOException ignored) {}
+-        // Fallback for DNG/raw where BitmapFactory fails: use ImageDecoder (API 28+) or ExifInterface
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+-            try {
+-                ImageDecoder.Source src = ImageDecoder.createSource(appContext != null ? appContext.getContentResolver() : cr, uri);
+-                final Point[] holder = new Point[1];
+-                try {
+-                    // Decode a 1x1 to capture info size without full cost
+-                    ImageDecoder.decodeBitmap(src, (decoder, info, source) -> {
+-                        holder[0] = new Point(info.getSize().getWidth(), info.getSize().getHeight());
+-                        decoder.setTargetSize(1, 1);
+-                        decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+-                    });
+-                } catch (Exception ignored) {}
+-                if (holder[0] != null && holder[0].x > 0 && holder[0].y > 0) return holder[0];
+-            } catch (Exception ignored) {}
++    /** Correct landscape RAW previews with portrait EXIF on Glide's decode worker. */
++    private static final class DngOrientation extends BitmapTransformation {
++        private final Context context;
++        private final Uri uri;
++
++        DngOrientation(Context context, Uri uri) {
++            this.context = context;
++            this.uri = uri;
+         }
+-        // Last resort: ExifInterface width/height (works for many DNGs via embedded thumbnail EXIF)
+-        try (InputStream is2 = cr.openInputStream(uri)) {
+-            if (is2 != null) {
+-                androidx.exifinterface.media.ExifInterface exif = new androidx.exifinterface.media.ExifInterface(is2);
+-                int w = exif.getAttributeInt(androidx.exifinterface.media.ExifInterface.TAG_IMAGE_WIDTH, 0);
+-                int h = exif.getAttributeInt(androidx.exifinterface.media.ExifInterface.TAG_IMAGE_LENGTH, 0);
+-                if (w <= 0 || h <= 0) {
+-                    // Try pixel dimensions
+-                    w = exif.getAttributeInt(androidx.exifinterface.media.ExifInterface.TAG_PIXEL_X_DIMENSION, 0);
+-                    h = exif.getAttributeInt(androidx.exifinterface.media.ExifInterface.TAG_PIXEL_Y_DIMENSION, 0);
+-                }
+-                // For DNG, also check orientation – if 90/270, dimensions may be swapped vs stored; return stored
+-                if (w > 0 && h > 0) return new Point(w, h);
+-                // Fallback: try to get default image width via MediaStore columns if available is not sufficient
+-            }
+-        } catch (Exception ignored) {}
+-        return null;
+-    }
+
+-    @Nullable
+-    private Bitmap decodePreview(ContentResolver cr, Uri uri, Point dims) {
+-        int max = Math.max(dims.x, dims.y);
+-        int sample = 1;
+-        while (max / sample > PREVIEW_SIDE * 2) sample *= 2; // generous oversample then downscale
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+-            try {
+-                ImageDecoder.Source src = ImageDecoder.createSource(cr, uri);
+-                return ImageDecoder.decodeBitmap(src, (decoder, info, source) -> {
+-                    int w = info.getSize().getWidth();
+-                    int h = info.getSize().getHeight();
+-                    int m = Math.max(w, h);
+-                    if (m > PREVIEW_SIDE) {
+-                        float ratio = (float) PREVIEW_SIDE / m;
+-                        decoder.setTargetSize(Math.round(w * ratio), Math.round(h * ratio));
+-                    }
+-                    decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+-                    decoder.setUnpremultipliedRequired(false);
+-                });
+-            } catch (Exception e) {
+-                return null;
+-            }
+-        } else {
+-            try (InputStream is = cr.openInputStream(uri)) {
+-                if (is == null) return null;
+-                BitmapFactory.Options o = new BitmapFactory.Options();
+-                o.inSampleSize = sample;
+-                o.inPreferredConfig = Bitmap.Config.ARGB_8888;
+-                return BitmapFactory.decodeStream(is, null, o);
+-            } catch (IOException e) {
+-                return null;
++        @Override protected Bitmap transform(@NonNull BitmapPool pool, @NonNull Bitmap bitmap, int w, int h) {
++            if (bitmap.getWidth() <= bitmap.getHeight()) return bitmap;
++            int degrees = DngTags.rotationDegrees(DngTags.orientation(context.getContentResolver(), uri));
++            if (degrees == 90 || degrees == 270) {
++                return com.bumptech.glide.load.resource.bitmap.TransformationUtils.rotateImage(bitmap, degrees);
+             }
++            return bitmap;
++        }
++
++        @Override public void updateDiskCacheKey(@NonNull MessageDigest digest) {
++            digest.update("M9Cam.DngOrientation.v1".getBytes(CHARSET));
+         }
++        @Override public boolean equals(Object other) { return other instanceof DngOrientation; }
++        @Override public int hashCode() { return DngOrientation.class.getName().hashCode(); }
+     }
+
+     @Override
+     public void onViewRecycled(@NonNull Holder holder) {
+         super.onViewRecycled(holder);
+         CustomSSIV ssiv = holder.ssiv;
+-        // Cancel Glide DNG load if in-flight – prevents late bitmap to recycled holder.
+-        try {
+-            Object tagTmp = ssiv.getTag();
+-            if (tagTmp instanceof Integer) {
+-                int p = (Integer) tagTmp;
+-                Target<Bitmap> t = dngTargets.remove(p);
+-                if (t != null) try { Glide.with(ssiv.getContext()).clear(t); } catch (Exception ignored) {}
+-            }
+-        } catch (Exception ignored) {}
+-        try { Glide.with(holder.itemView.getContext()).clear(ssiv); } catch (Exception ignored) {}
+-        try { Glide.with(ssiv.getContext()).clear(ssiv); } catch (Exception ignored) {}
++        clearRawTarget(holder);
++        requests.clear(ssiv);
+         Object tag = ssiv.getTag();
+         if (tag instanceof Integer) {
+             int pos = (Integer) tag;
+-            Target<Bitmap> dngT = dngTargets.remove(pos);
+-            if (dngT != null) try { Glide.with(ssiv.getContext()).clear(dngT); } catch (Exception ignored) {}
+             Future<?> f = pendingHdrTasks.remove(pos);
+             if (f != null) f.cancel(true);
+             Future<?> hf = pendingHeaderTasks.remove(pos);
+             if (hf != null) hf.cancel(true);
+-            Future<?> pf = pendingPreviewTasks.remove(pos);
+-            if (pf != null) pf.cancel(true);
+             hdrRequested[pos] = false;
+         }
+         ssiv.recycleIfNeeded();
+@@ -714,10 +368,11 @@ public class ImageAdapter extends RecyclerView.Adapter<ImageAdapter.Holder> {
+             if (hdrStateListener != null) hdrStateListener.onHdrAvailabilityChanged(position, false);
+             return;
+         }
++        Uri uri = galleryItemList.get(position).getFile().getFileUri();
+         Future<?> f = GALLERY_EXECUTOR.submit(() -> {
+-            boolean candidate = UltraHdrGalleryUtil.isUltraHdrImage(ctx, galleryItemList.get(position).getFile().getFileUri());
++            boolean candidate = UltraHdrGalleryUtil.isUltraHdrImage(appContext, uri);
+             scaleImageView.post(() -> {
+-                if (!hdrRequested[position] || !inBounds(position)) return;
++                if (!inBounds(position) || !hdrRequested[position] || !Integer.valueOf(position).equals(scaleImageView.getTag())) return;
+                 hdrRequested[position] = false;
+                 hdrChecked[position] = true;
+                 pendingHeaderTasks.remove(position);
+@@ -735,18 +390,22 @@ public class ImageAdapter extends RecyclerView.Adapter<ImageAdapter.Holder> {
+         prefetchHdrHeaders(ctx, position);
+     }
+
++    private void loadTiledImage(CustomSSIV view, int position, boolean hdr) {
++        // SSIV maps EXIF rotation onto stored pixel coordinates for every tile.
++        Bitmap.Config config = hdr ? Bitmap.Config.HARDWARE : Bitmap.Config.ARGB_8888;
++        view.setRegionDecoderFactory(() -> new SkiaPooledImageRegionDecoder(config));
++        view.setImage(ImageSource.uri(galleryItemList.get(position).getFile().getFileUri()));
++    }
++
+     private void activateHdr(CustomSSIV scaleImageView, int position) {
+         if (!inBounds(position)) return;
+         float curScale = scaleImageView.isReady() ? scaleImageView.getScale() : scaleImageView.getMinScale();
+         android.graphics.PointF curCenter = scaleImageView.getCenter();
+-        scaleImageView.setRegionDecoderFactory(() -> new HdrTiledRegionDecoder(true));
+-        setImage(scaleImageView, galleryItemList.get(position).getFile().getFileUri(), position);
++        loadTiledImage(scaleImageView, position, true);
+         if (curCenter != null && curScale > 0) {
+             final float s = curScale;
+             final android.graphics.PointF c = new android.graphics.PointF(curCenter.x, curCenter.y);
+-            scaleImageView.post(() -> {
+-                try { scaleImageView.setScaleAndCenter(s, c); } catch (Exception ignored) {}
+-            });
++            scaleImageView.setScaleAndCenter(s, c);
+         }
+         hdrActive[position] = true;
+         hdrRequested[position] = false;
+@@ -764,50 +423,21 @@ public class ImageAdapter extends RecyclerView.Adapter<ImageAdapter.Holder> {
+             // Tiling keeps sWidth = native for SDR too, so scale/center preserved directly.
+             float curScale = scaleImageView.isReady() ? scaleImageView.getScale() : scaleImageView.getMinScale();
+             android.graphics.PointF curCenter = scaleImageView.getCenter();
+-            scaleImageView.setRegionDecoderFactory(() -> new HdrTiledRegionDecoder(false));
+-            setImage(scaleImageView, galleryItemList.get(position).getFile().getFileUri(), position);
++            loadTiledImage(scaleImageView, position, false);
+             if (curCenter != null && curScale > 0) {
+                 final float s = curScale;
+                 final android.graphics.PointF c = new android.graphics.PointF(curCenter.x, curCenter.y);
+-                scaleImageView.post(() -> {
+-                    try { scaleImageView.setScaleAndCenter(s, c); } catch (Exception ignored) {}
+-                });
++                scaleImageView.setScaleAndCenter(s, c);
+             }
+             if (hdrStateListener != null) hdrStateListener.onHdrStateChanged(position, false);
+         }
+     }
+
+-    /**
+-     * Trim preview caches on memory pressure (called from Fragment.onTrimMemory).
+-     * Eagerly clears previews/dims ± bitmap eviction to drop baseline on 4GB devices.
+-     */
+-    public void trimCaches(int level) {
+-        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+-                || level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+-            previewCache.evictAll();
+-            dimsCache.evictAll();
+-            dngBitmapCache.evictAll();
+-        } else if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+-            // lighter trim: keep current page, drop others
+-            if (previewCache.size() > 1) previewCache.evictAll();
+-            if (dngBitmapCache.size() > 1) dngBitmapCache.evictAll();
+-        }
+-    }
+-
+-    public void clearPreviewCaches() {
+-        previewCache.evictAll();
+-        dimsCache.evictAll();
+-        // Keep dngBitmapCache for swipe-back; it will be evicted on trim or recycle
+-    }
+-
+-    public void clearDngCache() {
+-        dngBitmapCache.evictAll();
+-    }
+-
+     private boolean inBounds(int position) { return position >= 0 && position < galleryItemList.size(); }
+
+     public static class Holder extends RecyclerView.ViewHolder {
+         public final CustomSSIV ssiv;
++        private Target<Bitmap> rawTarget;
+         Holder(CustomSSIV ssiv) { super(ssiv); this.ssiv = ssiv; }
+         public CustomSSIV getSsiv() { return ssiv; }
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/gallery/binding/CustomBinding.java b/app/src/main/java/com/particlesdevs/photoncamera/gallery/binding/CustomBinding.java
+index 187bd97217dd9b18094fd61b5b59bc11085ee23c..95c9ed825284c9f3ab873647a96a09fdd4706b35 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/gallery/binding/CustomBinding.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/gallery/binding/CustomBinding.java
+@@ -23,8 +23,6 @@ public class CustomBinding {
+      */
+     @BindingAdapter("bindHistogram")
+     public static void updateHistogram(Histogram histogram, Histogram.HistogramModel model) {
+-        // null clears the view: keeping the previous image's model would show
+-        // a histogram belonging to a different photo.
+         histogram.setHistogramModel(model);
+     }
+
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/gallery/files/GalleryFileOperations.java b/app/src/main/java/com/particlesdevs/photoncamera/gallery/files/GalleryFileOperations.java
+index fbfce6a6206526edc0166bae6851d9c4c7d0d8e3..849cd4efb35180c8ded7d479cdf0c693c94005f9 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/gallery/files/GalleryFileOperations.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/gallery/files/GalleryFileOperations.java
+@@ -23,6 +23,8 @@ import java.net.URLConnection;
+ import java.util.ArrayList;
+ import java.util.Comparator;
+ import java.util.List;
++import java.util.Map;
++import java.util.HashMap;
+ import java.util.concurrent.TimeUnit;
+ import java.util.stream.Collectors;
+
+@@ -32,87 +34,21 @@ import java.util.stream.Collectors;
+ public class GalleryFileOperations {
+     public static final int REQUEST_PERM_DELETE = 1010;
+     private static final String[] INCLUDED_IMAGE_FOLDERS = new String[]{"%DCIM/PhotonCamera/%", "%DCIM/PhotonCamera/Raw/%", "%DCIM/Camera/%"};
+-    private static final ArrayList<String> SELECTED_FOLDERS_IDS = new ArrayList<>();
+-    private static final ArrayList<ImagesFolder> ALL_FOLDERS = new ArrayList<>();
+-    private static final ArrayList<ImagesFolder> SELECTED_FOLDERS = new ArrayList<>();
+-
+-    public static ArrayList<ImagesFolder> getSelectedFolders() {
+-        return SELECTED_FOLDERS;
+-    }
+-
+-    public static ArrayList<ImagesFolder> _fetchSelectedFolders(ContentResolver contentResolver) {
+-        FindAllFoldersWithImages(contentResolver);
+-        SELECTED_FOLDERS_IDS.clear();
+-        SELECTED_FOLDERS.clear();
++    public static List<ImagesFolder> fetchSelectedFolders(ContentResolver resolver) {
++        List<ImagesFolder> folders = FindAllFoldersWithImages(resolver);
++        List<String> selectedIds = new ArrayList<>();
+         try {
+-            SELECTED_FOLDERS_IDS.addAll(PreferenceKeys.getStringSet(PreferenceKeys.Key.FOLDERS_LIST));
++            selectedIds.addAll(PreferenceKeys.getStringSet(PreferenceKeys.Key.FOLDERS_LIST));
+         } catch (Exception e) {
+-            Log.d("GalleryFileOperations", "Warning: failed fetching selected folders from shared preferences " + Log.getStackTraceString(e));
++            Log.d("GalleryFileOperations", "Could not read selected folders: " + e);
+         }
+-        if (SELECTED_FOLDERS_IDS.isEmpty()) {
+-            SELECTED_FOLDERS_IDS.add("Camera"); //in case the user has not selected any folder
+-            SELECTED_FOLDERS_IDS.add("Raw");
++        if (selectedIds.isEmpty()) {
++            selectedIds.add("Camera");
++            selectedIds.add("Raw");
+         }
+-        SELECTED_FOLDERS_IDS.forEach(s -> ALL_FOLDERS.forEach(imagesFolder -> {
+-            if (String.valueOf(imagesFolder.folderId).equals(s) || imagesFolder.folderName.equals(s)) {
+-                SELECTED_FOLDERS.add(imagesFolder);
+-            }
+-        }));
+-        SELECTED_FOLDERS.sort(Comparator.comparing(o -> o.folderName));
+-        return SELECTED_FOLDERS;
+-    }
+-
+-    public static List<ImageFile> extractAllSelectedImages() {
+-        ArrayList<ImageFile> imageFiles = new ArrayList<>();
+-        SELECTED_FOLDERS.forEach(imagesFolder -> imageFiles.addAll(imagesFolder.getAllImageFiles()));
+-/*
+-        ArrayList<ImageFile> images = new ArrayList<>();
+-        String[] projection = new String[]{MediaStore.MediaColumns.DATA,MediaStore.Images.Media._ID, MediaStore.Images.Media.DISPLAY_NAME, MediaStore.Images.Media.DATE_ADDED, MediaStore.Images.Media.SIZE};
+-
+-        String selectionColumn = Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q ? MediaStore.Images.Media.BUCKET_ID : MediaStore.Images.Media.DATA;
+-        String selection = "";
+-        for (int i = 0; i < selectedFolders.size(); i++) {
+-            if (i == selectedFolders.size() - 1)
+-                selection = selection.concat(selectionColumn).concat(" like ? ");
+-            else
+-                selection = selection.concat(selectionColumn).concat(" like ? OR ");
+-        }
+-        //String selection = selectionColumn + " like ? OR " + selectionColumn + " like ? OR " + selectionColumn + " like ?";
+-        String[] selectionArgs = selectedFolders.toArray(new String[]{});
+-
+-        String sortOrder = MediaStore.Images.Media.DATE_ADDED + " DESC";
+-        final Cursor cursor = contentResolver.query(
+-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+-                projection,
+-                selection,
+-                selectionArgs,
+-                sortOrder);
+-
+-        if (cursor != null) {
+-
+-            int idColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID);
+-            int dateModifiedColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED);
+-            int displayNameColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME);
+-            int sizeColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE);
+-            int dataColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATA);
+-
+-
+-            while (cursor.moveToNext()) {
+-                long id = cursor.getLong(idColumn);
+-                Uri contentUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id);
+-                String displayName = cursor.getString(displayNameColumn);
+-                long dateModified = TimeUnit.SECONDS.toMillis(cursor.getLong(dateModifiedColumn));
+-                long size = cursor.getLong(sizeColumn);
+-                String absolutePath=cursor.getString(dataColumn);
+-
+-                ImageFile image = new ImageFile(id, contentUri, displayName, dateModified, size,absolutePath);
+-                images.add(image);
+-            }
+-            cursor.close();
+-        }
+-*/
+-        imageFiles.sort(Comparator.comparingLong(value -> -value.getLastModified()));
+-        return imageFiles;
++        folders.removeIf(folder -> !selectedIds.contains(String.valueOf(folder.folderId))
++                && !selectedIds.contains(folder.folderName));
++        return folders;
+     }
+
+     @Nullable
+@@ -220,9 +156,7 @@ public class GalleryFileOperations {
+
+     public static ArrayList<ImagesFolder> FindAllFoldersWithImages(@NonNull ContentResolver contentResolver) {
+
+-        ALL_FOLDERS.clear();
+-        boolean is_folder_already_added = false;
+-        int position = 0;
++        Map<String, ImagesFolder> byName = new HashMap<>();
+         int column_index_data, column_bucket_name,column_bucket_id,column_id,column_date_modified,column_display_name,column_size;
+         Uri uri;
+         uri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+@@ -230,72 +164,47 @@ public class GalleryFileOperations {
+         String[] projection = {MediaStore.MediaColumns.DATA, MediaStore.Images.Media.BUCKET_DISPLAY_NAME, MediaStore.Images.Media.BUCKET_ID,MediaStore.Images.Media._ID, MediaStore.Images.Media.DISPLAY_NAME, MediaStore.Images.Media.DATE_ADDED, MediaStore.Images.Media.SIZE};
+
+         final String orderBy = MediaStore.Images.Media.DATE_TAKEN;
+-        final Cursor cursor = contentResolver.query(uri, projection, null, null, orderBy + " DESC");
+-        if (cursor != null) {
+-            column_index_data = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATA);
+-            column_bucket_name = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME);
+-            column_bucket_id = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_ID);
+-            column_id = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID);
+-            column_date_modified = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED);
+-            column_display_name = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME);
+-            column_size = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE);
+-
+-            while (cursor.moveToNext()) {
+-                long id = cursor.getLong(column_id);
+-                String displayName = cursor.getString(column_display_name);
+-                Uri contentUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id);
+-                long dateModified = TimeUnit.SECONDS.toMillis(cursor.getLong(column_date_modified));
+-                long size = cursor.getLong(column_size);
+-                String absolutePathOfImage = cursor.getString(column_index_data);
+-                long bucketId = cursor.getLong(column_bucket_id);
+-                String bucketName = cursor.getString(column_bucket_name);
+-
+-
+-//                Log.i("Path", absolutePathOfImage);
+-//                Log.i("Folder", bucketName);
+-//                Log.i("FolderID", String.valueOf(bucketId));
+-                if (bucketName == null) {
+-                    continue;
+-                }
+-                for (int i = 0; i < ALL_FOLDERS.size(); i++) {
+-                    String fname = ALL_FOLDERS.get(i).getFolderName();
+-                    if (fname == null){
+-                        ALL_FOLDERS.remove(i);
+-                        i--;
+-                        continue;
+-                    }
+-
+-                    if (fname.equals(bucketName)) {
+-                        is_folder_already_added = true;
+-                        position = i;
+-                        break;
+-                    } else {
+-                        is_folder_already_added = false;
++        try (Cursor cursor = contentResolver.query(uri, projection, null, null, orderBy + " DESC")) {
++            if (cursor != null) {
++                column_index_data = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATA);
++                column_bucket_name = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME);
++                column_bucket_id = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_ID);
++                column_id = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID);
++                column_date_modified = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED);
++                column_display_name = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME);
++                column_size = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE);
++
++                while (cursor.moveToNext()) {
++                    long id = cursor.getLong(column_id);
++                    String displayName = cursor.getString(column_display_name);
++                    Uri contentUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id);
++                    long dateModified = TimeUnit.SECONDS.toMillis(cursor.getLong(column_date_modified));
++                    long size = cursor.getLong(column_size);
++                    String absolutePathOfImage = cursor.getString(column_index_data);
++                    long bucketId = cursor.getLong(column_bucket_id);
++                    String bucketName = cursor.getString(column_bucket_name);
++
++                    if (bucketName == null || displayName == null) continue;
++                    ImagesFolder folder = byName.get(bucketName);
++                    if (folder == null) {
++                        folder = new ImagesFolder();
++                        folder.folderName = bucketName;
++                        folder.folderId = bucketId;
++                        folder.imageFiles = new ArrayList<>();
++                        byName.put(bucketName, folder);
+                     }
+-                }
+-
+-                if (is_folder_already_added) {
+-                    ALL_FOLDERS.get(position).getAllImageFiles().add(new ImageFile(id, contentUri, displayName, dateModified, size, absolutePathOfImage));
+-                } else {
+-                    ArrayList<ImageFile> imageFileList = new ArrayList<>();
+-                    imageFileList.add(new ImageFile(id, contentUri, displayName, dateModified, size, absolutePathOfImage));
+-
+-                    ImagesFolder newFolder = new ImagesFolder();
+-                    newFolder.setFolderName(bucketName);
+-                    newFolder.setFolderId(bucketId);
+-                    newFolder.setAllImageFiles(imageFileList);
+-                    ALL_FOLDERS.add(newFolder);
++                    folder.imageFiles.add(new ImageFile(id, contentUri, displayName, dateModified, size, absolutePathOfImage));
+                 }
+             }
+-            cursor.close();
+         }
++        ArrayList<ImagesFolder> folders = new ArrayList<>(byName.values());
+         //find latest image:
+-        ALL_FOLDERS.forEach(imagesFolder -> {
++        folders.forEach(imagesFolder -> {
+             imagesFolder.getAllImageFiles().sort(Comparator.comparingLong(value -> -value.getLastModified()));
+             imagesFolder.topImage = imagesFolder.getAllImageFiles().get(0);
+         });
+-        ALL_FOLDERS.sort(Comparator.comparing(o -> o.folderName));
+-        return ALL_FOLDERS;
++        folders.sort(Comparator.comparing(o -> o.folderName));
++        return folders;
+     }
+
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/gallery/helper/Constants.java b/app/src/main/java/com/particlesdevs/photoncamera/gallery/helper/Constants.java
+index 2427ff56b64e8fe097e1dc2de37cedda31898861..5a88d2e64a6b9e30431638445a7dae1152858304 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/gallery/helper/Constants.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/gallery/helper/Constants.java
+@@ -7,6 +7,8 @@ public class Constants {
+     public static final String IMAGE_POSITION_KEY = "imagePositon";
+     public static final String IMAGE1_KEY = "image1";
+     public static final String IMAGE2_KEY = "image2";
++    public static final String CAMERA_THUMB_URI = "cameraThumbUri";
++    public static final String CAMERA_THUMB_CAPTION = "cameraThumbCaption";
+     public static final String EXTERNAL_URI_KEY = "externalUri";
+     public static final int DOUBLE_TAP_ZOOM_DURATION_MS = 200;
+
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/gallery/helper/DngTags.java b/app/src/main/java/com/particlesdevs/photoncamera/gallery/helper/DngTags.java
+index cc3753a609941224ff72a2aafaad2de4445da438..ad9a6c6be5e02f7089b14f22735006f656dd8230 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/gallery/helper/DngTags.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/gallery/helper/DngTags.java
+@@ -26,7 +26,7 @@ import java.nio.charset.StandardCharsets;
+ public final class DngTags {
+     public static final int ORIENTATION_NORMAL = 1;
+
+-    private static final int IMAGE_WIDTH = 0x0100, IMAGE_LENGTH = 0x0101, MAKE = 0x010F,
++    private static final int IMAGE_WIDTH = 0x0100, IMAGE_LENGTH = 0x0101, DESCRIPTION = 0x010E, MAKE = 0x010F,
+             MODEL = 0x0110, ORIENTATION = 0x0112, DATE_TIME = 0x0132, SUB_IFDS = 0x014A,
+             EXPOSURE_TIME = 0x829A, F_NUMBER = 0x829D, EXIF_IFD = 0x8769, ISO = 0x8827,
+             FOCAL_LENGTH = 0x920A;
+@@ -38,7 +38,7 @@ public final class DngTags {
+
+     public int orientation = ORIENTATION_NORMAL;
+     /** As ExifInterface.getAttribute returns them; null when absent. */
+-    public String make, model, dateTime, exposureTime, fNumber, iso, focalLength;
++    public String make, model, description, dateTime, exposureTime, fNumber, iso, focalLength;
+     /** The largest image the file holds; 0 when unknown. */
+     public int width, height;
+
+@@ -121,6 +121,16 @@ public final class DngTags {
+                 exif = null;
+             }
+         }
++        // Read only the requested tag. A Leica profile or a RAW strip can be many megabytes.
++        Entry text = pick(first, exif, DESCRIPTION);
++        if (text != null && (text.type == ASCII || text.type == BYTE || text.type == UNDEFINED)
++                && text.count > 0 && text.count <= 65536) {
++            try {
++                tags.description = ExifDescriptionDecoder.decode(in.at(text.valueAt, text.count).array());
++            } catch (IOException damaged) {
++                // A malformed optional description must not hide the other fields.
++            }
++        }
+         tags.exposureTime = in.decimal(pick(first, exif, EXPOSURE_TIME));
+         tags.fNumber = in.decimal(pick(first, exif, F_NUMBER));
+         tags.focalLength = in.fraction(pick(first, exif, FOCAL_LENGTH));
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/gallery/helper/ExifDescriptionDecoder.java b/app/src/main/java/com/particlesdevs/photoncamera/gallery/helper/ExifDescriptionDecoder.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7ba9c5ac6a7f8e6af9d1c9e73620502bfb7c4669
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/gallery/helper/ExifDescriptionDecoder.java
+@@ -0,0 +1,55 @@
++package com.particlesdevs.photoncamera.gallery.helper;
++
++import java.nio.charset.StandardCharsets;
++
++/**
++ * Decodes a raw EXIF string attribute (e.g. {@code ImageDescription}) into a
++ * display string.
++ *
++ * <p>{@link androidx.exifinterface.media.ExifInterface#getAttribute} sanitizes
++ * ASCII values by replacing every control character (newlines included) with
++ * '?', which destroys the camera's multi-line processing-parameter dump. The
++ * gallery therefore reads {@code getAttributeBytes} and decodes the raw bytes
++ * here so the original line breaks survive.
++ */
++public final class ExifDescriptionDecoder {
++
++    /** Charset marker some writers prepend to EXIF ASCII/UNDEFINED strings. */
++    private static final byte[] ASCII_PREFIX = {'A', 'S', 'C', 'I', 'I', 0, 0, 0};
++
++    private ExifDescriptionDecoder() {
++    }
++
++    public static String decode(byte[] raw) {
++        if (raw == null || raw.length == 0) {
++            return "";
++        }
++        int start = 0;
++        int end = raw.length;
++        if (end - start >= ASCII_PREFIX.length && startsWithPrefix(raw, start)) {
++            start += ASCII_PREFIX.length;
++        }
++        for (int i = start; i < end; i++) {
++            if (raw[i] == 0) {
++                end = i;
++                break;
++            }
++        }
++        if (end <= start) {
++            return "";
++        }
++        return new String(raw, start, end - start, StandardCharsets.UTF_8)
++                .replace("\r\n", "\n")
++                .replace('\r', '\n')
++                .trim();
++    }
++
++    private static boolean startsWithPrefix(byte[] raw, int offset) {
++        for (int i = 0; i < ASCII_PREFIX.length; i++) {
++            if (raw[offset + i] != ASCII_PREFIX[i]) {
++                return false;
++            }
++        }
++        return true;
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/gallery/helper/HdrTiledRegionDecoder.java b/app/src/main/java/com/particlesdevs/photoncamera/gallery/helper/HdrTiledRegionDecoder.java
+deleted file mode 100644
+index 137faa808412b304cffbb5820387adf83eaddd5a..0000000000000000000000000000000000000000
+--- a/app/src/main/java/com/particlesdevs/photoncamera/gallery/helper/HdrTiledRegionDecoder.java
++++ /dev/null
+@@ -1,138 +0,0 @@
+-package com.particlesdevs.photoncamera.gallery.helper;
+-
+-import android.content.Context;
+-import android.graphics.Bitmap;
+-import android.graphics.BitmapFactory;
+-import android.graphics.ImageDecoder;
+-import android.graphics.Point;
+-import android.graphics.Rect;
+-import android.net.Uri;
+-import android.os.Build;
+-
+-import java.io.IOException;
+-
+-import com.davemorrissey.labs.subscaleview.decoder.ImageRegionDecoder;
+-
+-import java.io.InputStream;
+-
+-/**
+- * Tiled decoder for Ultra HDR that preserves gainmap per tile via ImageDecoder (API 31+).
+- * Keeps sWidth = native dimensions, so SSIV pan range is full image (no keyhole) and memory is O(viewport).
+- * Reuses a single ImageDecoder.Source for the lifetime of the decoder so tile decode is fast (no per-tile
+- * header re-parse), matching SDR's Swipe smoothness. For SDR/pre-S fallback uses a SOFTWARE allocator.
+- */
+-public class HdrTiledRegionDecoder implements ImageRegionDecoder {
+-
+-    private Context context;
+-    private Uri uri;
+-    private Point dimensions;
+-    private ImageDecoder.Source source;
+-    private final boolean useHardware;
+-
+-    public HdrTiledRegionDecoder() {
+-        this(true);
+-    }
+-
+-    public HdrTiledRegionDecoder(boolean useHardware) {
+-        this.useHardware = useHardware;
+-    }
+-
+-    @Override
+-    public Point init(Context context, Uri uri) throws Exception {
+-        this.context = context.getApplicationContext();
+-        this.uri = uri;
+-        try (InputStream is = context.getContentResolver().openInputStream(uri)) {
+-            if (is == null) throw new IOException("openInputStream null");
+-            BitmapFactory.Options opts = new BitmapFactory.Options();
+-            opts.inJustDecodeBounds = true;
+-            BitmapFactory.decodeStream(is, null, opts);
+-            if (opts.outWidth <= 0 || opts.outHeight <= 0) throw new IOException("invalid bounds");
+-            // Return stored dimensions unrotated – let SSIV ORIENTATION_USE_EXIF + ImageDecoder auto-rotate handle it.
+-            // (Swapping here caused double-swap -> 3:4 displayed as 4:3 stretched.)
+-            dimensions = new Point(opts.outWidth, opts.outHeight);
+-        }
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+-            source = ImageDecoder.createSource(context.getContentResolver(), uri);
+-        }
+-        return dimensions;
+-    }
+-
+-    @Override
+-    public Bitmap decodeRegion(Rect sRect, int sampleSize) {
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+-            try {
+-                ImageDecoder.Source src = source != null ? source
+-                        : ImageDecoder.createSource(context.getContentResolver(), uri);
+-                return ImageDecoder.decodeBitmap(src, (decoder, info, source2) -> {
+-                    decoder.setCrop(sRect);
+-                    if (sampleSize > 1) {
+-                        int tw = Math.max(1, sRect.width() / sampleSize);
+-                        int th = Math.max(1, sRect.height() / sampleSize);
+-                        decoder.setTargetSize(tw, th);
+-                    }
+-                    decoder.setAllocator(useHardware ? ImageDecoder.ALLOCATOR_HARDWARE : ImageDecoder.ALLOCATOR_SOFTWARE);
+-                    decoder.setUnpremultipliedRequired(false);
+-                });
+-            } catch (Exception e) {
+-                return fallbackDecode(sRect, sampleSize);
+-            }
+-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+-            try {
+-                ImageDecoder.Source src = source != null ? source
+-                        : ImageDecoder.createSource(context.getContentResolver(), uri);
+-                return ImageDecoder.decodeBitmap(src, (decoder, info, source2) -> {
+-                    // Pre-S setCrop(Rect) not available: decode sampled then crop manually.
+-                    if (sampleSize > 1) {
+-                        decoder.setTargetSize(info.getSize().getWidth() / sampleSize, info.getSize().getHeight() / sampleSize);
+-                    }
+-                    decoder.setAllocator(useHardware ? ImageDecoder.ALLOCATOR_HARDWARE : ImageDecoder.ALLOCATOR_SOFTWARE);
+-                    decoder.setUnpremultipliedRequired(false);
+-                });
+-            } catch (Exception e) {
+-                return fallbackDecode(sRect, sampleSize);
+-            }
+-        } else {
+-            return fallbackDecode(sRect, sampleSize);
+-        }
+-    }
+-
+-    private Bitmap fallbackDecode(Rect sRect, int sampleSize) {
+-        try (InputStream is = context.getContentResolver().openInputStream(uri)) {
+-            if (is == null) return null;
+-            BitmapFactory.Options opts = new BitmapFactory.Options();
+-            opts.inSampleSize = sampleSize;
+-            opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+-            Bitmap full = BitmapFactory.decodeStream(is, null, opts);
+-            if (full == null) return null;
+-            // Crop to sRect scaled by sampleSize.
+-            int sample = Math.max(1, sampleSize);
+-            int left = sRect.left / sample;
+-            int top = sRect.top / sample;
+-            int w = sRect.width() / sample;
+-            int h = sRect.height() / sample;
+-            left = Math.max(0, Math.min(left, full.getWidth() - 1));
+-            top = Math.max(0, Math.min(top, full.getHeight() - 1));
+-            w = Math.min(w, full.getWidth() - left);
+-            h = Math.min(h, full.getHeight() - top);
+-            if (w <= 0 || h <= 0) return full;
+-            Bitmap cropped = Bitmap.createBitmap(full, left, top, w, h);
+-            if (cropped != full) full.recycle();
+-            return cropped;
+-        } catch (Exception e) {
+-            return null;
+-        }
+-    }
+-
+-    @Override
+-    public boolean isReady() {
+-        return dimensions != null && uri != null;
+-    }
+-
+-    @Override
+-    public void recycle() {
+-        dimensions = null;
+-        uri = null;
+-        context = null;
+-        source = null;
+-    }
+-}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/gallery/model/ExifDialogModel.java b/app/src/main/java/com/particlesdevs/photoncamera/gallery/model/ExifDialogModel.java
+index 823f9d652903c858fd1b4d62b62c442d98a5e320..70feb73f788164f2568f1161fe5b3615515ecee3 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/gallery/model/ExifDialogModel.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/gallery/model/ExifDialogModel.java
+@@ -21,15 +21,18 @@ public class ExifDialogModel extends BaseObservable {
+     private String fnum;
+     private String focal;
+     private String file_size;
++    private String description;
+     private String miniText;
+     private Histogram.HistogramModel histogramModel;
+
++    @Bindable
+     public String getMiniText() {
+         return miniText;
+     }
+
+     public void setMiniText(String miniText) {
+         this.miniText = miniText;
++        notifyPropertyChanged(BR.miniText);
+     }
+
+     public String getTitle() {
+@@ -112,6 +115,14 @@ public class ExifDialogModel extends BaseObservable {
+         this.focal = focal;
+     }
+
++    public String getDescription() {
++        return description;
++    }
++
++    public void setDescription(String description) {
++        this.description = description;
++    }
++
+     @Bindable
+     public Histogram.HistogramModel getHistogramModel() {
+         return histogramModel;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/gallery/ui/GalleryActivity.java b/app/src/main/java/com/particlesdevs/photoncamera/gallery/ui/GalleryActivity.java
+index 8f5776bf495d9b4223cfebae33f1f4b4cd673ba8..a18ad7360cc1d70279afa681aa6818b4e2923344 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/gallery/ui/GalleryActivity.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/gallery/ui/GalleryActivity.java
+@@ -63,19 +63,13 @@ public class GalleryActivity extends BaseActivity {
+         }
+
+         getDelegate().setLocalNightMode(PreferenceKeys.getThemeValue());
+-        activityGalleryBinding = DataBindingUtil.setContentView(this, R.layout.activity_gallery);
+         viewModel = new ViewModelProvider(this).get(GalleryViewModel.class);
+-        
+-        // Check if this is a VIEW or REVIEW intent from another app (like HedgeCam2)
+         String action = intent.getAction();
+-        if ((Intent.ACTION_VIEW.equals(action) || Constants.ACTION_REVIEW.equals(action)) 
+-                && intent.getData() != null) {
+-            handleExternalViewIntent(intent.getData());
+-        } else {
+-            // Normal gallery mode - show all media
+-            viewModel.fetchAllMedia();
+-            viewModel.setCurrentFolderImages(viewModel.getAllSelectedImageFolder().getValue());
+-        }
++        boolean openExternalImage = (Intent.ACTION_VIEW.equals(action) || Constants.ACTION_REVIEW.equals(action))
++                && intent.getData() != null;
++        if (!openExternalImage) viewModel.loadInitialMedia();
++        activityGalleryBinding = DataBindingUtil.setContentView(this, R.layout.activity_gallery);
++        if (openExternalImage) handleExternalViewIntent(intent.getData());
+     }
+     
+     /**
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/gallery/ui/fragments/ImageViewerFragment.java b/app/src/main/java/com/particlesdevs/photoncamera/gallery/ui/fragments/ImageViewerFragment.java
+index 4332720a7c307248fe5a7d7fd4c81556d86e4d17..0d9a941a496432be81d273f57ee29735fc0a788d 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/gallery/ui/fragments/ImageViewerFragment.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/gallery/ui/fragments/ImageViewerFragment.java
+@@ -1,6 +1,11 @@
+ package com.particlesdevs.photoncamera.gallery.ui.fragments;
+
+ import android.app.Activity;
++import android.animation.Animator;
++import android.animation.AnimatorListenerAdapter;
++import android.animation.TimeInterpolator;
++import android.animation.ValueAnimator;
++import android.content.Context;
+ import android.content.Intent;
+ import android.graphics.Bitmap;
+ import android.graphics.Matrix;
+@@ -18,10 +23,12 @@ import android.view.LayoutInflater;
+ import android.view.View;
+ import android.view.ViewGroup;
+ import android.webkit.MimeTypeMap;
++import android.widget.ImageView;
+ import android.widget.Toast;
+
+ import androidx.annotation.NonNull;
+ import androidx.annotation.Nullable;
++import androidx.core.view.OneShotPreDrawListener;
+ import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+ import com.particlesdevs.photoncamera.util.BlurSupport;
+ import androidx.databinding.DataBindingUtil;
+@@ -32,10 +39,15 @@ import androidx.navigation.Navigation;
+ import androidx.navigation.fragment.NavHostFragment;
+ import androidx.recyclerview.widget.LinearLayoutManager;
+ import androidx.recyclerview.widget.RecyclerView;
++import androidx.transition.ChangeBounds;
++import androidx.transition.TransitionManager;
+ import androidx.viewpager2.widget.ViewPager2;
+
++import com.bumptech.glide.Glide;
++import com.bumptech.glide.RequestManager;
+ import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView;
+ import com.particlesdevs.photoncamera.R;
++import com.particlesdevs.photoncamera.circularbarlib.util.Motion;
+ import com.particlesdevs.photoncamera.databinding.FragmentGalleryImageViewerBinding;
+ import com.particlesdevs.photoncamera.gallery.adapters.ImageAdapter;
+ import com.particlesdevs.photoncamera.gallery.adapters.ImageGridAdapter;
+@@ -70,6 +82,13 @@ public class ImageViewerFragment extends Fragment implements ImageAdapter.HdrSta
+     private NavController navController;
+     private FragmentGalleryImageViewerBinding fragmentGalleryImageViewerBinding;
+     private boolean isExifVisible;
++    /** Whether the scrollable EXIF description inside the panel is expanded. */
++    private boolean isDescriptionExpanded;
++    /**
++     * Clock animating alongside the panel's bounds toggle so the backdrop
++     * snapshot can be recaptured while the panel grows or shrinks.
++     */
++    private ValueAnimator descriptionBlurClock;
+     /** Blur radius applied to the EXIF panel backdrop, in dp. */
+     private static final float EXIF_BLUR_RADIUS_DP = 32f;
+     /** 40% dark scrim blended into the backdrop for text legibility. */
+@@ -146,12 +165,21 @@ public class ImageViewerFragment extends Fragment implements ImageAdapter.HdrSta
+         }
+         @Override public void onTouched(int id) {}
+     };
++    private Uri launchPreviewUri;
++    private GalleryItem captionItem;
++    private RequestManager imageRequests;
+     private int indexToDelete = -1;
+     private GalleryViewModel viewModel;
+     private ViewPager2.OnPageChangeCallback pageCallback;
+-    // Deferred EXIF refresh after swipes: must be cancellable so it never
+-    // fires on a detached fragment (requireContext() would throw).
+-    private final Runnable exifUpdateRunnable = this::updateExif;
++    // Wait for a swipe to settle before starting histogram analysis.
++    private final Runnable histogramUpdate = () -> {
++        if (!isAdded() || getView() == null || viewPager == null
++                || !Boolean.TRUE.equals(fragmentGalleryImageViewerBinding.getExifDialogVisible())) return;
++        int position = viewPager.getCurrentItem();
++        if (galleryItems != null && position < galleryItems.size()) {
++            exifDialogViewModel.updateHistogramView((ImageFile) galleryItems.get(position).getFile());
++        }
++    };
+
+     @Override
+     public void onCreate(@Nullable Bundle savedInstanceState) {
+@@ -188,11 +216,20 @@ public class ImageViewerFragment extends Fragment implements ImageAdapter.HdrSta
+
+     @Override
+     public void onDestroyView() {
++        clearLaunchPreview();
++        captionItem = null;
++        if (viewPager != null && pageCallback != null) {
++            viewPager.unregisterOnPageChangeCallback(pageCallback);
++            pageCallback = null;
++        }
+         super.onDestroyView();
+-        // The deferred EXIF runnable must not outlive the view: it touches
+-        // requireContext() and would crash on a detached fragment.
+         if (viewPager != null) {
+-            viewPager.removeCallbacks(exifUpdateRunnable);
++            viewPager.removeCallbacks(histogramUpdate);
++        }
++        if (descriptionBlurClock != null) {
++            ValueAnimator clock = descriptionBlurClock;
++            descriptionBlurClock = null;
++            clock.cancel();
+         }
+         exifBlurHandler.removeCallbacks(exifBlurShowRunnable);
+         exifBlurHandler.removeCallbacks(exifBlurSettleRunnable);
+@@ -202,11 +239,6 @@ public class ImageViewerFragment extends Fragment implements ImageAdapter.HdrSta
+     @Override
+     public void onDestroy() {
+         super.onDestroy();
+-        if (viewPager != null && pageCallback != null) {
+-            viewPager.unregisterOnPageChangeCallback(pageCallback);
+-        }
+-        if (adapter != null) adapter.clearPreviewCaches();
+-        getParentFragmentManager().beginTransaction().remove((Fragment) ImageViewerFragment.this).commitAllowingStateLoss();
+         fragmentGalleryImageViewerBinding = null;
+     }
+
+@@ -227,21 +259,72 @@ public class ImageViewerFragment extends Fragment implements ImageAdapter.HdrSta
+                         scheduleExifBlurShow();
+                     }
+                 });
++        imageRequests = Glide.with(this);
++        if (!isCompareMode() && requireActivity().getIntent().getBooleanExtra("CameraFragment", false)) {
++            Intent intent = requireActivity().getIntent();
++            launchPreviewUri = androidx.core.content.IntentCompat.getParcelableExtra(
++                    intent, Constants.CAMERA_THUMB_URI, Uri.class);
++            String caption = intent.getStringExtra(Constants.CAMERA_THUMB_CAPTION);
++            intent.removeExtra(Constants.CAMERA_THUMB_URI);
++            intent.removeExtra(Constants.CAMERA_THUMB_CAPTION);
++            if (launchPreviewUri != null) {
++                exifDialogViewModel.getExifDataModel().setMiniText(caption);
++                fragmentGalleryImageViewerBinding.setMiniExifVisible(true);
++                fragmentGalleryImageViewerBinding.executePendingBindings();
++                ImageView preview = fragmentGalleryImageViewerBinding.launchPreview;
++                preview.setVisibility(View.VISIBLE);
++                // Reuse the camera button's active Glide resource while the folder scan runs.
++                imageRequests.asBitmap().load(launchPreviewUri).override(200).dontTransform()
++                        .onlyRetrieveFromCache(true).into(preview);
++            }
++        }
+         viewModel.getCurrentFolderImages().observe(getViewLifecycleOwner(),this::initImageAdapter);
+     }
+
++    private void clearLaunchPreview() {
++        if (launchPreviewUri == null) return;
++        launchPreviewUri = null;
++        ImageView preview = fragmentGalleryImageViewerBinding.launchPreview;
++        preview.setVisibility(View.GONE);
++        imageRequests.clear(preview);
++    }
++
+     private void initImageAdapter(List<GalleryItem> galleryItems) {
+         if (galleryItems != null) {
+             this.galleryItems = galleryItems;
+             if (seek_position >= galleryItems.size()) seek_position = Math.max(0, galleryItems.size()-1);
+             if (seek_position < 0) seek_position = 0;
++            if (launchPreviewUri != null) {
++                GalleryItem first = galleryItems.isEmpty() ? null : galleryItems.get(seek_position);
++                if (first == null || !(launchPreviewUri.equals(first.getFile().getFileUri())
++                        || ("file".equals(launchPreviewUri.getScheme())
++                        && launchPreviewUri.getPath() != null
++                        && launchPreviewUri.getPath().equals(first.getFile().getAbsolutePath())))) {
++                    clearLaunchPreview();
++                    exifDialogViewModel.getExifDataModel().setMiniText(null);
++                } else if (exifDialogViewModel.getExifDataModel().getMiniText() != null) {
++                    captionItem = first;
++                }
++            }
+             adapter = new ImageAdapter(this.galleryItems);
+-            adapter.setAppContext(requireContext().getApplicationContext());
++            adapter.setImageLoader(requireContext(), imageRequests);
+             adapter.setImageViewClickListener(ImageViewerFragment.this::onImageViewClicked);
+             adapter.setHdrStateListener(this);
+             if (ssivListener != null) adapter.setSsivListener(ssivListener);
+             adapter.setImageEventListener(new SubsamplingScaleImageView.DefaultOnImageEventListener() {
+                 @Override public void onReady() {
++                    if (launchPreviewUri != null) {
++                        CustomSSIV page = getCurrentSSIV();
++                        if (page != null && page.isReady()) {
++                            // Ready can fire before the first draw. Retire the camera thumbnail
++                            // on the following frame, after this page has painted over it.
++                            OneShotPreDrawListener.add(page, () -> page.postOnAnimation(() -> {
++                                if (launchPreviewUri != null && page == getCurrentSSIV() && page.isReady()) {
++                                    clearLaunchPreview();
++                                }
++                            }));
++                        }
++                    }
+                     updateScaleText();
+                     if (isCompareMode() && ssivListener != null) ssivListener.onImageReady();
+                     // The image just became ready: (re)anchor the backdrop tracking
+@@ -255,7 +338,12 @@ public class ImageViewerFragment extends Fragment implements ImageAdapter.HdrSta
+             // Eagerly preload previews for the window so neighbor pages show a placeholder (no black).
+             adapter.preloadPreviews(seek_position);
+             linearRecyclerView.post(() -> linearRecyclerView.scrollToPosition(seek_position));
+-            viewPager.post(() -> onPageHdrSelected(seek_position));
++            viewPager.post(() -> {
++                if (getView() == null || viewPager == null || galleryItems != this.galleryItems) return;
++                onPageHdrSelected(seek_position);
++                // Position zero may be selected before the asynchronous folder result arrives.
++                if (!galleryItems.isEmpty() && captionItem == null) updateExif(true);
++            });
+         }
+     }
+
+@@ -291,7 +379,9 @@ public class ImageViewerFragment extends Fragment implements ImageAdapter.HdrSta
+         fragmentGalleryImageViewerBinding.topControlsContainer.setOnGallery(this::onGalleryButtonClick);
+         fragmentGalleryImageViewerBinding.topControlsContainer.setOnBack(this::onBack);
+         fragmentGalleryImageViewerBinding.topControlsContainer.setOnQuickCompare(this::onQuickCompare);
+-        fragmentGalleryImageViewerBinding.exifLayout.histogramView.setHistogramLoadingListener(this::isHistogramLoading);
++        fragmentGalleryImageViewerBinding.exifLayout.setDescriptionExpanded(isDescriptionExpanded);
++        updateDescriptionToggleUi();
++        fragmentGalleryImageViewerBinding.exifLayout.exifDescriptionToggle.setOnClickListener(this::onDescriptionToggleClicked);
+         fragmentGalleryImageViewerBinding.setOnclickempty(this::onEmptyViewClicked);
+     }
+
+@@ -316,12 +406,15 @@ public class ImageViewerFragment extends Fragment implements ImageAdapter.HdrSta
+         try {
+             RecyclerView rv = (RecyclerView) viewPager.getChildAt(0);
+             if (rv != null) {
++                // A photo page must be opaque on its first draw over the launch thumbnail.
++                rv.setItemAnimator(null);
+                 rv.setHasFixedSize(true);
+                 rv.setItemViewCacheSize(1);
+             }
+         } catch (Exception ignored) {}
+         pageCallback = new ViewPager2.OnPageChangeCallback() {
+             @Override public void onPageSelected(int position) {
++                if (position != seek_position) clearLaunchPreview();
+                 seek_position = position;
+                 updateScaleText();
+                 if (isCompareMode() && ssivListener != null) ssivListener.onPageSwitched();
+@@ -330,10 +423,7 @@ public class ImageViewerFragment extends Fragment implements ImageAdapter.HdrSta
+                 viewPager.setUserInputEnabled(true);
+                 // Re-arm preview preload for the new window so neighbors remain instant.
+                 if (adapter != null) adapter.preloadPreviews(position);
+-                // Defer heavy Exif/Histogram off critical swipe jank (saves ~48ms).
+-                // Re-post (not pile up) so only the settled page refreshes.
+-                viewPager.removeCallbacks(exifUpdateRunnable);
+-                viewPager.postDelayed(exifUpdateRunnable, 120);
++                updateExif(true);
+             }
+             @Override public void onPageScrollStateChanged(int state) {
+                 if (state == ViewPager2.SCROLL_STATE_IDLE && deferredReleasePos != -1) {
+@@ -385,7 +475,6 @@ public class ImageViewerFragment extends Fragment implements ImageAdapter.HdrSta
+             deferredReleasePos = -1;
+         }
+         // C: trim caches when backgrounded to drop baseline quickly on 4GB
+-        if (adapter != null) adapter.trimCaches(android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN);
+     }
+
+     private void onPageHdrSelected(int position) {
+@@ -519,6 +608,11 @@ public class ImageViewerFragment extends Fragment implements ImageAdapter.HdrSta
+     @Override public void onActivityResult(int requestCode, int resultCode, @Nullable Intent data) {
+         super.onActivityResult(requestCode, resultCode, data);
+         if (requestCode == Constants.REQUEST_EDIT_IMAGE) {
++            if (resultCode == Activity.RESULT_OK) {
++                exifDialogViewModel.invalidateAfterEdit();
++                captionItem = null;
++                updateExif();
++            }
+             if (resultCode == Activity.RESULT_OK && data != null && data.getData() != null) {
+                 String savedFilePath = data.getData().getPath();
+                 Toast.makeText(getContext(), "Saved : " + savedFilePath, Toast.LENGTH_LONG).show();
+@@ -564,6 +658,66 @@ public class ImageViewerFragment extends Fragment implements ImageAdapter.HdrSta
+         updateExif();
+     }
+
++    private void onDescriptionToggleClicked(View view) {
++        if (fragmentGalleryImageViewerBinding == null || fragmentGalleryImageViewerBinding.exifLayout == null) return;
++        View panel = fragmentGalleryImageViewerBinding.exifLayout.getRoot();
++        Context context = view.getContext();
++        isDescriptionExpanded = !isDescriptionExpanded;
++        int duration = Motion.durationMedium1(context);
++        TimeInterpolator interpolator = Motion.emphasized(context);
++        // Animate the panel's bounds so the description is revealed downwards;
++        // ChangeBounds interpolates the panel and every child below the toggle.
++        ViewGroup parent = panel.getParent() instanceof ViewGroup ? (ViewGroup) panel.getParent() : null;
++        TransitionManager.beginDelayedTransition(parent != null ? parent : (ViewGroup) panel,
++                new ChangeBounds().setDuration(duration).setInterpolator(interpolator));
++        fragmentGalleryImageViewerBinding.exifLayout.setDescriptionExpanded(isDescriptionExpanded);
++        fragmentGalleryImageViewerBinding.exifLayout.executePendingBindings();
++        startDescriptionBlurClock(panel, duration, interpolator);
++        updateDescriptionToggleUi();
++    }
++
++    /**
++     * The backdrop is a snapshot of the image behind the panel, so it has to be
++     * recaptured at the panel's current, animated size every frame -- otherwise
++     * the stale capture only stretches over the new area and the blur visibly
++     * lands after the text. A clock with the transition's duration/interpolator
++     * keeps the captures aligned with the bounds animation, then posts one last
++     * capture a frame after the panel settles.
++     */
++    private void startDescriptionBlurClock(View panel, int duration, TimeInterpolator interpolator) {
++        if (descriptionBlurClock != null) {
++            descriptionBlurClock.cancel();
++        }
++        ValueAnimator clock = ValueAnimator.ofFloat(0f, 1f).setDuration(duration);
++        clock.setInterpolator(interpolator);
++        clock.addUpdateListener(animation -> showExifBackdrop());
++        clock.addListener(new AnimatorListenerAdapter() {
++            @Override public void onAnimationEnd(Animator animation) {
++                boolean finished = descriptionBlurClock == clock;
++                if (finished) descriptionBlurClock = null;
++                if (finished && getView() != null) {
++                    panel.post(ImageViewerFragment.this::showExifBackdrop);
++                }
++            }
++        });
++        descriptionBlurClock = clock;
++        clock.start();
++    }
++
++    private void updateDescriptionToggleUi() {
++        if (fragmentGalleryImageViewerBinding == null || fragmentGalleryImageViewerBinding.exifLayout == null) return;
++        ImageView toggle = fragmentGalleryImageViewerBinding.exifLayout.exifDescriptionToggle;
++        if (toggle == null) return;
++        Context context = toggle.getContext();
++        toggle.animate()
++                .rotation(isDescriptionExpanded ? 0f : 180f)
++                .setDuration(Motion.durationShort4(context))
++                .setInterpolator(Motion.emphasized(context))
++                .start();
++        toggle.setContentDescription(context.getString(isDescriptionExpanded
++                ? R.string.exif_hide_description : R.string.exif_show_description));
++    }
++
+     private void onImageViewClicked(View view) {
+         if (isCompareMode()) {
+             onExifButtonClick(null);
+@@ -611,15 +765,31 @@ public class ImageViewerFragment extends Fragment implements ImageAdapter.HdrSta
+     public void resetScaleText() { if (fragmentGalleryImageViewerBinding!=null) fragmentGalleryImageViewerBinding.setScale(""); }
+
+     private void updateExif() {
+-        // May run from a delayed post after navigation; never touch
+-        // requireContext() when detached.
+-        if (!isAdded() || viewPager == null) return;
++        updateExif(false);
++    }
++
++    private void updateExif(boolean pageChanged) {
++        if (!isAdded() || getView() == null || viewPager == null) return;
++        if (pageChanged) exifDialogViewModel.invalidatePendingHistogram();
+         int position = viewPager.getCurrentItem();
+         if (galleryItems != null && !galleryItems.isEmpty() && position < galleryItems.size()) {
+             GalleryItem galleryItem = galleryItems.get(position);
+-            exifDialogViewModel.updateModel(requireContext().getContentResolver(), galleryItem.getFile());
+-            if (fragmentGalleryImageViewerBinding.getExifDialogVisible()) {
+-                exifDialogViewModel.updateHistogramView((ImageFile) galleryItem.getFile());
++            if (captionItem != galleryItem) {
++                captionItem = galleryItem;
++                fragmentGalleryImageViewerBinding.exifLayout.exifDescriptionScroll.scrollTo(0, 0);
++                exifDialogViewModel.getExifDataModel().setDescription(null);
++                exifDialogViewModel.getExifDataModel().setMiniText(galleryItem.getFile().getDisplayName());
++            }
++            CustomSSIV page = getCurrentSSIV();
++            android.graphics.Point dimensions = page != null && page.isReady()
++                    ? new android.graphics.Point(page.getSWidth(), page.getSHeight()) : null;
++            exifDialogViewModel.updateModel(requireContext().getContentResolver(), galleryItem, dimensions);
++            exifDialogViewModel.preloadNeighbors(position > 0 ? galleryItems.get(position - 1) : null,
++                    position + 1 < galleryItems.size() ? galleryItems.get(position + 1) : null);
++            viewPager.removeCallbacks(histogramUpdate);
++            if (Boolean.TRUE.equals(fragmentGalleryImageViewerBinding.getExifDialogVisible())) {
++                if (pageChanged) viewPager.postDelayed(histogramUpdate, 120);
++                else histogramUpdate.run();
+             }
+         }
+         syncExifBlur();
+@@ -692,11 +862,6 @@ public class ImageViewerFragment extends Fragment implements ImageAdapter.HdrSta
+                 ? adapter.getPreviewBitmap(viewPager.getCurrentItem()) : null;
+         if (panel.getWidth() <= 0 || panel.getHeight() <= 0
+                 || preview == null || preview.isRecycled()) {
+-            // Panel not laid out yet or the preview is still decoding: nudge the
+-            // decode and retry briefly.
+-            if (adapter != null && viewPager != null && preview == null) {
+-                adapter.requestPreview(viewPager.getCurrentItem());
+-            }
+             if (exifBlurRetries++ < EXIF_BLUR_MAX_RETRIES) {
+                 exifBlurHandler.removeCallbacks(exifBlurShowRunnable);
+                 exifBlurHandler.postDelayed(exifBlurShowRunnable, EXIF_BLUR_RETRY_MS);
+@@ -959,14 +1124,6 @@ public class ImageViewerFragment extends Fragment implements ImageAdapter.HdrSta
+         exifBackdropShown = false;
+     }
+
+-    private void isHistogramLoading(boolean loading) {
+-        new Handler(Looper.getMainLooper()).post(() -> {
+-            if (fragmentGalleryImageViewerBinding == null || fragmentGalleryImageViewerBinding.exifLayout == null) return;
+-            if (loading) fragmentGalleryImageViewerBinding.exifLayout.histoLoading.setVisibility(View.VISIBLE);
+-            else fragmentGalleryImageViewerBinding.exifLayout.histoLoading.setVisibility(View.INVISIBLE);
+-        });
+-    }
+-
+     private boolean isCompareMode() { return mode != null && mode.equalsIgnoreCase(Constants.COMPARE); }
+
+     public void handleImagesDeletedCallback(boolean isDeleted) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/gallery/viewmodel/ExifDialogViewModel.java b/app/src/main/java/com/particlesdevs/photoncamera/gallery/viewmodel/ExifDialogViewModel.java
+index 75e3847cd10e3f611789df131621da9a4f3c142b..9ab2ba48a6373ef034d6ec6ed5458771c7ad6159 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/gallery/viewmodel/ExifDialogViewModel.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/gallery/viewmodel/ExifDialogViewModel.java
+@@ -4,55 +4,49 @@ package com.particlesdevs.photoncamera.gallery.viewmodel;
+ import android.annotation.SuppressLint;
+ import android.app.Application;
+ import android.content.ContentResolver;
+-import android.graphics.Bitmap;
+-import android.graphics.drawable.Drawable;
++import android.graphics.Point;
+ import android.os.Handler;
+ import android.os.Looper;
+-import android.util.AttributeSet;
++import android.util.LruCache;
+
+-import androidx.annotation.NonNull;
+ import androidx.annotation.Nullable;
+-import androidx.exifinterface.media.ExifInterface;
+ import androidx.lifecycle.AndroidViewModel;
+
+-import com.bumptech.glide.Glide;
+-import com.bumptech.glide.load.engine.DiskCacheStrategy;
+-import com.bumptech.glide.request.RequestOptions;
+-import com.bumptech.glide.request.target.CustomTarget;
+-import com.bumptech.glide.request.transition.Transition;
+-import com.bumptech.glide.signature.ObjectKey;
+ import com.particlesdevs.photoncamera.api.ParseExif;
+ import com.particlesdevs.photoncamera.gallery.files.ImageFile;
+ import com.particlesdevs.photoncamera.gallery.files.MediaFile;
+-import com.particlesdevs.photoncamera.gallery.helper.DngTags;
+-import com.particlesdevs.photoncamera.gallery.helper.ExifNumbers;
+ import com.particlesdevs.photoncamera.gallery.model.ExifDialogModel;
++import com.particlesdevs.photoncamera.gallery.model.GalleryItem;
+ import com.particlesdevs.photoncamera.gallery.views.Histogram;
+-import com.particlesdevs.photoncamera.util.Utilities;
+
+ import org.apache.commons.io.FileUtils;
+
+-import java.io.IOException;
+-import java.io.InputStream;
+ import java.text.SimpleDateFormat;
+ import java.util.Date;
+-import java.util.Locale;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++import java.util.concurrent.Future;
+
+ /**
+  * The View Model class which updates the {@link ExifDialogModel}
+  */
+ public class ExifDialogViewModel extends AndroidViewModel {
+-    private static final String TAG = ExifDialogViewModel.class.getSimpleName();
++    private static final int CACHE_SIZE = 12;
++    private volatile LruCache<GalleryItem, GalleryExif> cache = new LruCache<>(CACHE_SIZE);
++    private Future<?> pendingNeighbors;
+     private final ExifDialogModel exifDialogModel;
+-    private final Handler histoHandler = new Handler(Looper.getMainLooper());
+-    private Runnable histoRunnable;
+-    // Request currently owned by the histogram view; replaced on every image
+-    // change so a slow decode of a previous image cannot overwrite the
+-    // histogram of the image on screen (fast cache hits made that race
+-    // permanent: the stale result landed last and won).
+-    private CustomTarget<Bitmap> histoTarget;
+-    // One compute helper for the ViewModel's lifetime: each request used to
+-    // build a new Histogram, leaking a worker thread + EGL context per open.
++    private final Handler mainHandler = new Handler(Looper.getMainLooper());
++    /**
++     * Guards model updates against swipe races: each request bumps the
++     * generation and only the latest generation may publish its data, so a
++     * slow parse for a previous image can never overwrite the current one.
++     */
++    private int exifGeneration;
++    private final ExecutorService metadata = Executors.newSingleThreadExecutor();
++    private Future<?> pendingMetadata;
++    /** Guards histogram loads against swipe races, same as above. */
++    private int histogramGeneration;
++    /** Single histogram computer for this ViewModel; owns its GL context. */
+     private Histogram histogram;
+
+     public ExifDialogViewModel(Application application) {
+@@ -64,108 +58,79 @@ public class ExifDialogViewModel extends AndroidViewModel {
+         return exifDialogModel;
+     }
+
++    public void invalidateAfterEdit() {
++        ++exifGeneration;
++        cache = new LruCache<>(CACHE_SIZE);
++    }
++
+     /**
+-     * Updates the ExifDialogModel using exif attributes stored in the Image File
++     * Parses the file's EXIF on the shared gallery IO thread and applies it to
++     * the model on the main thread. Never touches the disk on the UI thread.
+      *
+-     * @param imageFile the image imageFile whose exif data is to be read
++     * @param knownDimensions dimensions already decoded for this file (e.g. the
++     *                        viewer's preview cache), {@code null} to decode
++     *                        bounds when the file has no EXIF dimensions
+      */
+-    public void updateModel(ContentResolver contentResolver, MediaFile imageFile) {
+-        String attr_make, attr_model, attr_exp, attr_width, attr_length, attr_iso, attr_fnum,
+-                attr_focal, attr_date;
+-        InputStream inputStream = null;
+-        // FULLRES387: a DNG's tags are read by seeking to them. ExifInterface kept every byte
+-        // up to the Leica profile at the end of the file in memory: about 100 MB at 50 MP.
+-        DngTags dng = isDng(imageFile) ? DngTags.read(contentResolver, imageFile.getFileUri()) : null;
+-        if (dng != null) {
+-            attr_make = dng.make;
+-            attr_model = dng.model;
+-            attr_exp = dng.exposureTime;
+-            attr_width = dng.width > 0 ? String.valueOf(dng.width) : null;
+-            attr_length = dng.height > 0 ? String.valueOf(dng.height) : null;
+-            attr_iso = dng.iso;
+-            attr_fnum = dng.fNumber;
+-            attr_focal = dng.focalLength;
+-            attr_date = dng.dateTime;
+-        } else {
+-            ExifInterface exifInterface;
+-            try {
+-                inputStream = contentResolver.openInputStream(imageFile.getFileUri());
+-                exifInterface = new ExifInterface(inputStream);
+-            } catch (IOException e) {
+-                e.printStackTrace();
+-                return;
+-            }
+-            attr_make = exifInterface.getAttribute(ExifInterface.TAG_MAKE);
+-            attr_model = exifInterface.getAttribute(ExifInterface.TAG_MODEL);
+-            attr_exp = exifInterface.getAttribute(ExifInterface.TAG_EXPOSURE_TIME);
+-            attr_width = exifInterface.getAttribute(ExifInterface.TAG_IMAGE_WIDTH);
+-            attr_length = exifInterface.getAttribute(ExifInterface.TAG_IMAGE_LENGTH);
+-            attr_iso = exifInterface.getAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY);
+-            attr_fnum = exifInterface.getAttribute(ExifInterface.TAG_F_NUMBER);
+-            attr_focal = exifInterface.getAttribute(ExifInterface.TAG_FOCAL_LENGTH);
+-            attr_date = exifInterface.getAttribute(ExifInterface.TAG_DATETIME);
++    public void updateModel(ContentResolver contentResolver, GalleryItem item,
++                            @Nullable Point knownDimensions) {
++        final int generation = ++exifGeneration;
++        if (pendingMetadata != null) pendingMetadata.cancel(false);
++        if (pendingNeighbors != null) pendingNeighbors.cancel(false);
++        GalleryExif cached = cache.get(item);
++        if (cached != null) {
++            applyExifData(item.getFile(), cached);
++            return;
+         }
+-//        String attr_35mmfocal = exifInterface.getAttribute(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM);
+-//        Log.d("attr_35mmfocal", "fetched attr_35mmfocal = " + attr_35mmfocal);
+-
+-        // Fallback for files without EXIF dimensions (HEIC with stripped
+-        // EXIF, foreign files): decode bounds only, no pixel allocation.
+-        if (attr_width == null || attr_length == null) {
+-            try (InputStream boundsStream = contentResolver.openInputStream(imageFile.getFileUri())) {
+-                if (boundsStream != null) {
+-                    android.graphics.BitmapFactory.Options opts =
+-                            new android.graphics.BitmapFactory.Options();
+-                    opts.inJustDecodeBounds = true;
+-                    android.graphics.BitmapFactory.decodeStream(boundsStream, null, opts);
+-                    if (opts.outWidth > 0 && opts.outHeight > 0) {
+-                        attr_width = String.valueOf(opts.outWidth);
+-                        attr_length = String.valueOf(opts.outHeight);
+-                    }
+-                }
+-            } catch (Exception ignored) {
+-            }
++        pendingMetadata = metadata.submit(() -> {
++            GalleryExif data = load(contentResolver, item, knownDimensions);
++            mainHandler.post(() -> {
++                if (generation != exifGeneration) return;
++                applyExifData(item.getFile(), data);
++            });
++        });
++    }
++
++    private GalleryExif load(ContentResolver resolver, GalleryItem item, @Nullable Point dimensions) {
++        LruCache<GalleryItem, GalleryExif> currentCache = cache;
++        GalleryExif data = currentCache.get(item);
++        if (data == null) {
++            data = GalleryExif.read(resolver, item.getFile().getFileUri(), item.getFile().getDisplayName(), dimensions);
++            if (data != null) currentCache.put(item, data);
+         }
++        return data;
++    }
+
+-        String exposure = (Utilities.formatExposureTime(Double.parseDouble(attr_exp == null ? "NaN" : attr_exp)));
+-        String resolution_mp = (String.format(Locale.US, "%.1f",
+-                Double.parseDouble((attr_width == null ? "NaN" : attr_width))
+-                        * Double.parseDouble((attr_length == null ? "NaN" : attr_length)) / 1E6) + " MP");
+-        String disp_exp = exposure + "s";
+-        // GALLERYNUM391: at most two decimals, for a DNG's long rationals as for a JPEG.
+-        String disp_fnum = "\u0192/" + ExifNumbers.twoDecimals(attr_fnum);
+-        String disp_focal = ExifNumbers.twoDecimals(attr_focal == null ? "NaN" : attr_focal) + "mm";
+-        String disp_iso = "ISO" + attr_iso;
++    public void preloadNeighbors(@Nullable GalleryItem previous, @Nullable GalleryItem next) {
++        if (pendingNeighbors != null) pendingNeighbors.cancel(false);
++        pendingNeighbors = metadata.submit(() -> {
++            ContentResolver resolver = getApplication().getContentResolver();
++            if (previous != null) load(resolver, previous, null);
++            if (next != null) load(resolver, next, null);
++        });
++    }
+
++    /** Runs on the main thread. */
++    private void applyExifData(MediaFile imageFile, @Nullable GalleryExif data) {
+         exifDialogModel.setTitle(imageFile.getAbsolutePath());
+-        exifDialogModel.setRes(attr_length + "x" + attr_width);
+-        exifDialogModel.setDevice(attr_make + " " + attr_model);
+-        exifDialogModel.setDate(getDateText(attr_date));
+-        exifDialogModel.setExposure(disp_exp);
+-        exifDialogModel.setIso(disp_iso);
+-        exifDialogModel.setFnum(disp_fnum);
+-        exifDialogModel.setFocal(disp_focal);
+-        exifDialogModel.setFile_size((FileUtils.byteCountToDisplaySize((int) imageFile.getSize())));
+-        exifDialogModel.setRes_mp(resolution_mp);
+-        exifDialogModel.setMiniText(
+-                imageFile.getDisplayName() + "\n" +
+-                        disp_exp + " | " +
+-                        disp_iso + " | " +
+-                        disp_fnum + " | " +
+-                        disp_focal + " | " +
+-                        resolution_mp);
++        if (data == null) data = new GalleryExif();
++        exifDialogModel.setRes(data.width != null && data.length != null ? data.width + "x" + data.length : "");
++        String make = data.make == null ? "" : data.make;
++        String model = data.model == null ? "" : data.model;
++        exifDialogModel.setDevice((make + " " + model).trim());
++        exifDialogModel.setDate(getDateText(data.date));
++        exifDialogModel.setExposure(data.exposureText);
++        exifDialogModel.setIso(data.isoText);
++        exifDialogModel.setFnum(data.apertureText);
++        exifDialogModel.setFocal(data.focalText);
++        exifDialogModel.setFile_size(FileUtils.byteCountToDisplaySize(imageFile.getSize()));
++        exifDialogModel.setRes_mp(data.megapixels);
++        exifDialogModel.setDescription(data.description);
++        exifDialogModel.setMiniText(data.caption(imageFile.getDisplayName()));
+         exifDialogModel.notifyChange(); //important
+-        if (inputStream != null) {
+-            try {
+-                inputStream.close();
+-            } catch (IOException e) {
+-                e.printStackTrace();
+-            }
+-        }
+     }
+
+-    private static boolean isDng(MediaFile file) {
+-        String name = file.getDisplayName();
+-        return name != null && name.toLowerCase(Locale.ROOT).endsWith(".dng");
++    public void invalidatePendingHistogram() {
++        histogramGeneration++;
+     }
+
+     /**
+@@ -173,57 +138,26 @@ public class ExifDialogViewModel extends AndroidViewModel {
+      * check for more detail {@link com.particlesdevs.photoncamera.gallery.binding.CustomBinding#updateHistogram(Histogram, Histogram.HistogramModel)}
+      */
+     public void updateHistogramView(ImageFile imageFile) {
+-        if (histogram == null) {
+-            histogram = new Histogram(getApplication().getBaseContext(), null);
+-        }
+-        if (histoRunnable != null) {
+-            histoHandler.removeCallbacks(histoRunnable);
+-        }
+-        histoHandler.post(histoRunnable = () -> {
+-            cancelHistogramRequest();
+-            CustomTarget<Bitmap> target = new CustomTarget<Bitmap>() {
+-                @Override
+-                public void onResourceReady(@NonNull Bitmap resource, @Nullable Transition<? super Bitmap> transition) {
+-                    if (histoTarget != this) return; // superseded by a newer image, drop the stale result
+-                    exifDialogModel.setHistogramModel(histogram.analyze(resource));
+-                }
+-
+-                @Override
+-                public void onLoadCleared(@Nullable Drawable placeholder) {
+-
+-                }
+-
+-                @Override
+-                public void onLoadFailed(@Nullable Drawable errorDrawable) {
+-                    // Undecodable source (e.g. DNG without a RAW decoder): clear
+-                    // the view instead of leaving the previous image's histogram.
+-                    if (histoTarget == this) {
+-                        histoTarget = null;
+-                        exifDialogModel.setHistogramModel(null);
+-                    }
+-                }
+-            };
+-            histoTarget = target;
+-            Glide.with(getApplication())
+-                    .asBitmap()
+-                    .load(imageFile.getFileUri())
+-                    .apply(new RequestOptions()
+-                            .diskCacheStrategy(DiskCacheStrategy.RESOURCE)
+-                            .signature(new ObjectKey("hist" + imageFile.getDisplayName() + imageFile.getLastModified()))
+-                            .override(800) //800*800
+-                            .fitCenter().useUnlimitedSourceGeneratorsPool(true))
+-                    .into(target);
++        // Keep the displayed bars until the selected image finishes analysis.
++        final int generation = ++histogramGeneration;
++        histogram().analyzeAsync(getApplication().getContentResolver(), imageFile.getFileUri(), model -> {
++            if (generation != histogramGeneration) {
++                return;
++            }
++            exifDialogModel.setHistogramModel(model);
+         });
+     }
+
+-    private void cancelHistogramRequest() {
+-        if (histoTarget != null) {
+-            try {
+-                Glide.with(getApplication()).clear(histoTarget);
+-            } catch (Exception ignored) {
+-            }
+-            histoTarget = null;
++    /**
++     * The histogram computer is reused for the ViewModel's lifetime so its GL
++     * context is created (and later destroyed) exactly once, instead of once
++     * per image.
++     */
++    private Histogram histogram() {
++        if (histogram == null) {
++            histogram = new Histogram(getApplication(), null);
+         }
++        return histogram;
+     }
+
+     private String getDateText(String savedDate) {
+@@ -241,10 +175,13 @@ public class ExifDialogViewModel extends AndroidViewModel {
+     @Override
+     protected void onCleared() {
+         super.onCleared();
+-        if (histoRunnable != null) {
+-            histoHandler.removeCallbacks(histoRunnable);
+-            histoRunnable = null;
++        metadata.shutdownNow();
++        exifGeneration++;
++        histogramGeneration++;
++        if (histogram != null) {
++            histogram.close();
++            histogram = null;
+         }
+-        cancelHistogramRequest();
+     }
++
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/gallery/viewmodel/GalleryExif.java b/app/src/main/java/com/particlesdevs/photoncamera/gallery/viewmodel/GalleryExif.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca1e9972f13411914ef7cf0bebdf753a02bdf8cc
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/gallery/viewmodel/GalleryExif.java
+@@ -0,0 +1,128 @@
++package com.particlesdevs.photoncamera.gallery.viewmodel;
++
++import android.content.ContentResolver;
++import android.graphics.BitmapFactory;
++import android.graphics.Point;
++import android.net.Uri;
++
++import androidx.annotation.Nullable;
++import androidx.exifinterface.media.ExifInterface;
++
++import com.particlesdevs.photoncamera.gallery.helper.ExifDescriptionDecoder;
++import com.particlesdevs.photoncamera.gallery.helper.DngTags;
++import com.particlesdevs.photoncamera.gallery.helper.ExifNumbers;
++import com.particlesdevs.photoncamera.util.Log;
++import com.particlesdevs.photoncamera.util.Utilities;
++
++import java.io.InputStream;
++import java.util.Locale;
++import java.util.StringJoiner;
++
++/** Photo metadata shared by the camera thumbnail, gallery caption and details panel. */
++public final class GalleryExif {
++    String make;
++    String model;
++    String width;
++    String length;
++    String date;
++    String description;
++    String exposureText;
++    String apertureText;
++    String focalText;
++    String isoText;
++    String megapixels;
++
++    public String caption(String filename) {
++        if (filename == null) filename = "";
++        StringJoiner details = new StringJoiner(" | ");
++        for (String value : new String[]{exposureText, isoText, apertureText, focalText, megapixels}) {
++            if (value != null) details.add(value);
++        }
++        return details.length() == 0 ? filename : filename.isEmpty() ? details.toString() : filename + "\n" + details;
++    }
++
++    /** Runs on the metadata worker. */
++    @Nullable
++    public static GalleryExif read(ContentResolver contentResolver, Uri uri, String filename,
++                                   @Nullable Point knownDimensions) {
++        if (uri == null) return null;
++        // A profile appended to a large DNG may put its first directory at EOF.
++        // Seek directly to it instead of buffering the full file in ExifInterface.
++        if (filename != null && filename.toLowerCase(Locale.ROOT).endsWith(".dng")) {
++            DngTags tags = DngTags.read(contentResolver, uri);
++            if (tags == null) return null;
++            GalleryExif data = new GalleryExif();
++            data.make = tags.make;
++            data.model = tags.model;
++            data.date = tags.dateTime;
++            data.description = tags.description;
++            if (tags.exposureTime != null) {
++                double seconds = Double.parseDouble(tags.exposureTime);
++                if (seconds > 0) data.exposureText = Utilities.formatExposureTime(seconds) + "s";
++            }
++            if (tags.iso != null) data.isoText = "ISO" + tags.iso;
++            if (tags.fNumber != null) data.apertureText = "ƒ/" + ExifNumbers.twoDecimals(tags.fNumber);
++            if (tags.focalLength != null) data.focalText = ExifNumbers.twoDecimals(tags.focalLength) + "mm";
++            if (tags.width > 0 && tags.height > 0) {
++                data.width = String.valueOf(tags.width);
++                data.length = String.valueOf(tags.height);
++                data.megapixels = String.format(Locale.US, "%.1f MP", (double) tags.width * tags.height / 1E6);
++            }
++            return data;
++        }
++        try (InputStream inputStream = contentResolver.openInputStream(uri)) {
++            if (inputStream == null) return null;
++            ExifInterface exifInterface = new ExifInterface(inputStream);
++            GalleryExif data = new GalleryExif();
++            data.make = exifInterface.getAttribute(ExifInterface.TAG_MAKE);
++            data.model = exifInterface.getAttribute(ExifInterface.TAG_MODEL);
++            double exposure = exifInterface.getAttributeDouble(ExifInterface.TAG_EXPOSURE_TIME, 0);
++            if (exposure > 0) data.exposureText = Utilities.formatExposureTime(exposure) + "s";
++            data.width = exifInterface.getAttribute(ExifInterface.TAG_IMAGE_WIDTH);
++            data.length = exifInterface.getAttribute(ExifInterface.TAG_IMAGE_LENGTH);
++            String iso = exifInterface.getAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY);
++            if (iso != null) data.isoText = "ISO" + iso;
++            String aperture = exifInterface.getAttribute(ExifInterface.TAG_F_NUMBER);
++            if (aperture != null) data.apertureText = "ƒ/" + ExifNumbers.twoDecimals(aperture);
++            double focal = exifInterface.getAttributeDouble(ExifInterface.TAG_FOCAL_LENGTH, 0);
++            if (focal > 0) data.focalText = ExifNumbers.twoDecimals(Double.toString(focal)) + "mm";
++            data.date = exifInterface.getAttribute(ExifInterface.TAG_DATETIME);
++            // getAttribute() sanitizes ASCII control characters (newlines -> '?'),
++            // so decode the raw bytes to keep the parameter dump's line breaks.
++            data.description = ExifDescriptionDecoder.decode(
++                    exifInterface.getAttributeBytes(ExifInterface.TAG_IMAGE_DESCRIPTION));
++
++            // Fallback for files without EXIF dimensions (HEIC with stripped
++            // EXIF, foreign files): use dimensions the viewer already decoded,
++            // otherwise decode bounds only, no pixel allocation.
++            if (data.width == null || data.length == null) {
++                if (knownDimensions != null && knownDimensions.x > 0 && knownDimensions.y > 0) {
++                    data.width = String.valueOf(knownDimensions.x);
++                    data.length = String.valueOf(knownDimensions.y);
++                } else {
++                    try (InputStream boundsStream = contentResolver.openInputStream(uri)) {
++                        if (boundsStream != null) {
++                            BitmapFactory.Options opts = new BitmapFactory.Options();
++                            opts.inJustDecodeBounds = true;
++                            BitmapFactory.decodeStream(boundsStream, null, opts);
++                            if (opts.outWidth > 0 && opts.outHeight > 0) {
++                                data.width = String.valueOf(opts.outWidth);
++                                data.length = String.valueOf(opts.outHeight);
++                            }
++                        }
++                    } catch (Exception ignored) {
++                    }
++                }
++            }
++            if (data.width != null && data.length != null) {
++                double pixels = Double.parseDouble(data.width) * Double.parseDouble(data.length);
++                if (pixels > 0) data.megapixels = String.format(Locale.US, "%.1f MP", pixels / 1E6);
++            }
++            return data;
++        } catch (Exception e) {
++            Log.d("GalleryExif", "EXIF parse failed " + Log.getStackTraceString(e));
++            return null;
++        }
++    }
++
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/gallery/viewmodel/GalleryViewModel.java b/app/src/main/java/com/particlesdevs/photoncamera/gallery/viewmodel/GalleryViewModel.java
+index e1edef8323e7b2a8ab2233444dcf626411c250ee..8a25f478a2bc50cab5552fca11cb65af063ad084 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/gallery/viewmodel/GalleryViewModel.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/gallery/viewmodel/GalleryViewModel.java
+@@ -1,6 +1,8 @@
+ package com.particlesdevs.photoncamera.gallery.viewmodel;
+
+ import android.app.Application;
++import android.os.Handler;
++import android.os.Looper;
+
+ import androidx.annotation.NonNull;
+ import androidx.lifecycle.AndroidViewModel;
+@@ -8,19 +10,20 @@ import androidx.lifecycle.LiveData;
+ import androidx.lifecycle.MutableLiveData;
+
+ import com.particlesdevs.photoncamera.gallery.files.GalleryFileOperations;
+-import com.particlesdevs.photoncamera.gallery.files.ImageFile;
++import com.particlesdevs.photoncamera.util.Log;
+ import com.particlesdevs.photoncamera.gallery.model.GalleryItem;
+
+ import java.util.ArrayList;
+ import java.util.List;
+-import java.util.function.Function;
+-import java.util.stream.Collectors;
++import java.util.Comparator;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
+
+ public class GalleryViewModel extends AndroidViewModel {
+     private final MutableLiveData<GalleryItem> allSelectedImagesFolder = new MutableLiveData<>(GalleryItem.createEmpty());
+     private final MutableLiveData<List<GalleryItem>> selectedDisplayFolders = new MutableLiveData<>(new ArrayList<>(0));
+
+-    private final MutableLiveData<List<GalleryItem>> currentFolderImages = new MutableLiveData<>(new ArrayList<>(0));
++    private final MutableLiveData<List<GalleryItem>> currentFolderImages = new MutableLiveData<>();
+     private final MutableLiveData<Boolean> updatePendingLiveData=new MutableLiveData<>(false);
+
+
+@@ -36,24 +39,69 @@ public class GalleryViewModel extends AndroidViewModel {
+         super(application);
+     }
+
++    private final ExecutorService loader = Executors.newSingleThreadExecutor();
++    private final Handler main = new Handler(Looper.getMainLooper());
++    private boolean initialLoadStarted;
++    private int generation;
++
++    public void loadInitialMedia() {
++        if (initialLoadStarted) return;
++        initialLoadStarted = true;
++        int request = ++generation;
++        loader.execute(() -> {
++            List<GalleryItem> folders;
++            try {
++                folders = readFolders();
++            } catch (RuntimeException e) {
++                Log.e("GalleryViewModel", "Cannot load gallery folders", e);
++                folders = new ArrayList<>();
++            }
++            List<GalleryItem> result = folders;
++            main.post(() -> {
++                if (request != generation) return;
++                publishFolders(result);
++                setCurrentFolderImages(allSelectedImagesFolder.getValue());
++            });
++        });
++    }
++
+     public void fetchAllMedia() {
+-        List<GalleryItem> allFolders=GalleryFileOperations._fetchSelectedFolders(getApplication().getContentResolver()).stream().map((Function<GalleryFileOperations.ImagesFolder, GalleryItem>) imagesFolder -> {
+-            GalleryItem folder = new GalleryItem(imagesFolder.getTopImage());
+-            imagesFolder.getAllImageFiles().forEach(imageFile -> folder.getFiles().add(new GalleryItem(imageFile)));
+-            folder.setDisplayName(imagesFolder.getFolderName());
+-            return folder;
+-        }).collect(Collectors.toList());
+-        
+-        ArrayList<ImageFile> all = (ArrayList<ImageFile>) GalleryFileOperations.extractAllSelectedImages();
+-        if (!all.isEmpty()) {
+-            GalleryItem ALL_Folder = new GalleryItem(all.get(0));
+-            ALL_Folder.setDisplayName("ALL");
+-            ALL_Folder.getFiles().addAll(all.stream().map(GalleryItem::new).collect(Collectors.toList()));
+-            allSelectedImagesFolder.setValue(ALL_Folder);
+-
+-            allFolders.add(0, ALL_Folder);
++        generation++;
++        publishFolders(readFolders());
++    }
++
++    private List<GalleryItem> readFolders() {
++        List<GalleryItem> folders = new ArrayList<>();
++        List<GalleryItem> images = new ArrayList<>();
++        for (GalleryFileOperations.ImagesFolder source :
++                GalleryFileOperations.fetchSelectedFolders(getApplication().getContentResolver())) {
++            GalleryItem folder = new GalleryItem(source.getTopImage());
++            folder.setDisplayName(source.getFolderName());
++            source.getAllImageFiles().forEach(file -> folder.getFiles().add(new GalleryItem(file)));
++            images.addAll(folder.getFiles());
++            folders.add(folder);
++        }
++        if (!images.isEmpty()) {
++            images.sort(Comparator.comparingLong((GalleryItem item) -> item.getFile().getLastModified()).reversed());
++            GalleryItem all = new GalleryItem(images.get(0).getFile());
++            all.setDisplayName("ALL");
++            // Selection in an individual folder is independent of selection in ALL.
++            images.forEach(item -> all.getFiles().add(new GalleryItem(item.getFile())));
++            folders.add(0, all);
+         }
+-        selectedDisplayFolders.setValue(allFolders);
++        return folders;
++    }
++
++    private void publishFolders(List<GalleryItem> folders) {
++        allSelectedImagesFolder.setValue(folders.isEmpty() ? GalleryItem.createEmpty() : folders.get(0));
++        selectedDisplayFolders.setValue(folders);
++    }
++
++    @Override
++    protected void onCleared() {
++        generation++;
++        loader.shutdownNow();
++        super.onCleared();
+     }
+
+     public LiveData<GalleryItem> getAllSelectedImageFolder() {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/gallery/views/CustomSSIV.java b/app/src/main/java/com/particlesdevs/photoncamera/gallery/views/CustomSSIV.java
+index 65bd8be121da4d3509a2045e0d55d09609166e94..c9aaa42f6123dad7788a88d98517336d7e8c9367 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/gallery/views/CustomSSIV.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/gallery/views/CustomSSIV.java
+@@ -2,6 +2,9 @@ package com.particlesdevs.photoncamera.gallery.views;
+
+ import android.content.Context;
+ import android.graphics.Bitmap;
++import android.graphics.Canvas;
++import android.graphics.Paint;
++import android.graphics.RectF;
+ import android.graphics.PointF;
+ import android.graphics.Rect;
+ import android.util.AttributeSet;
+@@ -18,6 +21,42 @@ import static com.particlesdevs.photoncamera.gallery.helper.Constants.DOUBLE_TAP
+ public class CustomSSIV extends SubsamplingScaleImageView {
+
+     private TouchCallBack touchCallBack;
++    private Bitmap loadingPreview;
++    private boolean drewLoadedImage;
++    private final Paint previewPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
++    private final RectF previewBounds = new RectF();
++
++    public void setLoadingPreview(@Nullable Bitmap preview) {
++        loadingPreview = preview;
++        invalidate();
++    }
++
++    @Nullable
++    public Bitmap getLoadingPreview() {
++        return loadingPreview;
++    }
++
++    @Override
++    protected void onDraw(Canvas canvas) {
++        // Keep the preview underneath the first full-image draw, including decoder switches.
++        if (loadingPreview != null && !loadingPreview.isRecycled() && (!drewLoadedImage || !isImageLoaded())) {
++            int w = loadingPreview.getWidth();
++            int h = loadingPreview.getHeight();
++            float scale = Math.min((float) getWidth() / w, (float) getHeight() / h);
++            float left = (getWidth() - w * scale) / 2f;
++            float top = (getHeight() - h * scale) / 2f;
++            previewBounds.set(left, top, left + w * scale, top + h * scale);
++            canvas.drawBitmap(loadingPreview, null, previewBounds, previewPaint);
++        }
++        super.onDraw(canvas);
++        drewLoadedImage = isReady() && isImageLoaded();
++    }
++
++    @Override
++    protected void onImageLoaded() {
++        super.onImageLoaded();
++        drewLoadedImage = false;
++    }
+
+     public CustomSSIV(Context context) {
+         super(context);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/gallery/views/Histogram.java b/app/src/main/java/com/particlesdevs/photoncamera/gallery/views/Histogram.java
+index f8de251864c36be5dc918b9123537bce446afcc1..5c2f084e80e3940b87ff2abe1b2c72c6c457f52a 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/gallery/views/Histogram.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/gallery/views/Histogram.java
+@@ -1,35 +1,66 @@
+ package com.particlesdevs.photoncamera.gallery.views;
+
++import android.content.ContentResolver;
+ import android.content.Context;
+ import android.graphics.Bitmap;
++import android.graphics.BitmapFactory;
+ import android.graphics.Canvas;
++import android.graphics.ColorSpace;
++import android.graphics.ImageDecoder;
+ import android.graphics.Paint;
+ import android.graphics.Path;
+ import android.graphics.PorterDuff;
+ import android.graphics.PorterDuffXfermode;
++import android.net.Uri;
++import android.os.Build;
++import android.os.Handler;
++import android.os.Looper;
+ import android.util.AttributeSet;
+ import com.particlesdevs.photoncamera.util.Log;
+ import android.view.View;
+
++import androidx.annotation.NonNull;
++import androidx.annotation.Nullable;
++
+ import com.particlesdevs.photoncamera.processing.opengl.GLImage;
++import com.particlesdevs.photoncamera.processing.opengl.GLTexture;
+ import com.particlesdevs.photoncamera.processing.opengl.scripts.GLHistogram;
+
++import java.io.InputStream;
+ import java.util.concurrent.ExecutorService;
+ import java.util.concurrent.Executors;
+-import java.util.concurrent.atomic.AtomicBoolean;
+
++/**
++ * Gallery histogram view and computer.
++ *
++ * <p>The analysis runs on one long-lived worker thread that owns a single GL
++ * context and a single {@link GLHistogram} for the whole gallery session, and
++ * the decoded model is delivered on the main thread. Reusing one context keeps
++ * the app's EGL slot count flat and removes the per-image GL setup; nothing is
++ * ever computed on the UI thread.
++ */
+ public class Histogram extends View {
++    private static final String TAG = "Histogram";
++    /** Bins of the histogram (matches the GL shader's HISTSIZE). */
++    private static final int HISTOGRAM_SIZE = 256;
++    /**
++     * Longest side the histogram source is decoded to. This is the previous
++     * Glide decode's target ({@code override(800)} + fitCenter): the GL
++     * shader samples a lattice of the source, so the sample count - and with it
++     * how smooth the bars look - scales with this. Shrinking it makes the
++     * histogram visibly noisy.
++     */
++    private static final int SOURCE_SIZE = 800;
++
+     private final Paint wallPaint;
+     private final PorterDuffXfermode porterDuffXfermode = new PorterDuffXfermode(PorterDuff.Mode.ADD);
+-    private HistogramLoadingListener sHistogramLoadingListener;
+     private HistogramModel histogramModel;
+     private final Path wallPath = new Path();
++    /** Owned by the worker thread once created; null while idle/unused. */
+     GLHistogram glHistogram;
+-    ExecutorService histogramExecutor = Executors.newSingleThreadExecutor(r -> {
+-        Thread t = new Thread(r, "HistogramThread");
+-        t.setPriority(Thread.MIN_PRIORITY);
+-        return t;
+-    });
++    private ExecutorService histogramExecutor;
++    private final Handler mainHandler = new Handler(Looper.getMainLooper());
++    private volatile boolean closed;
+
+     float reinhard_extended(float v, float max_white){
+         float numerator = v * (1.0f + (v / (max_white * max_white)));
+@@ -39,53 +70,221 @@ public class Histogram extends View {
+     public Histogram(Context context, AttributeSet attributeSet) {
+         super(context, attributeSet);
+         wallPaint = new Paint();
+-        histogramExecutor.execute(() -> {
+-            glHistogram = new GLHistogram(256);
+-        });
+     }
+-    public HistogramModel analyze(Bitmap bitmap) {
+-        int size = 256;
+-        int[][][] colorsMap = new int[1][4][size];
+-
+-        //colorsMap = HistogramRs.getHistogram(bitmap);
+-        AtomicBoolean compute = new AtomicBoolean(false);
+-        histogramExecutor.execute(() -> {
+-            GLImage glImage = new GLImage(bitmap);
+-            glHistogram.Ac = false;
+-            colorsMap[0] = glHistogram.Compute(glImage);
+-            glImage.close();
+-            compute.set(true);
++
++    /** Delivered on the main thread for a completed analysis. */
++    public interface HistogramResultListener {
++        void onHistogramReady(@Nullable HistogramModel model);
++    }
++
++    /**
++     * Decodes a small source for {@code uri} and computes its histogram on the
++     * dedicated worker, then delivers the model on the main thread. Safe to
++     * call repeatedly (the GL context and buffers are reused); the worker's
++     * queue preserves the order in which requests were made.
++     */
++    public void analyzeAsync(@NonNull ContentResolver resolver, @NonNull Uri uri,
++                             @NonNull HistogramResultListener listener) {
++        final ExecutorService executor;
++        synchronized (this) {
++            if (closed) return;
++            if (histogramExecutor == null || histogramExecutor.isShutdown()) {
++                histogramExecutor = Executors.newSingleThreadExecutor(r -> {
++                    Thread thread = new Thread(r, "HistogramThread");
++                    thread.setPriority(Thread.MIN_PRIORITY);
++                    return thread;
++                });
++            }
++            executor = histogramExecutor;
++        }
++        executor.execute(() -> {
++            if (closed) return;
++            HistogramModel model = null;
++            Bitmap source = null;
++            try {
++                source = decodeSource(resolver, uri, SOURCE_SIZE);
++                if (source != null) model = computeModel(source);
++            } catch (Throwable t) {
++                Log.d(TAG, "Histogram computation failed " + Log.getStackTraceString(t));
++            } finally {
++                if (source != null && !source.isRecycled()) {
++                    try {
++                        source.recycle();
++                    } catch (Throwable ignored) {
++                    }
++                }
++            }
++            HistogramModel result = model;
++            mainHandler.post(() -> {
++                if (!closed) listener.onHistogramReady(result);
++            });
+         });
+-        while (!compute.get()) {
++    }
++
++    @Nullable
++    private HistogramModel computeModel(Bitmap source) {
++        if (glHistogram == null) glHistogram = new GLHistogram(HISTOGRAM_SIZE);
++        glHistogram.Ac = false;
++        GLImage glImage = new GLImage(source);
++        try {
++            GLTexture texture = new GLTexture(glImage);
+             try {
+-                Thread.sleep(10);
+-            } catch (InterruptedException e) {
+-                Log.d("Histogram", "Thread interrupted:"+Log.getStackTraceString(e));
++                return buildModel(glHistogram.Compute(texture));
++            } finally {
++                // Compute(GLTexture) leaves the source texture alive;
++                // with the reused context it must be deleted here or
++                // every analysis leaks an RGBA8 texture (and its FBO).
++                texture.close();
+             }
++        } finally {
++            glImage.close();
+         }
+-        // Convert to sqrt space
+-        for (int i = 0; i < size; i++) {
+-            colorsMap[0][0][i] = (int) Math.sqrt(colorsMap[0][0][i]);
+-            colorsMap[0][1][i] = (int) Math.sqrt(colorsMap[0][1][i]);
+-            colorsMap[0][2][i] = (int) Math.sqrt(colorsMap[0][2][i]);
++    }
++
++    /** Stops the worker and releases its GL context. Idempotent. */
++    public void close() {
++        final ExecutorService executor;
++        synchronized (this) {
++            if (closed) return;
++            closed = true;
++            executor = histogramExecutor;
++            histogramExecutor = null;
+         }
+-        //Find max
+-        int maxY = 0;
+-        for (int i = 1; i < size-1; i++) {
+-            int m = Math.max(colorsMap[0][0][i], Math.max(colorsMap[0][1][i], colorsMap[0][2][i]));
+-            maxY = Math.max(maxY, m);
++        if (executor == null) return;
++        try {
++            // Destroy the GL objects on the thread that created them.
++            executor.execute(() -> {
++                GLHistogram histogram = glHistogram;
++                glHistogram = null;
++                if (histogram != null) {
++                    try {
++                        histogram.close();
++                    } catch (Throwable ignored) {
++                    }
++                }
++            });
++        } catch (Throwable ignored) {
++        }
++        executor.shutdown();
++    }
++
++    @Nullable
++    private Bitmap decodeSource(ContentResolver resolver, Uri uri, int maxSize) {
++        // BitmapFactory first: inPreferredConfig ARGB_8888 is the pixel format
++        // the GL pipeline requires (GLImage derives SIMPLE_8 x 4 from the byte
++        // count, and the shader samples the texture normalized to 0..1). This is
++        // also what the previous (Glide) decode produced, so the bars match it.
++        Bitmap decoded = decodeWithBitmapFactory(resolver, uri, maxSize);
++        if (decoded != null) return decoded;
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
++            return decodeWithImageDecoder(resolver, uri, maxSize);
+         }
+-        int m0 = Math.max(colorsMap[0][0][0], Math.max(colorsMap[0][1][0], colorsMap[0][2][0]));
+-        int ms = Math.max(colorsMap[0][0][size-1], Math.max(colorsMap[0][1][size-1], colorsMap[0][2][size-1]));
+-        if (maxY < Math.max(m0,ms)) {
+-            maxY = (maxY + Math.max(m0,ms))/2;
++        return null;
++    }
++
++    /**
++     * Sampled decode to {@code maxSize} on the longest side, in ARGB_8888:
++     * the inSampleSize pass lands at or above the target, then an exact scale
++     * brings it down to the size the histogram was tuned for.
++     */
++    @Nullable
++    private Bitmap decodeWithBitmapFactory(ContentResolver resolver, Uri uri, int maxSize) {
++        try (InputStream is = resolver.openInputStream(uri)) {
++            if (is == null) return null;
++            BitmapFactory.Options bounds = new BitmapFactory.Options();
++            bounds.inJustDecodeBounds = true;
++            BitmapFactory.decodeStream(is, null, bounds);
++            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
++            int max = Math.max(bounds.outWidth, bounds.outHeight);
++            int sample = 1;
++            while (max / (sample * 2) >= maxSize) sample *= 2;
++            try (InputStream is2 = resolver.openInputStream(uri)) {
++                if (is2 == null) return null;
++                BitmapFactory.Options opts = new BitmapFactory.Options();
++                opts.inSampleSize = sample;
++                opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
++                Bitmap sampled = BitmapFactory.decodeStream(is2, null, opts);
++                if (sampled == null) return null;
++                int sampledMax = Math.max(sampled.getWidth(), sampled.getHeight());
++                if (sampledMax <= maxSize || sampledMax <= 0) return sampled;
++                float ratio = (float) maxSize / sampledMax;
++                int width = Math.max(1, Math.round(sampled.getWidth() * ratio));
++                int height = Math.max(1, Math.round(sampled.getHeight() * ratio));
++                Bitmap scaled = Bitmap.createScaledBitmap(sampled, width, height, true);
++                if (scaled != sampled) sampled.recycle();
++                return scaled;
++            }
++        } catch (Throwable ignored) {
++            return null;
+         }
++    }
+
+-        return new HistogramModel(size, colorsMap[0], maxY);
++    /**
++     * Fallback for sources BitmapFactory cannot open (HEIC before API 28,
++     * rejected subsampling). ImageDecoder may hand back HDR/wide-gamut pixel
++     * formats - RGBA_F16, or RGBA_1010102 packed into four bytes - which the GL
++     * pipeline would misread, so decode into sRGB and convert anything that is
++     * not ARGB_8888.
++     */
++    private Bitmap decodeWithImageDecoder(ContentResolver resolver, Uri uri, int maxSize) {
++        try {
++            ImageDecoder.Source src = ImageDecoder.createSource(resolver, uri);
++            Bitmap decoded = ImageDecoder.decodeBitmap(src, (decoder, info, source) -> {
++                int w = info.getSize().getWidth();
++                int h = info.getSize().getHeight();
++                int max = Math.max(w, h);
++                if (max > maxSize) {
++                    float ratio = (float) maxSize / max;
++                    decoder.setTargetSize(Math.max(1, Math.round(w * ratio)),
++                            Math.max(1, Math.round(h * ratio)));
++                }
++                decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
++                decoder.setUnpremultipliedRequired(false);
++                decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB));
++            });
++            if (decoded == null) return null;
++            if (decoded.getConfig() == Bitmap.Config.ARGB_8888) return decoded;
++            Bitmap converted = decoded.copy(Bitmap.Config.ARGB_8888, false);
++            if (converted == null) return decoded;
++            if (converted != decoded) decoded.recycle();
++            return converted;
++        } catch (Throwable ignored) {
++            return null;
++        }
+     }
+
+-    public void setHistogramLoadingListener(HistogramLoadingListener histogramLoadingListener) {
+-        this.sHistogramLoadingListener = histogramLoadingListener;
++    /**
++     * Builds an owned model from the GL bins. The copy is required: the
++     * GLHistogram reuses its output array for the next compute, so a published
++     * model must not alias it.
++     */
++    @Nullable
++    private HistogramModel buildModel(int[][] bins) {
++        if (bins == null || bins.length < 3) return null;
++        int[][] colorsMap = new int[4][HISTOGRAM_SIZE];
++        for (int channel = 0; channel < 4; channel++) {
++            int[] from = bins[channel];
++            int length = from == null ? 0 : Math.min(HISTOGRAM_SIZE, from.length);
++            if (length > 0) System.arraycopy(from, 0, colorsMap[channel], 0, length);
++        }
++        // Convert to sqrt space
++        for (int i = 0; i < HISTOGRAM_SIZE; i++) {
++            colorsMap[0][i] = (int) Math.sqrt(colorsMap[0][i]);
++            colorsMap[1][i] = (int) Math.sqrt(colorsMap[1][i]);
++            colorsMap[2][i] = (int) Math.sqrt(colorsMap[2][i]);
++        }
++        // Find max
++        int maxY = 0;
++        for (int i = 1; i < HISTOGRAM_SIZE - 1; i++) {
++            int m = Math.max(colorsMap[0][i], Math.max(colorsMap[1][i], colorsMap[2][i]));
++            maxY = Math.max(maxY, m);
++        }
++        int m0 = Math.max(colorsMap[0][0], Math.max(colorsMap[1][0], colorsMap[2][0]));
++        int ms = Math.max(colorsMap[0][HISTOGRAM_SIZE - 1], Math.max(colorsMap[1][HISTOGRAM_SIZE - 1], colorsMap[2][HISTOGRAM_SIZE - 1]));
++        if (maxY < Math.max(m0, ms)) {
++            maxY = (maxY + Math.max(m0, ms)) / 2;
++        }
++        return new HistogramModel(HISTOGRAM_SIZE, colorsMap, maxY);
+     }
+
+     public void setHistogramModel(HistogramModel histogramModel) {
+@@ -106,15 +305,7 @@ public class Histogram extends View {
+         canvas.drawLine(width / 3.f, 0, width / 3.f, height, wallPaint);
+         canvas.drawLine(2.f * width / 3.f, 0, 2.f * width / 3.f, height, wallPaint);
+
+-        if (histogramModel == null) {
+-            if (sHistogramLoadingListener != null) {
+-                sHistogramLoadingListener.isLoading(false);
+-            }
+-            return;
+-        }
+-        if (sHistogramLoadingListener != null) {
+-            sHistogramLoadingListener.isLoading(true);
+-        }
++        if (histogramModel == null) return;
+
+         float xInterval = ((float) getWidth() / ((float) histogramModel.getSize() + 1));
+         for (int i = 0; i < 3; i++) {
+@@ -140,13 +331,6 @@ public class Histogram extends View {
+             //wallPath.lineTo(histogramModel.getSize() * offset, height);
+             canvas.drawPath(wallPath, wallPaint);
+         }
+-        if (sHistogramLoadingListener != null) {
+-            sHistogramLoadingListener.isLoading(false);
+-        }
+-    }
+-
+-    public interface HistogramLoadingListener {
+-        void isLoading(boolean loading);
+     }
+
+     /**
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
+index d0fa2be4ef5f1c365143dc31da75eb718d8add74..389f74b8ed189efbe380df65dbb1a2de26685e55 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
+@@ -100,6 +100,7 @@ import com.particlesdevs.photoncamera.control.Swipe;
+ import com.particlesdevs.photoncamera.control.TouchFocus;
+ import com.particlesdevs.photoncamera.databinding.CameraFragmentBinding;
+ import com.particlesdevs.photoncamera.gallery.ui.GalleryActivity;
++import com.particlesdevs.photoncamera.gallery.helper.Constants;
+ import com.particlesdevs.photoncamera.pro.SupportedDevice;
+ import com.particlesdevs.photoncamera.processing.ProcessingEventsListener;
+ import com.particlesdevs.photoncamera.processing.parameters.ColorTemperatureConverter;
+@@ -183,6 +184,7 @@ public class CameraFragment extends Fragment {
+     // A callback belongs to one resumed preview, including across Activity.recreate().
+     // Null invalidates camera/HUD/PixelCopy work before the controller is torn down.
+     private volatile Object previewUiSession;
++    private boolean openingGallery;
+     public SurfaceViewOverViewfinder surfaceView;
+     public Map<String, CameraLensData> mCameraLensDataMap;
+     /** Logical members driving the pill/zoom in video logical mode (empty when inactive). */
+@@ -670,7 +672,12 @@ public class CameraFragment extends Fragment {
+         textureView.onPause();
+         surfaceView.clear();
+         if (mViewfinderHudView != null) mViewfinderHudView.clear();
+-        captureController.closeCamera();
++        if (openingGallery) {
++            openingGallery = false;
++            captureController.closeCameraForGallery();
++        } else {
++            captureController.closeCamera();
++        }
+ //        stopBackgroundThread();
+         cameraFragmentViewModel.onPause();
+         mCameraUIEventsListener.onPause();
+@@ -1951,7 +1958,15 @@ public class CameraFragment extends Fragment {
+         if (unlockedJustNow) {
+             galleryIntent.putExtra(SecureCameraHelper.EXTRA_UNLOCKED_JUST_NOW, true);
+         }
++        if (!secureSession && !unlockedJustNow) {
++            Uri thumb = cameraFragmentViewModel.getGalleryThumbUri();
++            if (thumb != null) {
++                galleryIntent.putExtra(Constants.CAMERA_THUMB_URI, thumb);
++                galleryIntent.putExtra(Constants.CAMERA_THUMB_CAPTION, cameraFragmentViewModel.getGalleryThumbCaption());
++            }
++        }
+         startActivity(galleryIntent, null);
++        openingGallery = true;
+     }
+
+     /**
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/viewmodel/CameraFragmentViewModel.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/viewmodel/CameraFragmentViewModel.java
+index f23fa34809e790f64599efb8afd304e9ce6172a7..09903dfd9253fc6d184da4df3ec6aeed5e9cecf7 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/viewmodel/CameraFragmentViewModel.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/viewmodel/CameraFragmentViewModel.java
+@@ -18,6 +18,7 @@ import com.bumptech.glide.request.target.CustomTarget;
+ import com.bumptech.glide.request.transition.Transition;
+ import com.particlesdevs.photoncamera.gallery.files.GalleryFileOperations;
+ import com.particlesdevs.photoncamera.gallery.files.ImageFile;
++import com.particlesdevs.photoncamera.gallery.viewmodel.GalleryExif;
+ import com.particlesdevs.photoncamera.ui.camera.CustomOrientationEventListener;
+ import com.particlesdevs.photoncamera.ui.camera.model.CameraFragmentModel;
+ import java.util.concurrent.atomic.AtomicLong;
+@@ -42,6 +43,17 @@ public class CameraFragmentViewModel extends AndroidViewModel {
+     // Main-thread owned. Clear the displayed bitmap before Glide releases it.
+     private CustomTarget<Bitmap> galleryTarget;
+     private final Executor galleryQueries;
++    private long displayedGeneration;
++    private Uri displayedUri;
++    private String displayedCaption;
++
++    @Nullable public Uri getGalleryThumbUri() {
++        return isCurrentGalleryRequest(displayedGeneration) ? displayedUri : null;
++    }
++
++    @Nullable public String getGalleryThumbCaption() {
++        return getGalleryThumbUri() == null ? null : displayedCaption;
++    }
+
+
+     public CameraFragmentViewModel(@NonNull Application application) {
+@@ -104,7 +116,7 @@ public class CameraFragmentViewModel extends AndroidViewModel {
+         if (cleared) return;
+         final long generation = galleryGeneration.incrementAndGet();
+         if (uri != null) {
+-            onGalleryUi(() -> loadGalleryThumb(uri, generation));
++            onGalleryUi(() -> loadGalleryThumb(uri, generation, "file".equals(uri.getScheme()) ? uri.getLastPathSegment() : null));
+         } else {
+             // Keep MediaStore work off main even when called directly by onResume
+             // or unlock. Record the generation before queuing the lookup.
+@@ -112,7 +124,7 @@ public class CameraFragmentViewModel extends AndroidViewModel {
+                 if (!isCurrentGalleryRequest(generation)) return;
+                 ImageFile lastImage = GalleryFileOperations.fetchLatestImage(getApplication().getContentResolver());
+                 Uri lastImageUri = lastImage == null ? null : lastImage.getFileUri();
+-                onGalleryUi(() -> loadGalleryThumb(lastImageUri, generation));
++                onGalleryUi(() -> loadGalleryThumb(lastImageUri, generation, lastImage == null ? null : lastImage.getDisplayName()));
+             });
+         }
+     }
+@@ -126,7 +138,7 @@ public class CameraFragmentViewModel extends AndroidViewModel {
+         else galleryUi.post(action);
+     }
+
+-    private void loadGalleryThumb(@Nullable Uri uri, long generation) {
++    private void loadGalleryThumb(@Nullable Uri uri, long generation, @Nullable String filename) {
+         if (!isCurrentGalleryRequest(generation)) return;
+         releaseGalleryThumb();
+         if (uri == null) return;
+@@ -134,13 +146,32 @@ public class CameraFragmentViewModel extends AndroidViewModel {
+             @Override
+             public void onResourceReady(@NonNull Bitmap resource, @Nullable Transition<? super Bitmap> transition) {
+                 if (!isCurrentGalleryRequest(generation) || galleryTarget != this) return;
++                displayedGeneration = generation;
++                displayedUri = uri;
++                displayedCaption = filename;
+                 cameraFragmentModel.setBitmap(resource);
++                galleryQueries.execute(() -> {
++                    if (!isCurrentGalleryRequest(generation)) return;
++                    String name = filename != null ? filename : displayName(uri);
++                    if (name == null || !isCurrentGalleryRequest(generation)) return;
++                    GalleryExif data = GalleryExif.read(getApplication().getContentResolver(), uri, name, null);
++                    String caption = data == null ? name : data.caption(name);
++                    onGalleryUi(() -> {
++                        if (isCurrentGalleryRequest(generation) && galleryTarget == this && uri.equals(displayedUri)) {
++                            displayedCaption = caption;
++                        }
++                    });
++                });
+                 com.particlesdevs.photoncamera.m9.preview.M9ShutterTrace1A.thumbnail(getApplication(), uri, resource);
+             }
+
+             @Override
+             public void onLoadCleared(@Nullable Drawable placeholder) {
+-                if (galleryTarget == this) cameraFragmentModel.setBitmap(null);
++                if (galleryTarget == this) {
++                    displayedUri = null;
++                    displayedCaption = null;
++                    cameraFragmentModel.setBitmap(null);
++                }
+             }
+         };
+         // Assign before into(): cached results may arrive before into() returns.
+@@ -148,7 +179,19 @@ public class CameraFragmentViewModel extends AndroidViewModel {
+         Glide.with(getApplication()).asBitmap().load(uri).override(200).into(target);
+     }
+
++    @Nullable private String displayName(Uri uri) {
++        String column = android.provider.OpenableColumns.DISPLAY_NAME;
++        try (android.database.Cursor c = getApplication().getContentResolver().query(
++                uri, new String[]{column}, null, null, null)) {
++            return c != null && c.moveToFirst() ? c.getString(0) : null;
++        } catch (RuntimeException inaccessible) {
++            return null;
++        }
++    }
++
+     private void releaseGalleryThumb() {
++        displayedUri = null;
++        displayedCaption = null;
+         CustomTarget<Bitmap> previous = galleryTarget;
+         galleryTarget = null;
+         cameraFragmentModel.setBitmap(null);
+diff --git a/app/src/main/res/layout-land/fragment_gallery_image_viewer.xml b/app/src/main/res/layout-land/fragment_gallery_image_viewer.xml
+index 74cde3cc7631c2b2def54fd10a9a73e3189d200f..5cbaf91161c2900bc5e3631c9f23c0e74f30821a 100644
+--- a/app/src/main/res/layout-land/fragment_gallery_image_viewer.xml
++++ b/app/src/main/res/layout-land/fragment_gallery_image_viewer.xml
+@@ -28,12 +28,20 @@
+                 android:onClickListener="@{onclickempty}"
+                 tools:visibility="gone" />
+
++        <ImageView
++                android:id="@+id/launch_preview"
++                android:layout_width="match_parent"
++                android:layout_height="match_parent"
++                android:scaleType="fitCenter"
++                android:importantForAccessibility="no"
++                android:visibility="gone" />
++
+         <androidx.viewpager2.widget.ViewPager2
+                 android:id="@+id/view_pager"
+                 android:layout_width="match_parent"
+                 android:layout_height="match_parent"
+-                android:background="@android:color/black"
+                 tools:visibility="gone" />
++
+         <include
+                 layout="@layout/gallery_viewer_top_buttons"
+                 android:layout_width="0dp"
+diff --git a/app/src/main/res/layout/exif_dialog.xml b/app/src/main/res/layout/exif_dialog.xml
+index 1985be515865e32c401e87324c01fafc9355928e..bb1977827343ba8065279a8acd86e2c6fd9bc2d5 100644
+--- a/app/src/main/res/layout/exif_dialog.xml
++++ b/app/src/main/res/layout/exif_dialog.xml
+@@ -4,6 +4,9 @@
+         xmlns:tools="http://schemas.android.com/tools">
+
+     <data>
++        <import type="android.view.View"/>
++        <import type="android.text.TextUtils"/>
++        <variable name="descriptionExpanded" type="boolean"/>
+
+         <variable
+                 name="exifmodel"
+@@ -161,26 +164,6 @@
+                 app:layout_constraintEnd_toEndOf="parent"
+                 app:layout_constraintTop_toBottomOf="@id/exif_container"
+                 app:layout_constraintBottom_toTopOf="@id/file_info_container">
+-            <com.google.android.material.progressindicator.CircularProgressIndicator
+-                    android:id="@+id/histo_loading"
+-                    style="@style/Widget.Material3.CircularProgressIndicator"
+-                    android:layout_width="24dp"
+-                    android:layout_height="24dp"
+-                    android:indeterminate="true"
+-                    android:visibility="invisible"
+-                    tools:visibility="visible"
+-                    app:trackThickness="3dp"
+-                    app:indicatorColor="?attr/colorPrimary"
+-                    app:trackColor="@color/cam_outline"
+-                    android:layout_marginTop="3dp"
+-                    android:layout_marginEnd="27dp"
+-                    app:layout_constraintVertical_bias="0"
+-                    app:layout_constraintHorizontal_bias="1"
+-                    app:layout_constraintEnd_toEndOf="parent"
+-                    app:layout_constraintStart_toStartOf="parent"
+-                    app:layout_constraintBottom_toBottomOf="parent"
+-                    app:layout_constraintTop_toTopOf="parent"/>
+-
+             <com.particlesdevs.photoncamera.gallery.views.Histogram
+                     android:id="@+id/histogram_view"
+                     android:layout_width="0dp"
+@@ -205,7 +188,7 @@
+                 app:layout_constraintStart_toStartOf="parent"
+                 app:layout_constraintEnd_toEndOf="parent"
+                 app:layout_constraintTop_toBottomOf="@id/histogram_container"
+-                app:layout_constraintBottom_toBottomOf="parent">
++                app:layout_constraintBottom_toTopOf="@id/exif_description_toggle">
+
+             <TextView
+                     android:id="@+id/value_res"
+@@ -269,6 +252,52 @@
+                     app:layout_constraintEnd_toEndOf="parent"/>
+
+         </androidx.constraintlayout.widget.ConstraintLayout>
++
++        <ImageView
++                android:id="@+id/exif_description_toggle"
++                android:layout_width="40dp"
++                android:layout_height="40dp"
++                android:background="?attr/selectableItemBackgroundBorderless"
++                android:clickable="true"
++                android:contentDescription="@string/exif_show_description"
++                android:focusable="true"
++                android:padding="8dp"
++                android:visibility="@{TextUtils.isEmpty(exifmodel.description) ? View.GONE : View.VISIBLE}"
++                android:rotation="180"
++                android:scaleType="fitCenter"
++                app:layout_constraintBottom_toTopOf="@id/exif_description_scroll"
++                app:layout_constraintEnd_toEndOf="parent"
++                app:layout_constraintStart_toStartOf="parent"
++                app:layout_constraintTop_toBottomOf="@id/file_info_container"
++                android:src="@drawable/chevron_up" />
++
++        <androidx.core.widget.NestedScrollView
++                android:id="@+id/exif_description_scroll"
++                android:layout_width="0dp"
++                android:layout_height="0dp"
++                android:layout_marginStart="20dp"
++                android:layout_marginEnd="20dp"
++                android:layout_marginBottom="4dp"
++                android:scrollbars="vertical"
++                android:visibility="@{descriptionExpanded &amp;&amp; !TextUtils.isEmpty(exifmodel.description) ? View.VISIBLE : View.GONE}"
++                app:layout_constraintBottom_toBottomOf="parent"
++                app:layout_constraintEnd_toEndOf="parent"
++                app:layout_constraintHeight_default="wrap"
++                app:layout_constraintHeight_max="@dimen/exif_description_max_height"
++                app:layout_constraintStart_toStartOf="parent"
++                app:layout_constraintTop_toBottomOf="@id/exif_description_toggle"
++                tools:visibility="visible">
++
++            <TextView
++                    android:id="@+id/value_description"
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:padding="5dp"
++                    android:text="@{exifmodel.description}"
++                    android:textColor="@color/cam_on_surface"
++                    android:textSize="13sp"
++                    tools:text="parameters:&#10;&#10; hasGainMap=true&#10; FrameCount=7&#10; CameraID=0" />
++        </androidx.core.widget.NestedScrollView>
+     </androidx.constraintlayout.widget.ConstraintLayout>
+
+     </androidx.constraintlayout.widget.ConstraintLayout>
+diff --git a/app/src/main/res/layout/fragment_gallery_image_viewer.xml b/app/src/main/res/layout/fragment_gallery_image_viewer.xml
+index 2c43c26deb8004196fc78a163067d5bebc9071af..8a74d30a723abf3149a6efbe3bd70247da276f91 100644
+--- a/app/src/main/res/layout/fragment_gallery_image_viewer.xml
++++ b/app/src/main/res/layout/fragment_gallery_image_viewer.xml
+@@ -51,11 +51,18 @@
+                 android:background="@android:color/black"
+                 android:onClickListener="@{onclickempty}"
+                 tools:visibility="gone" />
++        <ImageView
++                android:id="@+id/launch_preview"
++                android:layout_width="match_parent"
++                android:layout_height="match_parent"
++                android:scaleType="fitCenter"
++                android:importantForAccessibility="no"
++                android:visibility="gone" />
++
+         <androidx.viewpager2.widget.ViewPager2
+                 android:id="@+id/view_pager"
+                 android:layout_width="match_parent"
+                 android:layout_height="match_parent"
+-                android:background="@android:color/black"
+                 tools:visibility="gone" />
+
+         <include
+diff --git a/app/src/main/res/values-land/dimens.xml b/app/src/main/res/values-land/dimens.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..6fb7ab912582bd22d5e4fa791bafa1e50f730070
+--- /dev/null
++++ b/app/src/main/res/values-land/dimens.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <!-- Landscape leaves little vertical room once the histogram and file info
++         are laid out, so keep the scrollable description shorter. -->
++    <dimen name="exif_description_max_height">112dp</dimen>
++</resources>
+diff --git a/app/src/main/res/values/dimens.xml b/app/src/main/res/values/dimens.xml
+index aad134ec3943a980ff053692229a3628a8ef6f57..9be43e8e1ffa4cddde31ece8dcdafe85366338c2 100644
+--- a/app/src/main/res/values/dimens.xml
++++ b/app/src/main/res/values/dimens.xml
+@@ -9,6 +9,8 @@
+     <dimen name="focus_circle_size">80dp</dimen>
+     <dimen name="mode_chip_text_size">15sp</dimen>
+     <dimen name="exif_dialog_width">320dp</dimen>
++    <!-- Max height of the scrollable EXIF description panel inside the EXIF dialog. -->
++    <dimen name="exif_description_max_height">200dp</dimen>
+     <dimen name="mode_switcher_padding">8dp</dimen>
+     <dimen name="camera_settings_preference_font_size">15sp</dimen>
+     <dimen name="camera_settings_icon_size">24dp</dimen>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index dd1da56bf69d87c2413aedc9b7806d998f7a06e9..2f90a8d810c56139f67fdefc611dd52e4e949736 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -305,4 +305,9 @@
+     <string name="focus_subject_pet_summary">Offline pet detection with continuous AF. Focuses on the pet body, not animal eyes. Overrides Eye AF when enabled.</string>
+     <string name="focus_subject_pet_eye_title">Animal Eye AF (experimental)</string>
+     <string name="focus_subject_pet_eye_summary">Requires Cat/Dog AF. Uses offline AP-10K eye and nose localisation; falls back to body AF if unverified. Default off.</string>
++
++    <!-- Gallery EXIF dialog description -->
++    <string name="exif_no_description">This photo has no EXIF description.</string>
++    <string name="exif_show_description">Show EXIF description</string>
++    <string name="exif_hide_description">Hide EXIF description</string>
+ </resources>
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/gallery/helper/DngTagsTest.java b/app/src/test/java/com/particlesdevs/photoncamera/gallery/helper/DngTagsTest.java
+index bbb25c8bacc8f5b1ec8ad1aaa0ebb1fe1784f347..05b9cad0a99c4949e2be483e1860ba3857dab526 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/gallery/helper/DngTagsTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/gallery/helper/DngTagsTest.java
+@@ -199,6 +199,28 @@ public class DngTagsTest {
+         assertEquals(270, DngTags.rotationDegrees(8));
+     }
+
++    @Test public void multilineDescriptionAfterRawPixelsSurvives() throws IOException {
++        ByteOrder order = ByteOrder.LITTLE_ENDIAN;
++        int offset = 8 + (1 << 20);
++        ByteBuffer b = header(order, offset + 4096, offset);
++        byte[] text = ascii("M10-R\r\nISO 400\nContrast High");
++        ifd(b, offset, entry(0x010E, ASCII, text.length, text),
++                entry(0x0112, SHORT, 1, u16(order, 6)));
++        DngTags tags = read(write(b));
++        assertEquals("M10-R\nISO 400\nContrast High", tags.description);
++        assertEquals(6, tags.orientation);
++    }
++
++    @Test public void invalidDescriptionDoesNotLoseOtherTags() throws IOException {
++        ByteOrder order = ByteOrder.BIG_ENDIAN;
++        ByteBuffer b = header(order, 128, 8);
++        ifd(b, 8, entry(0x010E, ASCII, 6, ascii("short")),
++                entry(0x0112, SHORT, 1, u16(order, 8)));
++        b.putInt(8 + 2 + 8, 5000);
++        DngTags tags = read(write(b));
++        assertNull(tags.description);
++        assertEquals(8, tags.orientation);
++    }
+     private static void assertRefused(File f) {
+         try {
+             read(f);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/gallery/helper/ExifDescriptionDecoderTest.java b/app/src/test/java/com/particlesdevs/photoncamera/gallery/helper/ExifDescriptionDecoderTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..02b18a938446458c68f803a695109c1112519dbe
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/gallery/helper/ExifDescriptionDecoderTest.java
+@@ -0,0 +1,38 @@
++package com.particlesdevs.photoncamera.gallery.helper;
++
++import org.junit.Test;
++
++import java.nio.charset.StandardCharsets;
++
++import static org.junit.Assert.assertEquals;
++
++public class ExifDescriptionDecoderTest {
++
++    @Test
++    public void newlinesArePreserved() {
++        // androidx ExifInterface.getAttribute() would turn every \n into '?'.
++        byte[] raw = "parameters:\n\n hasGainMap=true\n FrameCount=13\0"
++                .getBytes(StandardCharsets.US_ASCII);
++        assertEquals("parameters:\n\n hasGainMap=true\n FrameCount=13",
++                ExifDescriptionDecoder.decode(raw));
++    }
++
++    @Test
++    public void crlfAndCrAreNormalized() {
++        byte[] raw = "parameters:\r\n a=1\r b=2\0".getBytes(StandardCharsets.US_ASCII);
++        assertEquals("parameters:\n a=1\n b=2", ExifDescriptionDecoder.decode(raw));
++    }
++
++    @Test
++    public void asciiPrefixAndNulTerminatorAreStripped() {
++        byte[] raw = {'A', 'S', 'C', 'I', 'I', 0, 0, 0, 'h', 'i', '\n', 0, 'x'};
++        assertEquals("hi", ExifDescriptionDecoder.decode(raw));
++    }
++
++    @Test
++    public void nullEmptyAndTerminatorOnlyReturnEmpty() {
++        assertEquals("", ExifDescriptionDecoder.decode(null));
++        assertEquals("", ExifDescriptionDecoder.decode(new byte[0]));
++        assertEquals("", ExifDescriptionDecoder.decode(new byte[]{0}));
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/gallery/viewmodel/ExifHistogramRequestTest.java b/app/src/test/java/com/particlesdevs/photoncamera/gallery/viewmodel/ExifHistogramRequestTest.java
+index b338432fad196f66d828abc6c4641a0c8043d31c..9fce8a7ea613ec72b17f8dd51f43bc2c070448e6 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/gallery/viewmodel/ExifHistogramRequestTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/gallery/viewmodel/ExifHistogramRequestTest.java
+@@ -4,14 +4,7 @@ import static org.junit.Assert.*;
+ import static org.mockito.Mockito.*;
+
+ import android.app.Application;
+-import android.content.Context;
+-import android.graphics.Bitmap;
+ import android.net.Uri;
+-import android.os.Looper;
+-import com.bumptech.glide.Glide;
+-import com.bumptech.glide.RequestBuilder;
+-import com.bumptech.glide.RequestManager;
+-import com.bumptech.glide.request.target.CustomTarget;
+ import com.particlesdevs.photoncamera.gallery.binding.CustomBinding;
+ import com.particlesdevs.photoncamera.gallery.files.ImageFile;
+ import com.particlesdevs.photoncamera.gallery.views.Histogram;
+@@ -22,95 +15,74 @@ import org.junit.Before;
+ import org.junit.Test;
+ import org.junit.runner.RunWith;
+ import org.mockito.MockedConstruction;
+-import org.mockito.MockedStatic;
+ import org.robolectric.RobolectricTestRunner;
+ import org.robolectric.RuntimeEnvironment;
+-import org.robolectric.Shadows;
+ import org.robolectric.annotation.Config;
+-import org.robolectric.annotation.LooperMode;
+
+ @RunWith(RobolectricTestRunner.class)
+ @Config(sdk=35, application=Application.class)
+-@LooperMode(LooperMode.Mode.PAUSED)
+ public class ExifHistogramRequestTest {
+-    private MockedStatic<Glide> glide;
+     private MockedConstruction<Histogram> computers;
+-    private RequestManager requests;
+     private ExifDialogViewModel model;
+-    private final List<CustomTarget<Bitmap>> targets = new ArrayList<>();
++    private final List<Histogram.HistogramResultListener> results = new ArrayList<>();
+
+-    @Before @SuppressWarnings("unchecked") public void setup() {
+-        Application app = RuntimeEnvironment.getApplication();
+-        requests = mock(RequestManager.class);
+-        RequestBuilder<Bitmap> builder = mock(RequestBuilder.class, RETURNS_SELF);
+-        when(requests.asBitmap()).thenReturn(builder);
+-        when(builder.into(any(CustomTarget.class))).thenAnswer(call -> {
+-            CustomTarget<Bitmap> target = call.getArgument(0);
+-            targets.add(target);
+-            return target;
+-        });
+-        glide = mockStatic(Glide.class);
+-        glide.when(() -> Glide.with((Context) app)).thenReturn(requests);
+-        computers = mockConstruction(Histogram.class);
+-        model = new ExifDialogViewModel(app);
++    @Before public void setup() {
++        computers = mockConstruction(Histogram.class, (computer, context) ->
++                doAnswer(call -> {
++                    results.add(call.getArgument(2));
++                    return null;
++                }).when(computer).analyzeAsync(any(), any(), any()));
++        model = new ExifDialogViewModel(RuntimeEnvironment.getApplication());
+     }
+
+     @After public void cleanup() {
+         model.onCleared();
+-        Shadows.shadowOf(Looper.getMainLooper()).idle();
+         computers.close();
+-        glide.close();
+     }
+
+-    private void open(String name) {
+-        ImageFile file = mock(ImageFile.class);
+-        when(file.getFileUri()).thenReturn(Uri.parse("content://images/" + name));
+-        when(file.getDisplayName()).thenReturn(name);
+-        model.updateHistogramView(file);
+-    }
+-
+-    private CustomTarget<Bitmap> decode(String name) {
+-        open(name);
+-        Shadows.shadowOf(Looper.getMainLooper()).idle();
+-        return targets.get(targets.size() - 1);
++    private Histogram.HistogramResultListener decode(String name) {
++        Uri uri = Uri.parse("content://images/" + name);
++        model.updateHistogramView(new ImageFile(1, uri, name, 0, 10, "/" + name));
++        return results.get(results.size() - 1);
+     }
+
+     @Test public void supersededDecodeCannotReplaceCurrentHistogram() {
+-        CustomTarget<Bitmap> old = decode("old.jpg");
+-        CustomTarget<Bitmap> current = decode("current.jpg");
+-        Bitmap bitmap = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888);
+-        Histogram computer = computers.constructed().get(0);
++        Histogram.HistogramResultListener old = decode("old.jpg");
++        Histogram.HistogramResultListener current = decode("current.jpg");
+         Histogram.HistogramModel expected = mock(Histogram.HistogramModel.class);
+-        when(computer.analyze(bitmap)).thenReturn(expected);
+-        current.onResourceReady(bitmap, null);
+-        old.onResourceReady(bitmap, null);
+-        old.onLoadFailed(null);
++        current.onHistogramReady(expected);
++        old.onHistogramReady(mock(Histogram.HistogramModel.class));
++        old.onHistogramReady(null);
+         assertSame(expected, model.getExifDataModel().getHistogramModel());
+-        verify(computer, times(1)).analyze(bitmap);
+-        verify(requests).clear(old);
+     }
+
+     @Test public void failedCurrentDecodeClearsPreviousHistogram() {
+-        CustomTarget<Bitmap> current = decode("no-decoder.dng");
++        Histogram.HistogramResultListener current = decode("no-decoder.dng");
+         model.getExifDataModel().setHistogramModel(mock(Histogram.HistogramModel.class));
+-        current.onLoadFailed(null);
++        current.onHistogramReady(null);
+         assertNull(model.getExifDataModel().getHistogramModel());
+     }
+
+     @Test public void clearedViewModelIgnoresLateDecode() {
+-        CustomTarget<Bitmap> target = decode("old.jpg");
++        Histogram.HistogramResultListener old = decode("old.jpg");
+         model.onCleared();
+-        target.onResourceReady(Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888), null);
+-        verify(requests).clear(target);
+-        verifyNoInteractions(computers.constructed().get(0));
++        old.onHistogramReady(mock(Histogram.HistogramModel.class));
++        verify(computers.constructed().get(0)).close();
+         assertNull(model.getExifDataModel().getHistogramModel());
+     }
+
+     @Test public void clearedViewModelRemovesQueuedRequest() {
+-        open("queued.jpg");
++        decode("queued.jpg");
+         model.onCleared();
+-        Shadows.shadowOf(Looper.getMainLooper()).idle();
+-        assertTrue(targets.isEmpty());
++        verify(computers.constructed().get(0)).close();
++        assertNull(model.getExifDataModel().getHistogramModel());
++    }
++
++    @Test public void pageSwitchRejectsOldHistogramBeforeNextDecodeStarts() {
++        Histogram.HistogramResultListener old = decode("previous.dng");
++        model.invalidatePendingHistogram();
++        old.onHistogramReady(mock(Histogram.HistogramModel.class));
++        assertNull(model.getExifDataModel().getHistogramModel());
+     }
+
+     @Test public void successiveImagesReuseOneComputeHelper() {
+@@ -118,7 +90,7 @@ public class ExifHistogramRequestTest {
+         decode("two.jpg");
+         decode("three.jpg");
+         assertEquals(1, computers.constructed().size());
+-        assertEquals(3, targets.size());
++        assertEquals(3, results.size());
+     }
+
+     @Test public void nullBindingClearsTheDisplayedHistogram() {
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/gallery/viewmodel/GalleryDetails443Test.java b/app/src/test/java/com/particlesdevs/photoncamera/gallery/viewmodel/GalleryDetails443Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..66fea0f67544e8ee60ac13d602c474af396060bc
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/gallery/viewmodel/GalleryDetails443Test.java
+@@ -0,0 +1,49 @@
++package com.particlesdevs.photoncamera.gallery.viewmodel;
++
++import static org.junit.Assert.*;
++
++import android.app.Application;
++import android.graphics.Bitmap;
++import com.particlesdevs.photoncamera.gallery.views.CustomSSIV;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.annotation.Config;
++
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class GalleryDetails443Test {
++    @Test public void absentFieldsNeverProduceNullOrNaNLabels() {
++        GalleryExif data = new GalleryExif();
++        assertEquals("IMG_M9.jpg", data.caption("IMG_M9.jpg"));
++        assertEquals("", data.caption(null));
++    }
++
++    @Test public void captionOnlyIncludesAvailableFields() {
++        GalleryExif data = new GalleryExif();
++        data.exposureText = "1/125s";
++        data.isoText = "ISO400";
++        data.focalText = "23mm";
++        data.megapixels = "12.5 MP";
++        assertEquals("IMG_M10R.dng\n1/125s | ISO400 | 23mm | 12.5 MP", data.caption("IMG_M10R.dng"));
++    }
++
++    @Test public void releasingLoadingPreviewDoesNotRecycleGlideBitmap() {
++        CustomSSIV page = new CustomSSIV(RuntimeEnvironment.getApplication());
++        Bitmap frame = Bitmap.createBitmap(60, 40, Bitmap.Config.ARGB_8888);
++        page.setLoadingPreview(frame);
++        assertSame(frame, page.getLoadingPreview());
++        page.setLoadingPreview(null);
++        assertNull(page.getLoadingPreview());
++        assertFalse(frame.isRecycled());
++    }
++
++    @Test public void previewIsNotTreatedAsTheZoomableSource() {
++        CustomSSIV page = new CustomSSIV(RuntimeEnvironment.getApplication());
++        page.layout(0, 0, 300, 200);
++        page.setLoadingPreview(Bitmap.createBitmap(60, 40, Bitmap.Config.ARGB_8888));
++        assertFalse(page.isReady());
++        assertEquals(0, page.getSWidth());
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/viewmodel/GalleryThumbnailThreadTest.java b/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/viewmodel/GalleryThumbnailThreadTest.java
+index edaa1bb4b6a1c576e93e181014a746650b723e8d..25bbdd89e9ebf2a6fb4aada6f3fd8f0b74299bce 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/viewmodel/GalleryThumbnailThreadTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/viewmodel/GalleryThumbnailThreadTest.java
+@@ -182,6 +182,34 @@ public class GalleryThumbnailThreadTest {
+         }
+     }
+
++    @Test public void launchUriFollowsTheDisplayedBitmapAndSecureClear() {
++        try (Fixture f = new Fixture()) {
++            f.model.updateGalleryThumb(f.uri(1));
++            assertNull(f.model.getGalleryThumbUri());
++            f.targets.get(0).onResourceReady(f.bitmap, null);
++            assertEquals(f.uri(1), f.model.getGalleryThumbUri());
++            f.model.updateGalleryThumb(f.uri(2));
++            assertNull(f.model.getGalleryThumbUri());
++            f.targets.get(1).onResourceReady(f.bitmap, null);
++            f.targets.get(0).onResourceReady(f.bitmap, null);
++            assertEquals(f.uri(2), f.model.getGalleryThumbUri());
++            f.model.clearGalleryThumb();
++            assertNull(f.model.getGalleryThumbUri());
++            assertNull(f.model.getGalleryThumbCaption());
++        }
++    }
++
++    @Test public void lateCaptionCannotReplaceNextFileName() {
++        try (Fixture f = new Fixture()) {
++            f.model.updateGalleryThumb(Uri.parse("file:///DCIM/first.dng"));
++            f.targets.get(0).onResourceReady(f.bitmap, null);
++            f.model.updateGalleryThumb(Uri.parse("file:///DCIM/second.jpg"));
++            f.targets.get(1).onResourceReady(f.bitmap, null);
++            f.queries.get(0).run();
++            assertEquals("second.jpg", f.model.getGalleryThumbCaption());
++        }
++    }
++
+     private static void runWorker(Runnable action) throws Exception {
+         AtomicReference<Throwable> failure = new AtomicReference<>();
+         Thread worker = new Thread(() -> {

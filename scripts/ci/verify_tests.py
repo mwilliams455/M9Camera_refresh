@@ -337,6 +337,9 @@ if __name__ == "__main__":
         SUITES.update(BlurTargetSizeTest=6)
     if (preview_tests.parent.parent / "gallery/compare/ComparisonSyncTest.java").is_file():
         SUITES.update(ComparisonSyncTest=12)
+    if (preview_tests.parent.parent / "gallery/viewmodel/GalleryDetails443Test.java").is_file():
+        SUITES.update(ExifDescriptionDecoderTest=4, GalleryDetails443Test=4, DngTagsTest=8,
+                      ExifHistogramRequestTest=7, GalleryThumbnailThreadTest=9)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
