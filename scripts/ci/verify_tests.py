@@ -342,6 +342,8 @@ if __name__ == "__main__":
                       ExifHistogramRequestTest=7, GalleryThumbnailThreadTest=9)
     if (preview_tests.parent.parent / "crash/CrashRecoveryTest.java").is_file():
         SUITES.update(CrashRecoveryTest=16)
+    if (switch_tests.parent / "M9AccentTest.java").is_file():
+        SUITES.update(M9AccentTest=5, M9ShootingControlsTest=8)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
