@@ -26,6 +26,8 @@ integrated = scope['version'] in ('3.45-performance', '3.46-jpegperf', '3.47-jpe
 
 def version_number(name):
     major, minor = name.split('-', 1)[0].split('.')
+    if (major, minor) == ('4', '46A'):
+        return 446
     return int(major) * 100 + int(minor)
 
 
@@ -58,7 +60,10 @@ jpeg347 = jpeg348 or scope['version'] == '3.47-jpegperf'
 jpegperf = jpeg347 or scope['version'] == '3.46-jpegperf'
 if later:
     version, parent = scope['version'], scope['parent']
+    # 4.46A occupies build 27447. Continue increasing codes from there.
     code = 27000 + version_number(version)
+    if version.startswith('4.46A-') or version_number(version) > 446:
+        code += 1
     prefix = 'M9Cam_' + version.split('-', 1)[0] + '_'
     assert built.name.startswith(prefix) and built.name.endswith('-debug.apk'), built.name
     filename = built.name[:-len('-debug.apk')] + '.apk'
@@ -473,6 +478,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'util/RecentLogBuffer;', b'util/log/LogBufferExport;', b'writeLogBuffer',
                        b'pref_share_recent_logs', b'shareRecentLogs'):
             assert marker in dex, marker
+    if version.startswith('4.46A-'):
+        assert b'Could not converge on interpolation factor' in dex
+        for trace in (b'New interpolation factor: ', b'XYZ neutral color guess: ', b'CameraToXYZ chosen: '):
+            assert trace not in dex, trace
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
                    'dynamic_tiles_chunk1', 'AutomaticSubjectSelection',

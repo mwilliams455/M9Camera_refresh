@@ -18,3 +18,10 @@ assert fingerprint(inventory(parent)) == pins['4.45-live-accents'], 'Unexpected 
 shutil.copytree(parent, candidate, ignore=shutil.ignore_patterns('.git'))
 apply_exposure_stage(candidate, dest / 'verification', stage.name, '4.46-recent-logs', '4.45-live-accents')
 assert fingerprint(inventory(candidate)) == pins['4.46-recent-logs'], 'Unexpected 4.46 candidate'
+
+# Preserve the tested 4.46 source as a separately verified intermediate stage.
+fix = REPO / 'patches/quiet446a'
+fix_pins = json.loads((fix / 'source-fingerprints.json').read_text())
+assert fix_pins['4.46-recent-logs'] == pins['4.46-recent-logs'], 'Unexpected 4.46 base'
+apply_exposure_stage(candidate, dest / 'verification', fix.name, '4.46A-quiet-logs', '4.46-recent-logs')
+assert fingerprint(inventory(candidate)) == fix_pins['4.46A-quiet-logs'], 'Unexpected 4.46A candidate'
