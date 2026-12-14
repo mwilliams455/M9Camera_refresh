@@ -2,7 +2,7 @@
 
 Build 27448 follows verified 4.46A. The 4.46 preparation script checks each intermediate fingerprint and preserves the existing numeric workflow series. The installer and log header identify 4.46B. The next 4.47 build uses 27449.
 
-The camera no longer formats the two repeated Dynamic AE Factor and ShutterPriorityCurve messages. ISO, shutter time and step remain in the exact displayed exposure entry. Exposure selection, lens switching, renderers, save paths, warning and error handling and the 4,096-entry limit are unchanged.
+The colour and monochrome exposure selectors no longer format the two repeated Dynamic AE Factor and ShutterPriorityCurve messages. ISO, shutter time and step remain in the exact displayed exposure entry. Exposure selection, lens switching, renderers, save paths, warning and error handling and the 4,096-entry limit are unchanged.
 
 Startup and Settings use one launcher alias for the gallery. Android uses the installed application ID as the package and the fully qualified name from the manifest as the component. Hiding disables only the launcher alias. Showing restores its enabled manifest default. The app skips redundant writes and requests that Android leave the process running.
 
