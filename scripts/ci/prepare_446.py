@@ -25,3 +25,10 @@ fix_pins = json.loads((fix / 'source-fingerprints.json').read_text())
 assert fix_pins['4.46-recent-logs'] == pins['4.46-recent-logs'], 'Unexpected 4.46 base'
 apply_exposure_stage(candidate, dest / 'verification', fix.name, '4.46A-quiet-logs', '4.46-recent-logs')
 assert fingerprint(inventory(candidate)) == fix_pins['4.46A-quiet-logs'], 'Unexpected 4.46A candidate'
+
+# Apply the gallery launcher and exposure log cleanup to verified 4.46A.
+cleanup = REPO / 'patches/cleanup446b'
+cleanup_pins = json.loads((cleanup / 'source-fingerprints.json').read_text())
+assert cleanup_pins['4.46A-quiet-logs'] == fix_pins['4.46A-quiet-logs'], 'Unexpected 4.46A base'
+apply_exposure_stage(candidate, dest / 'verification', cleanup.name, '4.46B-gallery-logs', '4.46A-quiet-logs')
+assert fingerprint(inventory(candidate)) == cleanup_pins['4.46B-gallery-logs'], 'Unexpected 4.46B candidate'

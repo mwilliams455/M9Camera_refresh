@@ -348,6 +348,8 @@ if __name__ == "__main__":
         SUITES.update(RecentLogBufferTest=6, RecentLogShareTest=5)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/processing/render/ConverterLoggingTest.java").is_file():
         SUITES.update(ConverterLoggingTest=3)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/app/GalleryLauncherTest.java").is_file():
+        SUITES.update(GalleryLauncherTest=2, ExposureLoggingTest=2)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

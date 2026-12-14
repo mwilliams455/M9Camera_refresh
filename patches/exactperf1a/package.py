@@ -26,7 +26,7 @@ integrated = scope['version'] in ('3.45-performance', '3.46-jpegperf', '3.47-jpe
 
 def version_number(name):
     major, minor = name.split('-', 1)[0].split('.')
-    if (major, minor) == ('4', '46A'):
+    if major == '4' and minor in ('46A', '46B'):
         return 446
     return int(major) * 100 + int(minor)
 
@@ -60,9 +60,11 @@ jpeg347 = jpeg348 or scope['version'] == '3.47-jpegperf'
 jpegperf = jpeg347 or scope['version'] == '3.46-jpegperf'
 if later:
     version, parent = scope['version'], scope['parent']
-    # 4.46A occupies build 27447. Continue increasing codes from there.
+    # The two 4.46 patch builds occupy 27447 and 27448.
     code = 27000 + version_number(version)
-    if version.startswith('4.46A-') or version_number(version) > 446:
+    if version.startswith('4.46B-') or version_number(version) > 446:
+        code += 2
+    elif version.startswith('4.46A-'):
         code += 1
     prefix = 'M9Cam_' + version.split('-', 1)[0] + '_'
     assert built.name.startswith(prefix) and built.name.endswith('-debug.apk'), built.name
@@ -478,9 +480,14 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'util/RecentLogBuffer;', b'util/log/LogBufferExport;', b'writeLogBuffer',
                        b'pref_share_recent_logs', b'shareRecentLogs'):
             assert marker in dex, marker
-    if version.startswith('4.46A-'):
+    if version.startswith(('4.46A-', '4.46B-')):
         assert b'Could not converge on interpolation factor' in dex
         for trace in (b'New interpolation factor: ', b'XYZ neutral color guess: ', b'CameraToXYZ chosen: '):
+            assert trace not in dex, trace
+    if version.startswith('4.46B-'):
+        assert b'com.particlesdevs.photoncamera.gallery.ui.GalleryActivityLauncher' in dex
+        assert b'M9LIVEWYSIWYG1B_DISPLAYEDCAPTURELOCK exact displayed exposure' in dex
+        for trace in (b'Dynamic AE Factor: ', b'ShutterPriorityCurve: energy='):
             assert trace not in dex, trace
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
@@ -500,6 +507,10 @@ badging = subprocess.check_output([str(bt / 'aapt2'), 'dump', 'badging', str(fin
 for required in ("name='com.m9project.m9cam.photon'", f"versionCode='{code}'", f"versionName='{version}'"):
     assert required in badging, required
 assert 'application-debuggable' not in badging, 'EXACTPERF1A installer must not be debuggable'
+if version.startswith('4.46B-'):
+    manifest = subprocess.check_output([str(bt / 'aapt2'), 'dump', 'xmltree', '--file',
+                                        'AndroidManifest.xml', str(final)], text=True)
+    assert 'com.particlesdevs.photoncamera.gallery.ui.GalleryActivityLauncher' in manifest
 # Non-debuggable variants shorten resource file paths inside the APK (AGP resource
 # optimization). The app addresses resources by ID, so resolve each menu's packaged
 # file from the resource table instead of assuming res/xml/<name>.xml.
