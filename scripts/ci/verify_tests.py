@@ -361,6 +361,8 @@ if __name__ == "__main__":
         SUITES.update(DirectedSweep448CTest=9, LensLog448CTest=2, OpticalHandoff440Test=10)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/ui/camera/LogicalRawPlan448DTest.java").is_file():
         SUITES.update(LogicalRawPlan448DTest=8, LogicalRawMenu448DTest=2)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/ui/camera/PhysicalRawPlan448ETest.java").is_file():
+        SUITES.update(PhysicalRawPlan448ETest=10)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
