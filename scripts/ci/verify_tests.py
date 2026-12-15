@@ -357,6 +357,8 @@ if __name__ == "__main__":
                       VendorRangeKeysTest=4, SessionAudit448ATest=4)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/StillSweep448BTest.java").is_file():
         SUITES.update(StillSweep448BTest=7, LensDraw448BTest=6, OpticalHandoff440Test=8)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/DirectedSweep448CTest.java").is_file():
+        SUITES.update(DirectedSweep448CTest=9, LensLog448CTest=2, OpticalHandoff440Test=10)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

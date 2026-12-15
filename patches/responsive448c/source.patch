@@ -1,0 +1,541 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index e381b6ecec06b4ae6e2da71c05eca6f79578fc70..63bb95f395cd1e6e97b649fc199f3db6ee5ca924 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27452
++        versionCode 27453
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.48B-zoom-handoff'
++        versionName '4.48C-responsive-zoom'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.48B_ZoomHandoff-${variant.name}.apk"
++            outputFileName = "M9Cam_4.48C_ResponsiveZoom-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 907d72562c1ca750c3ce3e71a7227029b78a4965..195fe9d88c8d92d371867f1e728f4066161d253d 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -2106,7 +2106,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             if (destination != null && current != null && !destination.equals(current)) {
+                 long now = SystemClock.elapsedRealtime();
+                 if (!sweep.pending()) Log.i(TAG, "M9LENS448B gesture from=" + current + " toward=" + destination);
+-                sweep.offer(openToken.get(), destination, target, focusX, focusY, now);
++                sweep.offer(openToken.get(), destination, target, focusX, focusY, now,
++                        zoomController.getZoomRatio());
+                 commitZoomSweep();
+                 return;
+             }
+@@ -2166,7 +2167,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             return;
+         }
+         Log.i(TAG, "M9LENS448B commit ratio=" + sweep.ratio + " heldMs=" + sweep.held(now)
+-                + " released=" + !sweep.dragging);
++                + " released=" + !sweep.dragging + " directed=" + sweep.directed());
+         float target = sweep.ratio, x = sweep.x, y = sweep.y;
+         sweep.clear();
+         applyZoomTarget(target, x, y);
+@@ -4117,6 +4118,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                                     trace.restored(sessionGeneration, SystemClock.elapsedRealtime(), batch.count());
+                                     Log.i(TAG, "M9LENS448B token=" + trace.token + " resetMs=" + batch.resetMs
+                                             + " controlsMs=" + batch.controlsMs + " unlockMs=" + batch.unlockMs);
++                                    Log.i(TAG, "M9LENS448C token=" + trace.token + " afCancel=" + batch.afCancel
++                                            + " afCancelMs=" + batch.afCancelMs + " idleRepeatMs=" + batch.idleRepeatMs);
+                                 } else {
+                                     restorePreviewSettings();
+                                     if (measure) trace.restored(sessionGeneration, SystemClock.elapsedRealtime(), 0);
+@@ -5646,6 +5649,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     }
+ 
+     public void unlockFocus() {
++        unlockFocus(null);
++    }
++
++    // Observe the two submissions separately without changing their order or callbacks.
++    private void unlockFocus(PreviewRestore448A timing) {
+         final CaptureRequest.Builder preview = mPreviewRequestBuilder;
+         final CameraCaptureSession session = mCaptureSession;
+         if (burst || preview == null || session == null) return;
+@@ -5658,18 +5666,27 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         boolean cancel = M9FocusContinuity2B.continuous(mode)
+                 && M9FocusContinuity2B.canTrigger(mode, minimum);
+         if (cancel) {
++            long started = timing == null ? 0 : SystemClock.elapsedRealtime();
+             try {
+-                submitWhilePreviewLive(session, () -> M9FocusContinuity2B.triggerOnce(preview, session,
+-                        mCaptureCallback, mBackgroundHandler, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL));
++                submitWhilePreviewLive(session, () -> {
++                    M9FocusContinuity2B.triggerOnce(preview, session, mCaptureCallback, mBackgroundHandler,
++                            CameraMetadata.CONTROL_AF_TRIGGER_CANCEL);
++                    if (timing != null) timing.afCancel = "submitted";
++                });
+             } catch (Exception e) {
++                if (timing != null) timing.afCancel = "failed";
+                 // A rejected one-shot must not prevent an IDLE preview restart.
+                 Log.w(TAG, "AFCONTINUITY1A focus release failed", e);
++            } finally {
++                if (timing != null) timing.afCancelMs = SystemClock.elapsedRealtime() - started;
+             }
+         }
+         if (preview != mPreviewRequestBuilder || session != mCaptureSession) return;
++        long restart = timing == null ? 0 : SystemClock.elapsedRealtime();
+         preview.set(CaptureRequest.CONTROL_AF_TRIGGER,
+                 CameraMetadata.CONTROL_AF_TRIGGER_IDLE);
+         rebuildPreviewBuilder();
++        if (timing != null) timing.idleRepeatMs = SystemClock.elapsedRealtime() - restart;
+     }
+ 
+     /** Restore user settings only at session initialization or explicit manual reset. */
+@@ -5694,7 +5711,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             // unlockFocus sends any one-shot AF command and the final IDLE repeat.
+             if (batch != null && restoringPreview == batch) restoringPreview = null;
+             long unlock = batch == null ? 0 : SystemClock.elapsedRealtime();
+-            unlockFocus();
++            if (batch == null) unlockFocus();
++            else unlockFocus(batch);
+             if (batch != null) batch.unlockMs = SystemClock.elapsedRealtime() - unlock;
+         }
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/PreviewRestore448A.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/PreviewRestore448A.java
+index 95d8651eb75940e05ff26260cecc4b0d6419e189..6d2c0ae21d67fe7f615005bd015288c615096bc6 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/PreviewRestore448A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/PreviewRestore448A.java
+@@ -8,6 +8,8 @@ final class PreviewRestore448A {
+     private final Object builder;
+     private int deferred;
+     long resetMs = -1, controlsMs = -1, unlockMs = -1;
++    long afCancelMs = -1, idleRepeatMs = -1;
++    String afCancel = "skipped";
+ 
+     PreviewRestore448A(Object session, Object builder) {
+         this.session = session;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/StillSweep448B.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/StillSweep448B.java
+index a80cc17eeace03075deb3fcc6d71620e5050a149..76d4ccec261a4b6b8ffe0781236116334b39e659 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/StillSweep448B.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/StillSweep448B.java
+@@ -1,12 +1,15 @@
+ package com.particlesdevs.photoncamera.capture;
+ 
+-/** A gesture may change direction before leaving the displayed lens. Main thread only.
+- * Keep the original crop authoritative until the latest destination is committed. */
++/** Main thread only. The preview and capture keep the applied crop until commit. */
+ final class StillSweep448B {
+     static final long QUIET_MS = 160;
+     static final long OWNER_MS = 400;
++    static final long DIRECTED_MS = 120;
+     private String target;
+     private long last, since, ownerSince;
++    private float first, furthest;
++    private int direction, advances;
++    private boolean turned;
+     int token;
+     float ratio, x, y;
+     boolean dragging;
+@@ -17,11 +20,29 @@ final class StillSweep448B {
+     boolean pending() { return target != null; }
+     long held(long now) { return now - since; }
+ 
+-    void offer(int generation, String id, float requested, float focusX, float focusY, long now) {
+-        if (!pending() || token != generation) {
+-            since = now;
++    // Use the applied ratio as the reference, never the pending wheel indicator.
++    // A new destination starts its own clock and cannot inherit the previous motion.
++    void offer(int generation, String id, float requested, float focusX, float focusY,
++            long now, float applied) {
++        boolean fresh = !pending() || token != generation;
++        if (fresh) since = now;
++        if (fresh || !id.equals(target)) {
+             ownerSince = now;
+-        } else if (!id.equals(target)) ownerSince = now;
++            first = furthest = requested;
++            direction = Float.compare(requested, applied);
++            advances = 0;
++            turned = false;
++        } else {
++            float step = direction * (requested - furthest);
++            if (step > first * .001f) {
++                advances++;
++                furthest = requested;
++            } else if (step < -first * .005f) {
++                // A turn back towards the original sensor revokes the shortcut.
++                // Compare against the peak so a sequence of tiny steps counts too.
++                turned = true;
++            }
++        }
+         target = id;
+         token = generation;
+         last = now;
+@@ -31,10 +52,16 @@ final class StillSweep448B {
+         indicator = requested;
+     }
+ 
+-    // Release takes priority. A slow continuous drag must still reach a native lens.
++    boolean directed() {
++        return pending() && !turned && advances >= 2
++                && direction * (furthest - first) >= first * .02f;
++    }
++
++    // On release commit immediately. While held, keep the previous draw guard.
+     long delay(long now, long warmUntil) {
+         if (!pending() || !dragging) return 0;
+-        long settle = Math.min(last + QUIET_MS, ownerSince + OWNER_MS);
++        long limit = directed() ? DIRECTED_MS : OWNER_MS;
++        long settle = Math.min(last + QUIET_MS, ownerSince + limit);
+         return Math.max(0, Math.max(settle, warmUntil) - now);
+     }
+ 
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/capture/M9RawReadoutAudit1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/capture/M9RawReadoutAudit1A.java
+index 111c7317807d92052afc28e58b3de28cbee89e21..2ad91d90163d464460ef5eb7cd356eabd2b2ecc8 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/capture/M9RawReadoutAudit1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/capture/M9RawReadoutAudit1A.java
+@@ -211,7 +211,7 @@ public final class M9RawReadoutAudit1A {
+                 if (recordChars + length > 49152) { budgetReached = true; break; }
+                 recordChars += length; records.put(record);
+             }
+-            android.util.Log.i("M9SessionAudit", "M9LENS448B scanned=" + index
++            com.particlesdevs.photoncamera.util.Log.i("M9SessionAudit", "M9LENS448B scanned=" + index
+                     + (logicalRaw.length() == 0 ? " logical=unreported" : logicalRaw.toString()));
+             out.put("cameras", records).put("discoveredCount", queue.size()).put("truncated", budgetReached || index < queue.size());
+             out.put("recordCharBudget", 49152).put("budgetReached", budgetReached);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/GLPreview.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/GLPreview.java
+index 777ae23b9e4e99ab136ff835d92928a4857c32d9..b49f505c6903e3e9404a0ad9b17373ca2459f0aa 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/GLPreview.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/GLPreview.java
+@@ -26,7 +26,7 @@ public class GLPreview extends GLSurfaceView {
+         if (frame == null || frame.done || texture == null) return;
+         String line = frame.drawn(texture, timestamp > 0 ? timestamp : texture.getTimestamp(),
+                 android.os.SystemClock.elapsedRealtime());
+-        if (line != null) android.util.Log.i("M9Preview", line);
++        if (line != null) com.particlesdevs.photoncamera.util.Log.i("M9Preview", line);
+     }
+     public Point cameraSize;
+     volatile float[] falloffWeights = {0.70710678f, 0.70710678f};
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/DirectedSweep448CTest.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/DirectedSweep448CTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f2b4712d958f4c581bf4861b0ce003386cfb528c
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/DirectedSweep448CTest.java
+@@ -0,0 +1,106 @@
++package com.particlesdevs.photoncamera.capture;
++
++import static org.junit.Assert.*;
++import org.junit.Test;
++
++public class DirectedSweep448CTest {
++    private final StillSweep448B sweep = new StillSweep448B();
++
++    private void move(float ratio, long t) {
++        sweep.offer(2, "4", ratio, .3f, .4f, t, 2.9f);
++    }
++
++    private void forward() {
++        sweep.begin();
++        move(3.01f, 0);
++        move(3.06f, 35);
++        move(3.10f, 75);
++    }
++
++    @Test public void deliberateZoomInCommitsAt120ms() {
++        forward();
++        assertTrue(sweep.directed());
++        assertEquals(45, sweep.delay(75, 0));
++        assertEquals(1, sweep.delay(119, 0));
++        assertEquals(0, sweep.delay(120, 0));
++        assertTrue(sweep.ratio == 3.10f && sweep.x == .3f && sweep.y == .4f);
++    }
++
++    @Test public void deliberateZoomOutUsesRelativeTravel() {
++        sweep.begin();
++        sweep.offer(1, "3", .99f, .5f, .5f, 100, 1f);
++        sweep.offer(1, "3", .975f, .5f, .5f, 140, 1f);
++        sweep.offer(1, "3", .96f, .5f, .5f, 180, 1f);
++        assertTrue(sweep.directed());
++        assertEquals(40, sweep.delay(180, 0));
++        assertEquals(0, sweep.delay(220, 0));
++    }
++
++    @Test public void repeatedLabelOrOneJumpIsInsufficient() {
++        sweep.begin();
++        move(3.01f, 0);
++        move(3.01f, 48);
++        move(3.3f, 90);
++        move(3.3f, 105);
++        assertFalse(sweep.directed());
++        assertEquals(145, sweep.delay(120, 0));
++    }
++
++    @Test public void tinyBoundaryMotionKeepsNormalTimer() {
++        sweep.begin();
++        for (int t = 0; t <= 300; t += 30) move(3.01f + t / 10000f, t);
++        assertFalse(sweep.directed());
++        assertEquals(100, sweep.delay(300, 0));
++        assertEquals(0, sweep.delay(400, 0));
++    }
++
++    @Test public void reversalInsideOneLensWithdrawsEarlyCommit() {
++        forward();
++        move(3.07f, 105);
++        assertFalse(sweep.directed());
++        assertEquals(145, sweep.delay(120, 0));
++        sweep.clear();
++        assertFalse(sweep.current(2, true, false, false));
++    }
++
++    @Test public void slowRetreatIsMeasuredFromPeak() {
++        forward();
++        move(3.09f, 90);
++        move(3.08f, 100);
++        assertFalse(sweep.directed());
++    }
++
++    @Test public void travellingTowardsOldLensNeverAccelerates() {
++        sweep.begin();
++        move(3.41f, 0);
++        move(3.31f, 30);
++        move(3.15f, 60);
++        assertFalse(sweep.directed());
++        assertEquals(100, sweep.delay(120, 0));
++    }
++
++    @Test public void ownerAndGenerationChangesRestartTheWindow() {
++        forward();
++        sweep.offer(2, "5", 4.15f, .5f, .5f, 110, 2.9f);
++        assertFalse(sweep.directed());
++        assertEquals(150, sweep.delay(120, 0));
++        sweep.offer(2, "5", 4.27f, .5f, .5f, 130, 2.9f);
++        sweep.offer(2, "5", 4.5f, .5f, .5f, 160, 2.9f);
++        assertTrue(sweep.directed());
++        sweep.offer(3, "5", 4.6f, .5f, .5f, 170, 2.9f);
++        assertFalse(sweep.directed());
++        assertEquals(0, sweep.held(170));
++    }
++
++    @Test public void releaseAndWarmupStillTakePriority() {
++        forward();
++        assertEquals(680, sweep.delay(120, 800));
++        assertEquals(0, sweep.delay(121, 0));
++        sweep.end();
++        assertEquals(0, sweep.delay(121, 800));
++        sweep.cancel();
++        sweep.begin();
++        move(3.33f, 130);
++        assertFalse(sweep.directed());
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/LensLog448CTest.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/LensLog448CTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ec80100e56b46d4e5c228bd2e90bf9f5c9cecd99
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/LensLog448CTest.java
+@@ -0,0 +1,64 @@
++package com.particlesdevs.photoncamera.capture;
++
++import android.app.Application;
++import android.graphics.SurfaceTexture;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CameraManager;
++import com.particlesdevs.photoncamera.m9.capture.M9RawReadoutAudit1A;
++import com.particlesdevs.photoncamera.ui.camera.views.viewfinder.GLPreview;
++import com.particlesdevs.photoncamera.util.Log;
++import java.io.StringWriter;
++import java.lang.reflect.Method;
++import java.util.Collections;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++/** Exercise the same buffer that the Share recent logs action exports. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class LensLog448CTest {
++    private String exported() throws Exception {
++        StringWriter writer = new StringWriter();
++        Log.writeLogBuffer(writer);
++        return writer.toString();
++    }
++
++    @Test public void glLastMatchIsExportedOnce() throws Exception {
++        GLPreview view = mock(GLPreview.class, CALLS_REAL_METHODS);
++        SurfaceTexture surface = mock(SurfaceTexture.class);
++        LensDraw448B frame = new LensDraw448B(44803, 9, 0, 0, surface);
++        view.lensDraw = frame;
++        assertNull(frame.sensor(44803, 9, 991L));
++        Method draw = GLPreview.class.getDeclaredMethod("noteLensDraw", SurfaceTexture.class, long.class);
++        draw.setAccessible(true);
++        draw.invoke(view, surface, 990L);
++        assertFalse(frame.done);
++        draw.invoke(view, surface, 991L);
++        draw.invoke(view, surface, 991L);
++        String line = "M9LENS448B token=44803 firstDrawMs=";
++        String log = exported();
++        assertTrue(log.contains(line));
++        assertEquals(log.indexOf(line), log.lastIndexOf(line));
++        assertTrue(log.contains("configToDrawMs="));
++    }
++
++    @Test public void physicalRawInventoryAppearsInSharedLog() throws Exception {
++        CameraManager manager = mock(CameraManager.class);
++        CameraCharacteristics info = mock(CameraCharacteristics.class);
++        when(manager.getCameraIdList()).thenReturn(new String[]{"test448C"});
++        when(manager.getCameraCharacteristics("test448C")).thenReturn(info);
++        when(info.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)).thenReturn(
++                new int[]{CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA,
++                          CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW});
++        when(info.getPhysicalCameraIds()).thenReturn(Collections.emptySet());
++        Method scan = M9RawReadoutAudit1A.class.getDeclaredMethod("cameraInventory",
++                CameraManager.class, String.class, String.class);
++        scan.setAccessible(true);
++        scan.invoke(null, manager, null, null);
++        assertTrue(exported().contains("M9LENS448B scanned=1 logical=test448C raw=true members=[] multiRaw=noMap"));
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/OpticalHandoff440Test.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/OpticalHandoff440Test.java
+index 78ea0c6064266712f22b68b6849eda82a758197e..fe7f9195afe24ad8389bdb20bfd98049d52fe128 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/capture/OpticalHandoff440Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/OpticalHandoff440Test.java
+@@ -135,6 +135,42 @@ public class OpticalHandoff440Test {
+         assertNull(queue.pollSuperseding());
+     }
+ 
++    private void advanceMainClock(long millis) {
++        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
++                .idleFor(millis, java.util.concurrent.TimeUnit.MILLISECONDS);
++    }
++
++    private void approachTele() {
++        startGesture();
++        camera.setZoom(3f, .5f, .5f);
++        advanceMainClock(35);
++        camera.setZoom(3.08f, .5f, .5f);
++        advanceMainClock(40);
++        camera.setZoom(3.15f, .5f, .5f);
++    }
++
++    @Test public void steadyDragCommitsOnlyAtTheShortDeadline() {
++        approachTele();
++        advanceMainClock(44);
++        assertNull(queue.pollSuperseding());
++        assertEquals("2", zoom.getActiveLensId());
++        advanceMainClock(1);
++        assertEquals("4", queue.pollSuperseding().cameraId);
++        camera.endZoomSweep();
++        advanceMainClock(400);
++        assertNull(queue.pollSuperseding());
++    }
++
++    @Test public void reversingCancelsScheduledShortDeadline() {
++        approachTele();
++        camera.setZoom(2.7f, .5f, .5f);
++        advanceMainClock(600);
++        camera.endZoomSweep();
++        assertNull(queue.pollSuperseding());
++        assertEquals("2", zoom.getActiveLensId());
++        assertEquals(2.7f, zoom.getDigitalZoom(), .001f);
++    }
++
+     @Test public void presetCannotBypassTheLock() {
+         zoom.setLensSwitchLocked(true);
+         camera.zoomToPreset(3f);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/StillSweep448BTest.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/StillSweep448BTest.java
+index 31d7a111102ec86c9e41414c3d7663896a4deb38..cec5369d42cd893a4d4fab83e56b402bebade7e9 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/capture/StillSweep448BTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/StillSweep448BTest.java
+@@ -8,8 +8,8 @@ public class StillSweep448BTest {
+ 
+     @Test public void continuousMotionKeepsLatestCoordinates() {
+         sweep.begin();
+-        sweep.offer(1, "4", 3f, .1f, .4f, 0);
+-        sweep.offer(1, "4", 3.75f, .7f, .2f, 140);
++        sweep.offer(1, "4", 3f, .1f, .4f, 0, 1f);
++        sweep.offer(1, "4", 3.75f, .7f, .2f, 140, 1f);
+         assertEquals(160, sweep.delay(140, 0));
+         assertEquals(0, sweep.delay(300, 0));
+         assertTrue(sweep.ratio == 3.75f && sweep.indicator == 3.75f && sweep.x == .7f && sweep.y == .2f);
+@@ -17,7 +17,7 @@ public class StillSweep448BTest {
+ 
+     @Test public void returningToWideClearsTargetWithoutEndingTouch() {
+         sweep.begin();
+-        sweep.offer(1, "4", 3, .5f, .5f, 0);
++        sweep.offer(1, "4", 3, .5f, .5f, 0, 1f);
+         sweep.clear();
+         assertFalse(sweep.pending());
+         assertTrue(sweep.dragging && sweep.indicator == 0);
+@@ -26,7 +26,7 @@ public class StillSweep448BTest {
+ 
+     @Test public void releaseWinsOverQuietAndWarmup() {
+         sweep.begin();
+-        sweep.offer(2, "5", 4.31f, .5f, .5f, 100);
++        sweep.offer(2, "5", 4.31f, .5f, .5f, 100, 1f);
+         assertEquals(750, sweep.delay(150, 900));
+         sweep.end();
+         assertEquals(0, sweep.delay(151, 900));
+@@ -35,21 +35,21 @@ public class StillSweep448BTest {
+ 
+     @Test public void slowGestureStillChangesLenses() {
+         sweep.begin();
+-        for (int t = 0; t <= 400; t += 20) sweep.offer(8, "4", 3 + t / 500f, .5f, .5f, t);
++        for (int t = 0; t <= 400; t += 20) sweep.offer(8, "4", 3 + t / 500f, .5f, .5f, t, 1f);
+         assertEquals(0, sweep.delay(400, 0));
+     }
+ 
+     @Test public void differentOwnerRestartsStabilityClock() {
+         sweep.begin();
+-        sweep.offer(3, "4", 3f, .5f, .5f, 10);
+-        sweep.offer(3, "5", 4.31f, .5f, .5f, 390);
++        sweep.offer(3, "4", 3f, .5f, .5f, 10, 1f);
++        sweep.offer(3, "5", 4.31f, .5f, .5f, 390, 1f);
+         assertEquals(140, sweep.delay(410, 0));
+         assertEquals(400, sweep.held(410));
+     }
+ 
+     @Test public void staleOrLockedTargetsCannotCommit() {
+         sweep.begin();
+-        sweep.offer(1, "4", 3f, .5f, .5f, 10);
++        sweep.offer(1, "4", 3f, .5f, .5f, 10, 1f);
+         assertFalse(sweep.current(2, true, false, false));
+         assertFalse(sweep.current(1, false, false, false));
+         assertFalse(sweep.current(1, true, true, false));
+@@ -63,7 +63,7 @@ public class StillSweep448BTest {
+         sweep.begin();
+         int opens = 0;
+         for (int t = 0; t <= 400; t += 100) {
+-            if (t % 200 == 0) sweep.offer(9, "4", 3, .5f, .5f, t);
++            if (t % 200 == 0) sweep.offer(9, "4", 3, .5f, .5f, t, 1f);
+             else sweep.clear();
+             if (sweep.pending() && sweep.delay(t, 0) == 0) opens++;
+         }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/TouchFocusHandoverTest.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/TouchFocusHandoverTest.java
+index 14b47475efe81aff912a2e0e31a735361385c6c4..23ef1053912ace7f6304eac785bf77df39493ec2 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/capture/TouchFocusHandoverTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/TouchFocusHandoverTest.java
+@@ -268,6 +268,10 @@ public class TouchFocusHandoverTest {
+         }).when(params).setupPreview();
+         PreviewRestore448A batch = restoreLens(params);
+         assertEquals(3, batch.count());
++        assertEquals("submitted", batch.afCancel);
++        assertTrue(batch.afCancelMs >= 0);
++        assertTrue(batch.idleRepeatMs >= 0);
++        assertTrue(batch.unlockMs >= batch.afCancelMs + batch.idleRepeatMs);
+         assertEquals(Boolean.FALSE, preview.get(CONTROL_AE_LOCK));
+         assertEquals(Collections.singletonList(CONTROL_AF_TRIGGER_CANCEL), commands);
+         assertEquals(Collections.singletonList(CONTROL_AF_TRIGGER_IDLE), repeats);

@@ -31,3 +31,9 @@ handoff_pins = json.loads((handoff / 'source-fingerprints.json').read_text())
 assert handoff_pins['4.48A-preview-startup'] == startup_pins['4.48A-preview-startup'], 'Unexpected 4.48A base'
 apply_exposure_stage(candidate, dest / 'verification', handoff.name, '4.48B-zoom-handoff', '4.48A-preview-startup')
 assert fingerprint(inventory(candidate)) == handoff_pins['4.48B-zoom-handoff'], 'Unexpected 4.48B candidate'
+
+responsive = REPO / 'patches/responsive448c'
+responsive_pins = json.loads((responsive / 'source-fingerprints.json').read_text())
+assert responsive_pins['4.48B-zoom-handoff'] == handoff_pins['4.48B-zoom-handoff'], 'Unexpected 4.48B base'
+apply_exposure_stage(candidate, dest / 'verification', responsive.name, '4.48C-responsive-zoom', '4.48B-zoom-handoff')
+assert fingerprint(inventory(candidate)) == responsive_pins['4.48C-responsive-zoom'], 'Unexpected 4.48C candidate'
