@@ -61,3 +61,9 @@ live_pins = json.loads((live / 'source-fingerprints.json').read_text())
 assert live_pins['4.48F-switch-calibration'] == calibration_pins['4.48F-switch-calibration'], 'Unexpected 4.48F base'
 apply_exposure_stage(candidate, dest / 'verification', live.name, '4.48G-live-zoom', '4.48F-switch-calibration')
 assert fingerprint(inventory(candidate)) == live_pins['4.48G-live-zoom'], 'Unexpected 4.48G candidate'
+
+native = REPO / 'patches/native448h'
+native_pins = json.loads((native / 'source-fingerprints.json').read_text())
+assert native_pins['4.48G-live-zoom'] == live_pins['4.48G-live-zoom'], 'Unexpected 4.48G base'
+apply_exposure_stage(candidate, dest / 'verification', native.name, '4.48H-native-preview', '4.48G-live-zoom')
+assert fingerprint(inventory(candidate)) == native_pins['4.48H-native-preview'], 'Unexpected 4.48H candidate'

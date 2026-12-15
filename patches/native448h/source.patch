@@ -1,0 +1,1214 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 9bed2c74df3e92a58e52f1ab7e947465b885aaa7..9370f4bd841a1de0be49c5b3d8942de4a4b3a0f4 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27457
++        versionCode 27458
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.48G-live-zoom'
++        versionName '4.48H-native-preview'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/LiveZoom448G.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/LiveZoom448G.java
+index 6ee2a15ab62ef935e05c0e11595e922923a3ae05..c15c1af5730cc5878ddd650a2c18d66ef9ca96a8 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/LiveZoom448G.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/LiveZoom448G.java
+@@ -11,10 +11,12 @@ final class LiveZoom448G {
+         final int serial;
+         final float zoom;
+         final long sent;
++        long input;
++        boolean dual, fast;
+         Request(int serial, float zoom, long sent) {
+             this.serial = serial;
+             this.zoom = zoom;
+-            this.sent = sent;
++            this.sent = input = sent;
+         }
+     }
+
+@@ -26,11 +28,14 @@ final class LiveZoom448G {
+         final Integer iso;
+         final Long exposure;
+         final Object crop;
+-        long drawn, gap;
++        long drawn, gap, ratioInputMs = -1;
++        String parent;
++        float scale;
++        boolean direct() { return scale > 0; }
+         Sample(Request request, long ns, String id, float actual, Integer iso, Long exposure, Object crop) {
+             this.request = request;
+             this.ns = ns;
+-            this.id = id;
++            this.id = parent = id;
+             this.actual = actual;
+             this.iso = iso;
+             this.exposure = exposure;
+@@ -39,15 +44,19 @@ final class LiveZoom448G {
+         String details() {
+             return "seq=" + request.serial + " requested=" + request.zoom + " reported=" + actual
+                     + " active=" + id + " sensorNs=" + ns + " requestToDrawMs=" + (drawn - request.sent)
+-                    + " gapMs=" + gap + " iso=" + iso + " exposureNs=" + exposure + " sensorCrop=" + crop;
++                    + " inputToDrawMs=" + (drawn - request.input)
++                    + " ratioInputMs=" + ratioInputMs + " direct=" + direct() + " parent=" + parent + " viewScale=" + scale
++                    + " fast=" + request.fast + " gapMs=" + gap + " iso=" + iso + " exposureNs=" + exposure + " sensorCrop=" + crop;
+         }
+     }
+
+     private final LogicalRawPlan448D plan;
++    private final Request[] history = new Request[48];
+     private final Sample[] results = new Sample[32];
+-    private final long[] stamps = new long[32], times = new long[32], gaps = new long[32];
++    private final long[] stamps = new long[64], times = new long[64];
++    private final boolean[] physical = new boolean[64];
+     private int ri, ti, consecutive;
+-    private long newest, lastDisplay;
++    private long newest;
+     long steadySince;
+     final Set<String> seen = new HashSet<>();
+     Request current;
+@@ -62,6 +71,7 @@ final class LiveZoom448G {
+     Request issue(float zoom, long time) {
+         if (locked != null) throw new IllegalStateException("Locked view");
+         current = new Request(++requests, plan.clamp(zoom), time);
++        history[requests % history.length] = current;
+         reset();
+         return current;
+     }
+@@ -80,7 +90,8 @@ final class LiveZoom448G {
+     Sample result(Sample sample) {
+         if (sample.ns <= newest || sample.ns <= 0 || sample.request == null) return null;
+         for (int i = 0; i < stamps.length; i++) {
+-            if (stamps[i] == sample.ns) return accept(sample, times[i], gaps[i]);
++            if (stamps[i] == sample.ns && physical[i] == sample.direct())
++                return accept(sample, times[i]);
+         }
+         results[ri] = sample;
+         ri = (ri + 1) % results.length;
+@@ -88,30 +99,49 @@ final class LiveZoom448G {
+     }
+
+     Sample display(long ns, long time) {
+-        if (ns <= newest || ns <= 0 || time < lastDisplay) return null;
+-        for (long stamp : stamps) if (stamp == ns) return null;
+-        long gap = lastDisplay == 0 ? 0 : time - lastDisplay;
+-        lastDisplay = time;
+-        maxGap = Math.max(maxGap, gap);
++        return display(ns, time, false);
++    }
++
++    // Both surfaces may carry the exact same sensor timestamp. Only a draw on
++    // the selected surface may substantiate the corresponding frame.
++    Sample display(long ns, long time, boolean direct) {
++        if (ns <= newest || ns <= 0 || (last != null && time < last.drawn)) return null;
++        for (int i = 0; i < stamps.length; i++)
++            if (stamps[i] == ns && physical[i] == direct) return null;
++        physical[ti] = direct;
+         stamps[ti] = ns;
+         times[ti] = time;
+-        gaps[ti] = gap;
+         ti = (ti + 1) % stamps.length;
+         for (int i = 0; i < results.length; i++) {
+             Sample sample = results[i];
+-            if (sample != null && sample.ns == ns) {
++            if (sample != null && sample.ns == ns && sample.direct() == direct) {
+                 results[i] = null;
+-                return accept(sample, time, gap);
++                return accept(sample, time);
+             }
+         }
+         return null;
+     }
+
+-    private Sample accept(Sample s, long time, long gap) {
++    // Zoom override can make an older tagged request reflect a newer zoom.
++    // Only attribute latency to a unique matching input, never to an estimate.
++    private long ratioAge(Sample sample, long time) {
++        long matched = -1;
++        for (Request r : history) {
++            if (r == null || r.sent > time || r.serial < sample.request.serial || r.zoom != sample.actual) continue;
++            if (matched >= 0 && matched != r.input) return -1;
++            matched = r.input;
++        }
++        return matched < 0 ? -1 : time - matched;
++    }
++
++    private Sample accept(Sample s, long time) {
+         if (time < s.request.sent || (last != null && time < last.drawn)) return null;
+         newest = s.ns;
+         s.drawn = time;
+-        s.gap = gap;
++        s.ratioInputMs = ratioAge(s, time);
++        s.gap = last == null ? 0 : time - last.drawn;
++        maxGap = Math.max(maxGap, s.gap);
++        if (last != null && last.direct() != s.direct()) reset();
+         last = s;
+         draws++;
+         Lens active = find(s.id);
+@@ -129,7 +159,7 @@ final class LiveZoom448G {
+         seen.add(lens.id);
+         // An old displayed request still counts toward continuity. It cannot
+         // arm the shutter or the lock for a more recent user gesture.
+-        if (s.request != current || Math.abs(s.actual - current.zoom) > current.zoom * .01f) {
++        if (s.request != current || current.fast || Math.abs(s.actual - current.zoom) > current.zoom * .01f) {
+             reset();
+             return s;
+         }
+@@ -139,7 +169,8 @@ final class LiveZoom448G {
+         settled = consecutive >= 4 && time - steadySince >= 230 && time - current.sent >= 460;
+         Lens expected = plan.expected(current.zoom);
+         nativeMiss = expected != null && expected != lens
+-                && Math.abs(current.zoom - plan.ratio(expected)) < .0001f;
++                && (Math.abs(current.zoom - plan.ratio(expected)) < .0001f
++                || expected == plan.lenses.get(plan.lenses.size() - 1) && current.zoom >= plan.ratio(expected));
+         return s;
+     }
+
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/LogicalRawDialog448D.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/LogicalRawDialog448D.java
+index 843bd423110eb7affd4f430a04ba940c899c16a3..7c3c7badb3e3394c2c470d2a3aee0a9ff75a7e8d 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/LogicalRawDialog448D.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/LogicalRawDialog448D.java
+@@ -18,6 +18,7 @@ import android.view.ViewGroup;
+ import android.view.Window;
+ import android.view.WindowManager;
+ import android.widget.LinearLayout;
++import android.widget.FrameLayout;
+ import android.widget.PopupMenu;
+ import android.widget.SeekBar;
+ import android.widget.TextView;
+@@ -33,7 +34,10 @@ import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
+ @android.annotation.TargetApi(31)
+ public final class LogicalRawDialog448D extends DialogFragment
+         implements PhysicalRawTrial448E.Ui, TextureView.SurfaceTextureListener {
+-    private TextureView texture;
++    private TextureView texture, direct;
++    private float directScale;
++    private String selectedCamera;
++    private NativePreview448H.Resume resume;
+     private TextView next, readout, status, check, all, liveButton;
+     private LinearLayout stops;
+     private SeekBar slider;
+@@ -106,9 +110,16 @@ public final class LogicalRawDialog448D extends DialogFragment
+         LinearLayout body = new LinearLayout(c);
+         body.setOrientation(landscape ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+         root.addView(body, new LinearLayout.LayoutParams(MATCH_PARENT, 0, 1));
++        FrameLayout previews = new FrameLayout(c);
+         texture = new TextureView(c);
++        direct = new TextureView(c);
++        // Keep both textures drawing even when covered. Swap the order only
++        // after a matched update on the surface that is about to be shown.
+         texture.setOpaque(false);
+-        body.addView(texture, landscape ? new LinearLayout.LayoutParams(0, MATCH_PARENT, 1)
++        direct.setOpaque(false);
++        previews.addView(direct, MATCH_PARENT, MATCH_PARENT);
++        previews.addView(texture, MATCH_PARENT, MATCH_PARENT);
++        body.addView(previews, landscape ? new LinearLayout.LayoutParams(0, MATCH_PARENT, 1)
+                 : new LinearLayout.LayoutParams(MATCH_PARENT, 0, 1));
+         LinearLayout panel = new LinearLayout(c);
+         panel.setOrientation(LinearLayout.VERTICAL);
+@@ -152,6 +163,8 @@ public final class LogicalRawDialog448D extends DialogFragment
+             }
+         });
+         texture.setOnTouchListener((v,event) -> { pinch.onTouchEvent(event); return true; });
++        direct.setOnTouchListener((v,event) -> { pinch.onTouchEvent(event); return true; });
++        direct.setSurfaceTextureListener(this);
+         texture.setSurfaceTextureListener(this);
+         return root;
+     }
+@@ -191,6 +204,7 @@ public final class LogicalRawDialog448D extends DialogFragment
+
+     @Override public void route(String id, String[] ids, LogicalRawPlan448D plan, Size size, int orientation) {
+         resetLive();
++        selectedCamera = id;
+         this.plan = plan;
+         this.size = size;
+         this.orientation = orientation;
+@@ -224,6 +238,7 @@ public final class LogicalRawDialog448D extends DialogFragment
+
+     private void resetLive() {
+         boolean reset = lockAnchor > 0;
++        if (directScale > 0) directView(0);
+         lockAnchor = 0;
+         displayedLens = null;
+         liveMode = false;
+@@ -270,8 +285,23 @@ public final class LogicalRawDialog448D extends DialogFragment
+             enable(stops.getChildAt(i), interactive && plan.reachable(plan.lenses.get(i)));
+     }
+
++    @Override public void directView(float scale) {
++        if (texture == null || direct == null || scale == directScale) return;
++        boolean switchLayer = (scale > 0) != (directScale > 0);
++        directScale = scale;
++        transform();
++        if (switchLayer) (scale > 0 ? direct : texture).bringToFront();
++    }
++
+     private void transform() {
+-        if (size == null || texture.getDisplay() == null) return;
++        if (size == null || texture == null || direct == null) return;
++        float zoom = lockAnchor > 0 ? Math.max(1, requested / lockAnchor) : 1f;
++        transform(texture, zoom);
++        transform(direct, Math.max(1, directScale) * zoom);
++    }
++
++    private void transform(TextureView texture, float scale) {
++        if (texture.getDisplay() == null) return;
+         float w = texture.getWidth(), h = texture.getHeight();
+         if (w <= 0 || h <= 0) return;
+         int rotation = texture.getDisplay().getRotation();
+@@ -283,8 +313,7 @@ public final class LogicalRawDialog448D extends DialogFragment
+         float[] corners = {l,t, r,t, r,b, l,b, l,t, r,t, r,b};
+         Matrix matrix = new Matrix();
+         matrix.setPolyToPoly(new float[]{0,0, w,0, w,h, 0,h}, 0, corners, 2 * ((4 - rotation) % 4), 4);
+-        if (lockAnchor > 0) {
+-            float scale = Math.max(1, requested / lockAnchor);
++        if (scale > 1) {
+             matrix.postScale(scale, scale, w / 2f, h / 2f);
+             texture.setClipBounds(new android.graphics.Rect(Math.round(l), Math.round(t), Math.round(r), Math.round(b)));
+         } else texture.setClipBounds(null);
+@@ -301,9 +330,12 @@ public final class LogicalRawDialog448D extends DialogFragment
+     }
+
+     private void startIfReady() {
+-        if (isResumed() && trial == null && texture.isAvailable() && texture.getSurfaceTexture() != null) {
++        if (isResumed() && trial == null && texture != null && texture.isAvailable()
++                && texture.getSurfaceTexture() != null) {
+             trial = new PhysicalRawTrial448E(requireContext(), texture.getSurfaceTexture(), this);
+-            trial.start();
++            if (direct.isAvailable()) trial.extra(direct.getSurfaceTexture());
++            trial.start(resume);
++            resume = null;
+         }
+     }
+
+@@ -311,7 +343,10 @@ public final class LogicalRawDialog448D extends DialogFragment
+         if (chooser != null) chooser.dismiss();
+         chooser = null;
+         choices = new String[0];
+-        if (trial != null) trial.stop();
++        if (trial != null) {
++            if (liveMode) resume = new NativePreview448H.Resume(selectedCamera, requested, lockAnchor);
++            trial.stop();
++        }
+         trial = null;
+         dragging = false;
+         if (texture != null) state("Camera paused", false, false);
+@@ -321,13 +356,18 @@ public final class LogicalRawDialog448D extends DialogFragment
+     @Override public void onDestroyView() {
+         stop();
+         texture.setSurfaceTextureListener(null);
+-        texture = null;
++        direct.setSurfaceTextureListener(null);
++        direct = texture = null;
+         super.onDestroyView();
+     }
+-    @Override public void onSurfaceTextureAvailable(SurfaceTexture t, int w, int h) { startIfReady(); }
++    @Override public void onSurfaceTextureAvailable(SurfaceTexture t, int w, int h) {
++        startIfReady();
++        if (trial != null && t == direct.getSurfaceTexture()) trial.extra(t);
++        transform();
++    }
+     @Override public void onSurfaceTextureSizeChanged(SurfaceTexture t, int w, int h) { transform(); }
+     @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture t) { stop(); return true; }
+     @Override public void onSurfaceTextureUpdated(SurfaceTexture t) {
+-        if (trial != null) trial.displayed(t.getTimestamp(), SystemClock.elapsedRealtime());
++        if (trial != null) trial.displayed(t.getTimestamp(), SystemClock.elapsedRealtime(), t == direct.getSurfaceTexture());
+     }
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/NativePreview448H.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/NativePreview448H.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f53851240db10dd90e49019a3be2079e529ad63d
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/NativePreview448H.java
+@@ -0,0 +1,65 @@
++package com.particlesdevs.photoncamera.ui.camera;
++
++import com.particlesdevs.photoncamera.ui.camera.LogicalRawPlan448D.Lens;
++
++/** Optional second preview, bound to the longest optical member. No phone IDs or zoom tables. */
++final class NativePreview448H {
++    static final long FRAME_MS = 16, QUIET_MS = 100;
++    final Lens lens;
++    final float nativeRatio;
++    private int misses;
++
++    NativePreview448H(LogicalRawPlan448D plan) {
++        Lens last = plan.lenses.get(plan.lenses.size() - 1);
++        nativeRatio = plan.ratio(last);
++        lens = nativeRatio > 1.01f && nativeRatio <= plan.upper
++                && plan.expected(nativeRatio) == last ? last : null;
++    }
++
++    boolean wants(float ratio) {
++        return lens != null && Float.isFinite(ratio) && ratio >= nativeRatio;
++    }
++
++    // A bound physical result reports crop in that sensor's pixels. A wider field
++    // can be cropped for the view only. Never invent missing edges by zooming out.
++    float previewScale(float ratio, Float focal, Long ns, int width, int height,
++            int cropWidth, int cropHeight, int centerErrorX2, int centerErrorY2) {
++        if (!wants(ratio) || focal == null || !LogicalRawPlan448D.near(focal, lens.focal)
++                || ns == null || ns <= 0 || width <= 0 || height <= 0
++                || cropWidth <= 0 || cropHeight <= 0 || cropWidth > width || cropHeight > height
++                || Math.abs((long)centerErrorX2) > width * .02f
++                || Math.abs((long)centerErrorY2) > height * .02f) return 0;
++        float sx = ratio / nativeRatio * cropWidth / width;
++        float sy = ratio / nativeRatio * cropHeight / height;
++        if (Math.min(sx,sy) < .98f || Math.abs(sx - sy) > .02f * sx) return 0;
++        return Math.max(1f, sx);
++    }
++
++    boolean missed(boolean valid) {
++        misses = valid ? 0 : misses + 1;
++        return misses >= 4;
++    }
++
++    static long delay(long lastSend, long now) {
++        return lastSend <= 0 ? 0 : Math.max(0, FRAME_MS - Math.max(0, now - lastSend));
++    }
++
++    static boolean accelerated(boolean supported, boolean dual, long previousInput, long time) {
++        return supported && !dual && previousInput > 0 && time > previousInput
++                && time - previousInput < QUIET_MS;
++    }
++
++    // A pause discards proof of the active sensor and any in-flight exposure.
++    // Remember only the selected logical camera and its last hardware request.
++    static final class Resume {
++        final String camera;
++        final float zoom;
++        Resume(String id, float requested, float anchor) {
++            camera = id;
++            zoom = anchor > 0 ? anchor : requested;
++        }
++        boolean matches(String id) {
++            return id != null && id.equals(camera) && Float.isFinite(zoom) && zoom > 0;
++        }
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/PhysicalRawPlan448E.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/PhysicalRawPlan448E.java
+index fe7c5f83c53415e1e4650e19686b6f1950a8eb60..107ab6fd8fb0c8935fd168ffd59e36ce5f1d0567 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/PhysicalRawPlan448E.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/PhysicalRawPlan448E.java
+@@ -127,6 +127,17 @@ final class PhysicalRawPlan448E {
+         return "Singles " + verified.size() + "/" + total + " · Pair " + pairStatus + extraStatus;
+     }
+
++    // Only called after evidence() has verified a drawn physical preview,
++    // the bound RAW reader, pixels, focal length and exact exposure timestamp.
++    static boolean physicalPair(Shot s) {
++        return "PREVIEW_STILL_MISMATCH".equals(s.verdict)
++                && "PREVIEW_STILL_MISMATCH".equals(evidence(s, true))
++                && s.target.id.equals(s.previewId) && s.target.id.equals(s.streamId)
++                && LogicalRawPlan448D.near(s.previewZoom, s.requested)
++                && LogicalRawPlan448D.near(s.actualZoom, s.requested)
++                && s.exposureNs > 0 && s.iso > 0 && s.calibration;
++    }
++
+     static String evidence(Shot s, boolean matchedTexture) {
+         if (!s.hasRaw || !s.hasResult) return "INCOMPLETE";
+         if (!matchedTexture) return "NO_MATCHED_PREVIEW";
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/PhysicalRawTrial448E.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/PhysicalRawTrial448E.java
+index ebd79e8fd3babe0a081731e63af3158ef2b05f6a..8820c34bef38124f0e2ec8be088838afd25e853d 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/PhysicalRawTrial448E.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/PhysicalRawTrial448E.java
+@@ -5,6 +5,7 @@ import android.annotation.SuppressLint;
+ import android.content.Context;
+ import android.content.pm.PackageManager;
+ import android.graphics.ImageFormat;
++import android.graphics.Rect;
+ import android.graphics.SurfaceTexture;
+ import android.hardware.camera2.CameraAccessException;
+ import android.hardware.camera2.CameraCaptureSession;
+@@ -52,12 +53,15 @@ final class PhysicalRawTrial448E {
+         void route(String id, String[] choices, LogicalRawPlan448D plan, Size size, int orientation);
+         void sample(float requested, float actual, String active);
+         void state(String message, boolean ready, boolean running);
++        void directView(float scale);
+         void liveView(String id, float anchor, boolean canCheck, boolean checking, String note);
+     }
+
+     private final Context context;
+     private final CameraManager manager;
+     private final SurfaceTexture texture;
++    private volatile SurfaceTexture extraTexture;
++    private NativePreview448H.Resume resume;
+     private final Ui ui;
+     private final Handler main = new Handler(Looper.getMainLooper());
+     private final HandlerThread thread = new HandlerThread("M9PhysicalRaw");
+@@ -70,7 +74,7 @@ final class PhysicalRawTrial448E {
+     private int selection;
+
+     private static long now() { return SystemClock.elapsedRealtime(); }
+-    private void log(String line) { Log.i("M9PhysicalRaw", "M9PHYSICAL448G run=" + run + " " + line); }
++    private void log(String line) { Log.i("M9PhysicalRaw", "M9PHYSICAL448H run=" + run + " " + line); }
+
+     PhysicalRawTrial448E(Context c, SurfaceTexture t, Ui listener) {
+         context = c.getApplicationContext();
+@@ -97,6 +101,9 @@ final class PhysicalRawTrial448E {
+         Size size;
+         int orientation;
+         LogicalRawPlan448D plan;
++        boolean fast;
++        NativePreview448H optical;
++        Rect activeArray;
+         final Map<String,Size> sizes = new HashMap<>();
+         final Map<String,CameraCharacteristics> members = new HashMap<>();
+     }
+@@ -153,12 +160,33 @@ final class PhysicalRawTrial448E {
+         }
+         if (lenses.size() < 2 || r.sizes.isEmpty()) return null;
+         r.plan = new LogicalRawPlan448D(lenses, zoom.getLower(), zoom.getUpper(), equivalent(c));
++        r.optical = new NativePreview448H(r.plan);
++        try {
++            if (android.os.Build.VERSION.SDK_INT >= 34) {
++                int[] options = c.get(CONTROL_AVAILABLE_SETTINGS_OVERRIDES);
++                if (options != null) for (int option : options)
++                    if (option == CaptureRequest.CONTROL_SETTINGS_OVERRIDE_ZOOM) r.fast = true;
++            }
++            Lens direct = r.optical.lens;
++            if (direct != null) {
++                CameraCharacteristics member = r.members.get(direct.id);
++                StreamConfigurationMap config = member.get(SCALER_STREAM_CONFIGURATION_MAP);
++                Size[] choices = config == null ? null : config.getOutputSizes(SurfaceTexture.class);
++                if (choices != null && Arrays.asList(choices).contains(r.size)
++                        && Integer.valueOf(r.orientation).equals(member.get(SENSOR_ORIENTATION)))
++                    r.activeArray = member.get(SENSOR_INFO_ACTIVE_ARRAY_SIZE);
++            }
++        } catch (RuntimeException e) { log("optionalPreviewInfo=" + e); }
++        log("candidate=" + id + " speedup=" + r.fast + " directArray=" + r.activeArray);
+         log("candidate=" + id + " members=" + ids + " rawMembers=" + r.sizes
+                 + " range=" + zoom + " referenceMm=" + r.plan.reference + " reachable=" + r.plan.available());
+         return r.plan.available() >= 2 ? r : null;
+     }
+
+-    void start() {
++    void extra(SurfaceTexture surface) { extraTexture = surface; }
++
++    void start(NativePreview448H.Resume previous) {
++        resume = previous;
+         worker.post(() -> {
+             if (manager == null || !allowed()) { status("Unlock the phone and allow camera access."); return; }
+             try {
+@@ -174,7 +202,16 @@ final class PhysicalRawTrial448E {
+             if (routes.isEmpty()) {
+                 log("noCompatibleRoute");
+                 status("No compatible logical camera with physical RAW. Tap Done.");
+-            } else open(0);
++            } else {
++                if (resume != null) {
++                    for (int i = 0; i < routes.size(); i++) {
++                        if (resume.matches(routes.get(i).id)) { open(i); return; }
++                    }
++                    log("resumeSkipped camera=" + resume.camera);
++                    resume = null;
++                }
++                open(0);
++            }
+         });
+     }
+
+@@ -182,6 +219,12 @@ final class PhysicalRawTrial448E {
+         if (closed) return;
+         if (!allowed()) { status("Camera unavailable. Tap Done."); return; }
+         Camera owner = new Camera(routes.get(index));
++        if (resume != null && resume.matches(owner.route.id)) {
++            owner.restore = true;
++            owner.pending = owner.plan.clamp(resume.zoom);
++            owner.trace("liveResume requested=" + owner.pending + " lockReset=true");
++        }
++        resume = null;
+         current = owner;
+         owner.open();
+     }
+@@ -200,7 +243,8 @@ final class PhysicalRawTrial448E {
+
+     void zoom(float ratio) {
+         Camera owner = current;
+-        if (owner != null && Float.isFinite(ratio)) worker.post(() -> owner.queueZoom(ratio));
++        long input = now();
++        if (owner != null && Float.isFinite(ratio)) worker.post(() -> owner.queueZoom(ratio, input));
+     }
+
+     void test(boolean all) {
+@@ -242,14 +286,18 @@ final class PhysicalRawTrial448E {
+         });
+     }
+
+-    void displayed(long ns, long time) {
++    void displayed(long ns, long time, boolean direct) {
+         Camera owner = current;
+         Stage stage = owner == null ? null : owner.stage;
+         if (stage != null && !closed) worker.post(() -> {
+             if (!stage.live()) return;
+-            long matched = stage.frames.displayed(ns, time);
+-            if (stage.stream == null) stage.matched(matched);
+-            else stage.liveDraw(stage.stream.display(ns, time));
++            if (stage.stream == null) {
++                if (!direct) stage.matched(stage.frames.displayed(ns, time));
++            } else {
++                if (!direct) stage.frames.displayed(ns, time);
++                if (!direct || stage.extra != null)
++                    stage.liveDraw(stage.stream.display(ns, time, direct));
++            }
+         });
+     }
+
+@@ -274,7 +322,8 @@ final class PhysicalRawTrial448E {
+         Pass nextView;
+         float pending = 1f;
+         int sessions;
+-        boolean zoomPosted;
++        boolean zoomPosted, restore, simpleLive;
++        long inputAt, previousInput, lastSend;
+         String message = "Select a lens or tap Test all lenses.";
+         final Runnable sendZoom = this::dispatchZoom;
+
+@@ -305,7 +354,9 @@ final class PhysicalRawTrial448E {
+                     @Override public void onOpened(CameraDevice camera) {
+                         if (!live()) { camera.close(); return; }
+                         device = camera;
+-                        configure(null);
++                        Pass restored = restore ? livePass() : null;
++                        if (restored != null) onUi(() -> ui.sample(pending, Float.NaN, null));
++                        configure(restored);
+                     }
+                     @Override public void onDisconnected(CameraDevice camera) {
+                         camera.close();
+@@ -330,14 +381,24 @@ final class PhysicalRawTrial448E {
+         void dispatchZoom() {
+             zoomPosted = false;
+             if (!live() || stage == null || test != null || !stage.ready || !stage.live()) return;
+-            if (stage.stream != null) stage.sendLive(pending);
++            if (stage.stream != null) {
++                lastSend = now();
++                boolean fast = NativePreview448H.accelerated(route.fast, stage.dual(pending),
++                        previousInput, inputAt);
++                stage.sendLive(pending, fast, inputAt);
++            }
+             else stage.preview(pending, plan.expected(pending));
+         }
+
+-        void queueZoom(float value) {
++        void queueZoom(float value, long input) {
+             if (!live() || test != null || stage == null || !stage.ready || !stage.live() || stage.shot != null) return;
+             pending = stage.stream == null ? plan.clamp(value) : stage.stream.constrain(value);
+-            if (!zoomPosted) { zoomPosted = true; worker.postDelayed(sendZoom, 24); }
++            previousInput = inputAt;
++            inputAt = input;
++            if (!zoomPosted) {
++                zoomPosted = true;
++                worker.postDelayed(sendZoom, stage.stream == null ? 24 : NativePreview448H.delay(lastSend, now()));
++            }
+         }
+
+         void cancelZoom() {
+@@ -345,17 +406,23 @@ final class PhysicalRawTrial448E {
+             zoomPosted = false;
+         }
+
++        Pass livePass() {
++            List<Lens> members = new PhysicalRawPlan448E(plan, route.sizes, true, pending).eligible;
++            return members.size() == plan.lenses.size() ? new Pass(PhysicalRawPlan448E.Kind.LIVE, members) : null;
++        }
++
+         void toggleLive() {
+             if (!live() || stage == null || !stage.live() || test != null || !stage.ready || stage.shot != null) return;
+             if (stage.stream != null) { stage.exitLive("DONE"); return; }
+-            List<Lens> lenses = new PhysicalRawPlan448E(plan, route.sizes, true, pending).eligible;
+-            if (lenses.size() != plan.lenses.size()) {
++            Pass selected = livePass();
++            if (selected == null) {
+                 trace("liveFallback reason=INCOMPLETE_OUTPUTS");
+                 state("Shared RAW unavailable · Use standard zoom", true);
+                 return;
+             }
+             cancelZoom();
+-            nextView = new Pass(PhysicalRawPlan448E.Kind.LIVE, lenses);
++            nextView = selected;
++            inputAt = previousInput = lastSend = 0;
+             state("Preparing live zoom…", false);
+             stage.retire();
+         }
+@@ -450,6 +517,12 @@ final class PhysicalRawTrial448E {
+
+         final LiveZoom448G stream;
+         boolean announced, lostDuringShot;
++        Surface extra;
++        boolean bypass, usingDirect, latestDirect, pinnedShot;
++        int directChecks, overrideFrames, directFrames;
++        float shownScale;
++        long dualSince, lastDualDraw;
++        final NativePreview448H optics;
+         String latestId;
+         float latestRatio;
+
+@@ -457,7 +530,9 @@ final class PhysicalRawTrial448E {
+             camera = c;
+             pass = p;
+             number = id;
++            optics = c.route.optical;
+             stream = p != null && p.kind == PhysicalRawPlan448E.Kind.LIVE ? new LiveZoom448G(c.plan) : null;
++            if (stream != null) optics.missed(true);
+         }
+         boolean live() { return camera.live() && camera.stage == this && !retiring && !disposed; }
+         void trace(String line) {
+@@ -467,7 +542,7 @@ final class PhysicalRawTrial448E {
+
+         void configure() {
+             try {
+-                // Only the RAW outputs are pinned. The preview remains a logical stream.
++                // Keep the logical preview available throughout every lens change.
+                 List<OutputConfiguration> outputs = new ArrayList<>();
+                 outputs.add(new OutputConfiguration(camera.preview));
+                 if (pass != null) {
+@@ -484,6 +559,16 @@ final class PhysicalRawTrial448E {
+                         trace("bind physical=" + lens.id + " raw=" + size);
+                     }
+                 }
++                SurfaceTexture second = extraTexture;
++                if (stream != null && !camera.simpleLive && second != null && camera.route.activeArray != null) {
++                    second.setDefaultBufferSize(camera.route.size.getWidth(), camera.route.size.getHeight());
++                    extra = new Surface(second);
++                    OutputConfiguration direct = new OutputConfiguration(extra);
++                    direct.setPhysicalCameraId(optics.lens.id);
++                    outputs.add(direct);
++                    trace("directBind id=" + optics.lens.id + " at=" + optics.nativeRatio
++                            + " preview=" + camera.route.size);
++                }
+                 SessionConfiguration config = new SessionConfiguration(SessionConfiguration.SESSION_REGULAR,
+                         outputs, executor, new CameraCaptureSession.StateCallback() {
+                     @Override public void onConfigured(CameraCaptureSession configured) {
+@@ -491,7 +576,7 @@ final class PhysicalRawTrial448E {
+                         session = configured;
+                         trace("configuredMs=" + (now() - started) + " outputs=" + outputs.size());
+                         if (pass == null) preview(camera.pending, camera.plan.expected(camera.pending));
+-                        else if (stream != null) sendLive(camera.pending);
++                        else if (stream != null) sendLive(camera.pending, false, now());
+                         else testStep();
+                     }
+                     @Override public void onConfigureFailed(CameraCaptureSession rejected) {
+@@ -519,7 +604,8 @@ final class PhysicalRawTrial448E {
+                     if (live() && session == null) camera.fail("configureTimeout");
+                 }, 6500);
+             } catch (CameraAccessException e) {
+-                camera.fail("configureAccess " + e);
++                if (extra != null) stopPass("EXTRA_ACCESS_FAILED");
++                else camera.fail("configureAccess " + e);
+             } catch (RuntimeException e) {
+                 trace("configException=" + e);
+                 stopPass("CONFIG_ERROR");
+@@ -575,7 +661,20 @@ final class PhysicalRawTrial448E {
+             preview(ratio, lens);
+         }
+
+-        void sendLive(float ratio) {
++        boolean dual(float ratio) {
++            return extra != null && !bypass && optics.wants(ratio);
++        }
++
++        void fallback(String reason) {
++            if (!live() || bypass || extra == null) return;
++            trace("directFallback reason=" + reason + " requested=" + camera.pending);
++            bypass = camera.simpleLive = true;
++            if (shot != null || stream.locked != null) { exitLive(reason); return; }
++            camera.cancelZoom();
++            sendLive(camera.pending, false, now());
++        }
++
++        void sendLive(float ratio, boolean fast, long input) {
+             if (!live() || shot != null) return;
+             if (stream.locked != null) {
+                 trace("lockedView anchor=" + stream.anchor() + " requested=" + ratio
+@@ -585,20 +684,44 @@ final class PhysicalRawTrial448E {
+             zoom = camera.plan.clamp(ratio);
+             frames.stepGap = 0;
+             LiveZoom448G.Request request = stream.issue(zoom, now());
++            request.input = input;
++            request.dual = dual(zoom);
++            request.fast = fast && !request.dual && camera.route.fast;
++            if (!request.dual) dualSince = lastDualDraw = 0;
++            else if (dualSince == 0) dualSince = request.sent;
+             sequence = request.serial;
+             tag = request;
+             announced = false;
+             try {
+                 CaptureRequest.Builder builder = camera.device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+                 builder.addTarget(camera.preview);
++                if (request.dual) builder.addTarget(extra);
+                 builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom);
++                if (android.os.Build.VERSION.SDK_INT >= 34 && camera.route.fast)
++                    builder.set(CaptureRequest.CONTROL_SETTINGS_OVERRIDE, request.fast
++                            ? CaptureRequest.CONTROL_SETTINGS_OVERRIDE_ZOOM : CaptureRequest.CONTROL_SETTINGS_OVERRIDE_OFF);
+                 builder.setTag(request);
+                 session.setRepeatingRequest(builder.build(), previewCallback, worker);
+                 if (sequence == 1) {
+-                    trace("liveStart ids=" + pass.ids() + " outputs=" + (readers.size() + 1));
++                    trace("liveStart ids=" + pass.ids() + " outputs=" + (readers.size() + (extra == null ? 1 : 2))
++                            + " direct=" + (extra != null) + " speedup=" + camera.route.fast);
+                     worker.postDelayed(this::watchLive, 1000);
+                 }
++                if (request.fast) {
++                    // Return to an unmodified request before allowing a lock or a still.
++                    worker.postDelayed(() -> {
++                        if (live() && tag == request && !camera.zoomPosted && shot == null)
++                            sendLive(camera.pending, false, request.input);
++                    }, NativePreview448H.QUIET_MS);
++                }
+             } catch (Exception e) {
++                if (camera.route.fast) {
++                    trace("speedupDisabled=" + e);
++                    camera.route.fast = false;
++                    sendLive(ratio, false, input);
++                    return;
++                }
++                if (request.dual) { fallback("REQUEST_REJECTED"); return; }
+                 trace("liveRequestError=" + e);
+                 exitLive("REQUEST_FAILED");
+             }
+@@ -607,7 +730,9 @@ final class PhysicalRawTrial448E {
+         void watchLive() {
+             if (!live()) return;
+             if (!allowed()) { camera.fail("accessLost"); return; }
+-            if (shot == null && stream.unresponsive(now(), started)) {
++            if (shot == null && dualSince > 0 && now() - Math.max(dualSince, lastDualDraw) > 1000) {
++                fallback("NO_DIRECT_DRAW");
++            } else if (shot == null && stream.unresponsive(now(), started)) {
+                 exitLive("NO_MATCHED_PREVIEW");
+                 return;
+             }
+@@ -623,19 +748,65 @@ final class PhysicalRawTrial448E {
+             Object crop = null;
+             if (android.os.Build.VERSION.SDK_INT >= 35)
+                 crop = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_SENSOR_CROP_REGION);
+-            if (request.getTag() == tag) {
++            LiveZoom448G.Request owner = (LiveZoom448G.Request) request.getTag();
++            if (owner.dual && bypass) return;
++            if (android.os.Build.VERSION.SDK_INT >= 34 && camera.route.fast
++                    && Integer.valueOf(CaptureRequest.CONTROL_SETTINGS_OVERRIDE_ZOOM)
++                            .equals(result.get(CaptureResult.CONTROL_SETTINGS_OVERRIDE))) overrideFrames++;
++            float actual = ratio == null ? Float.NaN : ratio;
++            String parent = id;
++            TotalCaptureResult source = result;
++            float scale = 0;
++            if (owner.dual && optics.wants(actual) && !optics.lens.id.equals(id)) {
++                TotalCaptureResult member = result.getPhysicalCameraTotalResults().get(optics.lens.id);
++                Rect area = camera.route.activeArray;
++                Rect region = member == null ? null : member.get(CaptureResult.SCALER_CROP_REGION);
++                Long stamp = member == null ? null : member.get(CaptureResult.SENSOR_TIMESTAMP);
++                if (region != null && area != null) {
++                    scale = optics.previewScale(actual, member.get(CaptureResult.LENS_FOCAL_LENGTH), stamp,
++                            area.width(), area.height(), region.width(), region.height(),
++                            region.left + region.right - area.left - area.right,
++                            region.top + region.bottom - area.top - area.bottom);
++                }
++                if (scale > 0) {
++                    id = optics.lens.id;
++                    ns = stamp;
++                    source = member;
++                    crop = region;
++                } else if (owner == tag && !camera.zoomPosted && optics.missed(false)) {
++                    trace("directInvalid metadata=" + (member != null) + " region=" + region);
++                    fallback("UNVERIFIED_MEMBER");
++                    return;
++                }
++            }
++            if (owner == tag) {
++                if (scale > 0 || !owner.dual || optics.lens.id.equals(id)) optics.missed(true);
+                 latestId = id;
+-                latestRatio = ratio == null ? Float.NaN : ratio;
+-                if (shot != null && (!shot.target.id.equals(id) || !near(latestRatio, shot.requested)))
+-                    lostDuringShot = true;
++                latestRatio = actual;
++                latestDirect = scale > 0;
++                if (shot != null && (!shot.target.id.equals(id) || !near(latestRatio, shot.requested)
++                        || latestDirect != pinnedShot)) lostDuringShot = true;
+             }
+-            liveDraw(stream.result(new LiveZoom448G.Sample((LiveZoom448G.Request)request.getTag(),
+-                    ns, id, ratio == null ? Float.NaN : ratio, result.get(CaptureResult.SENSOR_SENSITIVITY),
+-                    result.get(CaptureResult.SENSOR_EXPOSURE_TIME), crop)));
++            LiveZoom448G.Sample sample = new LiveZoom448G.Sample(owner, ns, id, actual,
++                    source.get(CaptureResult.SENSOR_SENSITIVITY), source.get(CaptureResult.SENSOR_EXPOSURE_TIME), crop);
++            sample.parent = parent;
++            sample.scale = scale;
++            liveDraw(stream.result(sample));
+         }
+
+         void liveDraw(LiveZoom448G.Sample s) {
+             if (s == null || !live()) return;
++            if (s.request.dual) lastDualDraw = s.drawn;
++            if (s.direct()) directFrames++;
++            boolean routeChanged = usingDirect != s.direct();
++            if (routeChanged) {
++                usingDirect = s.direct();
++                trace("directView selected=" + usingDirect + " " + s.details());
++            }
++            if (shownScale != s.scale) {
++                shownScale = s.scale;
++                camera.onUi(() -> { if (live()) ui.directView(s.scale); });
++            }
+             boolean changed = !java.util.Objects.equals(previousActive, s.id);
+             if (changed) {
+                 trace("liveSwitch from=" + previousActive + " " + s.details());
+@@ -653,7 +824,7 @@ final class PhysicalRawTrial448E {
+             }
+             boolean initial = !ready && stream.lens != null && stream.lastUsable > 0;
+             if (initial) ready = true;
+-            if (ready && (initial || changed || settled != announced)) {
++            if (ready && (initial || changed || routeChanged || settled != announced)) {
+                 announced = settled;
+                 if (shot == null) liveState(null);
+             }
+@@ -667,7 +838,7 @@ final class PhysicalRawTrial448E {
+             if (message == null) {
+                 message = anchor > 0 ? "Locked · " + mm + " · Preview crop"
+                         : stream.nativeMiss && stream.settled ? mm + " · Native lens unavailable"
+-                        : "Live · " + mm + (canCheck ? " · RAW ready" : "");
++                        : (usingDirect ? "Direct · " : "Live · ") + mm + (canCheck ? " · RAW ready" : "");
+             }
+             boolean checking = shot != null;
+             String note = message;
+@@ -678,7 +849,7 @@ final class PhysicalRawTrial448E {
+
+         boolean liveStable() {
+             return stream.canCheck(now()) && (!camera.zoomPosted || stream.locked != null)
+-                    && stream.lens.id.equals(latestId)
++                    && stream.lens.id.equals(latestId) && usingDirect == latestDirect && !stream.current.fast
+                     && near(latestRatio, zoom) && (stream.locked != null || camera.pending == zoom);
+         }
+
+@@ -688,7 +859,7 @@ final class PhysicalRawTrial448E {
+                 stream.unlock();
+                 trace("liveUnlock requested=" + camera.pending);
+                 camera.cancelZoom();
+-                sendLive(camera.pending);
++                sendLive(camera.pending, false, now());
+                 if (live()) liveState(null);
+             } else if (liveStable() && stream.lock(now())) {
+                 // Keep the camera request at this known lens. Further magnification
+@@ -713,7 +884,9 @@ final class PhysicalRawTrial448E {
+             lostDuringShot = false;
+             stableAt = stream.steadySince;
+             frames.stepGap = 0;
+-            trace("liveCheck id=" + active + " hardwareZoom=" + zoom + " viewZoom=" + camera.pending);
++            pinnedShot = usingDirect;
++            trace("liveCheck id=" + active + " hardwareZoom=" + zoom + " viewZoom=" + camera.pending
++                    + " direct=" + pinnedShot);
+             capture();
+             if (live() && shot != null) liveState("Checking " + Math.round(target.mm) + " mm RAW…");
+         }
+@@ -776,6 +949,14 @@ final class PhysicalRawTrial448E {
+         }
+
+         final CameraCaptureSession.CaptureCallback previewCallback = new CameraCaptureSession.CaptureCallback() {
++            @Override public void onCaptureFailed(CameraCaptureSession source, CaptureRequest request, CaptureFailure failure) {
++                if (!live() || stream == null || source != session || request.getTag() != tag) return;
++                if (stream.current.dual) fallback("PREVIEW_FAILED");
++                else if (stream.current.fast && shot == null) {
++                    camera.route.fast = false;
++                    sendLive(camera.pending, false, now());
++                }
++            }
+             @Override public void onCaptureCompleted(CameraCaptureSession source, CaptureRequest request,
+                     TotalCaptureResult result) {
+                 if (!live() || source != session) return;
+@@ -847,6 +1028,8 @@ final class PhysicalRawTrial448E {
+                 CaptureRequest.Builder b = camera.device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+                 b.addTarget(selected.getSurface());
+                 b.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom);
++                if (stream != null && android.os.Build.VERSION.SDK_INT >= 34 && camera.route.fast)
++                    b.set(CaptureRequest.CONTROL_SETTINGS_OVERRIDE, CaptureRequest.CONTROL_SETTINGS_OVERRIDE_OFF);
+                 b.setTag(owner);
+                 trace("submit step=" + sequence + " reader=" + target.id + " stableMs=" + (now() - stableAt));
+                 session.capture(b.build(), new CameraCaptureSession.CaptureCallback() {
+@@ -943,6 +1126,10 @@ final class PhysicalRawTrial448E {
+                         && c.get(SENSOR_COLOR_TRANSFORM1) != null;
+                 owner.verdict = PhysicalRawPlan448E.evidence(owner, drawn && owner.target.id.equals(active)
+                         && !lostDuringShot);
++                // A logical active ID describes the logical output, even when the
++                // other surface and RAW stream come from another sensor. Preserve
++                // the strict MATCH verdict and count independently proven pairs separately.
++                boolean physicalOnly = pinnedShot && PhysicalRawPlan448E.physicalPair(owner);
+                 if (stream != null && member != null)
+                     trace("liveRawCrop id=" + owner.streamId + " crop=" + member.get(CaptureResult.SCALER_CROP_REGION));
+                 trace("shot step=" + sequence + " " + owner.evidence() + " textureMatched=" + drawn
+@@ -950,6 +1137,12 @@ final class PhysicalRawTrial448E {
+                         + " stepGapMs=" + frames.stepGap + " latencyMs=" + (now() - owner.issued));
+                 shot = null;
+                 still = null;
++                if (physicalOnly) {
++                    directChecks++;
++                    trace("physicalPair id=" + owner.target.id + " parent=" + owner.stillId + " matched=true");
++                    liveState(Math.round(owner.target.mm) + " mm · Physical RAW verified");
++                    return;
++                }
+                 if (!"MATCH".equals(owner.verdict)) { stopPass(owner.verdict); return; }
+                 matches++;
+                 if (stream != null) {
+@@ -968,7 +1161,15 @@ final class PhysicalRawTrial448E {
+
+         void stopPass(String outcome) {
+             if (!live()) return;
+-            if (stream != null) { exitLive(outcome); return; }
++            if (stream != null) {
++                if (extra != null && session == null && !camera.simpleLive) {
++                    trace("directRetry reason=" + outcome + " logicalOnly=true");
++                    camera.simpleLive = true;
++                    camera.nextView = pass;
++                    retire();
++                } else exitLive(outcome);
++                return;
++            }
+             if (pass == null) { camera.fail(outcome); return; }
+             if ("MATCH".equals(outcome) && matches != pass.stops.size()) outcome = "INCOMPLETE";
+             trace("outcome=" + outcome + " ids=" + pass.ids() + " verified=" + matches + "/" + pass.stops.size()
+@@ -1008,7 +1209,10 @@ final class PhysicalRawTrial448E {
+         void dispose() {
+             if (disposed) return;
+             disposed = true;
+-            if (stream != null) trace(stream.summary() + " rawMatches=" + matches);
++            if (stream != null) trace(stream.summary() + " rawMatches=" + matches
++                    + " physicalOnly=" + directChecks + " directFrames=" + directFrames
++                    + " overrideFrames=" + overrideFrames);
++            if (extra != null) extra.release();
+             trace("closed steps=" + sequence + " maxTextureGapMs=" + frames.maxGap);
+             for (ImageReader reader : readers.values()) {
+                 try { reader.close(); } catch (RuntimeException e) { trace("readerClose=" + e); }
+diff --git a/app/src/main/res/values/m9_menu.xml b/app/src/main/res/values/m9_menu.xml
+index 45685e5f6072bfbd3d8e9b9710d04cd35ce220e1..1bffdca18f7c41c1c8f65ba873327fafa416f201 100644
+--- a/app/src/main/res/values/m9_menu.xml
++++ b/app/src/main/res/values/m9_menu.xml
+@@ -53,5 +53,5 @@
+         <item>x</item>
+     </string-array>
+     <string name="m9_logical_raw_test">Logical RAW test</string>
+-    <string name="m9_logical_raw_summary">Try live zoom with the RAW lenses connected, or run the automatic test. No photos are saved.</string>
++    <string name="m9_logical_raw_summary">Test live optical zoom, lens lock and RAW capture. No photos are saved.</string>
+ </resources>
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/NativePreview448HTest.java b/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/NativePreview448HTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8af5487d0168a73881ac82dd5dbc3281e7ebbbe1
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/NativePreview448HTest.java
+@@ -0,0 +1,210 @@
++package com.particlesdevs.photoncamera.ui.camera;
++
++import com.particlesdevs.photoncamera.ui.camera.LogicalRawPlan448D.Lens;
++import com.particlesdevs.photoncamera.ui.camera.LogicalRawPlan448D.Shot;
++import java.util.Arrays;
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++public final class NativePreview448HTest {
++    private final Lens main = new Lens("base", 23.950197f, 8.72f);
++    private final Lens shortTele = new Lens("short", 72.19587f, 11.5f);
++    private final Lens longTele = new Lens("long", 98.870804f, 25.1f);
++    private final LogicalRawPlan448D plan = new LogicalRawPlan448D(
++            Arrays.asList(shortTele, main, longTele), 1, 10, main.mm);
++    private final NativePreview448H route = new NativePreview448H(plan);
++    private final float z = plan.ratio(longTele);
++    private final LiveZoom448G live = new LiveZoom448G(plan);
++
++    @Test public void nativeStopIsExactWithoutAdvancingToTheMeasuredSwitchPoint() {
++        assertEquals(4.1281834f, z, .00001f);
++        assertFalse(route.wants(z - .0001f));
++        assertTrue(route.wants(z));
++        assertTrue(route.wants(4.6f));
++        assertEquals(longTele, route.lens);
++    }
++
++    @Test public void opaqueIdsAndOtherFocalLengths() {
++        Lens lens = new Lens("rear_aux_7", 48, 9);
++        NativePreview448H other = new NativePreview448H(new LogicalRawPlan448D(
++                Arrays.asList(lens, main), 1, 6, main.mm));
++        assertTrue(other.wants(2.01f));
++        assertFalse(other.wants(2));
++        assertEquals(lens, other.lens);
++    }
++
++    @Test public void noPinnedOutputForUnreachableLens() {
++        NativePreview448H other = new NativePreview448H(new LogicalRawPlan448D(
++                plan.lenses, 1, 3.9f, main.mm));
++        assertNull(other.lens);
++        assertFalse(other.wants(5));
++    }
++
++    @Test public void physicalFocalAndTimestampAreRequired() {
++        assertEquals(0f, scale(z, null, 5L), 0f);
++        assertEquals(0f, scale(z, shortTele.focal, 5L), 0f);
++        assertEquals(0f, scale(z, longTele.focal, null), 0f);
++        assertEquals(0f, scale(z, longTele.focal, 0L), 0f);
++        assertEquals(1f, scale(z, longTele.focal, 1L), 0f);
++    }
++
++    private float scale(float ratio, Float focal, Long ns) {
++        return route.previewScale(ratio, focal, ns, 4080,3072,4080,3072,0,0);
++    }
++
++    @Test public void nativeStopRejectsOvercroppedAndOffCentreResults() {
++        assertEquals(0f, route.previewScale(z, longTele.focal, 5L,4080,3072,3600,2710,0,0), 0f);
++        assertEquals(0f, route.previewScale(z, longTele.focal, 5L,4080,3072,4080,3072,110,0), 0f);
++        assertEquals(0f, route.previewScale(z, longTele.focal, 5L,4080,3072,4080,0,0,0), 0f);
++        assertEquals(0f, route.previewScale(2*z, longTele.focal, 5L,4080,3072,2040,2100,0,0), 0f);
++    }
++
++    @Test public void viewMagnificationAccountsForExistingSensorCrop() {
++        assertEquals(2f, scale(2*z, longTele.focal, 7L), .0001f);
++        assertEquals(1f, route.previewScale(2*z, longTele.focal, 7L,4080,3072,2040,1536,0,0), .0001f);
++    }
++
++    @Test public void missesMustBeConsecutive() {
++        for (int i=0; i<3; i++) assertFalse(route.missed(false));
++        assertFalse(route.missed(true));
++        for (int i=0; i<3; i++) assertFalse(route.missed(false));
++        assertTrue(route.missed(false));
++    }
++
++    private LiveZoom448G.Sample frame(long ns, boolean physical) {
++        LiveZoom448G.Sample s = new LiveZoom448G.Sample(live.current, ns, longTele.id,z,100,2000000L,null);
++        s.scale = physical ? 1f : 0f;
++        return s;
++    }
++
++    @Test public void hiddenLogicalTextureCannotConfirmAPhysicalFrame() {
++        live.issue(z,100);
++        assertNull(live.display(10,200,false));
++        LiveZoom448G.Sample result = frame(10,true);
++        assertNull(live.result(result));
++        assertEquals(result, live.display(10,230,true));
++        assertNull(live.display(10,241,true));
++        assertEquals(1,live.draws);
++        assertEquals(230,result.drawn);
++    }
++
++    @Test public void metadataFirstStillNeedsTheCorrectSurface() {
++        live.issue(z,0);
++        LiveZoom448G.Sample result = frame(10,false);
++        assertNull(live.result(result));
++        assertNull(live.display(10,50,true));
++        assertEquals(result, live.display(10,60,false));
++        assertEquals(60,result.drawn);
++    }
++
++    @Test public void switchingSurfacesRequiresFreshProofEvenForSameSensor() {
++        live.issue(z,0);
++        for (int i=1;i<=6;i++) {
++            live.result(frame(i,false));
++            live.display(i,i*100L,false);
++        }
++        assertTrue(live.canCheck(600));
++        live.result(frame(7,true));
++        live.display(7,640,true);
++        assertFalse(live.canCheck(640));
++        assertEquals(0,live.changes);
++    }
++
++    @Test public void acceleratedResultsCannotArmAnExposure() {
++        live.issue(z,0).fast = true;
++        for (int i=1;i<=10;i++) {
++            live.result(frame(i,false));
++            live.display(i,i*90L,false);
++        }
++        assertFalse(live.canCheck(900));
++        assertFalse(live.lock(900));
++    }
++
++    @Test public void burstDispatchStartsImmediatelyAndMergesInputWithinOneFrame() {
++        assertEquals(0,NativePreview448H.delay(0,1));
++        assertEquals(13,NativePreview448H.delay(100,103));
++        assertEquals(0,NativePreview448H.delay(100,120));
++        assertTrue(NativePreview448H.accelerated(true,false,100,116));
++        assertFalse(NativePreview448H.accelerated(true,true,100,116));
++        assertFalse(NativePreview448H.accelerated(false,false,100,116));
++        assertFalse(NativePreview448H.accelerated(true,false,100,400));
++    }
++
++    @Test public void resumeKeepsOnlyTheSameCameraAndHardwareFraming() {
++        NativePreview448H.Resume resume = new NativePreview448H.Resume("rear", z, 0);
++        assertTrue(resume.matches("rear"));
++        assertFalse(resume.matches("other"));
++        assertEquals(z,resume.zoom,0f);
++        assertEquals(1f,new NativePreview448H.Resume("rear",z,1).zoom,0f);
++        assertFalse(new NativePreview448H.Resume("rear",Float.NaN,0).matches("rear"));
++    }
++
++    private Shot pair() {
++        Shot s = new Shot(longTele,z,longTele.id,z,100);
++        s.hasResult = s.hasRaw = s.physicalMetadata = s.pixels = s.calibration = true;
++        s.actualFocal = longTele.focal;
++        s.actualZoom = z;
++        s.streamId = longTele.id;
++        s.stillId = shortTele.id;
++        s.width = 4080;
++        s.height = 3072;
++        s.rawNs = s.physicalNs = 9000;
++        s.iso = 100;
++        s.exposureNs = 10000000;
++        s.verdict = PhysicalRawPlan448E.evidence(s,true);
++        return s;
++    }
++
++    @Test public void physicalOnlyEvidenceDoesNotChangeLogicalVerdict() {
++        Shot s = pair();
++        assertTrue(PhysicalRawPlan448E.physicalPair(s));
++        assertEquals("PREVIEW_STILL_MISMATCH",s.verdict);
++        s.stillId = longTele.id;
++        assertFalse(PhysicalRawPlan448E.physicalPair(s));
++        assertEquals("MATCH",PhysicalRawPlan448E.evidence(s,true));
++    }
++
++    @Test public void parentDisagreementDoesNotBypassEvidenceChecks() {
++        Shot s = pair();
++        s.rawNs++;
++        assertFalse(PhysicalRawPlan448E.physicalPair(s));
++        s = pair(); s.actualFocal = shortTele.focal;
++        assertFalse(PhysicalRawPlan448E.physicalPair(s));
++        s = pair(); s.calibration = false;
++        assertFalse(PhysicalRawPlan448E.physicalPair(s));
++        s = pair(); s.actualZoom = 5;
++        assertFalse(PhysicalRawPlan448E.physicalPair(s));
++        s = pair(); s.streamId = shortTele.id;
++        assertFalse(PhysicalRawPlan448E.physicalPair(s));
++        s = pair(); s.verdict = PhysicalRawPlan448E.evidence(s,false);
++        assertFalse(PhysicalRawPlan448E.physicalPair(s));
++    }
++
++    @Test public void overriddenFrameUsesTheMatchingInputForTimingOnly() {
++        LiveZoom448G.Request earlier = live.issue(1, 50);
++        live.issue(2, 80).input = 70;
++        LiveZoom448G.Sample sample = new LiveZoom448G.Sample(earlier, 1,main.id,2,100,1000000L,null);
++        live.result(sample);
++        live.display(1,300);
++        assertEquals(230,sample.ratioInputMs);
++        assertFalse(live.canCheck(300));
++        live.issue(2,310);
++        sample = new LiveZoom448G.Sample(earlier,2,main.id,2,100,1000000L,null);
++        live.result(sample);
++        live.display(2,330);
++        assertEquals(-1,sample.ratioInputMs);
++    }
++
++    @Test public void shortTeleCropAboveNativeStopCannotPassAsPeriscope() {
++        float requested = z + .19f;
++        live.issue(requested,0);
++        for (int i=1;i<=7;i++) {
++            live.result(new LiveZoom448G.Sample(live.current,i,shortTele.id,requested,100,1000000L,null));
++            live.display(i,i*90L,false);
++        }
++        assertTrue(live.settled);
++        assertTrue(live.nativeMiss);
++        assertFalse(live.canCheck(650));
++        assertFalse(live.lock(650));
++    }
++}

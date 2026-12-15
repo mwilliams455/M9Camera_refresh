@@ -367,6 +367,8 @@ if __name__ == "__main__":
         SUITES.update(SwitchCalibration448FTest=11)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/ui/camera/LiveZoom448GTest.java").is_file():
         SUITES.update(LiveZoom448GTest=13)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/ui/camera/NativePreview448HTest.java").is_file():
+        SUITES.update(NativePreview448HTest=17)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
