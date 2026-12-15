@@ -49,3 +49,9 @@ physical_pins = json.loads((physical / 'source-fingerprints.json').read_text())
 assert physical_pins['4.48D-logical-raw'] == logical_pins['4.48D-logical-raw'], 'Unexpected 4.48D base'
 apply_exposure_stage(candidate, dest / 'verification', physical.name, '4.48E-physical-raw', '4.48D-logical-raw')
 assert fingerprint(inventory(candidate)) == physical_pins['4.48E-physical-raw'], 'Unexpected 4.48E candidate'
+
+calibration = REPO / 'patches/calibration448f'
+calibration_pins = json.loads((calibration / 'source-fingerprints.json').read_text())
+assert calibration_pins['4.48E-physical-raw'] == physical_pins['4.48E-physical-raw'], 'Unexpected 4.48E base'
+apply_exposure_stage(candidate, dest / 'verification', calibration.name, '4.48F-switch-calibration', '4.48E-physical-raw')
+assert fingerprint(inventory(candidate)) == calibration_pins['4.48F-switch-calibration'], 'Unexpected 4.48F candidate'

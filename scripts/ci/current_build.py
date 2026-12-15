@@ -52,7 +52,7 @@ def outputs(reports, apk_dir):
     if version == '4.46':
         version = '4.46B'
     elif version == '4.48':
-        version = '4.48E'
+        version = '4.48F'
     stage = [p for p in sorted(Path(reports).glob('*.json')) if stage_version(p).startswith(version + '-')]
     if len(stage) != 1:
         raise SystemExit(f'expected one {version} stage report in {reports}: {[p.name for p in stage]}')
