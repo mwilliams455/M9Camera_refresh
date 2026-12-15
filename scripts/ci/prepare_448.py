@@ -37,3 +37,9 @@ responsive_pins = json.loads((responsive / 'source-fingerprints.json').read_text
 assert responsive_pins['4.48B-zoom-handoff'] == handoff_pins['4.48B-zoom-handoff'], 'Unexpected 4.48B base'
 apply_exposure_stage(candidate, dest / 'verification', responsive.name, '4.48C-responsive-zoom', '4.48B-zoom-handoff')
 assert fingerprint(inventory(candidate)) == responsive_pins['4.48C-responsive-zoom'], 'Unexpected 4.48C candidate'
+
+logical = REPO / 'patches/logical448d'
+logical_pins = json.loads((logical / 'source-fingerprints.json').read_text())
+assert logical_pins['4.48C-responsive-zoom'] == responsive_pins['4.48C-responsive-zoom'], 'Unexpected 4.48C base'
+apply_exposure_stage(candidate, dest / 'verification', logical.name, '4.48D-logical-raw', '4.48C-responsive-zoom')
+assert fingerprint(inventory(candidate)) == logical_pins['4.48D-logical-raw'], 'Unexpected 4.48D candidate'
