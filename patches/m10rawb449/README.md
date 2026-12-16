@@ -10,11 +10,21 @@ M10-R in every illuminant requires paired reference photographs.
   boost, then runs the M10-R classifier and gain checks. No new RAW stream,
   full-resolution preview copies or extra shutter measurements are requested.
   Session, sensor, control, exposure, timestamp and age checks limit reuse.
+  For the quantised preview only, two converged solutions inside the temperature
+  range can agree to within 1/32 stop per channel. The measured solution with
+  greater support wins. Photographic RAW requires exact convergence as before.
 - At shutter time a unique, immutable camera context travels with the settings.
   The selector uses the delivered RAW statistics, physical sensor calibration
   and exposure metadata for that photograph. A registered source scale needs
-  an exact stream match. Other supported sensors use their Camera2 matrices.
-  The preview grid is never a photographic RAW or a DNG neutral.
+  a matching stream or a unique match to the sensor geometry, black and white
+  levels, CFA, optics, both illuminants and all six colour matrices. Matching
+  ignores the Android make and model. A matching sensor scale can also be
+  used for the inverse preview. Unregistered cameras use their own Camera2
+  matrices in both paths. A grid can never supply a photographic RAW or DNG neutral.
+- A sensor-only match requires a complete, uncropped RAW16 image with default
+  pixel mode and confirmed binning. Only the native array size or a twofold
+  increase along both axes is admitted. The latter is explicitly provisional
+  (PROVISIONAL_SAME_SENSOR_DOUBLE_SIZE). No new calibration is claimed.
 - On a successful Auto selection, the app keeps both estimated temperature
   and tint. The previous 1.60 phone tint guard remains for legacy requests.
   Explicit WB controls keep their own white. Invalid, ambiguous, unsupported,
