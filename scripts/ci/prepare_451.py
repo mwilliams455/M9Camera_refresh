@@ -18,13 +18,3 @@ assert fingerprint(inventory(parent)) == pins['4.50-m10r-wb-stability'], 'Unexpe
 shutil.copytree(parent, candidate, ignore=shutil.ignore_patterns('.git'))
 apply_exposure_stage(candidate, dest / 'verification', stage.name, '4.51-m10r-preview-continuity', '4.50-m10r-wb-stability')
 assert fingerprint(inventory(candidate)) == pins['4.51-m10r-preview-continuity'], 'Unexpected 4.51 candidate'
-
-# Determine the immutable version-only pin before staging the 4.52 changes.
-import hashlib
-b = (candidate / 'app/build.gradle').read_bytes()
-for old, new in [(b"27464", b"27465"),
-                 (b"4.51-m10r-preview-continuity", b"4.52-m10r-neutral-wb"),
-                 (b"4.51_M10RPreview", b"4.52_M10RNeutralWB")]:
-    assert b.count(old)==1
-    b=b.replace(old,new)
-print("AWB 452 Gradle SHA-256", hashlib.sha256(b).hexdigest(), flush=True)

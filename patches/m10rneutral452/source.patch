@@ -1,0 +1,502 @@
+diff --git a/app/build.gradle b/app/build.gradle
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27464
++        versionCode 27465
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.51-m10r-preview-continuity'
++        versionName '4.52-m10r-neutral-wb'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.51_M10RPreview-${variant.name}.apk"
++            outputFileName = "M9Cam_4.52_M10RNeutralWB-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAutoWhite449.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAutoWhite449.java
+index 50ed914d064612852859137f698a6970c709d49e..a52e6d8e4b14cafff0c64a3850de4890e1917600 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAutoWhite449.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAutoWhite449.java
+@@ -94,7 +94,10 @@ public final class M10RAutoWhite449 {
+             JSONObject binding = d.optJSONObject("rawBinding4A");
+             Log.i(TAG, "photo " + route + " " + (binding == null ? "no binding" : binding.optString("status"))
+                     + " profile=" + wb.optString("profileId") + " source=" + wb.optString("sourceCalibration")
+-                    + " K=" + wb.optString("targetKelvin")
++                    + " selectorK=" + wb.optString("targetKelvin")
++                    + " effectiveK=" + wb.optString("effectiveKelvin452")
++                    + " neutral452=" + (wb.optJSONObject("neutralCheck452")==null ? "inactive" :
++                            wb.optJSONObject("neutralCheck452").optString("status"))
+                     + " reason=" + wb.optString("reason"));
+         } catch (Exception ignored) { /* diagnostics never reject a picture */ }
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+index b19d5efd1debdbf4eb36e9fb95526571754f3102..db6b39f5fae1cce7ca55e6ed102ea2c90dfa850f 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -311,7 +311,7 @@ public final class M10RNativeRenderer {
+             catch (RuntimeException | LinkageError | OutOfMemoryError ignored) { /* diagnostic only */ }
+         }
+         timing3E.next("photographicSourceColour");
+-        PreparedColour colour = preparePhotoColour(BuildConfig.M10R_PEER_PHOTO_WB, characteristics, captureResult, captureRequest, d);
++        PreparedColour colour = preparePhotoColour(BuildConfig.M10R_PEER_PHOTO_WB, characteristics, captureResult, captureRequest, d, shading);
+         JSONObject selector = d.optJSONObject("m10rWbSelector3Y");
+         if (selector != null) selector.put("captureWhiteBalanceAuthority", colour.sourceWhite().authority().name());
+         M10RAutoWhite449.recordPhoto(d, captureRequest, colour.sourceWhite());
+@@ -1904,8 +1904,70 @@ public final class M10RNativeRenderer {
+         return new SourceModel(sourceWhite, sensorToXyzD50, xy, kelvin, factor, dng);
+     }
+ 
++    /** Check the bright population only after the selector and gain round trip have passed.
++     * A failure of this optional check keeps that exact selection. */
++    static PreparedColour refineWhite452(CameraCharacteristics c, PreparedColour base, JSONObject raw,
++            double[][] grid, M10RShading437 shading, JSONObject check, JSONObject prepared) {
++        try {
++            M10RSourceWhite3N original=base.sourceWhite();
++            if (!original.isPeer() || original.isPreview()!=(grid!=null) || (raw==null)==(grid==null))
++                return base;
++            check.put("applied",false).put("source",grid==null ? "BOUND_RAW" : "PREVIEW_GRID")
++                    .put("selectorNeutral",json(original.copySourceNeutral()))
++                    .put("selectorKelvin",base.source.sceneKelvin);
++            if (base.source.sceneKelvin>=4500) {
++                check.put("status","OUTSIDE_WARM_RANGE");
++                return base;
++            }
++            double[][] means=grid!=null ? grid : M10RWbReferenceTrial.normalizedMeans(raw);
++            if (raw!=null) {
++                // A saturated patch can have an innocuous average. Exclude any cell
++                // containing a near-white photosite, without changing the selector input.
++                JSONArray near=raw.optJSONArray("nearWhite98PercentCellMajor");
++                if (near!=null && near.length()==4*means.length) {
++                    for (int i=0;i<near.length();i++)
++                        if (near.getLong(i)>0) means[i/4][1]=0;
++                }
++            }
++            var proposal=M10RNeutral452.inspect(means,original.copySourceNeutral(),base.source.sceneKelvin,
++                    shading==null ? null : shading.gains, shading==null ? 0 : shading.cols,
++                    shading==null ? 0 : shading.rows);
++            check.put("status",proposal.status).put("brightCells",proposal.bright)
++                    .put("agreeingCells",proposal.support).put("weight",proposal.weight)
++                    .put("shadingRatios",shading!=null && shading.gains!=null);
++            if (proposal.neutral==null) return base;
++            // Test the measured cluster itself before mixing, so a coloured object
++            // cannot pass by averaging an implausible white with a plausible one.
++            SourceModel cluster=buildSourceModel(c,original.refined452(proposal.cluster),new JSONObject());
++            double[] uv=M10RWbTintGuard.uv(cluster.sceneXy);
++            double tint=M10RWbTintGuard.tint(uv,M10RWbTintGuard.mired(uv,LOCUS),LOCUS);
++            check.put("clusterNeutral",json(proposal.cluster)).put("clusterKelvin",cluster.sceneKelvin)
++                    .put("clusterTintUv",tint);
++            if (!M10RNeutral452.plausible(cluster.sceneKelvin,tint)) {
++                check.put("status","OFF_LOCUS");
++                return base;
++            }
++            JSONObject updated=new JSONObject();
++            PreparedColour refined=prepareColour(c,original.refined452(proposal.neutral),updated);
++            if (prepared!=null) copyColourDiagnostics(updated,prepared);
++            check.put("status","APPLIED").put("applied",true)
++                    .put("effectiveKelvin",refined.source.sceneKelvin)
++                    .put("effectiveNeutral",json(refined.sourceWhite().copySourceNeutral()));
++            return refined;
++        } catch (Exception | LinkageError unavailable) {
++            try { check.put("status","CHECK_UNAVAILABLE").put("applied",false); }
++            catch (Exception ignored) { /* diagnostics cannot reject a valid selector */ }
++            return base;
++        }
++    }
++
+     static PreparedColour preparePhotoColour(boolean enabled, CameraCharacteristics characteristics,
+             CaptureResult result, CaptureRequest request, JSONObject diagnostics) throws Exception {
++        return preparePhotoColour(enabled,characteristics,result,request,diagnostics,null);
++    }
++
++    private static PreparedColour preparePhotoColour(boolean enabled, CameraCharacteristics characteristics,
++            CaptureResult result, CaptureRequest request, JSONObject diagnostics, M10RShading437 shading) throws Exception {
+         JSONObject decision = new JSONObject();
+         diagnostics.put("m10rPhotoWhiteBalance", decision);
+         JSONObject selector = diagnostics.optJSONObject("m10rWbSelector3Y");
+@@ -1933,6 +1995,13 @@ public final class M10RNativeRenderer {
+                 JSONObject candidateDiagnostics = new JSONObject();
+                 PreparedColour candidate = prepareColour(characteristics, white, candidateDiagnostics);
+                 M10RPhotoWhiteBalance.verifyGains(trial.getJSONArray("targetGainsRGB"), candidate.ca9);
++                if (own) {
++                    JSONObject check=new JSONObject();
++                    decision.put("neutralCheck452",check);
++                    candidate=refineWhite452(characteristics,candidate,raw,null,shading,check,candidateDiagnostics);
++                    white=candidate.sourceWhite();
++                    decision.put("effectiveKelvin452",candidate.source.sceneKelvin);
++                }
+                 // Integrated Auto uses the measured temperature AND tint. Retain the
+                 // guarded policy for old, explicitly guarded capture contexts.
+                 if (!own && BuildConfig.M10R_WB_TINT_GUARD160) {
+@@ -2646,14 +2715,20 @@ public final class M10RNativeRenderer {
+     }
+ 
+     static M10RExposureNative1B.Context gridContext449(M10RPreviewWhite449 grid) throws Exception {
++        return gridContext449(grid, new JSONObject());
++    }
++
++    static M10RExposureNative1B.Context gridContext449(M10RPreviewWhite449 grid, JSONObject check) throws Exception {
+         var o = grid.sample;
+         double[] scale = M10RWbPeerProfile.previewScale(o.characteristics);
+-        JSONObject trial = M10RWbShadow3Y.previewEstimate(grid.means(), scale, o.characteristics, o.result,
++        double[][] means = grid.means();
++        JSONObject trial = M10RWbShadow3Y.previewEstimate(means, scale, o.characteristics, o.result,
+                 M10_CM_A, M10_CM_D65, RENDERED_COLOR);
+         float[] neutral = M10RPhotoWhiteBalance.candidateNeutral(trial);
+         M10RSourceWhite3N white = M10RSourceWhite3N.fromPreview(neutral, scale, o.timestamp, o.result.getFrameNumber());
+         PreparedColour colour = prepareColour(o.characteristics, white, new JSONObject());
+         M10RPhotoWhiteBalance.verifyGains(trial.getJSONArray("targetGainsRGB"), colour.ca9);
++        colour=refineWhite452(o.characteristics,colour,null,means,null,check,null);
+         return displayContext449(o, colour);
+     }
+ 
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNeutral452.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNeutral452.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..991fd1746332efff4743edf722345f364f5679e7
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNeutral452.java
+@@ -0,0 +1,110 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import java.util.Arrays;
++
++/**
++ * Independent check on a converged warm selector. Both inputs are sensor RGB on
++ * the existing 22 x 16 grid. No phone AWB, manual white or prior photo is an input.
++ * All confidence limits are empirical app policy, separate from the CA9 arithmetic.
++ */
++final class M10RNeutral452 {
++    private static final int COLS=22, ROWS=16, N=COLS*ROWS, TOP=N/5;
++    private static final double WHITE=M10RWbReferenceTrial.TARGET_WHITE;
++    private static final double LOG2=Math.log(2);
++    final String status;
++    final int bright, support;
++    final double weight;
++    final float[] cluster, neutral;
++
++    private M10RNeutral452(String status,int bright,int support,double weight,float[] cluster,float[] neutral) {
++        this.status=status; this.bright=bright; this.support=support;
++        this.weight=weight; this.cluster=cluster; this.neutral=neutral;
++    }
++    private static M10RNeutral452 keep(String status,int bright,int support) {
++        return new M10RNeutral452(status,bright,support,0,null,null);
++    }
++    private static double stops(double ratio) { return Math.log(ratio)/LOG2; }
++    private static double unit(double value) { return Math.max(0,Math.min(1,value)); }
++    private static double median(double[] values,int n) {
++        Arrays.sort(values,0,n);
++        return .5*(values[n/2]+values[(n-1)/2]);
++    }
++    private static float[] colour(double r,double b) {
++        return new float[]{(float)Math.pow(2,r),1,(float)Math.pow(2,b)};
++    }
++    private static boolean valid(double v) { return v>0 && Double.isFinite(v); }
++
++    // Candidate must also represent a plausible lamp in the active sensor calibration.
++    static boolean plausible(double kelvin,double tintUv) {
++        return kelvin>=2500 && kelvin<=5000 && Math.abs(tintUv)<=.006;
++    }
++
++    /** RAW cells are in canonical RGB order, before lens shading. The preview has
++     * already been shaded by the ISP. Rank by measured signal before any lift,
++     * and account for only the relative channel gains at each RAW cell centre. */
++    static M10RNeutral452 inspect(double[][] means,float[] selector,double kelvin,
++                                  float[] map,int cols,int rows) {
++        if (!valid(kelvin) || kelvin>=4500) return keep("OUTSIDE_WARM_RANGE",0,0);
++        if (means==null || means.length!=N || selector==null || selector.length!=3
++                || !valid(selector[0]) || selector[1]!=1 || !valid(selector[2]))
++            return keep("INVALID_INPUT",0,0);
++        if (map!=null && (cols<1 || rows<1 || cols>map.length/4 || (long)cols*rows*4!=map.length))
++            return keep("INVALID_SHADING",0,0);
++        M10RLensShading3F shading=map==null ? null :
++                new M10RLensShading3F(map,cols,rows,COLS*2+1,ROWS*2+1);
++        double[] green=new double[N], r=new double[N], b=new double[N];
++        int eligible=0;
++        for (int i=0;i<N;i++) {
++            if (shading!=null && i%COLS==0) shading.prepareRow(2*(i/COLS)+1);
++            double[] v=means[i];
++            if (v==null || v.length!=3) return keep("INVALID_INPUT",0,0);
++            if (!(Math.min(v[0],Math.min(v[1],v[2]))>=.01*WHITE
++                    && Math.max(v[0],Math.max(v[1],v[2]))<.92*WHITE)) continue;
++            double red=v[0]/v[1], blue=v[2]/v[1];
++            if (shading!=null) {
++                int x=2*(i%COLS)+1;
++                double g=(shading.gain(x,1)+shading.gain(x,2))*.5;
++                red*=shading.gain(x,0)/g;
++                blue*=shading.gain(x,3)/g;
++                if (!valid(g) || !valid(red) || !valid(blue)) return keep("INVALID_SHADING",0,0);
++            }
++            green[i]=v[1]; r[i]=stops(red); b[i]=stops(blue);
++            if (v[1]>=.06*WHITE) eligible++;
++        }
++        if (eligible<TOP) return keep("INSUFFICIENT_LIGHT",eligible,0);
++        double[] rr=green.clone(), bb=new double[N];
++        Arrays.sort(rr);
++        double threshold=rr[N-TOP];
++        int high=0;
++        // Include ties. Truncating a flat region at a row boundary biases the result.
++        for (int i=0;i<N;i++) if (green[i]>=threshold) {
++            rr[high]=r[i]; bb[high++]=b[i];
++        }
++        double mr=median(rr,high), mb=median(bb,high);
++        int inliers=0, other=0, columns=0, lines=0;
++        for (int i=0;i<N;i++) {
++            if (green[i]==0) continue;
++            double error=Math.max(Math.abs(r[i]-mr),Math.abs(b[i]-mb));
++            if (error>.17 && green[i]>=.022*WHITE) other++;
++            if (green[i]>=threshold && error<=.085) {
++                rr[inliers]=r[i]; bb[inliers++]=b[i];
++                columns|=1<<(i%COLS); lines|=1<<(i/COLS);
++            }
++        }
++        double share=(double)inliers/high;
++        if (share<=.70) return keep("MIXED_HIGHLIGHTS",high,inliers);
++        if (other<32 || Integer.bitCount(lines)<5 || Integer.bitCount(columns)<5)
++            return keep("LIMITED_SCENE",high,inliers);
++        mr=median(rr,inliers); mb=median(bb,inliers);
++        double sr=stops(selector[0]), sb=stops(selector[2]);
++        double dr=mr-sr, db=mb-sb, distance=Math.max(Math.abs(dr),Math.abs(db));
++        if (distance<=.035) return keep("ALREADY_CLOSE",high,inliers);
++        if (distance>=.375) return keep("DISAGREEMENT_TOO_LARGE",high,inliers);
++        // Keep a selector contribution, taper at uncertain boundaries and limit
++        // the largest per-channel correction to a quarter stop.
++        double weight=Math.min(.875,.25/distance)*unit((share-.70)/.10)
++                *unit((4500-kelvin)/700)*unit((distance-.035)/.04)*unit((.375-distance)/.075);
++        return new M10RNeutral452("PROPOSAL",high,inliers,weight,colour(mr,mb),
++                colour(sr+weight*dr,sb+weight*db));
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewColour1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewColour1A.java
+index 16691b459b1ed8577ff92d6fcb89bebfe106f5d2..888b61e0d48f862da2a80b5da7737101118bcff6 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewColour1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewColour1A.java
+@@ -88,9 +88,10 @@ public final class M10RPreviewColour1A {
+         String evidence = "NO_CURRENT_GRID";
+         if (grid != null) {
+             try {
+-                candidate = M10RNativeRenderer.gridContext449(grid);
++                var check = new org.json.JSONObject();
++                candidate = M10RNativeRenderer.gridContext449(grid,check);
+                 sampled = grid.sample.timestamp;
+-                evidence = "GRID";
++                evidence = check.optBoolean("applied") ? "GRID_NEUTRAL452" : "GRID";
+             } catch (Exception | LinkageError unavailable) {
+                 evidence = "GRID_REJECTED_" + unavailable.getMessage();
+             }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RSourceWhite3N.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RSourceWhite3N.java
+index be1c5db508248878b05c09274bf92183d31fdeab..f8b4273312a95ba5682b9a95fefcff63173eed54 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RSourceWhite3N.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RSourceWhite3N.java
+@@ -65,6 +65,12 @@ public final class M10RSourceWhite3N {
+         return new M10RSourceWhite3N(neutral, timestamp, frame, null, scale, authority);
+     }
+ 
++    /** Only a validated, bound Auto vote can be refined. Keep its original source basis. */
++    M10RSourceWhite3N refined452(float[] neutral) {
++        if (!isPeer()) throw new IllegalArgumentException("requires_measured_white");
++        return measured(neutral, calibrationScale, sensorTimestampNs, frameNumber, authority);
++    }
++
+     private static void requireScale(double[] scale) {
+         if (scale == null || scale.length != 3 || scale[1] != 1)
+             throw new IllegalArgumentException("invalid source calibration");
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RAutoWhite449Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RAutoWhite449Test.java
+index d798029d8688fb9e70281bbe8b05d85d35d0f4bb..a07b0a015d093683f40551634cb93eeee9f368bd 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RAutoWhite449Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RAutoWhite449Test.java
+@@ -180,9 +180,64 @@ public class M10RAutoWhite449Test {
+         assertFalse(M10RWbReferenceTrial.previewAgreement(base,new int[]{500,0,400}));
+     }
+ 
++    // Exercise both colour preparations with the golden camera's own matrices. The
++    // synthetic grid represents a brighter neutral against a chromatic background.
++    private static void checkNeutral452(android.hardware.camera2.CameraCharacteristics chars,
++            CaptureResult result) throws Exception {
++        long stamp=result.get(CaptureResult.SENSOR_TIMESTAMP), frame=result.getFrameNumber();
++        double[] scale={1,1,1};
++        var seed=M10RSourceWhite3N.fromMeasuredRaw(new float[]{.7f,1,.5f},scale,stamp,frame);
++        float[] initial=M10RNativeRenderer.calibratedNeutralForXy(chars,seed,new double[]{.4366,.4042});
++        float[] measured=M10RNativeRenderer.calibratedNeutralForXy(chars,seed,new double[]{.4053,.3909});
++        var selected=M10RSourceWhite3N.fromMeasuredRaw(initial,scale,stamp,frame);
++        var base=M10RNativeRenderer.prepareColour(chars,selected,new org.json.JSONObject());
++        double[][] grid=M10RNeutral452Test.scene(measured[0],measured[2]);
++        double[] sums=new double[1408];
++        for(int i=0;i<352;i++) {
++            sums[i*4]=grid[i][0];
++            sums[i*4+1]=sums[i*4+2]=grid[i][1];
++            sums[i*4+3]=grid[i][2];
++        }
++        var raw=new org.json.JSONObject().put("white",15000).put("cfa",0)
++                .put("blackByCfaPhase",new org.json.JSONArray(new int[4]))
++                .put("sampleCounts",new org.json.JSONArray(cells(1)))
++                .put("blackSubtractedSumsCellMajor",new org.json.JSONArray(sums))
++                .put("imageTimestampNs",stamp).put("resultTimestampNs",stamp).put("frameNumber",frame);
++        var trial=new org.json.JSONObject().put("status","DIAGNOSTIC_CANDIDATE")
++                .put("profileId","test").put("sourceScaleRGB",new org.json.JSONArray(scale))
++                .put("phoneUnitGreenNeutral",new org.json.JSONArray(initial))
++                .put("targetGainsRGB",new org.json.JSONArray(base.copyCa9()))
++                .put("measuredClassWeight",70).put("targetKelvin",3006);
++        var d=new org.json.JSONObject().put("photographicRawResponse2S",raw)
++                .put("m10rWbSelector3Y",new org.json.JSONObject().put("actualPhotographicFrameBound",true)
++                        .put("peerCalibrationTrial",trial));
++        var shot=M10RNativeRenderer.preparePhotoColour(true,chars,result,result.getRequest(),d);
++        var check=d.getJSONObject("m10rPhotoWhiteBalance").getJSONObject("neutralCheck452");
++        assertTrue(check.toString(),check.getBoolean("applied"));
++        assertTrue(shot.sourceWhite().isPeer() && !shot.sourceWhite().isPreview());
++        assertArrayEquals(measured,shot.sourceWhite().copySourceNeutral(),.025f);
++
++        var viewWhite=M10RSourceWhite3N.fromPreview(initial,scale,stamp,frame);
++        var view=M10RNativeRenderer.prepareColour(chars,viewWhite,new org.json.JSONObject());
++        var live=M10RNativeRenderer.refineWhite452(chars,view,null,grid,null,new org.json.JSONObject(),null);
++        assertTrue(live.sourceWhite().isPreview());
++        assertArrayEquals(shot.sourceWhite().copySourceNeutral(),live.sourceWhite().copySourceNeutral(),1e-6f);
++        assertArrayEquals(shot.copyCa9(),live.copyCa9());
++        assertArrayEquals(shot.copyDisplaySourceToTargetCamera(),live.copyDisplaySourceToTargetCamera(),1e-8);
++        System.out.println("M10RNEUTRAL452 synthetic RAW and preview agree " + check);
++
++        // An average with clipped pixels is ineligible. Preserve the verified original.
++        int[] saturated=new int[1408];
++        Arrays.fill(saturated,1);
++        raw.put("nearWhite98PercentCellMajor",new org.json.JSONArray(saturated));
++        var clipped=M10RNativeRenderer.preparePhotoColour(true,chars,result,result.getRequest(),d);
++        assertArrayEquals(initial,clipped.sourceWhite().copySourceNeutral(),0);
++    }
++
+     // Called with the real native libraries by the M10-R golden render job.
+     public static void checkPreview(android.hardware.camera2.CameraCharacteristics chars, CaptureResult result,
+             java.util.Map<CaptureResult.Key<?>, Object> values, org.json.JSONObject diagnostics) throws Exception {
++        checkNeutral452(chars,result);
+         double[][] means = M10RWbReferenceTrial.normalizedMeans(diagnostics.getJSONObject("photographicRawResponse2S"));
+         float[] curve = M10RPreviewMath1A.srgbCurve(64);
+         int[] cells = new int[352];
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RNeutral452Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RNeutral452Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ebe3cf327ad6b2263ba1e5fb546c3aca0842ff9a
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RNeutral452Test.java
+@@ -0,0 +1,111 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++public class M10RNeutral452Test {
++    private static final float[] SELECTED={.55f,1,.345f};
++
++    static double[][] scene(double nr,double nb) {
++        double[][] data=new double[352][3];
++        for (int i=0;i<data.length;i++) {
++            boolean patch=i%22<10 && i/22<8;
++            double g=patch ? 3800 : 650;
++            data[i]=new double[]{(patch?nr:.79)*g,g,(patch?nb:.30)*g};
++        }
++        return data;
++    }
++    private static M10RNeutral452 check(double[][] data) {
++        return M10RNeutral452.inspect(data,SELECTED,3100,null,0,0);
++    }
++    @Test public void warmNeutralMovesBothChannelsAndKeepsSelectorWeight() {
++        var p=check(scene(.5,.4));
++        assertTrue(p.neutral[0]>.5 && p.neutral[0]<.51);
++        assertTrue(p.neutral[2]<.4 && p.neutral[2]>.39);
++        assertEquals(1,p.neutral[1],0);
++        assertEquals(.875,p.weight,1e-8);
++    }
++    @Test public void independentOfExposureAwayFromThresholds() {
++        double[][] cells=scene(.5,.4);
++        float[] first=check(cells).neutral;
++        for(double[] c:cells) for(int i=0;i<3;i++) c[i]*=1.6;
++        assertArrayEquals(first,check(cells).neutral,1e-6f);
++    }
++    @Test public void matchesAnotherSensorWithDifferentColourRatios() {
++        var p=M10RNeutral452.inspect(scene(.73,.53),new float[]{.805f,1,.47f},3300,null,0,0);
++        assertTrue(p.neutral[0]>.73 && p.neutral[0]<.75);
++        assertTrue(p.neutral[2]<.53 && p.neutral[2]>.51);
++    }
++    @Test public void preserveDaylightAndTaperApproach() {
++        double[][] m=scene(.5,.4);
++        assertNull(M10RNeutral452.inspect(m,SELECTED,5500,null,0,0).neutral);
++        var soft=M10RNeutral452.inspect(m,SELECTED,4150,null,0,0);
++        assertEquals(.5*check(m).weight,soft.weight,1e-8);
++    }
++    @Test public void weakEvidenceCannotMoveWhite() {
++        double[][] m=scene(.5,.4);
++        for (int i=0;i<m.length;i++) if (i%22<4 && i/22<8) m[i][2]*=1.4;
++        assertNull(check(m).neutral);
++    }
++    @Test public void flatColouredWallIsInsufficient() {
++        double[][] m=scene(.5,.4);
++        for (double[] c:m) { c[0]=.5*c[1]; c[2]=.4*c[1]; }
++        assertEquals("LIMITED_SCENE",check(m).status);
++    }
++    @Test public void smallBrightObjectDoesNotDriveTheFrame() {
++        double[][] m=scene(.5,.4);
++        for (int i=0;i<m.length;i++) if (i%22>3) m[i]=new double[]{430,620,250};
++        assertNull(check(m).neutral);
++    }
++    @Test public void thinBrightStripeIsRejected() {
++        double[][] m=scene(.5,.4);
++        for(int i=0;i<m.length;i++) m[i]=i<88?new double[]{2000,4000,1600}:new double[]{550,650,160};
++        assertEquals("LIMITED_SCENE",check(m).status);
++    }
++    @Test public void clippedRedAndBlackCellsAreExcluded() {
++        double[][] m=scene(.5,.4);
++        for (int i=0;i<m.length;i++) if (m[i][1]>1000) m[i][0]=i%2==0 ? 15000 : 0;
++        assertNull(check(m).neutral);
++    }
++    @Test public void nearAgreementAndLargeDisagreementsKeepTheOriginal() {
++        assertNull(check(scene(.552,.346)).neutral);
++        assertNull(check(scene(.70,.18)).neutral);
++    }
++    @Test public void correctionNeverExceedsAQuarterStop() {
++        var p=check(scene(.45,.42));
++        for(int i:new int[]{0,2}) assertTrue(Math.abs(Math.log(p.neutral[i]/SELECTED[i]))/Math.log(2)<.250001);
++    }
++    @Test public void lensShadingUsesRatiosWithoutChangingTheInput() {
++        double[][] raw=scene(.5/1.1,.4/1.2);
++        float[] shading={1.375f,1.25f,1.25f,1.5f};
++        double[] first=raw[0].clone();
++        var result=M10RNeutral452.inspect(raw,SELECTED,3100,shading,1,1);
++        assertArrayEquals(check(scene(.5,.4)).neutral,result.neutral,1e-6f);
++        assertTrue(java.util.Arrays.equals(first,raw[0]));
++    }
++    @Test public void badMapsAndMissingSamplesCannotSupplyVotes() {
++        double[][] m=scene(.5,.4);
++        assertNull(M10RNeutral452.inspect(m,SELECTED,3100,new float[3],2,2).neutral);
++        assertNull(M10RNeutral452.inspect(m,SELECTED,3100,new float[4],1,1).neutral);
++        assertNull(check(null).neutral);
++        m[0]=null;
++        assertNull(check(m).neutral);
++    }
++    @Test public void saturatedPaintAndInvalidIlluminantsFailTheLocusTest() {
++        assertFalse(M10RNeutral452.plausible(3150,.022));
++        assertFalse(M10RNeutral452.plausible(3150,-.015));
++        assertFalse(M10RNeutral452.plausible(9000,0));
++        assertFalse(M10RNeutral452.plausible(Double.NaN,0));
++        assertTrue(M10RNeutral452.plausible(3450,-.001));
++    }
++    @Test public void slotOrderAndTiedHighlightsAreStable() {
++        double[][] m=scene(.49,.4);
++        var old=check(m);
++        for(int i=0;i<m.length/2;i++) {
++            double[] c=m[i];m[i]=m[m.length-1-i];m[m.length-1-i]=c;
++        }
++        assertArrayEquals(old.neutral,check(m).neutral,0);
++        assertEquals(80,old.bright,0);
++        assertEquals(80,old.support,0);
++    }
++}
