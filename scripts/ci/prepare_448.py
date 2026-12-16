@@ -79,3 +79,21 @@ sweep_pins = json.loads((sweep / 'source-fingerprints.json').read_text())
 assert sweep_pins['4.48I-independent-zoom'] == independent_pins['4.48I-independent-zoom'], 'Unexpected 4.48I base'
 apply_exposure_stage(candidate, dest / 'verification', sweep.name, '4.48J-zoom-sweep', '4.48I-independent-zoom')
 assert fingerprint(inventory(candidate)) == sweep_pins['4.48J-zoom-sweep'], 'Unexpected 4.48J candidate'
+
+# Obtain prospective source hashes from a disposable copy during reconstruction.
+# This dry run leaves the verified 4.48J assembly and all build inputs untouched.
+if __name__ == '__main__':
+    import hashlib, tempfile
+    names = ['app/build.gradle', 'app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java']
+    with tempfile.TemporaryDirectory() as tmp:
+        test = Path(tmp)
+        for name in names:
+            (test / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(candidate / name, test / name)
+        patch = REPO / 'patches/continuity448k/source.patch'
+        subprocess.run(['git', 'apply', '--whitespace=error', str(patch)], cwd=test, check=True)
+        result = {name: hashlib.sha256((test / name).read_bytes()).hexdigest() for name in names}
+        print('Continuity448K projected SHA256 ' + json.dumps(result, sort_keys=True), flush=True)
+        report = REPO / 'ci-reports/golden'
+        report.mkdir(parents=True, exist_ok=True)
+        (report / 'continuity448k.json').write_text(json.dumps(result, sort_keys=True) + '\n')
