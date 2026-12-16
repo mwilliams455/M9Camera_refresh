@@ -122,14 +122,13 @@ bound to a direct (non-logical) camera whose image, capture result and request a
 automatic white balance takes the same-frame path. The capture settings (contrast, saturation,
 sharpness) travel with each render, as they do on the phone.
 
-**The phone never takes that bound path.** The test attaches a camera record
-(`M10RRawBinding4A.CameraContext`) to each request; nothing in the app creates one, so on the
-phone every M10-R photo is unbound (`IMAGE_AND_RENDERER_RESULT_BOUND_SOURCE_UNPROVEN`) and keeps
-the phone's white (`BASELINE/VENDOR_CAPTURE_RESULT/NO_USABLE_STREAM_PROFILE`). Up to 4.29 this
-README said the bound frame was "as on the phone"; that was wrong. Of the white-balance cases,
-only **white-unbound** matches what the phone does. The bound cases still pin the selector and
-tint guard code, which would run if the app ever created the record
-(`patches/m10rlookfixed430/README.md`).
+Before 4.49 the integrated app supplied no request camera context. The
+unbound case represents that earlier behaviour. The legacy bound cases continue
+to pin the earlier guarded renderer. Since 4.49, the same job also exercises the
+M9Cam session and shutter snapshot with independent temperature and tint,
+compares quantised preview and RAW chart whites in daylight and tungsten, and
+changes the reported Camera2 neutral without changing the RAW. See
+`patches/m10rawb449/README.md`.
 
 Cases (26, each pinning the dimensions and every ARGB pixel):
 

@@ -117,6 +117,8 @@ public class M10RGoldenRenderTest {
         long exposureNs = 8_000_000L;
         White white = White.AUTO_BOUND;
         float[] neutral = DAYLIGHT;
+        boolean auto449;
+        float[] reportedNeutral;
         String contrast = "standard", saturation = "standard", sharpness = "1";
 
         Case(String name) { this.name = "m10r/" + name; }
@@ -208,6 +210,7 @@ public class M10RGoldenRenderTest {
         System.out.println(REVISION + " java " + System.getProperty("java.version") + " " + System.getProperty("java.vendor")
                 + ", OpenCV " + org.opencv.core.Core.VERSION + ", " + Runtime.getRuntime().availableProcessors() + " CPUs");
 
+        checkAutoWhite449();
         Map<String, String> actual = new TreeMap<>();
         Map<String, String> sizes = new TreeMap<>();
         Map<String, String> whites = new TreeMap<>();
@@ -406,6 +409,35 @@ public class M10RGoldenRenderTest {
         }
     }
 
+    // Keep the complete legacy pins and exercise the integrated M9Cam request tag too.
+    private static void checkAutoWhite449() throws Exception {
+        for (Case c : new Case[]{new Case("auto449-daylight"), new Case("auto449-tungsten").tungsten(),
+                new Case("auto449-50mp").size(W50,H50)}) {
+            c.auto449 = true;
+            Rendered first = render(c, -1);
+            assertEquals(c.name, "APPLIED/unguarded", first.white);
+            JSONObject decision = first.diagnostics.getJSONObject("m10rPhotoWhiteBalance");
+            assertEquals("M10R_AUTO_RAW", decision.getString("route449"));
+            assertEquals("IMAGE_AND_SOURCE_RESULT_BOUND",
+                    first.diagnostics.getJSONObject("rawBinding4A").getString("status"));
+            String hash = M9GoldenRenderTest.hash(first.bitmap);
+            first.bitmap.recycle();
+            System.out.println(REVISION + " " + c.name + " " + hash + " " + decision);
+            if (c.width == W50) continue;
+            // The RAW and calibration are identical. Only Camera2's neutral changes.
+            c.reportedNeutral = c.neutral == DAYLIGHT ? TUNGSTEN : DAYLIGHT;
+            Rendered other = render(c, -1);
+            assertEquals(c.name, "APPLIED/unguarded", other.white);
+            assertEquals(c.name + " followed the phone white", hash, M9GoldenRenderTest.hash(other.bitmap));
+            other.bitmap.recycle();
+        }
+        Case manual = new Case("manual449").white(White.MANUAL);
+        manual.auto449 = true;
+        Rendered retained = render(manual, -1);
+        assertEquals("BASELINE/MANUAL_CAPTURE_REQUEST_GAINS/AUTO_WB_NOT_ACTIVE", retained.white);
+        retained.bitmap.recycle();
+    }
+
     static final class Rendered {
         final Bitmap bitmap;
         final String white;
@@ -431,8 +463,9 @@ public class M10RGoldenRenderTest {
         // Manual gains that put a daylight grey at about 5000 K rather than at the scene's own white.
         RggbChannelVector gains = new RggbChannelVector(1.85f, 1.0f, 1.0f, 1.75f);
         Map<CaptureResult.Key<?>, Object> v = new LinkedHashMap<>();
+        float[] reported = c.reportedNeutral == null ? c.neutral : c.reportedNeutral;
         v.put(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT, new Rational[] {
-                rational(c.neutral[0]), new Rational(1, 1), rational(c.neutral[2])});
+                rational(reported[0]), new Rational(1, 1), rational(reported[2])});
         v.put(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP, M9GoldenRenderTest.shadingMap());
         v.put(CaptureResult.SENSOR_SENSITIVITY, c.iso);
         v.put(CaptureResult.SENSOR_EXPOSURE_TIME, c.exposureNs);
@@ -454,12 +487,17 @@ public class M10RGoldenRenderTest {
         // RAW binding: a direct (non-logical) camera "0" whose image, result and request agree. The
         // save path always records the image's evidence; the unbound case lacks only the request's
         // camera identity, as when the capture cannot prove which camera made the RAW.
+        com.particlesdevs.photoncamera.m10r.M10RAutoWhite449 session = null;
+        Object owner = new Object();
+        M10RRawBinding4A.CameraContext binding = null;
         if (c.white != White.AUTO_UNBOUND) {
             CameraManager cameras = mock(CameraManager.class);
             when(cameras.getCameraIdList()).thenReturn(new String[] {"0"});
             when(cameras.getCameraCharacteristics("0")).thenReturn(chars);
             M10RRawCapabilities4A.Snapshot inventory = M10RRawCapabilities4A.discover(cameras, Collections.singletonList("0"));
-            when(request.getTag()).thenReturn(new M10RRawBinding4A.CameraContext("0", "0", "0", "0", false, inventory));
+            binding = new M10RRawBinding4A.CameraContext("0", "0", "0", "0", false, inventory);
+            if (!c.auto449) when(request.getTag()).thenReturn(binding);
+            else session = com.particlesdevs.photoncamera.m10r.M10RAutoWhite449.configured(owner,cameras,"0","0",null);
         }
         Image image = mock(Image.class);
         Image.Plane plane = mock(Image.Plane.class);
@@ -481,10 +519,17 @@ public class M10RGoldenRenderTest {
         settings.put("pref_m10r_saturation", c.saturation);
         settings.put("pref_m10r_jpg_sharpness", c.sharpness);
         settings.put("pref_m10r_perspective", "off");
-        ProfileCapture.bind(request, new ProfileCapture.Snapshot(RenderProfile.M10R, settings));
+        ProfileCapture.Snapshot snapshot = new ProfileCapture.Snapshot(RenderProfile.M10R, settings);
+        if (c.auto449) {
+            snapshot = com.particlesdevs.photoncamera.m10r.M10RAutoWhite449.freeze(snapshot,session,owner,"0");
+            when(request.getTag()).thenReturn(snapshot);
+        }
+        ProfileCapture.bind(request, snapshot);
 
         M10RNativeRenderer.Result r = M10RNativeRenderer.render(frame, chars, result, request, c.rotation);
         assertTrue(c.name + ": no picture", r.bitmap != null);
+        if (c.auto449 && !manual && c.width == W && c.reportedNeutral == null)
+            com.particlesdevs.photoncamera.m10r.M10RAutoWhite449Test.checkPreview(chars,result,v,r.diagnostics);
         JSONObject decision = r.diagnostics.optJSONObject("m10rPhotoWhiteBalance");
         String white = "none";
         if (decision != null) {
