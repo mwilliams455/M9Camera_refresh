@@ -68,23 +68,8 @@ assert native_pins['4.48G-live-zoom'] == live_pins['4.48G-live-zoom'], 'Unexpect
 apply_exposure_stage(candidate, dest / 'verification', native.name, '4.48H-native-preview', '4.48G-live-zoom')
 assert fingerprint(inventory(candidate)) == native_pins['4.48H-native-preview'], 'Unexpected 4.48H candidate'
 
-# Collect the verified H input digests for computing the new stage pins locally.
-# Include only relative paths and SHA-256s, no application sources or binaries.
-import base64
-import hashlib
-import zlib
-
-baseline = inventory(candidate)
-assert fingerprint(baseline) == native_pins['4.48H-native-preview']
-encoded = base64.b64encode(zlib.compress(json.dumps(baseline, sort_keys=True).encode(), 9)).decode()
-print('::group::Verified 4.48H input inventory for 4.48I')
-for offset in range(0, len(encoded), 3500):
-    print('H_INPUT', offset, encoded[offset:offset + 3500])
-print('::endgroup::')
-gradle = (candidate / 'app/build.gradle').read_bytes()
-for src, dst in ((b'versionCode 27458', b'versionCode 27459'),
-                 (b'4.48H-native-preview', b'4.48I-independent-zoom'),
-                 (b'M9Cam_4.48H_NativePreview-', b'M9Cam_4.48I_IndependentZoom-')):
-    assert gradle.count(src) == 1
-    gradle = gradle.replace(src, dst)
-print('I_GRADLE_SHA256', hashlib.sha256(gradle).hexdigest())
+independent = REPO / 'patches/independent448i'
+independent_pins = json.loads((independent / 'source-fingerprints.json').read_text())
+assert independent_pins['4.48H-native-preview'] == native_pins['4.48H-native-preview'], 'Unexpected 4.48H base'
+apply_exposure_stage(candidate, dest / 'verification', independent.name, '4.48I-independent-zoom', '4.48H-native-preview')
+assert fingerprint(inventory(candidate)) == independent_pins['4.48I-independent-zoom'], 'Unexpected 4.48I candidate'
