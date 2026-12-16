@@ -85,3 +85,34 @@ continuity_pins = json.loads((continuity / 'source-fingerprints.json').read_text
 assert continuity_pins['4.48J-zoom-sweep'] == sweep_pins['4.48J-zoom-sweep'], 'Unexpected 4.48J base'
 apply_exposure_stage(candidate, dest / 'verification', continuity.name, '4.48K-zoom-continuity', '4.48J-zoom-sweep')
 assert fingerprint(inventory(candidate)) == continuity_pins['4.48K-zoom-continuity'], 'Unexpected 4.48K candidate'
+
+# Compare the reconstructed public host code with the 3.73 M10-R import before connecting AWB.
+# Include only the listed versioned Java inputs from the verified tree, before Gradle runs.
+if __name__ == '__main__':
+    import hashlib
+    root = candidate / 'app/src/main/java/com/particlesdevs/photoncamera'
+    out = REPO / 'ci-reports/golden/awb-parent'
+    paths = (
+        'capture/CaptureController.java', 'capture/RawGeometry1A.java',
+        'processing/ImageFrame.java', 'processing/RAW16Saver.java',
+        'processing/DefaultSaver.java', 'processing/ImageSaver.java',
+        'processing/SaverImplementation.java', 'renderprofile/ProfileCapture.java',
+        'm9/render/M9PhysicalCaptureResult1A.java', 'm9/render/M10RSaveJob.java',
+        'm9/preview/M9LampWhiteProbe419.java', 'm10r/M10RHostPreview.java',
+        'm10r/M10RNativeRenderer.java', 'm10r/M10RPreviewState1A.java',
+        'm10r/M10RPreviewGl1A.java', 'm10r/M10RExposureNative1B.java',
+        'm10r/M10RPreviewContinuity1C.java', 'ui/camera/views/viewfinder/M10RViewfinder.java',
+        'm10r/M10RDrive.java', 'm10r/M10RExposureRaw1E.java',
+    )
+    for name in paths:
+        (out / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / name, out / name)
+    projected = (candidate/'app/build.gradle').read_text()
+    for old,new in [('versionCode 27461','versionCode 27462'),
+                    ('4.48K-zoom-continuity','4.49-m10r-auto-wb'),
+                    ('M9Cam_4.48K_ZoomContinuity-', 'M9Cam_4.49_M10RAutoWB-')]:
+        assert projected.count(old) == 1
+        projected = projected.replace(old,new)
+    sha = hashlib.sha256(projected.encode()).hexdigest()
+    print('M10R AWB 449 prospective Gradle SHA-256', sha, flush=True)
+    (out/'gradle.sha256').write_text(sha + '\n')
