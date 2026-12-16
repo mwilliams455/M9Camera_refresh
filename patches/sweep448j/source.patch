@@ -63,3 +63,882 @@ diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureCon
                      Log.d(TAG, "CameraCaptureSession onConfigureFailed()");
                      if ((containsRaw && recoverStillResolution(sessionRawPlan, sessionRawSizeTrial,
                              sessionToken, sessionAttempt, "session_configuration_rejected"))
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/StillRawResolution.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/StillRawResolution.java
+index 49c8a8550a8c90cf35b597f14bbeb5dadcb12fa6..25eb345caa574751a1990a5e5ae6bd946a1d6bec 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/StillRawResolution.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/StillRawResolution.java
+@@ -3,6 +3,7 @@ package com.particlesdevs.photoncamera.capture;
+ import android.content.SharedPreferences;
+ import android.media.ImageReader;
+ import android.util.Size;
++import com.particlesdevs.photoncamera.util.Log;
+ import java.util.Collection;
+ import java.util.Locale;
+ import java.util.Objects;
+@@ -41,15 +42,23 @@ public final class StillRawResolution {
+         return String.format(Locale.ROOT, "%.1fM", sites / 1_000_000.0);
+     }
+ 
++    // The original boolean is safe for a cold start. A deferred choice records only
++    // a previously confirmed high resolution and which public maps have failed.
++    private static final int NO_CHOICE = -1, VENDOR = 0, ORDINARY = 1, MAXIMUM = 2;
++    private static String deferredKey(String key) { return "deferred50:" + key; }
++
+     static final class Plan {
+         final String key;
+         final Size size;
+         final boolean maxPixelMode, hasOther, wantedFull;
+-        Plan(String key, Size size, boolean maxPixelMode, boolean hasOther, boolean wantedFull) {
+-            this.key = key; this.size = size; this.maxPixelMode = maxPixelMode;
++        final int highRoute;
++        Plan(String key, Size size, int highRoute, boolean hasOther, boolean wantedFull) {
++            this.key = key; this.size = size; this.highRoute = highRoute;
++            this.maxPixelMode = highRoute == MAXIMUM;
+             this.hasOther = hasOther; this.wantedFull = wantedFull;
+         }
+         boolean full() { return isFull(size.getWidth(), size.getHeight()); }
++        boolean vendorFallback() { return hasOther && full() && highRoute == VENDOR; }
+     }
+ 
+     private String lens;
+@@ -81,12 +90,25 @@ public final class StillRawResolution {
+         lens = key; preferences = prefs;
+         boolean want = requested != null ? requested : prefs.getBoolean(key, legacyFull);
+         Size full = defaultFull != null ? defaultFull : (maximumFull != null ? maximumFull : vendorFull);
+-        boolean maxMode = defaultFull == null && maximumFull != null;
++        int route = defaultFull != null ? ORDINARY : maximumFull != null ? MAXIMUM : VENDOR;
++        int deferred = prefs.getInt(deferredKey(key), NO_CHOICE);
++        // A reject followed by REOPEN must first get its low-resolution retry,
++        // even if the available sizes change between attempts. A later open may
++        // try a newly advertised output once. Consume it before opening so a
++        // failed start cannot make every launch depend on the same stream.
++        if (!want && standard != null && deferred >= 0 && route != VENDOR
++                && (deferred & route) == 0 && failedModes == 0
++                && (requested == null || phase == Phase.READY)) {
++            prefs.edit().putInt(deferredKey(key), deferred | route).apply();
++            Log.i("StillRawResolution", "M9RAW448J restore=" + key + " size=" + full
++                    + " map=" + (route == ORDINARY ? "ordinary" : "maximum"));
++            want = true;
++        }
+         boolean selectFull = full != null && (want || standard == null);
+         Size selected = selectFull ? full : standard;
+         boundReader = null; measured = configuredRaw = false; cameraOnly = false;
+         width = height = 0; displayed = "—";
+-        plan = selected == null ? null : new Plan(key, selected, selectFull && maxMode,
++        plan = selected == null ? null : new Plan(key, selected, selectFull ? route : NO_CHOICE,
+                 standard != null && full != null, want);
+         phase = plan == null ? Phase.IDLE : Phase.OPENING;
+         return plan;
+@@ -130,6 +152,10 @@ public final class StillRawResolution {
+         if (phase != Phase.READY && phase != Phase.FAILED) return false;
+         if (cameraOnly) return retryCamera();
+         boolean currentlyFull = width > 0 ? isFull(width, height) : plan != null && plan.full();
++        if (phase == Phase.READY && currentlyFull && preferences != null) {
++            // An explicit switch down cancels any automatic restoration.
++            preferences.edit().putBoolean(lens, false).remove(deferredKey(lens)).apply();
++        }
+         requested = phase != Phase.FAILED && !currentlyFull;
+         failedModes = 0; plan = null; boundReader = null; phase = Phase.OPENING;
+         return true;
+@@ -167,13 +193,34 @@ public final class StillRawResolution {
+         width = w; height = h; displayed = label(w, h);
+         boolean full = isFull(w, h);
+         requested = full;
+-        // Persist a high selection only after a real RAW arrives. A failed first still must
+-        // never make the next cold start depend on an unverified high-resolution stream.
+-        if ((fromFrame || !full) && (!preferences.contains(lens) || preferences.getBoolean(lens, false) != full))
+-            preferences.edit().putBoolean(lens, full).apply();
++        if (fromFrame && full) {
++            preferences.edit().putBoolean(lens, true).remove(deferredKey(lens)).apply();
++        } else if (!full) {
++            if (plan.wantedFull && !plan.full() && preferences.getBoolean(lens, false)) {
++                // This time the device omitted the high size entirely.
++                deferHigh(VENDOR);
++            } else if (fromFrame && plan.full()) {
++                // Actual low-resolution pixels supersede the requested high size.
++                preferences.edit().putBoolean(lens, false).remove(deferredKey(lens)).apply();
++            } else if (!preferences.contains(lens) || preferences.getBoolean(lens, false)) {
++                preferences.edit().putBoolean(lens, false).apply();
++            }
++        }
+         RawCaptureBudget.configure(w, h);
+     }
+ 
++    private void deferHigh(int failedRoute) {
++        String key = deferredKey(lens);
++        int prior = preferences.getInt(key, NO_CHOICE);
++        SharedPreferences.Editor edit = preferences.edit().putBoolean(lens, false);
++        if (prior >= 0 || preferences.getBoolean(lens, false)) {
++            edit.putInt(key, Math.max(0, prior) | failedRoute);
++            Log.i("StillRawResolution", "M9RAW448J defer=" + lens
++                    + " triedPublicMaps=" + (Math.max(0, prior) | failedRoute));
++        }
++        edit.apply();
++    }
++
+     synchronized boolean owns(Plan owner) { return owner != null && owner == plan; }
+ 
+     synchronized boolean opening(Plan owner) { return owns(owner) && phase == Phase.OPENING; }
+@@ -186,7 +233,7 @@ public final class StillRawResolution {
+         if (owner == null || owner != plan) return Recovery.UNHANDLED;
+         int current = owner.full() ? 2 : 1;
+         failedModes |= current;
+-        if (owner.full()) preferences.edit().putBoolean(lens, false).apply();
++        if (owner.full()) deferHigh(owner.highRoute);
+         plan = null; boundReader = null;
+         if (owner.hasOther && (failedModes & (3 ^ current)) == 0) {
+             requested = !owner.full(); phase = Phase.OPENING;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/IndependentZoom448I.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/IndependentZoom448I.java
+index acc9f388b43177ea5bde3ea6eaccddf33b52ea87..0cfa55a8939731a00e28286bc9011f263a8dc4de 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/IndependentZoom448I.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/IndependentZoom448I.java
+@@ -15,22 +15,18 @@ final class IndependentZoom448I {
+ 
+     final boolean zoomKey, cropKey;
+     private final EnumSet<Mode> rejected = EnumSet.noneOf(Mode.class);
+-    private boolean preferIsolated;
+ 
+     IndependentZoom448I(boolean zoomKey, boolean cropKey) {
+         this.zoomKey = zoomKey;
+         this.cropKey = cropKey;
+     }
+ 
+-    // Try the native field straight away on a stop tap. Keep H's working
+-    // simultaneous streams during a sweep until a mismatch requires isolation.
+-    Mode select(boolean eligible, boolean atStop) {
++    // Crossing the optical stop and tapping it choose the same field. Real
++    // pinch and slider samples seldom land on the exact optical ratio.
++    Mode select(boolean eligible) {
+         if (!eligible) return Mode.LOGICAL;
+-        if (atStop || rejected.contains(Mode.SHARED)) preferIsolated = true;
+-        if (preferIsolated) {
+-            if ((zoomKey || cropKey) && !rejected.contains(Mode.MEMBER)) return Mode.MEMBER;
+-            if (!rejected.contains(Mode.UNIT)) return Mode.UNIT;
+-        }
++        if ((zoomKey || cropKey) && !rejected.contains(Mode.MEMBER)) return Mode.MEMBER;
++        if (!rejected.contains(Mode.UNIT)) return Mode.UNIT;
+         return rejected.contains(Mode.SHARED) ? Mode.LOGICAL : Mode.SHARED;
+     }
+ 
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/LiveZoom448G.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/LiveZoom448G.java
+index b9b808db61ccbdf581821489079f2ca2be4d0b7e..ffbc75d401bdf1262b4e4a3168f2199fbff15c79 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/LiveZoom448G.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/LiveZoom448G.java
+@@ -1,6 +1,7 @@
+ package com.particlesdevs.photoncamera.ui.camera;
+ 
+ import com.particlesdevs.photoncamera.ui.camera.LogicalRawPlan448D.Lens;
++import com.particlesdevs.photoncamera.ui.camera.IndependentZoom448I.Mode;
+ import java.util.HashSet;
+ import java.util.Set;
+ 
+@@ -12,12 +13,23 @@ final class LiveZoom448G {
+         final float zoom;
+         final long sent;
+         long input;
+-        IndependentZoom448I.Mode mode = IndependentZoom448I.Mode.LOGICAL;
++        final Mode mode;
++        final int visit;
++        final long entered;
++        final boolean viewOnly;
+         boolean fast;
+-        Request(int serial, float zoom, long sent) {
++        Request(int serial, float zoom, long sent, long input, Mode mode, Request previous) {
+             this.serial = serial;
+             this.zoom = zoom;
+-            this.sent = input = sent;
++            this.sent = sent;
++            this.input = input;
++            this.mode = mode;
++            boolean same = previous != null && previous.mode == mode;
++            visit = same ? previous.visit : serial;
++            entered = same ? previous.entered : input;
++            // UNIT always targets one physical surface at a fixed 1x. Only
++            // the display transform changes until we cross back below the stop.
++            viewOnly = same && mode == Mode.UNIT;
+         }
+     }
+ 
+@@ -44,7 +56,8 @@ final class LiveZoom448G {
+         }
+         String details() {
+             return "seq=" + request.serial + " requested=" + request.zoom + " reported=" + parentZoom
+-                    + " route=" + request.mode + " viewZoom=" + actual
++                    + " route=" + request.mode + " visit=" + request.visit
++                    + " viewOnly=" + request.viewOnly + " viewZoom=" + actual
+                     + " active=" + id + " sensorNs=" + ns + " requestToDrawMs=" + (drawn - request.sent)
+                     + " inputToDrawMs=" + (drawn - request.input)
+                     + " ratioInputMs=" + ratioInputMs + " direct=" + direct() + " parent=" + parent + " viewScale=" + scale
+@@ -61,23 +74,40 @@ final class LiveZoom448G {
+     private long newest;
+     long steadySince;
+     final Set<String> seen = new HashSet<>();
+-    Request current;
++    volatile Request current;
+     Sample last;
+     Lens lens, locked;
+     long lastUsable, maxGap, lastConfirmed;
+-    int changes, draws, requests;
++    int changes, draws, requests, viewUpdates;
+     boolean settled, lockLost, nativeMiss;
+ 
+     LiveZoom448G(LogicalRawPlan448D plan) { this.plan = plan; }
+ 
+     Request issue(float zoom, long time) {
++        return issue(zoom, time, time, Mode.LOGICAL);
++    }
++
++    Request issue(float zoom, long time, long input, Mode mode) {
+         if (locked != null) throw new IllegalStateException("Locked view");
+-        current = new Request(++requests, plan.clamp(zoom), time);
++        current = new Request(++requests, plan.clamp(zoom), time, input, mode, current);
++        if (current.viewOnly) viewUpdates++;
+         history[requests % history.length] = current;
+         reset();
+         return current;
+     }
+ 
++    // A rapid A -> B -> A reversal can leave captures from the first A
++    // in either callback queue. A mode comparison alone cannot reject them.
++    boolean sameVisit(Request owner) {
++        Request active = current;
++        return active != null && owner != null && owner.visit == active.visit;
++    }
++
++    Request frameOwner(Request hardware) {
++        if (!sameVisit(hardware)) return null;
++        return hardware.mode == Mode.UNIT ? current : hardware;
++    }
++
+     private void reset() {
+         consecutive = 0;
+         settled = nativeMiss = false;
+@@ -97,7 +127,7 @@ final class LiveZoom448G {
+     }
+ 
+     Sample result(Sample sample) {
+-        if (sample.ns <= newest || sample.ns <= 0 || sample.request == null) return null;
++        if (sample.ns <= newest || sample.ns <= 0 || !sameVisit(sample.request)) return null;
+         for (int i = 0; i < stamps.length; i++) {
+             if (stamps[i] == sample.ns && physical[i] == sample.direct())
+                 return accept(sample, times[i]);
+@@ -146,8 +176,7 @@ final class LiveZoom448G {
+     private Sample accept(Sample s, long time) {
+         if (time < s.request.sent || (last != null && time < last.drawn)) return null;
+         if (s.request.mode.isolated() && !s.direct()) return null;
+-        if (current != null && current.mode != s.request.mode
+-                && (current.mode.isolated() || s.request.mode.isolated())) return null;
++        if (!sameVisit(s.request)) return null;
+         newest = s.ns;
+         s.drawn = time;
+         s.ratioInputMs = s.request.mode.isolated() ? -1 : ratioAge(s, time);
+@@ -210,6 +239,7 @@ final class LiveZoom448G {
+ 
+     String summary() {
+         return "liveSummary requests=" + requests + " matchedDraws=" + draws + " changes=" + changes
+-                + " seen=" + seen + " maxTextureGapMs=" + maxGap + " lockLost=" + lockLost;
++                + " seen=" + seen + " maxTextureGapMs=" + maxGap + " lockLost=" + lockLost
++                + " viewUpdates=" + viewUpdates + " submissions=" + (requests - viewUpdates);
+     }
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/PhysicalRawTrial448E.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/PhysicalRawTrial448E.java
+index 115fe3c54b9d976963281e7187a0f3278eabadb0..43f0bd1cfd87daaaf2d1a4e22a6d8e73663da56b 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/PhysicalRawTrial448E.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/PhysicalRawTrial448E.java
+@@ -76,7 +76,7 @@ final class PhysicalRawTrial448E {
+     private int selection;
+ 
+     private static long now() { return SystemClock.elapsedRealtime(); }
+-    private void log(String line) { Log.i("M9PhysicalRaw", "M9PHYSICAL448I run=" + run + " " + line); }
++    private void log(String line) { Log.i("M9PhysicalRaw", "M9PHYSICAL448J run=" + run + " " + line); }
+ 
+     PhysicalRawTrial448E(Context c, SurfaceTexture t, Ui listener) {
+         context = c.getApplicationContext();
+@@ -532,7 +532,7 @@ final class PhysicalRawTrial448E {
+         boolean usingDirect, latestDirect, pinnedShot, watching;
+         final IndependentZoom448I independent;
+         Mode shotMode = Mode.LOGICAL;
+-        int directChecks, overrideFrames, directFrames;
++        int directChecks, overrideFrames, directFrames, drawnVisit;
+         float shownScale;
+         long extraSince, lastExtraDraw;
+         final NativePreview448H optics;
+@@ -726,21 +726,27 @@ final class PhysicalRawTrial448E {
+             zoom = camera.plan.clamp(ratio);
+             frames.stepGap = 0;
+             Mode previous = stream.current == null ? null : stream.current.mode;
+-            LiveZoom448G.Request request = stream.issue(zoom, now());
+-            request.input = input;
+-            request.mode = independent.select(wantsExtra(zoom), Math.abs(zoom - optics.nativeRatio) < .0001f);
++            Mode selected = independent.select(wantsExtra(zoom));
++            LiveZoom448G.Request request = stream.issue(zoom, now(), input, selected);
+             request.fast = fast && !request.mode.physical() && camera.route.fast;
+             if (request.mode != previous) {
+                 optics.missed(true);
++                latestId = null;
++                shownScale = Float.NaN;
+                 extraSince = request.mode.physical() ? request.sent : 0;
+                 lastExtraDraw = 0;
+                 trace("zoomRoute mode=" + request.mode + " view=" + zoom
++                        + " visit=" + request.visit + " previous=" + previous
+                         + " parentRequest=" + independent.parentZoom(request.mode, zoom)
+                         + " physicalId=" + (request.mode.physical() ? optics.lens.id : "-"));
+             }
+             sequence = request.serial;
+-            tag = request;
+             announced = false;
++            // A UNIT sweep has one repeating request for this whole visit.
++            // Metadata and texture callbacks still have to prove the view
++            // afresh at each position before a lock or RAW check is allowed.
++            if (request.viewOnly) return;
++            tag = request;
+             try {
+                 CaptureRequest.Builder builder = zoomRequest(CameraDevice.TEMPLATE_PREVIEW, request.mode, zoom);
+                 if (!request.mode.isolated()) builder.addTarget(camera.preview);
+@@ -794,10 +800,9 @@ final class PhysicalRawTrial448E {
+ 
+         void liveResult(CaptureRequest request, TotalCaptureResult result) {
+             if (!(request.getTag() instanceof LiveZoom448G.Request)) return;
+-            LiveZoom448G.Request owner = (LiveZoom448G.Request) request.getTag();
+-            if (independent.rejected(owner.mode)) return;
++            LiveZoom448G.Request owner = stream.frameOwner((LiveZoom448G.Request) request.getTag());
++            if (owner == null || independent.rejected(owner.mode)) return;
+             boolean isolated = owner.mode.isolated();
+-            if (owner.mode != stream.current.mode && (isolated || stream.current.mode.isolated())) return;
+             Long ns = result.get(CaptureResult.SENSOR_TIMESTAMP);
+             String id = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID);
+             Float ratio = result.get(CaptureResult.CONTROL_ZOOM_RATIO);
+@@ -833,7 +838,7 @@ final class PhysicalRawTrial448E {
+                     // The parent result is recorded separately and never relabelled.
+                     if (isolated) actual = optics.nativeRatio * scale * area.width() / region.width();
+                 } else {
+-                    if (owner == tag) {
++                    if (owner == stream.current) {
+                         if (isolated) {
+                             boolean armed = stream.settled;
+                             latestId = null;
+@@ -856,7 +861,7 @@ final class PhysicalRawTrial448E {
+                 }
+             }
+             if (ns == null || ns <= 0) return;
+-            if (owner == tag) {
++            if (owner == stream.current) {
+                 if (scale > 0 || !owner.mode.physical() || optics.lens.id.equals(id)) optics.missed(true);
+                 latestId = id;
+                 latestRatio = actual;
+@@ -874,6 +879,11 @@ final class PhysicalRawTrial448E {
+ 
+         void liveDraw(LiveZoom448G.Sample s) {
+             if (s == null || !live()) return;
++            if (drawnVisit != s.request.visit) {
++                drawnVisit = s.request.visit;
++                trace("routeDraw visit=" + drawnVisit + " route=" + s.request.mode + " id=" + s.id
++                        + " crossingToDrawMs=" + (s.drawn - s.request.entered) + " gapMs=" + s.gap);
++            }
+             if (s.request.mode.physical() && s.request.mode == stream.current.mode) lastExtraDraw = s.drawn;
+             if (s.direct()) directFrames++;
+             boolean routeChanged = usingDirect != s.direct();
+@@ -883,7 +893,7 @@ final class PhysicalRawTrial448E {
+             }
+             if (shownScale != s.scale) {
+                 shownScale = s.scale;
+-                camera.onUi(() -> { if (live()) ui.directView(s.scale); });
++                camera.onUi(() -> { if (live() && stream.sameVisit(s.request)) ui.directView(s.scale); });
+             }
+             boolean changed = !java.util.Objects.equals(previousActive, s.id);
+             if (changed) {
+@@ -922,8 +932,9 @@ final class PhysicalRawTrial448E {
+             }
+             boolean checking = shot != null;
+             String note = message;
++            LiveZoom448G.Request owner = stream.current;
+             camera.onUi(() -> {
+-                if (live()) ui.liveView(id, anchor, canCheck, checking, note);
++                if (live() && stream.sameVisit(owner)) ui.liveView(id, anchor, canCheck, checking, note);
+             });
+         }
+ 
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/DeferredRaw448JTest.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/DeferredRaw448JTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..889b329bd505b986aef581f6d749a6e44d53fcdd
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/DeferredRaw448JTest.java
+@@ -0,0 +1,167 @@
++package com.particlesdevs.photoncamera.capture;
++
++import android.app.Application;
++import android.content.Context;
++import android.content.SharedPreferences;
++import android.media.ImageReader;
++import android.util.Size;
++import com.particlesdevs.photoncamera.capture.StillRawResolution.Plan;
++import com.particlesdevs.photoncamera.capture.StillRawResolution.Recovery;
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.annotation.Config;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.mock;
++
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk=35, application=Application.class)
++public class DeferredRaw448JTest {
++    private static final String TELE = "periscope/physical/32";
++    private final Size low = new Size(4080, 3072);
++    private final Size high = new Size(8160, 6144);
++    private StillRawResolution state;
++    private ImageReader reader;
++    private SharedPreferences prefs;
++
++    @Before public void start() {
++        state = new StillRawResolution();
++        prefs = RuntimeEnvironment.getApplication().getSharedPreferences("raw-448j", Context.MODE_PRIVATE);
++        prefs.edit().clear().putBoolean(TELE, true).commit();
++    }
++
++    @After public void stop() { RawCaptureBudget.configure(0, 0); }
++
++    private Plan choose(String id, Size ordinary, Size maximum, Size hint) {
++        Plan p = state.choose(id,prefs,false,low,ordinary,maximum,hint);
++        reader = mock(ImageReader.class);
++        state.bind(p,reader);
++        return p;
++    }
++
++    private void fallback() {
++        Plan p = choose(TELE,null,null,high);
++        assertTrue(p.vendorFallback());
++        assertEquals(high,p.size);
++        assertEquals(Recovery.REOPEN,state.reject(p));
++        assertFalse(prefs.getBoolean(TELE,true));
++        Plan retry = choose(TELE,null,null,null);
++        assertEquals(low,retry.size);
++        state.configured(retry,true);
++        assertEquals("12.5M",state.displayed());
++    }
++
++    @Test public void loggedSequenceRestoresOnNewPublicMapOnlyForTheAffectedLens() {
++        fallback();
++        assertTrue(state.delivered(reader,4080,3072));
++        assertEquals(low,choose("short",high,null,null).size);
++        Plan restored = choose(TELE,high,null,null);
++        assertEquals(high,restored.size);
++        assertFalse(restored.vendorFallback());
++        state.configured(restored,true);
++        assertFalse(prefs.getBoolean(TELE,true));
++        assertTrue(state.delivered(reader,8160,6144));
++        assertTrue(prefs.getBoolean(TELE,false));
++        assertFalse(prefs.getBoolean("short",false));
++    }
++
++    @Test public void noVendorLoopAcrossRestartOrOtherLenses() {
++        fallback();
++        state = new StillRawResolution();
++        assertEquals(low,choose(TELE,null,null,high).size);
++        choose("main",null,null,null);
++        assertEquals(low,choose(TELE,null,null,high).size);
++        choose("short",null,null,null);
++        assertEquals(high,choose(TELE,high,null,null).size);
++    }
++
++    @Test public void changingMapDoesNotStealImmediateLowRetry() {
++        Plan optional = choose(TELE,null,null,high);
++        assertEquals(Recovery.REOPEN,state.reject(optional));
++        Plan retry = choose(TELE,high,null,null);
++        assertEquals(low,retry.size);
++        assertEquals(Recovery.STOP,state.reject(retry));
++    }
++
++    @Test public void consumedRestoreCannotLoopOnCrashBeforeTheFirstFrame() {
++        fallback();
++        state.reset();
++        assertEquals(high,choose(TELE,high,null,null).size);
++        state = new StillRawResolution();
++        assertEquals(low,choose(TELE,high,null,null).size);
++    }
++
++    @Test public void failedAdvertisedRetryNeedsExplicitRequestOnSameMap() {
++        fallback();
++        state.reset();
++        Plan restored = choose(TELE,high,null,null);
++        assertEquals(Recovery.REOPEN,state.reject(restored));
++        Plan lowRetry = choose(TELE,high,null,null);
++        assertEquals(low,lowRetry.size);
++        state.configured(lowRetry,true);
++        state.reset();
++        Plan stillLow = choose(TELE,high,null,high);
++        assertEquals(low,stillLow.size);
++        state.configured(stillLow,true);
++        assertTrue(state.toggle());
++        assertEquals(high,choose(TELE,high,null,null).size);
++    }
++
++    @Test public void unavailableFullSizeKeepsConfirmedChoiceForNextLensVisit() {
++        Plan unavailable = choose(TELE,null,null,null);
++        assertTrue(state.configured(unavailable,true));
++        assertEquals("12.5M",state.displayed());
++        state.delivered(reader,4080,3072);
++        choose("other",high,null,null);
++        assertTrue(choose(TELE,null,high,null).maxPixelMode);
++    }
++
++    @Test public void explicitStandardCancelsTheDeferredPreference() {
++        fallback();
++        state.reset();
++        Plan retry = choose(TELE,high,null,null);
++        state.configured(retry,true);
++        assertTrue(state.toggle());
++        assertEquals(low,choose(TELE,high,null,null).size);
++        state.reset();
++        assertEquals(low,choose(TELE,null,high,null).size);
++    }
++
++    @Test public void firstUnconfirmedFailureCreatesNoHighPreference() {
++        prefs.edit().clear().commit();
++        Plan first = choose(TELE,null,null,high);
++        state.configured(first,true);
++        assertTrue(state.toggle());
++        Plan highTrial = choose(TELE,null,null,high);
++        assertEquals(Recovery.REOPEN,state.reject(highTrial));
++        state.reset();
++        assertEquals(low,choose(TELE,high,null,null).size);
++    }
++
++    @Test public void rejectedNormalSessionKeepsConservativeRecovery() {
++        Plan first = choose(TELE,high,null,high);
++        assertFalse(first.vendorFallback());
++        assertEquals(Recovery.REOPEN,state.reject(first));
++        assertEquals(low,choose(TELE,high,null,null).size);
++        state.reset();
++        assertEquals(low,choose(TELE,high,null,high).size);
++        state.reset();
++        Plan maximum = choose(TELE,null,high,null);
++        assertTrue(maximum.maxPixelMode);
++        assertFalse(maximum.vendorFallback());
++    }
++
++    @Test public void staleReaderAndOwnerCannotConfirmOrRejectTheNewPlan() {
++        fallback();
++        ImageReader old = reader;
++        Plan other = choose("main",null,null,null);
++        Plan restored = choose(TELE,high,null,null);
++        assertFalse(state.delivered(old,8160,6144));
++        assertEquals(Recovery.UNHANDLED,state.reject(other));
++        assertTrue(state.owns(restored));
++        assertFalse(prefs.getBoolean(TELE,true));
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/LensReopen448JTest.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/LensReopen448JTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9d9ce483a8ec0db2cb8c3fce6dbd248fd648db6
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/LensReopen448JTest.java
+@@ -0,0 +1,60 @@
++package com.particlesdevs.photoncamera.capture;
++
++import android.app.Application;
++import java.lang.reflect.Method;
++import java.util.concurrent.atomic.AtomicInteger;
++import org.junit.Before;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++import org.robolectric.util.ReflectionHelpers;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.mock;
++
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk=35, application=Application.class)
++public class LensReopen448JTest {
++    private CaptureController camera;
++    private AdaptiveLensSwitch gate;
++
++    @Before public void start() {
++        camera = mock(CaptureController.class);
++        Object outgoing = new Object();
++        gate = new AdaptiveLensSwitch(3, 5, "wide", 1000, 1085, outgoing);
++        assertTrue(gate.confirm(outgoing, 1090));
++        assertEquals(0,gate.check(1185, 3, 5, true, false));
++        assertTrue(gate.accelerated());
++        ReflectionHelpers.setField(camera, "openToken", new AtomicInteger(3));
++        ReflectionHelpers.setField(camera, "lensTrace", gate);
++    }
++
++    private void failure(int token, boolean optional) throws Exception {
++        Method m = CaptureController.class.getDeclaredMethod("lensSwitchFailed", int.class, boolean.class);
++        m.setAccessible(true);
++        m.invoke(camera, token, optional);
++    }
++
++    private boolean disabled() {
++        return (Boolean)ReflectionHelpers.getField(camera, "earlyReopenDisabled");
++    }
++
++    @Test public void retiredVendorTrialCannotPenaliseNextSwitchEvenOnSecondCallback() throws Exception {
++        failure(3,true);
++        assertNull(ReflectionHelpers.getField(camera, "lensTrace"));
++        failure(3,false);
++        assertFalse(disabled());
++    }
++
++    @Test public void realFailureStillDisablesFastOpen() throws Exception {
++        failure(3,false);
++        assertTrue(disabled());
++        assertNull(ReflectionHelpers.getField(camera, "lensTrace"));
++    }
++
++    @Test public void staleRejectionCannotRetireAnActiveSwitch() throws Exception {
++        failure(2,true);
++        assertSame(gate, ReflectionHelpers.getField(camera, "lensTrace"));
++        assertFalse(disabled());
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/IndependentZoom448ITest.java b/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/IndependentZoom448ITest.java
+index e8358551fbc05a9a987ca98c07946f84d2f84ffe..bbb7adf40fe944630480e7186f193b33fefc0e96 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/IndependentZoom448ITest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/IndependentZoom448ITest.java
+@@ -19,53 +19,54 @@ public final class IndependentZoom448ITest {
+     private final LiveZoom448G live = new LiveZoom448G(plan);
+ 
+     @Test public void exactStopSeparatesLogicalAndMemberZoom() {
+-        Mode mode = policy.select(true, true);
++        Mode mode = policy.select(true);
+         assertEquals(Mode.MEMBER, mode);
+         assertTrue(mode.physical());
+         assertTrue(mode.isolated());
+         assertEquals(4.1281834f, policy.parentZoom(mode, stop), .00001f);
+-        assertEquals(Mode.MEMBER, policy.select(true, false));
++        assertEquals(Mode.MEMBER, policy.select(true));
+     }
+ 
+     @Test public void cropOverrideAloneNeedsUnitParent() {
+         IndependentZoom448I crop = new IndependentZoom448I(false, true);
+-        Mode mode = crop.select(true, true);
++        Mode mode = crop.select(true);
+         assertEquals(Mode.MEMBER, mode);
+         assertEquals(1f, crop.parentZoom(mode, stop), 0f);
+     }
+ 
+     @Test public void unsupportedKeysSkipAllOverrides() {
+         IndependentZoom448I plain = new IndependentZoom448I(false, false);
+-        Mode mode = plain.select(true, true);
++        Mode mode = plain.select(true);
+         assertEquals(Mode.UNIT, mode);
+         assertTrue(mode.isolated());
+         assertEquals(1f, plain.parentZoom(mode, 7.2f), 0f);
+-        assertEquals(Mode.LOGICAL, plain.select(false, true));
++        assertEquals(Mode.LOGICAL, plain.select(false));
+     }
+ 
+     @Test public void rejectedModesCannotLoopInTheSameSession() {
+         for (Mode expected : new Mode[]{Mode.MEMBER, Mode.UNIT, Mode.SHARED}) {
+-            Mode mode = policy.select(true, true);
++            Mode mode = policy.select(true);
+             assertEquals(expected, mode);
+             policy.reject(mode);
+         }
+-        assertEquals(Mode.LOGICAL, policy.select(true, true));
+-        assertEquals(Mode.LOGICAL, policy.select(true, false));
++        assertEquals(Mode.LOGICAL, policy.select(true));
++        assertEquals(Mode.LOGICAL, policy.select(false));
+         assertEquals(stop, policy.parentZoom(Mode.LOGICAL, stop), 0f);
+-        assertEquals(Mode.MEMBER, new IndependentZoom448I(true, false).select(true, true));
++        assertEquals(Mode.MEMBER, new IndependentZoom448I(true, false).select(true));
+     }
+ 
+-    @Test public void continuousSweepRetainsSharedUntilItFails() {
+-        assertEquals(Mode.SHARED, policy.select(true, false));
++    @Test public void continuousSweepPrefersIsolatedBeforeSharedFallback() {
++        assertEquals(Mode.MEMBER, policy.select(true));
++        assertEquals(Mode.LOGICAL, policy.select(false));
++        assertEquals(Mode.MEMBER, policy.select(true));
++        policy.reject(Mode.MEMBER);
++        assertEquals(Mode.UNIT, policy.select(true));
++        policy.reject(Mode.UNIT);
++        assertEquals(Mode.SHARED, policy.select(true));
+         assertFalse(Mode.SHARED.isolated());
+         assertEquals(4.7f, policy.parentZoom(Mode.SHARED, 4.7f), 0f);
+         policy.reject(Mode.SHARED);
+-        assertEquals(Mode.MEMBER, policy.select(true, false));
+-        assertEquals(Mode.LOGICAL, policy.select(false, false));
+-        assertEquals(Mode.MEMBER, policy.select(true, true));
+-        policy.reject(Mode.MEMBER);
+-        policy.reject(Mode.UNIT);
+-        assertEquals(Mode.LOGICAL, policy.select(true, true));
++        assertEquals(Mode.LOGICAL, policy.select(true));
+     }
+ 
+     @Test public void observedDoubleCropCannotPassDespiteUnitMetadata() {
+@@ -93,7 +94,7 @@ public final class IndependentZoom448ITest {
+     }
+ 
+     private void settle(float ratio) {
+-        live.issue(ratio,0).mode = Mode.UNIT;
++        live.issue(ratio,0,0,Mode.UNIT);
+         for (int i=1; i<=6; i++) {
+             LiveZoom448G.Sample sample = physical(i, ratio);
+             live.result(sample);
+@@ -124,7 +125,7 @@ public final class IndependentZoom448ITest {
+     }
+ 
+     @Test public void parentClaimAloneCannotProveIsolatedLens() {
+-        live.issue(stop,0).mode = Mode.MEMBER;
++        live.issue(stop,0,0,Mode.MEMBER);
+         for (int i=1; i<=6; i++) {
+             LiveZoom448G.Sample sample = physical(i,stop);
+             sample.scale = 0;
+@@ -146,9 +147,9 @@ public final class IndependentZoom448ITest {
+     }
+ 
+     @Test public void lateMemberDrawCannotReplaceFallbackOrReverseGesture() {
+-        live.issue(stop,0).mode = Mode.MEMBER;
++        live.issue(stop,0,0,Mode.MEMBER);
+         live.result(physical(1,stop));
+-        live.issue(stop,50).mode = Mode.UNIT;
++        live.issue(stop,50,50,Mode.UNIT);
+         assertNull(live.display(1,100,true));
+         live.result(physical(2,stop));
+         live.issue(1,150);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/ZoomSweep448JTest.java b/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/ZoomSweep448JTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..afe6648e6609d5cbec9fdec5d2151b8438be9277
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/ZoomSweep448JTest.java
+@@ -0,0 +1,133 @@
++package com.particlesdevs.photoncamera.ui.camera;
++
++import com.particlesdevs.photoncamera.ui.camera.IndependentZoom448I.Mode;
++import com.particlesdevs.photoncamera.ui.camera.LiveZoom448G.Request;
++import com.particlesdevs.photoncamera.ui.camera.LiveZoom448G.Sample;
++import com.particlesdevs.photoncamera.ui.camera.LogicalRawPlan448D.Lens;
++import java.util.Arrays;
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++public class ZoomSweep448JTest {
++    private final Lens main = new Lens("a", 23.950197f, 8.72f);
++    private final Lens tele = new Lens("b", 72.19587f, 11.5f);
++    private final Lens longest = new Lens("c", 98.870804f, 25.1f);
++    private final LogicalRawPlan448D plan =
++            new LogicalRawPlan448D(Arrays.asList(main, tele, longest), 1f, 10f, main.mm);
++    private final NativePreview448H optics = new NativePreview448H(plan);
++    private final IndependentZoom448I routes = new IndependentZoom448I(false, false);
++    private final LiveZoom448G live = new LiveZoom448G(plan);
++    private long ns;
++
++    private Request move(float ratio, long at) {
++        return live.issue(ratio, at, at - 3, routes.select(optics.wants(ratio)));
++    }
++
++    private Sample result(Request r, Lens lens) {
++        Sample s = new Sample(r, ++ns, lens.id, r.zoom, 200, 9000000L, null);
++        if (r.mode == Mode.UNIT) {
++            s.parentZoom = 1f;
++            s.scale = r.zoom / optics.nativeRatio;
++        }
++        return s;
++    }
++
++    private void settle(Request hardware, Lens lens, long start) {
++        for (int i = 1; i <= 6; i++) {
++            Sample s = result(live.frameOwner(hardware), lens);
++            assertNull(live.result(s));
++            assertSame(s, live.display(s.ns, start + i * 85, s.direct()));
++        }
++        assertTrue(live.canCheck(start + 520));
++        assertSame(lens, live.lens);
++    }
++
++    @Test public void sliderSkippingTheStopUsesTheSameUnitRouteAsATap() {
++        int next = plan.toSlider(optics.nativeRatio) + 1;
++        assertEquals(Mode.LOGICAL, move(plan.fromSlider(next - 2), 10).mode);
++        assertEquals(Mode.UNIT, move(plan.fromSlider(next), 30).mode);
++        assertEquals(Mode.UNIT, move(optics.nativeRatio, 50).mode);
++        assertEquals(Mode.LOGICAL, move(optics.nativeRatio - .001f, 70).mode);
++    }
++
++    @Test public void manyRatiosAboveTheStopNeedOneRepeatingRequest() {
++        Request hardware = move(4.16f, 10);
++        assertFalse(hardware.viewOnly);
++        for (int i=1; i<=100; i++) {
++            Request next = move(4.16f + i * .025f, 10 + 16*i);
++            assertTrue(next.viewOnly);
++            assertEquals(7L, next.entered);
++            assertSame(next, live.frameOwner(hardware));
++            assertFalse(live.canCheck(next.sent));
++        }
++        settle(hardware, longest, 1610);
++        assertEquals(6.66f / optics.nativeRatio, live.last.scale, .0001f);
++        assertTrue(live.summary().contains("viewUpdates=100 submissions=1"));
++    }
++
++    @Test public void reverseToShortTeleAndReturnReacquiresEachLens() {
++        settle(move(3.1f,10), tele,10);
++        settle(move(4.24f,600), longest,600);
++        settle(move(3.95f,1200), tele,1200);
++        settle(move(5.11f,1800), longest,1800);
++        assertEquals(3,live.changes);
++        assertEquals(0,live.viewUpdates);
++    }
++
++    @Test public void rapidReturnCannotRevivePendingPhysicalResult() {
++        Request old = move(5f,10);
++        Sample pending = result(old,longest);
++        assertNull(live.result(pending));
++        move(3.6f,30);
++        Request fresh = move(5f,50);
++        assertNull(live.display(pending.ns,320,true));
++        assertNull(live.frameOwner(old));
++        assertNull(live.last);
++        assertFalse(fresh.viewOnly);
++        settle(fresh,longest,100);
++    }
++
++    @Test public void rapidReturnCannotReviveOldLogicalTexture() {
++        Request old = move(3.5f,10);
++        Sample pending = result(old,tele);
++        assertNull(live.display(pending.ns,20,false));
++        move(4.6f,30);
++        Request fresh = move(3.5f,50);
++        assertNull(live.result(pending));
++        assertNull(live.frameOwner(old));
++        assertNull(live.last);
++        settle(fresh,tele,100);
++    }
++
++    @Test public void viewCropChangesRevokeBothCheckAndLockUntilFreshProof() {
++        Request original = move(4.3f,10);
++        settle(original,longest,10);
++        move(5.6f,540);
++        assertFalse(live.lock(550));
++        assertFalse(live.canCheck(550));
++        settle(original,longest,540);
++        assertTrue(live.lock(1060));
++        assertEquals(5.6f,live.constrain(3f),.001f);
++        live.unlock();
++        settle(move(3.6f,1100),tele,1100);
++    }
++
++    @Test public void sharedFallbackCannotInheritAUnitRequest() {
++        Request old = move(5.7f,10);
++        routes.reject(Mode.UNIT);
++        Request next = move(5.7f,30);
++        assertFalse(next.viewOnly);
++        assertEquals(Mode.SHARED, next.mode);
++        assertNull(live.frameOwner(old));
++        routes.reject(Mode.SHARED);
++        assertEquals(Mode.LOGICAL,move(5.7f,50).mode);
++    }
++
++    @Test public void memberOverridesStillSubmitEachChangedParentRatio() {
++        Request first = live.issue(4.2f,10,10,Mode.MEMBER);
++        Request second = live.issue(6f,30,30,Mode.MEMBER);
++        assertSame(first,live.frameOwner(first));
++        assertFalse(second.viewOnly);
++        assertEquals(6f,new IndependentZoom448I(true,true).parentZoom(second.mode,second.zoom),0f);
++    }
++}
