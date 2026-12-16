@@ -1,0 +1,593 @@
+diff --git a/app/build.gradle b/app/build.gradle
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27462
++        versionCode 27463
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.49-m10r-auto-wb'
++        versionName '4.50-m10r-wb-stability'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.49_M10RAutoWB-${variant.name}.apk"
++            outputFileName = "M9Cam_4.50_M10RStableWB-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+index 5b2ad2a1700c7d046c84e09dffce4885f571b1ce..b19d5efd1debdbf4eb36e9fb95526571754f3102 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -2657,6 +2657,14 @@ public final class M10RNativeRenderer {
+         return displayContext449(o, colour);
+     }
+ 
++    /** Rebuild the display matrices at the stabilised source white, with this sensor's calibration. */
++    static M10RExposureNative1B.Context stablePreview450(M10RPreviewState1A.Observation o,
++            float[] neutral) throws Exception {
++        var white = M10RSourceWhite3N.fromPreview(neutral, M10RWbPeerProfile.previewScale(o.characteristics),
++                o.timestamp, o.result.getFrameNumber());
++        return displayContext449(o, prepareColour(o.characteristics, white, new JSONObject()));
++    }
++
+     private static M10RExposureNative1B.Context displayContext449(M10RPreviewState1A.Observation o, PreparedColour colour) {
+         return new M10RExposureNative1B.Context(colour.copyDisplaySourceToTargetCamera(), colour.copyCa9(),
+                 colour.copyTargetToWorking(), colour.copyWorkingToOutput(), o.key, o.timestamp, colour.sourceWhite())
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewColour1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewColour1A.java
+index 18dd02067b1c920811b4d59e017d470ed11e676a..16691b459b1ed8577ff92d6fcb89bebfe106f5d2 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewColour1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewColour1A.java
+@@ -20,6 +20,7 @@ public final class M10RPreviewColour1A {
+     private static final AtomicBoolean busy=new AtomicBoolean();
+     private static final ThreadPoolExecutor worker=new ThreadPoolExecutor(0,1,30,TimeUnit.SECONDS,
+             new SynchronousQueue<>(),r->{Thread t=new Thread(r,"M10RPreviewColour");t.setDaemon(true);return t;});
++    private static final M10RPreviewWb450 white = new M10RPreviewWb450();
+     private static volatile Frame latest;
+     private static volatile Frame failure;
+     private static volatile long attemptedAt;
+@@ -52,12 +53,13 @@ public final class M10RPreviewColour1A {
+         if((o.meterEvidence || o.manual())&&M10RPreviewState1A.current(o)&&now>=o.observedNs
+                 &&now-o.observedNs<=250_000_000L
+                 &&(!same||now-attemptedAt>=250_000_000L)&&busy.compareAndSet(false,true)) {
++            final long epoch = M10RPreviewState1A.identityEpoch161();
+             attemptedAt=now;
+             try {executor.execute(()->{
+                 Frame built;
+                 try {built=builder.build(o);}
+                 catch(Exception|LinkageError|OutOfMemoryError e){built=Frame.failure(o,e.getMessage());}
+-                if(M10RPreviewState1A.current(o)) {
++                if(M10RPreviewState1A.current(o) && epoch==M10RPreviewState1A.identityEpoch161()) {
+                     if(built.ready)latest=built;
+                     else failure=built;
+                 }
+@@ -74,36 +76,73 @@ public final class M10RPreviewColour1A {
+         return failed!=null&&failed.matches(o)?failed:null;
+     }
+     static Frame build(M10RPreviewState1A.Observation o)throws Exception {
++        if (!M10RPreviewWhite449.eligible(o)) {
++            white.clear();
++            return build(o, M10RNativeRenderer::previewFallback449);
++        }
++        final long epoch = M10RPreviewState1A.identityEpoch161();
++        InputTransform input = InputTransform.read(o);
+         M10RPreviewWhite449 grid = M10RPreviewWhite449.recent(o);
++        M10RExposureNative1B.Context candidate = null;
++        long sampled = 0;
++        String evidence = "NO_CURRENT_GRID";
+         if (grid != null) {
+             try {
+-                return build(o, x -> M10RNativeRenderer.gridContext449(grid), null, grid);
++                candidate = M10RNativeRenderer.gridContext449(grid);
++                sampled = grid.sample.timestamp;
++                evidence = "GRID";
+             } catch (Exception | LinkageError unavailable) {
+-                M10RAutoWhite449.live(o.key, "FALLBACK", unavailable.getMessage());
++                evidence = "GRID_REJECTED_" + unavailable.getMessage();
++            }
++        }
++        if (candidate == null) {
++            var measured = M10RLiveWhite161.forFrame(o);
++            if (measured != null && o.timestamp - measured.timestamp <= M10RPreviewWb450.HOLD_NS) {
++                candidate = measured.colour;
++                sampled = measured.timestamp;
++                evidence = "RAW_PROBE";
+             }
+         }
+-        M10RLiveWhite161.White measured=M10RLiveWhite161.forFrame(o);
+-        return build(o,x->measured!=null ? measured.colour :
+-                M10RNativeRenderer.previewFallback449(x),measured,null);
++        float[] vote = candidate == null ? null : candidate.sourceWhite.copySourceNeutral();
++        M10RSourceWhite3N vendor = M10RSourceWhite3N.fromCaptureResult(o.result);
++        if (!M10RPreviewState1A.current(o) || epoch != M10RPreviewState1A.identityEpoch161())
++            throw new IllegalStateException("stale_preview_identity");
++        var decision = white.update(epoch, o.timestamp, sampled, vote,
++                vendor == null ? null : vendor.copySourceNeutral());
++        if (decision == null) return build(o, M10RNativeRenderer::previewFallback449);
++        String reason = decision.reason;
++        if ("M10R_AUTO_PREVIEW_GRID".equals(reason) && "RAW_PROBE".equals(evidence))
++            reason = "recent_bound_RAW_photo_white_160";
++
++        // Only the colour cube is reusable. Refresh the inverse and frame identity even during holds.
++        Frame previous = latest;
++        byte[] pixels;
++        if (previous != null && previous.sameWhite(o, decision)) {
++            pixels = previous.pixels;
++        } else {
++            float[] neutral = decision.neutral();
++            var colour = candidate != null && java.util.Arrays.equals(neutral, vote) ? candidate :
++                    M10RNativeRenderer.stablePreview450(o, neutral);
++            pixels = render(o, colour);
++        }
++        return new Frame(o, true, reason, pixels, M10RPreviewMath1A.inverseTexture(input.curves),
++                M10RPreviewMath1A.columnMajor(input.undo), null, decision, evidence);
+     }
+     interface NativeContext { M10RExposureNative1B.Context create(M10RPreviewState1A.Observation o) throws Exception; }
+     static Frame build(M10RPreviewState1A.Observation o,NativeContext factory)throws Exception {
+-        return build(o,factory,null,null);
+-    }
+-    private static Frame build(M10RPreviewState1A.Observation o,NativeContext factory,
+-                               M10RLiveWhite161.White measured,M10RPreviewWhite449 grid)throws Exception {
+         InputTransform input=InputTransform.read(o);
+-        M10RExposureNative1B.Context context=factory.create(o);
++        byte[] pixels = render(o, factory.create(o));
++        return new Frame(o,true,"live_Camera2_white",pixels,M10RPreviewMath1A.inverseTexture(input.curves),
++                M10RPreviewMath1A.columnMajor(input.undo));
++    }
++    private static byte[] render(M10RPreviewState1A.Observation o,M10RExposureNative1B.Context context) {
+         int[] argb=context.render(cube(),4.0,o.saturation);
+         byte[] pixels=new byte[argb.length*4];
+         for(int i=0;i<argb.length;i++) {
+             pixels[4*i]=(byte)(argb[i]>>>16);pixels[4*i+1]=(byte)(argb[i]>>>8);
+             pixels[4*i+2]=(byte)argb[i];pixels[4*i+3]=(byte)255;
+         }
+-        String reason = grid != null ? "M10R_AUTO_PREVIEW_GRID" :
+-                measured == null ? "live_Camera2_white" : "recent_bound_RAW_photo_white_160";
+-        return new Frame(o,true,reason,pixels,M10RPreviewMath1A.inverseTexture(input.curves),
+-                M10RPreviewMath1A.columnMajor(input.undo),measured,grid);
++        return pixels;
+     }
+     /** Inverse of the delivered physical frame's reported preview ISP controls. */
+     static final class InputTransform {
+@@ -116,14 +155,8 @@ public final class M10RPreviewColour1A {
+             CaptureResult r=o.result;
+             Integer mode=r.get(CaptureResult.TONEMAP_MODE),max=o.characteristics.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS);
+             TonemapCurve curve=r.get(CaptureResult.TONEMAP_CURVE);
+-            ColorSpaceTransform ccm=r.get(CaptureResult.COLOR_CORRECTION_TRANSFORM);
+-            RggbChannelVector wb=r.get(CaptureResult.COLOR_CORRECTION_GAINS);
+-            Integer boost=r.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST);
+-            if(mode==null||mode!=CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE||max==null||max<16
+-                    ||curve==null||ccm==null||wb==null||boost==null||boost<=0)
++            if(mode==null||mode!=CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE||max==null||max<16||curve==null)
+                 throw new IllegalArgumentException("incomplete_controlled_preview_metadata");
+-            if(Math.abs(wb.getGreenEven()-wb.getGreenOdd())>.01f)
+-                throw new IllegalArgumentException("unequal_green_gains");
+             float[] requested=M10RPreviewMath1A.srgbCurve(max);
+             float[][] curves=new float[3][];
+             for(int c=0;c<3;c++) {
+@@ -131,6 +164,16 @@ public final class M10RPreviewColour1A {
+                 if(M10RPreviewMath1A.curveOutputError(requested,curves[c])>3.0/255)
+                     throw new IllegalArgumentException("reported_preview_curve_disagrees");
+             }
++            return new InputTransform(curves, undo(r));
++        }
++        static double[] undo(CaptureResult r) {
++            ColorSpaceTransform ccm=r.get(CaptureResult.COLOR_CORRECTION_TRANSFORM);
++            RggbChannelVector wb=r.get(CaptureResult.COLOR_CORRECTION_GAINS);
++            Integer boost=r.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST);
++            if (ccm==null || wb==null || boost==null || boost<=0)
++                throw new IllegalArgumentException("incomplete_controlled_preview_metadata");
++            if(Math.abs(wb.getGreenEven()-wb.getGreenOdd())>.01f)
++                throw new IllegalArgumentException("unequal_green_gains");
+             double[] matrix=new double[9];
+             for(int y=0;y<3;y++)for(int x=0;x<3;x++)matrix[y*3+x]=ccm.getElement(x,y).doubleValue();
+             double[] undo=M10RPreviewMath1A.inverse(matrix);
+@@ -139,7 +182,7 @@ public final class M10RPreviewColour1A {
+                 if(!Double.isFinite(gains[y])||gains[y]<=0)throw new IllegalArgumentException("invalid_WB");
+                 for(int x=0;x<3;x++)undo[y*3+x]/=gains[y]*(boost/100.0);
+             }
+-            return new InputTransform(curves,undo);
++            return undo;
+         }
+     }
+     public static double unshape(double value){return (Math.pow(61,value)-1)/15;}
+@@ -161,18 +204,22 @@ public final class M10RPreviewColour1A {
+         final long generation4B;
+         public final long observedNs;public final boolean ready;
+         final M10RLiveWhite161.White measured;
+-        final M10RPreviewWhite449 grid;
++        final M10RPreviewWb450.Decision wb;
++        final String evidence, logDetail;
+         final byte[] pixels,inverse;final float[] undo;
+         Frame(M10RPreviewState1A.Observation o,boolean ready,String reason,byte[] pixels,byte[] inverse,float[] undo) {
+             this(o,ready,reason,pixels,inverse,undo,null);
+         }
+         Frame(M10RPreviewState1A.Observation o,boolean ready,String reason,byte[] pixels,byte[] inverse,float[] undo,
+                 M10RLiveWhite161.White measured) {
+-            this(o,ready,reason,pixels,inverse,undo,measured,null);
++            this(o,ready,reason,pixels,inverse,undo,measured,null,null);
+         }
+         private Frame(M10RPreviewState1A.Observation o,boolean ready,String reason,byte[] pixels,byte[] inverse,
+-                float[] undo,M10RLiveWhite161.White measured,M10RPreviewWhite449 grid) {
+-            this.grid=grid;
++                float[] undo,M10RLiveWhite161.White measured,M10RPreviewWb450.Decision wb, String evidence) {
++            this.wb=wb;
++            this.evidence=evidence;
++            logDetail = wb == null ? reason : reason + " input=" + evidence
++                    + " red450=" + wb.red + " blue450=" + wb.blue;
+             this.measured=measured;
+             owner=o.owner;key=o.key;controls=o.controls;observedNs=o.observedNs;this.ready=ready;
+             whiteBalanceKey=o.whiteBalanceKey;
+@@ -186,7 +233,22 @@ public final class M10RPreviewColour1A {
+             return o!=null&&owner==o.owner&&key.equals(o.key)&&controls.equals(o.controls)
+                     &&whiteBalanceKey.equals(o.whiteBalanceKey)&&contrast4B==o.contrast4B&&saturation==o.saturation
+                     &&generation4B==o.generation4B && (measured==null || measured.matches(o))
+-                    && (grid==null || grid.matches(o));
++                    // A sampled grid must qualify to VOTE. Its expiry must never remove a
++                    // current display LUT between refreshes. available() still bounds age to 1 s.
++                    && (wb==null || (M10RPreviewWhite449.eligible(o)
++                            && wb.epoch==M10RPreviewState1A.identityEpoch161()));
++        }
++        boolean sameWhite(M10RPreviewState1A.Observation o, M10RPreviewWb450.Decision next) {
++            return ready && wb != null && wb.epoch == next.epoch && wb.red == next.red
++                    && wb.blue == next.blue && matches(o);
++        }
++        float[] displayUndo(M10RPreviewState1A.Observation o) {
++            // The phone's ISP gains and matrix can change faster than the 4 Hz colour worker.
++            if (wb != null && o != null && o.result != null && o.observedNs != observedNs) {
++                try { return M10RPreviewMath1A.columnMajor(InputTransform.undo(o.result)); }
++                catch (RuntimeException unavailable) { /* keep the last validated inverse */ }
++            }
++            return undo;
+         }
+     }
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewGl1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewGl1A.java
+index 0e6e7f5d65a56598f79e873e030e2b91356f7c27..9e9949c530cd936b029cdb6ce27d7581a3e83c1f 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewGl1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewGl1A.java
+@@ -103,7 +103,7 @@ public final class M10RPreviewGl1A {
+             M10RPreviewState1A.displayed(pendingObservation,pendingPlan,now,pendingStatus);
+             if (pendingExact && pendingColour != null) M10RHostPreview.drawn(pendingObservation, pendingScale);
+             if (pendingAuto && pendingColour != null)
+-                M10RAutoWhite449.live(pendingObservation.key, "DRAWN", pendingColour.reason);
++                M10RAutoWhite449.live(pendingObservation.key, "DRAWN", pendingColour.logDetail);
+             if (pendingTiming && pendingColour != null) {
+                 try {
+                     drawnExposure = exposureFrame(now);
+@@ -167,6 +167,9 @@ public final class M10RPreviewGl1A {
+                     .put("exactTimestamp",textureNs==o.timestamp).put("scale",pendingScale)
+                     .put("colourSource",pendingColour==null?"camera_preview":pendingColour.reason)
+                     .put("displayedPlanId",pendingPlan==null?0:pendingPlan.id);
++            if (pendingColour != null && pendingColour.wb != null)
++                sample.put("wbEvidence450",pendingColour.evidence).put("wbRed450",pendingColour.wb.red)
++                        .put("wbBlue450",pendingColour.wb.blue);
+             if (pendingTiming) {
+                 var reading=timing.diagnostics(now);
+                 if(o.autoIsoLimits!=null && reading.has("drawnExposureProduct"))
+@@ -202,7 +205,7 @@ public final class M10RPreviewGl1A {
+         pendingAuto=M10RPreviewWhite449.eligible(o);
+         M10RPreviewColour1A.Frame f=M10RPreviewColour1A.request(o,now);
+         if(f==null||!f.ready){pendingObservation=o;hold(program,textureTimestamp,now,f==null?"colour_pending":f.reason);return;}
+-        applyColour(program,f);
++        applyColour(program,f,timestampMatched ? o : null);
+         M10RPreviewPlan1A p=M10RPreviewState1A.plan();
+         double scale=Math.pow(2,o.userEv-o.referenceEv);
+         M10RLiveView161.Lock held=M10RLiveView161.lock(now);
+@@ -273,23 +276,24 @@ public final class M10RPreviewGl1A {
+         }
+         pendingObservation=held.observation;pendingColour=held.colour;pendingScale=held.scale;
+         pendingStatus="display_only_metadata_grace:"+reason;
+-        applyColour(program,held.colour);
++        applyColour(program,held.colour,null);
+         GLES20.glUniform1f(GLES20.glGetUniformLocation(program,"m10rExposureScale"),(float)held.scale);
+         GLES20.glUniform1i(GLES20.glGetUniformLocation(program,"m10rEnabled"),1);
+         // Keep live motion, but do not acknowledge this unmatched frame for capture.
+         M10RPreviewState1A.countHeld(reason);
+     }
+-    private void applyColour(int program,M10RPreviewColour1A.Frame f) {
++    private void applyColour(int program,M10RPreviewColour1A.Frame f,M10RPreviewState1A.Observation current) {
+         if(textures[0]==0)GLES20.glGenTextures(2,textures,0);
+         if(uploaded!=f) {
+-            upload(1,textures[0],M10RPreviewColour1A.SIZE*M10RPreviewColour1A.SIZE,M10RPreviewColour1A.SIZE,f.pixels,GLES20.GL_LINEAR);
++            if (uploaded == null || uploaded.pixels != f.pixels)
++                upload(1,textures[0],M10RPreviewColour1A.SIZE*M10RPreviewColour1A.SIZE,M10RPreviewColour1A.SIZE,f.pixels,GLES20.GL_LINEAR);
+             upload(2,textures[1],1024,2,f.inverse,GLES20.GL_NEAREST);uploaded=f;
+         }
+         GLES20.glActiveTexture(GLES20.GL_TEXTURE1);GLES20.glBindTexture(GLES20.GL_TEXTURE_2D,textures[0]);
+         GLES20.glActiveTexture(GLES20.GL_TEXTURE2);GLES20.glBindTexture(GLES20.GL_TEXTURE_2D,textures[1]);
+         GLES20.glUniform1i(GLES20.glGetUniformLocation(program,"m10rLut"),1);
+         GLES20.glUniform1i(GLES20.glGetUniformLocation(program,"m10rInverse"),2);
+-        GLES20.glUniformMatrix3fv(GLES20.glGetUniformLocation(program,"m10rUndo"),1,false,f.undo,0);
++        GLES20.glUniformMatrix3fv(GLES20.glGetUniformLocation(program,"m10rUndo"),1,false,f.displayUndo(current),0);
+     }
+     private static void upload(int unit,int texture,int w,int h,byte[] bytes,int filter) {
+         GLES20.glActiveTexture(GLES20.GL_TEXTURE0+unit);GLES20.glBindTexture(GLES20.GL_TEXTURE_2D,texture);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewWb450.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewWb450.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..92fb6f6b5dcec358b2faa6ac1a14ff33befc8b40
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewWb450.java
+@@ -0,0 +1,100 @@
++package com.particlesdevs.photoncamera.m10r;
++
++/** Display-only state. The colour worker owns it. No camera objects or colours reach capture. */
++final class M10RPreviewWb450 {
++    static final long HOLD_NS = 1_250_000_000L;
++    private static final long CONFIRM_NS = 1_000_000_000L, RESET_NS = 2_500_000_000L;
++    private static final double JITTER = 1.0 / 80, LARGE = 1.0 / 16, AGREE = 1.0 / 20;
++    private static final double LOG2 = Math.log(2);
++    private long epoch = -1, lastFrame, lastVote, lastGood, uncertainSince;
++    private Point shown, pending;
++    private boolean usingEstimate;
++
++    static final class Decision {
++        final long epoch;
++        final String reason;
++        final float red, blue;
++        private Decision(long epoch, Point value, String reason) {
++            this.epoch = epoch;
++            this.reason = reason;
++            red = (float) Math.pow(2, value.r);
++            blue = (float) Math.pow(2, value.b);
++        }
++        float[] neutral() { return new float[]{red, 1, blue}; }
++    }
++
++    // Log ratios interpolate gain changes symmetrically and preserve green at unity.
++    private static final class Point {
++        final double r, b;
++        Point(double r, double b) { this.r = r; this.b = b; }
++        static Point read(float[] n) {
++            if (n == null || n.length != 3) return null;
++            for (float v : n) if (!Float.isFinite(v) || v <= 0) return null;
++            return new Point(Math.log((double)n[0] / n[1]) / LOG2, Math.log((double)n[2] / n[1]) / LOG2);
++        }
++        double distance(Point a) { return Math.max(Math.abs(r - a.r), Math.abs(b - a.b)); }
++    }
++
++    void clear() {
++        epoch = -1;
++        shown = pending = null;
++        lastFrame = lastVote = lastGood = uncertainSince = 0;
++        usingEstimate = false;
++    }
++
++    /** All times here are sensor times. A reused grid cannot confirm itself or renew the hold. */
++    Decision update(long identity, long frame, long sample, float[] candidate, float[] fallback) {
++        if (frame <= 0) throw new IllegalArgumentException("invalid_WB_timestamp");
++        if (identity != epoch || frame - lastFrame > RESET_NS) {
++            clear();
++            epoch = identity;
++        }
++        if (frame <= lastFrame) return decision("M10R_AUTO_HOLD");
++        double dt = Math.min(.35, (frame - lastFrame) * 1e-9);
++        lastFrame = frame;
++        Point vote = sample > lastVote && sample <= frame && frame - sample <= HOLD_NS
++                ? Point.read(candidate) : null;
++        if (vote != null) {
++            boolean confirmed = pending != null && sample - lastVote <= CONFIRM_NS
++                    && pending.distance(vote) <= AGREE;
++            lastVote = sample;
++            if (shown != null && shown.distance(vote) > LARGE && !confirmed) {
++                pending = vote;
++                if (uncertainSince == 0) uncertainSince = frame;
++                if (frame - uncertainSince <= HOLD_NS) return decision("M10R_AUTO_CONFIRM");
++                // Persistent mutually inconsistent solutions count as missing evidence.
++            } else {
++                // Keep confirming while slewing through a large, sustained light change.
++                pending = vote;
++                uncertainSince = 0;
++                lastGood = sample;
++                usingEstimate = true;
++                move(vote, dt, confirmed);
++                return decision("M10R_AUTO_PREVIEW_GRID");
++            }
++        }
++        if (usingEstimate && frame - lastGood <= HOLD_NS) return decision("M10R_AUTO_HOLD");
++
++        // A persistent absence of evidence must eventually follow the current sensor.
++        Point phone = Point.read(fallback);
++        if (phone == null) return null;
++        usingEstimate = false;
++        move(phone, dt, false);
++        return decision(shown.distance(phone) <= JITTER ? "live_Camera2_white" : "M10R_AUTO_RETURN");
++    }
++
++    private void move(Point target, double dt, boolean confirmed) {
++        if (shown == null) { shown = target; return; }
++        double distance = shown.distance(target);
++        if (distance <= JITTER) return;
++        boolean change = confirmed && distance > LARGE;
++        double weight = -Math.expm1(-dt / (change ? .30 : .70));
++        double cap = change ? Math.min(.20, Math.max(.06, distance * .32)) : .045;
++        weight = Math.min(weight, cap * Math.min(1, dt / .25) / distance);
++        shown = new Point(shown.r + weight * (target.r - shown.r), shown.b + weight * (target.b - shown.b));
++    }
++
++    private Decision decision(String why) {
++        return shown == null ? null : new Decision(epoch, shown, why);
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RAutoWhite449Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RAutoWhite449Test.java
+index 269e0e5e6eb3938dbed09947a14cbd8deb50c365..3ce97aa1cd459b9976d837c2c608d2d78e59b770 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RAutoWhite449Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RAutoWhite449Test.java
+@@ -212,6 +212,7 @@ public class M10RAutoWhite449Test {
+             var frame = M10RPreviewColour1A.build(o);
+             assertEquals("M10R_AUTO_PREVIEW_GRID",frame.reason);
+             assertTrue(frame.ready && frame.matches(o));
++            checkStability450(o, frame, values);
+             float[] preview = colour.sourceWhite.copySourceNeutral();
+             var saved = diagnostics.getJSONObject("m10rPhotoWhiteBalance").getJSONArray("physicalAsShotNeutral");
+             System.out.println("M10RGOLDENRENDER449 preview " + Arrays.toString(preview) + " raw " + saved);
+@@ -219,4 +220,43 @@ public class M10RAutoWhite449Test {
+                 assertEquals("preview vs saved neutral", saved.getDouble(ch), preview[ch], .05);
+         } finally { M10RPreviewState1A.clear(owner); }
+     }
++
++    // Run with both real native golden scenes. The second texture is entirely clipped,
++    // the ISO doubles, phone gains change and the previous grid is no longer admissible.
++    private static void checkStability450(M10RPreviewState1A.Observation o, M10RPreviewColour1A.Frame original,
++            java.util.Map<CaptureResult.Key<?>, Object> values) throws Exception {
++        var next = new HashMap<>(values);
++        next.put(CaptureResult.SENSOR_TIMESTAMP, o.timestamp + 250_000_000L);
++        next.put(CaptureResult.SENSOR_SENSITIVITY, o.iso * 2);
++        next.put(CaptureResult.COLOR_CORRECTION_GAINS,
++                new android.hardware.camera2.params.RggbChannelVector(2, 1, 1, 1.25f));
++        CaptureResult result = mock(CaptureResult.class);
++        CaptureRequest request = o.result.getRequest();
++        when(result.get(any())).thenAnswer(inv -> next.get(inv.getArgument(0)));
++        when(result.getFrameNumber()).thenReturn(8L);
++        when(result.getRequest()).thenReturn(request);
++        var newer = new M10RPreviewState1A.Observation(o.owner, o.key, o.controls, o.characteristics, result,
++                o.observedNs + 250_000_000L, 0, 0);
++        M10RPreviewState1A.observe(newer);
++        assertNull(M10RPreviewWhite449.recent(newer));
++        assertSame(original, M10RPreviewColour1A.available(original, null, newer, newer.observedNs));
++        assertNull(M10RPreviewColour1A.available(original, null, newer, o.observedNs + 1_000_000_001L));
++        float[] expected = {.5f,0,0,0,1,0,0,0,.8f};
++        assertArrayEquals(expected, original.displayUndo(newer), 1e-6f);
++        M10RPreviewWhite449.offer(newer, cells(0xffffff), newer.timestamp, M10RPreviewState1A.identityEpoch161());
++        var held = M10RPreviewColour1A.build(newer);
++        assertTrue(held.ready && held.matches(newer));
++        assertEquals("M10R_AUTO_HOLD", held.reason);
++        assertTrue(held.evidence.contains("NO_USABLE_PREVIEW_CELLS"));
++        assertArrayEquals("No colour jump on a rejected sample", original.pixels, held.pixels);
++        assertArrayEquals(expected, held.undo, 1e-6f);
++        next.put(CaptureResult.CONTROL_AWB_LOCK, true);
++        assertFalse(held.matches(newer));
++        next.remove(CaptureResult.CONTROL_AWB_LOCK);
++        M10RPreviewState1A.observe(new M10RPreviewState1A.Observation(o.owner, "different",
++                o.controls, o.characteristics, result, newer.observedNs + 1, 0, 0));
++        M10RPreviewState1A.observe(newer);
++        assertFalse(held.matches(newer));
++        System.out.println("M10RGOLDENRENDER450 held identical colour LUT, updated ISP inverse, rejected lock and lens round trip");
++    }
+ }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPreviewWb450Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPreviewWb450Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d78f9f878b04e278afb279b396fe58097c6e0dd8
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPreviewWb450Test.java
+@@ -0,0 +1,107 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++public class M10RPreviewWb450Test {
++    private static final long T = 250_000_000L;
++    private static final float[] INDOOR = {.63f, 1, .34f};
++    private static final float[] DAY = {.39f, 1, .60f};
++    private static final float[] PHONE = {.59f, 1, .40f};
++    private final M10RPreviewWb450 wb = new M10RPreviewWb450();
++
++    private M10RPreviewWb450.Decision step(int n, float[] vote) {
++        return wb.update(1, n*T, n*T, vote, PHONE);
++    }
++    private static void same(float[] expected, M10RPreviewWb450.Decision shown) {
++        assertArrayEquals(expected, shown.neutral(), 1e-6f);
++    }
++    @Test public void alternatingGridFailureDoesNotFlashPhoneWhite() {
++        for (int i=1;i<=100;i++) {
++            var d=step(i,i%2==0 ? null : INDOOR);
++            same(INDOOR,d);
++            if (i%2==0) assertEquals("M10R_AUTO_HOLD",d.reason);
++        }
++    }
++    @Test public void isolatedWarmSpikesAndJitterStayOut() {
++        step(1,DAY);
++        for (int i=2;i<=50;i++) same(DAY, step(i,i%2==0 ? INDOOR : new float[]{.391f,1,.599f}));
++    }
++    @Test public void distinctReadingsAreRequiredToConfirm() {
++        step(1,DAY);
++        same(DAY,step(2,INDOOR));
++        same(DAY,wb.update(1,3*T,2*T,INDOOR,PHONE));
++        same(DAY,wb.update(1,4*T,1*T,INDOOR,PHONE));
++        same(DAY,wb.update(1,5*T,6*T,INDOOR,PHONE));
++        assertTrue(step(6,INDOOR).red>DAY[0]);
++    }
++    @Test public void staleReadingsCannotKeepADeadStreamAlive() {
++        step(1,INDOOR);
++        for (int i=2;i<=6;i++) same(INDOOR,wb.update(1,i*T,T,INDOOR,PHONE));
++        var returning=wb.update(1,7*T,T,INDOOR,PHONE);
++        assertEquals("M10R_AUTO_RETURN",returning.reason);
++        assertTrue(returning.blue>INDOOR[2] && returning.blue<PHONE[2]);
++        assertArrayEquals(PHONE,stepMany(8,24,null).neutral(),.006f);
++    }
++    @Test public void realLightChangeMovesMonotonicallyBothWays() {
++        float[] before = step(1,DAY).neutral();
++        for (int i=2;i<=30;i++) {
++            boolean warming=i<=15;
++            float[] next=step(i,warming?INDOOR:DAY).neutral();
++            for(int ch:new int[]{0,2}) {
++                double delta=Math.log(next[ch]/before[ch])/Math.log(2);
++                assertTrue(Math.abs(delta)<=.20001);
++                assertTrue((warming==(ch==0)) ? delta>=0 : delta<=0);
++            }
++            if(i==15)assertArrayEquals(INDOOR,next,.006f);
++            before=next;
++        }
++        assertArrayEquals(DAY,before,.006f);
++    }
++    @Test public void resetOnSensorAndSessionChangesEvenIfTimestampRepeats() {
++        step(1,DAY);
++        same(INDOOR,wb.update(2,T,T,INDOOR,PHONE));
++        same(PHONE,wb.update(3,T,T,null,PHONE));
++        wb.clear();
++        same(DAY,wb.update(3,T,T,DAY,null));
++    }
++    @Test public void expiredConfirmationDoesNotAuthoriseAJump() {
++        step(1,INDOOR);
++        step(2,DAY);
++        same(INDOOR,step(7,DAY));
++        same(DAY,step(20,DAY));
++    }
++    @Test public void fallbackOnlyCamerasTrackCurrentMetadata() {
++        same(PHONE,wb.update(1,T,0,null,new float[]{1.18f,2,.80f}));
++        for(int i=2;i<=40;i++)wb.update(1,i*T,0,null,DAY);
++        assertArrayEquals(DAY,wb.update(1,41*T,0,null,DAY).neutral(),.006f);
++    }
++    @Test public void malformedVotesCannotPoisonTheNextEstimate() {
++        assertNull(wb.update(1,T,T,null,null));
++        same(DAY,step(2,DAY));
++        same(DAY,step(3,new float[]{Float.NaN,1,.5f}));
++        same(DAY,step(4,new float[]{.5f,0,.3f}));
++        same(DAY,step(5,new float[]{.5f}));
++        same(DAY,step(6,new float[]{.5f,1,Float.POSITIVE_INFINITY}));
++    }
++    @Test public void outOfOrderFramesCannotRollBackState() {
++        step(4,INDOOR);
++        same(INDOOR,step(1,DAY));
++        same(INDOOR,step(4,DAY));
++        same(INDOOR,step(5,DAY));
++    }
++    @Test public void contradictoryVotesCannotFreezeAnOldLightIndefinitely() {
++        step(1,DAY);
++        for(int i=2;i<=40;i++)step(i,i%2==0?INDOOR:new float[]{.45f,1,.46f});
++        assertArrayEquals(PHONE, step(41,null).neutral(),.006f);
++    }
++    @Test public void aConclusiveGridCanTakeOverFromTheStartupFallback() {
++        same(PHONE,step(1,null));
++        same(PHONE,step(2,INDOOR));
++        assertArrayEquals(INDOOR,stepMany(3,17,INDOOR).neutral(),.006f);
++    }
++    private M10RPreviewWb450.Decision stepMany(int first,int last,float[] vote) {
++        for(int i=first;i<last;i++)step(i,vote);
++        return step(last,vote);
++    }
++}
