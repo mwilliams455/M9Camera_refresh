@@ -117,7 +117,7 @@ public class M10RGoldenRenderTest {
         long exposureNs = 8_000_000L;
         White white = White.AUTO_BOUND;
         float[] neutral = DAYLIGHT;
-        boolean auto449;
+        boolean auto449, flatLight453;
         float[] reportedNeutral;
         String contrast = "standard", saturation = "standard", sharpness = "1";
 
@@ -409,6 +409,72 @@ public class M10RGoldenRenderTest {
         }
     }
 
+    // Distributed grey patches at different levels, interleaved with colours.
+    // This synthetic sensor is the existing golden camera with no peer scale.
+    private static ByteBuffer warmScene453() {
+        int black = M9GoldenRenderTest.BLACK, range = M9GoldenRenderTest.WHITE - black;
+        ByteBuffer raw = ByteBuffer.allocateDirect(2 * W * H).order(ByteOrder.LITTLE_ENDIAN);
+        int[][] codes = new int[352][4];
+        for (int i = 0; i < 352; i++) {
+            double level = (.08 + (i % 11) * (350.0 / 15000));
+            double[] patch = M9GoldenRenderTest.PATCHES[(i * 11) % 24];
+            for (int phase = 0; phase < 4; phase++) {
+                int channel = phase == 0 ? 0 : phase == 3 ? 2 : 1;
+                double ratio = channel == 0 ? .90 : channel == 2 ? .40 : 1;
+                double reflectance = i % 5 < 3 ? 1 : patch[channel] * (.8 / level);
+                codes[i][phase] = black + (int)Math.round(range * level * ratio * reflectance);
+            }
+        }
+        for (int y = 0; y < H; y++) {
+            int row = Math.min(15, Math.max(0, (y - 16) * 16 / (H - 32)));
+            for (int x = 0; x < W; x++) {
+                int col = Math.min(21, Math.max(0, (x - 16) * 22 / (W - 32)));
+                raw.putShort((short)codes[row * 22 + col][(y & 1) * 2 + (x & 1)]);
+            }
+        }
+        raw.rewind();
+        return raw;
+    }
+
+    // warmScene453 has no optical falloff. The sampled grid and the full RAW
+    // therefore see the same ratios without modelling a particular lens.
+    private static android.hardware.camera2.params.LensShadingMap uniformShading453() throws Exception {
+        int rows = M9GoldenRenderTest.SHADING_ROWS, cols = M9GoldenRenderTest.SHADING_COLS;
+        float[] gains = new float[4 * rows * cols];
+        java.util.Arrays.fill(gains, 1f);
+        var constructor = android.hardware.camera2.params.LensShadingMap.class
+                .getDeclaredConstructor(float[].class, int.class, int.class);
+        constructor.setAccessible(true);
+        return constructor.newInstance(gains, rows, cols);
+    }
+
+    private static void checkWarm453() throws Exception {
+        Case warm = new Case("auto453-warm").iso(800, 36_000_000L);
+        warm.auto449 = true;
+        warm.flatLight453 = true;
+        warm.neutral = new float[]{.90f, 1, .40f};
+        Rendered first = render(warm, warmScene453());
+        JSONObject decision = first.diagnostics.getJSONObject("m10rPhotoWhiteBalance");
+        assertEquals(decision.toString(), "M10R_AUTO_RAW", decision.getString("route449"));
+        assertTrue(decision.toString(), decision.getBoolean("warmAuto453"));
+        double k = decision.getDouble("targetKelvin");
+        assertTrue(k >= 2500 && k < 2856);
+        JSONObject trial = first.diagnostics.getJSONObject("m10rWbSelector3Y").getJSONObject("peerCalibrationTrial");
+        assertEquals("A", trial.getString("targetMatrixEndpoint"));
+        assertTrue(trial.getJSONObject("warmCheck453").getBoolean("verified"));
+        String hash = M9GoldenRenderTest.hash(first.bitmap);
+        first.bitmap.recycle();
+        // Identical RAW, with a deliberately unrelated phone white.
+        warm.reportedNeutral = DAYLIGHT;
+        Rendered other = render(warm, warmScene453());
+        assertEquals("Warm Auto followed the phone white", hash, M9GoldenRenderTest.hash(other.bitmap));
+        JSONObject second = other.diagnostics.getJSONObject("m10rPhotoWhiteBalance");
+        assertEquals(decision.getJSONArray("physicalAsShotNeutral").toString(),
+                second.getJSONArray("physicalAsShotNeutral").toString());
+        other.bitmap.recycle();
+        System.out.println(REVISION + " auto453-warm " + hash + " " + decision);
+    }
+
     // Keep the complete legacy pins and exercise the integrated M9Cam request tag too.
     private static void checkAutoWhite449() throws Exception {
         for (Case c : new Case[]{new Case("auto449-daylight"), new Case("auto449-tungsten").tungsten(),
@@ -431,6 +497,7 @@ public class M10RGoldenRenderTest {
             assertEquals(c.name + " followed the phone white", hash, M9GoldenRenderTest.hash(other.bitmap));
             other.bitmap.recycle();
         }
+        checkWarm453();
         Case manual = new Case("manual449").white(White.MANUAL);
         manual.auto449 = true;
         Rendered retained = render(manual, -1);
@@ -466,7 +533,8 @@ public class M10RGoldenRenderTest {
         float[] reported = c.reportedNeutral == null ? c.neutral : c.reportedNeutral;
         v.put(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT, new Rational[] {
                 rational(reported[0]), new Rational(1, 1), rational(reported[2])});
-        v.put(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP, M9GoldenRenderTest.shadingMap());
+        v.put(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP,
+                c.flatLight453 ? uniformShading453() : M9GoldenRenderTest.shadingMap());
         v.put(CaptureResult.SENSOR_SENSITIVITY, c.iso);
         v.put(CaptureResult.SENSOR_EXPOSURE_TIME, c.exposureNs);
         v.put(CaptureResult.SENSOR_TIMESTAMP, TIMESTAMP);
