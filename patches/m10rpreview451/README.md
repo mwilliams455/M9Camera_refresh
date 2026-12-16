@@ -15,8 +15,11 @@ This test build addresses three ways a pulse can reach the screen.
   M10-R Auto checks intervening 16 × 22 input grids for 550 ms after the
   latest such change. A small, spatially consistent residual after undoing
   camera gains and removing camera exposure can be damped by up to half a
-  stop. Large changes and poor agreement pass through. These extra reads
-  can cost GPU time. They never vote for exposure or white balance. Their
+  stop. A stronger pulse is eligible for 150 ms after a reciprocal
+  change only if it follows the shutter direction, has at least 140 valid
+  cells and roughly 90% of those agree. Actual exposure changes of 0.15 EV
+  or more, large lighting changes and poor agreement pass through. These
+  extra reads can cost GPU time. They never vote for exposure or white balance. Their
   gain affects the live texture only and is excluded from shutter selection.
 - Recent and late display frames use the newest available matching inverse
   camera transform. For brief metadata loss the window can reuse the
@@ -29,7 +32,7 @@ selection and other cameras are unchanged. No phone model is selected.
 
 ## Verification
 
-The 14 new regression tests cover the clipping boundary, isolated and
+The 18 new regression tests cover the clipping boundary, isolated and
 sustained changes, reciprocal exposure pairs, a moving subject, pans, missing
 or repeated textures and trace accounting. Native preview checks exercise
 a later inverse, expiry, a reversed timestamp and AWB lock.
