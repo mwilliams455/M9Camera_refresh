@@ -73,3 +73,22 @@ independent_pins = json.loads((independent / 'source-fingerprints.json').read_te
 assert independent_pins['4.48H-native-preview'] == native_pins['4.48H-native-preview'], 'Unexpected 4.48H base'
 apply_exposure_stage(candidate, dest / 'verification', independent.name, '4.48I-independent-zoom', '4.48H-native-preview')
 assert fingerprint(inventory(candidate)) == independent_pins['4.48I-independent-zoom'], 'Unexpected 4.48I candidate'
+
+# Produce the pinned parent inventory and a dry-run report for the next stage.
+# Hash just the prospective Gradle and session edits on disposable copies.
+# No changes to the input used by the build or the golden tests.
+if __name__ == '__main__':
+    import hashlib, tempfile
+    before = inventory(candidate)
+    names = ['app/build.gradle', 'app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java']
+    with tempfile.TemporaryDirectory() as tmp:
+        test = Path(tmp)
+        for name in names:
+            (test / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(candidate / name, test / name)
+        patch = REPO / 'patches/sweep448j/source.patch'
+        check = subprocess.run(['git', 'apply', '--whitespace=error', str(patch)], cwd=test)
+        result = dict(parent=before, forecast={name: hashlib.sha256((test / name).read_bytes()).hexdigest() for name in names}, applied=check.returncode == 0)
+        report = REPO / 'ci-reports/golden'
+        report.mkdir(parents=True, exist_ok=True)
+        (report / 'parent-448i.json').write_text(json.dumps(result, sort_keys=True) + '\n')
