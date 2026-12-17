@@ -4,7 +4,7 @@ App logic, not Leica firmware behaviour. It runs in the live preview and on the 
 
 ## Why
 
-In a dim room lit by lamps plus a cooler second light (a TV, a window or a kitchen doorway), the M10-R selector can choose a near-daylight white from weak evidence while the phone's own white for the same frame is much warmer. On a 4.56 photo of such a room the selector chose 5242 K with 21 of 31 measured weight, the phone's white sat about 65 mired warmer on the same calibrated model, and none of 4.52, 4.53, 4.54 or 4.55 applied. Neutral surfaces came out yellow (a wall at b* +7.6, blinds at +21.6).
+In a dim room lit by lamps plus a cooler second light (a TV, a window or a kitchen doorway), the M10-R selector can choose a near-daylight white from weak evidence while the phone's own white for the same frame is much warmer. On a 4.56 photo of such a room the selector chose 5242 K with 21 of 31 measured weight, the phone's white sat 98 mired warmer (3460 K) on the same calibrated model, and none of 4.52, 4.53, 4.54 or 4.55 applied. Neutral surfaces came out yellow (a wall at b* +7.6, blinds at +21.6).
 
 ## Rule
 
@@ -18,7 +18,7 @@ The move is half the difference times both weights, at most 40 mired. The select
 
 The guard does nothing when 4.52 refined the white, 4.53 chose a warm candidate, 4.54 proposed a daylight weight or 4.55 applied shade. The neutral is solved on the camera's calibration and then checked: it must be warmer, within 2 mired of the target and keep the selector's tint, or the selector's white is kept.
 
-On the 4.56 room photo the guard would move the white about 32 mired warmer, from about 5240 K to about 4480 K on the app's scale. The golden render's Auto cases are unchanged: the daylight and tungsten phone-white independence cases run at EV100 7.38, and the warm case is refined by 4.52.
+On the 4.56 room photo's DNG the guard reaches its 40 mired cap and moves the white from 5242 K to 4333 K on the app's scale. In a plain DNG render the wall goes from a* +2, b* +5 to a* 0, b* -3 and the window blinds from b* +19 to b* +8. The door photo taken 45 seconds earlier is unchanged: its phone white is cooler than the selector's and its support is strong. The golden render's Auto cases are unchanged: the daylight and tungsten phone-white independence cases run at EV100 7.38, and the warm case is refined by 4.52.
 
 ## Diagnostics
 
