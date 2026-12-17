@@ -564,6 +564,13 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'ui/camera/LiveFraming448K;', b'heldReturns=', b'M9RAW448K', b'sessionRestore=',
                        b'M9LENS448K', b'beforeTriggerMs=', b'triggerOnceMs=', b'afterTriggerMs='):
             assert marker in dex, marker
+    if version_number(version) >= 457:
+        for marker in (b'ui/camera/PreviewHandoff448L;', b'ui/camera/ZoomLayers448L;', b'outgoingCrop',
+                       b'layerCommit', b'crossingToCommitMs=', b'issueToFirstStartMs=', b'issueToFirstResultMs=',
+                       b'm10r/M10RDaylight456;', b'DAYLIGHT_BRIDGE_456', b'grid456', b'policy456', b'daylight456'):
+            assert marker in dex, marker
+    if version.startswith('4.57-'):
+        assert b'M9PHYSICAL448L' in dex
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
                    'dynamic_tiles_chunk1', 'AutomaticSubjectSelection',
