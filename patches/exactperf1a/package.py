@@ -575,6 +575,9 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'm10r/M10RMixedLight458;', b'M10R_MIXEDLIGHT458', b'mixedLight458',
                        b'GRID_MIXED458 shift=', b' mixed458='):
             assert marker in dex, marker
+    if version_number(version) >= 459:
+        for marker in (b'm10r/M10RRange459;', b'M10R_RANGE459', b'rangeLimit459', b'INVALID_LIMIT'):
+            assert marker in dex, marker
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
                    'dynamic_tiles_chunk1', 'AutomaticSubjectSelection',
