@@ -85,3 +85,20 @@ continuity_pins = json.loads((continuity / 'source-fingerprints.json').read_text
 assert continuity_pins['4.48J-zoom-sweep'] == sweep_pins['4.48J-zoom-sweep'], 'Unexpected 4.48J base'
 apply_exposure_stage(candidate, dest / 'verification', continuity.name, '4.48K-zoom-continuity', '4.48J-zoom-sweep')
 assert fingerprint(inventory(candidate)) == continuity_pins['4.48K-zoom-continuity'], 'Unexpected 4.48K candidate'
+
+# Compute the next version's Gradle digest on a disposable copy, keeping
+# the 4.48K source and all Android and renderer build inputs unchanged.
+if __name__ == '__main__':
+    import hashlib
+    gradle = (candidate / 'app/build.gradle').read_bytes()
+    for previous, new in [(b'versionCode 27461', b'versionCode 27462'),
+                          (b'4.48K-zoom-continuity', b'4.48L-zoom-presentation'),
+                          (b'M9Cam_4.48K_ZoomContinuity-', b'M9Cam_4.48L_ZoomPresentation-')]:
+        assert gradle.count(previous) == 1, previous
+        gradle = gradle.replace(previous, new)
+    digest = hashlib.sha256(gradle).hexdigest()
+    print('Presentation448L Gradle SHA256 ' + digest, flush=True)
+    report = REPO / 'ci-reports/golden'
+    report.mkdir(parents=True, exist_ok=True)
+    (report / 'parent-448k.json').write_text(json.dumps(
+        dict(parent=inventory(candidate), gradle=digest), sort_keys=True) + '\n')
