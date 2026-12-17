@@ -578,6 +578,11 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
     if version_number(version) >= 459:
         for marker in (b'm10r/M10RRange459;', b'M10R_RANGE459', b'rangeLimit459', b'INVALID_LIMIT'):
             assert marker in dex, marker
+    if version_number(version) >= 460:
+        for marker in (b'm10r/M10RCctDiagnostics;', b'M10R_CCT460', b'camera2CctProbe',
+                       b'android.colorCorrection.colorTemperature', b'android.colorCorrection.colorTint',
+                       b'PAIR_RECORDED', b'TINT_AT_LIMIT'):
+            assert marker in dex, marker
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
                    'dynamic_tiles_chunk1', 'AutomaticSubjectSelection',
