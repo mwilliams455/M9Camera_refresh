@@ -375,6 +375,8 @@ if __name__ == "__main__":
         SUITES.update(ZoomSweep448JTest=8, DeferredRaw448JTest=10, LensReopen448JTest=3)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/ui/camera/LiveFraming448KTest.java").is_file():
         SUITES.update(LiveFraming448KTest=12, SessionRaw448KTest=11, FocusTiming448KTest=3)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/ui/camera/PreviewHandoff448LTest.java").is_file():
+        SUITES.update(PreviewHandoff448LTest=13, ZoomLayers448LTest=3)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

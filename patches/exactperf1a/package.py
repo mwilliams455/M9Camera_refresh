@@ -28,7 +28,7 @@ def version_number(name):
     major, minor = name.split('-', 1)[0].split('.')
     if major == '4' and minor in ('46A', '46B'):
         return 446
-    if major == '4' and minor in ('48A', '48B', '48C', '48D', '48E', '48F', '48G', '48H', '48I', '48J', '48K'):
+    if major == '4' and minor in ('48A', '48B', '48C', '48D', '48E', '48F', '48G', '48H', '48I', '48J', '48K', '48L'):
         return 448
     return int(major) * 100 + int(minor)
 
@@ -68,8 +68,10 @@ if later:
         code += 2
     elif version.startswith('4.46A-'):
         code += 1
-    # 4.48A through 4.48K occupy 27451 through 27461.
-    if version.startswith('4.48K-') or version_number(version) > 448:
+    # 4.48A through 4.48L occupy 27451 through 27462.
+    if version.startswith('4.48L-') or version_number(version) > 448:
+        code += 12
+    elif version.startswith('4.48K-'):
         code += 11
     elif version.startswith('4.48J-'):
         code += 10
@@ -519,50 +521,54 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                        b'firstResultMs=', b'configuredMs='):
             assert marker in dex, marker
         assert b'Added custom resolution(' not in dex
-    if version.startswith(('4.48A-', '4.48B-', '4.48C-', '4.48D-', '4.48E-', '4.48F-', '4.48G-', '4.48H-', '4.48I-', '4.48J-', '4.48K-')):
+    if version.startswith(('4.48A-', '4.48B-', '4.48C-', '4.48D-', '4.48E-', '4.48F-', '4.48G-', '4.48H-', '4.48I-', '4.48J-', '4.48K-', '4.48L-')):
         for marker in (b'api/VendorRangeKeys;', b'capture/SessionAudit448A;', b'capture/PreviewRestore448A;',
                        b'M9LENS448A', b'configToSubmitMs=', b'submitToStartedMs=', b'startedToResultMs='):
             assert marker in dex, marker
-    if version.startswith(('4.48B-', '4.48C-', '4.48D-', '4.48E-', '4.48F-', '4.48G-', '4.48H-', '4.48I-', '4.48J-', '4.48K-')):
+    if version.startswith(('4.48B-', '4.48C-', '4.48D-', '4.48E-', '4.48F-', '4.48G-', '4.48H-', '4.48I-', '4.48J-', '4.48K-', '4.48L-')):
         for marker in (b'capture/StillSweep448B;', b'capture/LensDraw448B;', b'm9/capture/LogicalRaw448B;',
                        b'M9LENS448B', b'firstDrawMs=', b'callbackLagMs=', b'multiRaw=', b'controlsMs='):
             assert marker in dex, marker
-    if version.startswith(('4.48C-', '4.48D-', '4.48E-', '4.48F-', '4.48G-', '4.48H-', '4.48I-', '4.48J-', '4.48K-')):
+    if version.startswith(('4.48C-', '4.48D-', '4.48E-', '4.48F-', '4.48G-', '4.48H-', '4.48I-', '4.48J-', '4.48K-', '4.48L-')):
         for marker in (b'M9LENS448C', b'directed=', b'afCancelMs=', b'idleRepeatMs=', b'configToDrawMs='):
             assert marker in dex, marker
     if version.startswith('4.48D-'):
         for marker in (b'M9LOGICAL448D', b'getStreamInfoForImageReader', b'pref_logical_raw_448d',
                        b'getPhysicalCameraTotalResults', b'ui/camera/LogicalRawDialog448D;', b'WRONG_RAW_LENS'):
             assert marker in dex, marker
-    if version.startswith(('4.48E-', '4.48F-', '4.48G-', '4.48H-', '4.48I-', '4.48J-', '4.48K-')):
+    if version.startswith(('4.48E-', '4.48F-', '4.48G-', '4.48H-', '4.48I-', '4.48J-', '4.48K-', '4.48L-')):
         tag = ('M9PHYSICAL448' + version[4]).encode()
         for marker in (tag, b'ui/camera/PhysicalRawTrial448E;', b'ui/camera/PhysicalRawPlan448E;',
                        b'getPhysicalCameraTotalResults', b'setPhysicalCameraId', b'pref_logical_raw_448d',
                        b'NO_PHYSICAL_RESULT', b'WRONG_RAW_LENS', b'PREVIEW_UNCONFIRMED', b'bind physical='):
             assert marker in dex, marker
         assert b'ui/camera/LogicalRawTrial448D;' not in dex
-    if version.startswith(('4.48F-', '4.48G-', '4.48H-', '4.48I-', '4.48J-', '4.48K-')):
+    if version.startswith(('4.48F-', '4.48G-', '4.48H-', '4.48I-', '4.48J-', '4.48K-', '4.48L-')):
         for marker in (b'ui/camera/SwitchCalibration448F;', b'calibrationStart', b'calibrationEnd',
                        b'switchFrom=', b'switchTo=', b'stepGapMs=', b'rawStop=', b'testZoom='):
             assert marker in dex, marker
-    if version.startswith(('4.48G-', '4.48H-', '4.48I-', '4.48J-', '4.48K-')):
+    if version.startswith(('4.48G-', '4.48H-', '4.48I-', '4.48J-', '4.48K-', '4.48L-')):
         for marker in (b'ui/camera/LiveZoom448G;', b'liveStart', b'liveSwitch', b'liveSettled', b'liveCheck',
                        b'liveSummary', b'liveLock', b'liveExit', b'firstMatchMs=', b'nativeMiss='):
             assert marker in dex, marker
-    if version.startswith(('4.48H-', '4.48I-', '4.48J-', '4.48K-')):
+    if version.startswith(('4.48H-', '4.48I-', '4.48J-', '4.48K-', '4.48L-')):
         for marker in (b'ui/camera/NativePreview448H;', b'directBind', b'directView', b'directFallback',
                        b'liveResume', b'inputToDrawMs=', b'overrideFrames=', b'physicalPair'):
             assert marker in dex, marker
-    if version.startswith(('4.48I-', '4.48J-', '4.48K-')):
+    if version.startswith(('4.48I-', '4.48J-', '4.48K-', '4.48L-')):
         for marker in (b'ui/camera/IndependentZoom448I;', b'getAvailablePhysicalCameraRequestKeys',
                        b'setPhysicalCameraKey', b'independentKeys', b'zoomRoute', b'independentRaw'):
             assert marker in dex, marker
-    if version.startswith(('4.48J-', '4.48K-')):
+    if version.startswith(('4.48J-', '4.48K-', '4.48L-')):
         for marker in (b'M9RAW448J', b'M9LENS448J', b'crossingToDrawMs=', b'viewUpdates=', b'deferred50:'):
             assert marker in dex, marker
-    if version.startswith('4.48K-'):
+    if version.startswith(('4.48K-', '4.48L-')):
         for marker in (b'ui/camera/LiveFraming448K;', b'heldReturns=', b'M9RAW448K', b'sessionRestore=',
                        b'M9LENS448K', b'beforeTriggerMs=', b'triggerOnceMs=', b'afterTriggerMs='):
+            assert marker in dex, marker
+    if version.startswith('4.48L-'):
+        for marker in (b'ui/camera/PreviewHandoff448L;', b'ui/camera/ZoomLayers448L;', b'outgoingCrop',
+                       b'layerCommit', b'crossingToCommitMs=', b'issueToFirstStartMs=', b'issueToFirstResultMs='):
             assert marker in dex, marker
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
