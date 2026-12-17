@@ -385,6 +385,8 @@ if __name__ == "__main__":
         SUITES.update(M10RNeutral452Test=15)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWarm453Test.java").is_file():
         SUITES.update(M10RWarm453Test=21)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDaylight454Test.java").is_file():
+        SUITES.update(M10RDaylight454Test=12)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
