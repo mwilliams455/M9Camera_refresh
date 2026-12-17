@@ -2,7 +2,7 @@
 
 M9Cam is an Android camera app, built on [PhotonCamera](https://github.com/eszdman/PhotonCamera),
 that renders photos the way a Leica M9 or M Monochrom would: their colour and tone, metering, Auto
-ISO, frame lines and controls. It is developed on a Xiaomi 17 Ultra.
+ISO, frame lines and controls. It is developed on a Xiaomi 15 Ultra.
 
 ## Get the app
 
