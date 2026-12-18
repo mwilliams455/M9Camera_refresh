@@ -592,6 +592,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                        b'M10R_OPTION_C462', b'm10rOptionC462', b'retryDensity', b'retryDecision',
                        b'RAW_GRID_MISMATCH', b'retryDurationNs'):
             assert marker in dex, marker
+    if version_number(version) >= 463:
+        for marker in (b'm10r/M10RCycleRescue463;', b'M10R_CYCLE_RESCUE463', b'm10rCycleRescue463',
+                       b'M10R_AUTO_OPTION_C463', b'REFINEMENT_VETO', b'previousDecision463'):
+            assert marker in dex, marker
     for marker in ['M9ShadingParallel1A', 'M9EXACTPERF1A_SHADING_ROWBANDS_EXACT', 'saveSingleRawM9PhysicalCfaStaged',
                    'embedInPlace', 'embedStaged', 'StagingNotRestoredException', 'publishStagedDng',
                    'dynamic_tiles_chunk1', 'AutomaticSubjectSelection',
