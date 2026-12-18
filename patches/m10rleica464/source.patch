@@ -1,0 +1,759 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index a2309fb..3bb3a29 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27475
++        versionCode 27477
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.62-m10r-option-c-probe'
++        versionName '4.64-m10r-leica-auto'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.62_M10ROptionCProbe-${variant.name}.apk"
++            outputFileName = "M9Cam_4.64_M10RLeicaAuto-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLeica464.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLeica464.java
+new file mode 100644
+index 0000000..424dba9
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLeica464.java
+@@ -0,0 +1,238 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.util.ArrayList;
++import java.util.List;
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/**
++ * 4.64: M10-R Auto keeps the ported selector's own answer whenever the selector can run.
++ *
++ * The strict trial still runs first and is never changed. When it declines (no measured class,
++ * an answer that depends on the unknown IR input, a profile cycle, disagreeing search starts, or
++ * a brightness or temperature outside the calibrated range) this solver keeps the selector's
++ * result instead of handing the photo to the phone's white:
++ * - every IR state counts, including Leica's preset-only class points and configured fallback;
++ *   the app's existing minimax picks the state closest to all of them;
++ * - a cycle or two disagreeing starts resolve to the vote with more measured, then total, weight;
++ * - brightness and the colour conversion are held at the calibrated edges.
++ * Missing exposure, missing or invalid source data and non-positive gains still decline.
++ *
++ * It runs only with a registered phone-to-M10-R translation. Through a camera's unscaled
++ * matrices the selector found a measured white in almost none of the recorded scenes, so its
++ * answer there is a preset point that barely follows the scene; those phones keep the existing
++ * phone-white route.
++ */
++final class M10RLeica464 {
++    static final String REVISION = "M10R_LEICA464";
++    private static final double[] IDENTITY = {1,0,0,0,1,0,0,0,1};
++    private static final int STEPS = M10RWbReferenceTrial.STEPS, COOL = M10RWbReferenceTrial.COOL_STEPS;
++
++    private M10RLeica464() {}
++
++    /** True unless the scale is the exact unity previewScale returns when no translation matched. */
++    static boolean calibrated(double[] scale) {
++        return scale != null && scale.length == 3 && !(scale[0] == 1 && scale[1] == 1 && scale[2] == 1);
++    }
++
++    static boolean applied(JSONObject trial) {
++        JSONObject note = trial == null ? null : trial.optJSONObject("leica464");
++        return note != null && note.optBoolean("applied");
++    }
++
++    static String replaced(JSONObject trial) {
++        JSONObject note = trial == null ? null : trial.optJSONObject("leica464");
++        return note == null ? "PROFILE_UNAVAILABLE" : note.optString("replacedStatus", "PROFILE_UNAVAILABLE");
++    }
++
++    /** Never throws. Returns the strict trial when it already holds a candidate or nothing can run. */
++    static JSONObject resolve(JSONObject strict, JSONObject raw, double[][] preview,
++            M10RWbShadow3Y.Profile[] profiles, M10RWbExposureTrial exposure, double[] targetA,
++            double[] targetD65, M10RRenderedColor1A color, byte[] config, byte[] table) {
++        if (strict == null || "DIAGNOSTIC_CANDIDATE".equals(strict.optString("status"))) return strict;
++        JSONObject note = new JSONObject();
++        try {
++            note.put("revision", REVISION).put("applied", false)
++                    .put("replacedStatus", strict.optString("status", "UNKNOWN"));
++            if (strict.has("reason")) note.put("replacedReason", strict.opt("reason"));
++            strict.put("leica464", note);
++            Integer p36 = exposure == null ? null : exposure.leica464();
++            if (p36 == null) {
++                note.put("reason", "NO_EXPOSURE");
++                return strict;
++            }
++            note.put("p36", p36).put("brightness", exposure.leicaSource464());
++            JSONObject out = solve(raw, preview, profiles, p36, targetA, targetD65, color, config, table, note);
++            if (out == null) return strict;
++            for (String key : new String[]{"revision", "brightnessSource", "deliveredEV100", "daylight456"})
++                if (strict.has(key)) out.put(key, strict.get(key));
++            note.put("applied", true);
++            out.put("leica464", note);
++            return out;
++        } catch (JSONException | RuntimeException failure) {
++            try {
++                note.put("applied", false).put("reason", failure.getClass().getSimpleName() + ": "
++                        + failure.getMessage());
++                strict.put("leica464", note);
++            } catch (JSONException ignored) {
++                // The strict trial is still returned unchanged.
++            }
++            return strict;
++        }
++    }
++
++    private static final class Vote {
++        int index, next, measured, total, omitted, effect, presetOnly, states;
++        int[] gains;
++        double kelvin, span;
++        double[] transform;
++    }
++
++    private static int slot(int index) {
++        return index + COOL;
++    }
++
++    private static int next(double kelvin) {
++        if (kelvin < M10RWbReferenceTrial.A_K) return STEPS;
++        if (kelvin > M10RWbReferenceTrial.D75_K) return -COOL;
++        return M10RWbReferenceTrial.temperatureIndex(kelvin);
++    }
++
++    // More measured weight, then more total weight, then the cooler grid position (the app's tie rule).
++    private static Vote better(Vote a, Vote b) {
++        if (a == null) return b;
++        if (b == null) return a;
++        if (a.measured != b.measured) return a.measured > b.measured ? a : b;
++        if (a.total != b.total) return a.total > b.total ? a : b;
++        return a.index <= b.index ? a : b;
++    }
++
++    private static Vote vote(double[][] means, M10RWbSourceProfiles source, double[] targetA,
++            double[] targetD65, int index, byte[] packet, int[] effects, M10RRenderedColor1A color,
++            byte[] config, byte[] table) {
++        double f = M10RWbReferenceTrial.temperatureFraction(index);
++        double searchKelvin = 1.0 / (1.0 / M10RWbReferenceTrial.D65_K + f * M10RWbReferenceTrial.RECIPROCAL_KELVIN_SPAN);
++        Vote v = new Vote();
++        v.index = index;
++        v.transform = M10RWbReferenceTrial.transformAt(source, targetD65, targetA, f, searchKelvin);
++        long[][] records = M10RWbShadow3Y.recordsFor(means, v.transform, 1, true);
++        for (long[] record : records) if (record[0] == 0) v.omitted++;
++        M10RWbSelector3Y.Result selected = M10RWbSelector3Y.evaluate(records, packet, config, table);
++        M10RWbSelector3Y.IrRange range = M10RWbSelector3Y.selectAcrossIrAll464(selected, packet, config, effects);
++        if (range.gains == null) return null;
++        M10RRenderedColor1A.Result target = color.select(true, range.gains, IDENTITY, IDENTITY);
++        if (!target.applied || !Double.isFinite(target.kelvin) || target.kelvin <= 0) return null;
++        v.gains = range.gains.clone();
++        v.kelvin = target.kelvin;
++        v.measured = range.measuredWeight;
++        v.total = range.totalWeight;
++        v.effect = range.effect;
++        v.span = range.spanStops;
++        v.presetOnly = range.presetOnly464;
++        v.states = range.supported;
++        v.next = next(v.kelvin);
++        return v;
++    }
++
++    private static JSONObject solve(JSONObject raw, double[][] preview, M10RWbShadow3Y.Profile[] profiles,
++            int p36, double[] targetA, double[] targetD65, M10RRenderedColor1A color, byte[] config,
++            byte[] table, JSONObject note) throws JSONException {
++        if (color == null) {
++            note.put("reason", "TARGET_MODEL_MISSING");
++            return null;
++        }
++        M10RWbSourceProfiles source = M10RWbSourceProfiles.from(profiles);
++        double[][] means = preview == null ? M10RWbReferenceTrial.normalizedMeans(raw) : preview;
++        byte[] packet = M10RWbShadow3Y.experimentPacket();
++        ByteBuffer header = ByteBuffer.wrap(packet).order(ByteOrder.LITTLE_ENDIAN);
++        header.putShort(0x36, (short) p36);
++        int[] anchors = M10RWbReferenceTrial.ANCHORS.clone();
++        for (int i = 0; i < anchors.length; i++) header.putShort(0x4c + i * 2, (short) anchors[i]);
++        int[] effects = M10RWbSelector3Y.irEffects(p36, config);
++
++        Vote[] cache = new Vote[COOL + STEPS + 1];
++        boolean[] invalid = new boolean[cache.length];
++        Vote[] ends = new Vote[2];
++        JSONArray cycles = new JSONArray();
++        int[] starts = {STEPS / 4, 3 * STEPS / 4};
++        for (int s = 0; s < starts.length; s++) {
++            int index = starts[s];
++            List<Integer> path = new ArrayList<>();
++            while (true) {
++                int at = path.indexOf(index);
++                if (at >= 0) {
++                    // A cycle of any length: keep its best-supported vote.
++                    Vote best = null;
++                    JSONArray members = new JSONArray();
++                    for (int i = at; i < path.size(); i++) {
++                        Vote member = cache[slot(path.get(i))];
++                        members.put(member.kelvin);
++                        best = better(best, member);
++                    }
++                    cycles.put(members);
++                    ends[s] = best;
++                    break;
++                }
++                path.add(index);
++                if (invalid[slot(index)]) break;
++                Vote v = cache[slot(index)];
++                if (v == null) {
++                    v = vote(means, source, targetA, targetD65, index, packet, effects, color, config, table);
++                    if (v == null) {
++                        invalid[slot(index)] = true;
++                        break;
++                    }
++                    cache[slot(index)] = v;
++                }
++                if (v.next == index) {
++                    ends[s] = v;
++                    break;
++                }
++                index = v.next;
++            }
++        }
++        Vote chosen = better(ends[0], ends[1]);
++        if (chosen == null) {
++            note.put("reason", "NO_POSITIVE_GAINS");
++            return null;
++        }
++        double[] basis = chosen.transform;
++        if (chosen.next != chosen.index) {
++            // A cycle member is not a fixed point: invert through the matrix for its own
++            // temperature, as the strict trial does for its cycle votes.
++            double fraction = (1 / chosen.kelvin - 1 / M10RWbReferenceTrial.D65_K)
++                    / M10RWbReferenceTrial.RECIPROCAL_KELVIN_SPAN;
++            basis = M10RWbReferenceTrial.transformAt(source, targetD65, targetA, fraction, chosen.kelvin);
++        }
++        JSONObject neutral = M10RWbShadow3Y.inverseNeutral(basis, chosen.gains);
++        if (!neutral.has("phoneUnitGreenNeutral")) {
++            note.put("reason", "INVALID_SOURCE_NEUTRAL");
++            return null;
++        }
++        note.put("irStates", effects.length).put("validIrStates", chosen.states)
++                .put("presetOnlyIrStates", chosen.presetOnly)
++                .put("startsAgreed", ends[0] != null && ends[1] != null && ends[0].index == ends[1].index);
++        if (cycles.length() > 0) note.put("cycles", cycles);
++        if (chosen.kelvin < M10RWbReferenceTrial.A_K) note.put("heldAtEdge", "A");
++        else if (chosen.kelvin > M10RWbReferenceTrial.D75_K) note.put("heldAtEdge", "D75");
++
++        double warmFraction = M10RWbReferenceTrial.temperatureFraction(chosen.index);
++        JSONObject out = new JSONObject().put("diagnosticOnly", true).put("applied", false)
++                .put("sourceProfile", source.describe()).put("p36Estimate", p36)
++                .put("controlStates", effects.length)
++                .put("sourceWarmWeight", source.warmWeight(warmFraction))
++                .put("profileIndex128", Math.max(0, chosen.index))
++                .put("targetKelvin", chosen.kelvin).put("targetGainsRGB", new JSONArray(chosen.gains))
++                .put("measuredClassWeight", chosen.measured).put("totalFinalWeight", chosen.total)
++                .put("omittedCells", chosen.omitted).put("chosenControlEffect", chosen.effect)
++                .put("fixedProfileGainSpanStops", chosen.span)
++                .put("phoneUnitGreenNeutral", neutral.getJSONArray("phoneUnitGreenNeutral"));
++        if (chosen.kelvin > M10RWbReferenceTrial.D65_K) out.put("temperatureIndex", chosen.index);
++        // A warm answer takes the same on-locus check and refinement path as a 4.53 candidate.
++        if (chosen.kelvin < M10RWbReferenceTrial.A_K) out.put("warmCandidate453", true).put("targetMatrixEndpoint", "A");
++        return out.put("status", "DIAGNOSTIC_CANDIDATE");
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+index 7168f95..f4751c7 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -2287,6 +2287,7 @@ public final class M10RNativeRenderer {
+                     .put("solverStatus", profileTrial.opt("status"))
+                     .put("solverReason", profileTrial.opt("reason"));
+             if (profileTrial.has("daylight456")) decision.put("daylight456",profileTrial.opt("daylight456"));
++            if (profileTrial.has("leica464")) decision.put("leica464",profileTrial.opt("leica464"));
+         }
+         String fallback = "PHOTO_WB_DISABLED";
+         if (enabled) {
+@@ -2298,6 +2299,9 @@ public final class M10RNativeRenderer {
+                 if (own && (Boolean.TRUE.equals(request.get(CaptureRequest.CONTROL_AWB_LOCK))
+                         || Boolean.TRUE.equals(result.get(CaptureResult.CONTROL_AWB_LOCK))))
+                     throw new IllegalArgumentException("AWB_LOCKED");
++                // 4.64 answers belong to the app's own M10-R Auto. Older contexts keep the strict rule.
++                if (!own && M10RLeica464.applied(profileTrial))
++                    throw new IllegalArgumentException(M10RLeica464.replaced(profileTrial));
+                 M10RSourceWhite3N white = M10RPhotoWhiteBalance.select(selector, raw, requested,
+                         delivered, timestamp, result.getFrameNumber());
+                 JSONObject trial = selector.getJSONObject("peerCalibrationTrial");
+@@ -3054,6 +3058,7 @@ public final class M10RNativeRenderer {
+         // Keep the grid evidence even when validation falls back or the preview holds.
+         check.put("ev100",trial.opt("deliveredEV100")).put("status456",trial.opt("status"))
+                 .put("source456",trial.opt("brightnessSource")).put("daylight456",trial.opt("daylight456"));
++        if (trial.has("leica464")) check.put("leica464",trial.opt("leica464"));
+         float[] neutral = M10RPhotoWhiteBalance.candidateNeutral(trial);
+         M10RSourceWhite3N white = M10RSourceWhite3N.fromPreview(neutral, scale, o.timestamp, o.result.getFrameNumber());
+         PreparedColour colour = prepareColour(o.characteristics, white, new JSONObject());
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhotoWhiteBalance.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhotoWhiteBalance.java
+index dfc3ee8..7511831 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhotoWhiteBalance.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhotoWhiteBalance.java
+@@ -26,7 +26,8 @@ final class M10RPhotoWhiteBalance {
+         if (trial == null) throw new IllegalArgumentException("NO_USABLE_STREAM_PROFILE");
+         if (!"DIAGNOSTIC_CANDIDATE".equals(trial.optString("status")))
+             throw new IllegalArgumentException(trial.optString("status", "PROFILE_UNAVAILABLE"));
+-        if (trial.optInt("measuredClassWeight", 0) <= 0)
++        // 4.64: the selector's own preset-only answer has no measured class by design.
++        if (trial.optInt("measuredClassWeight", 0) <= 0 && !M10RLeica464.applied(trial))
+             throw new IllegalArgumentException("NO_MEASURED_CLASS_WEIGHT");
+         double[] neutral = M10RWbShadow3Y.doubles(trial.getJSONArray("phoneUnitGreenNeutral"), 3);
+         return new float[]{(float) neutral[0], (float) neutral[1], (float) neutral[2]};
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbExposureTrial.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbExposureTrial.java
+index 3a986ca..ec774fb 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbExposureTrial.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbExposureTrial.java
+@@ -57,6 +57,28 @@ final class M10RWbExposureTrial {
+         return (int) Math.round(INTERCEPT + SLOPE * ev100);
+     }
+ 
++    // 4.64: brightness input for the selector's own answer. Use the app's fitted value where it
++    // has one (in range, the 4.56 gap centre, the bright extrapolation); otherwise hold the input
++    // at the nearest recorded edge. A missing exposure gives no input.
++    Integer leica464() {
++        if (ev100 == null || !Double.isFinite(ev100)) return null;
++        if (packetValue != null) return packetValue;
++        Integer bright = brightComparisonValue();
++        if (bright != null) return bright;
++        int[] gap = M10RDaylight456.samples(ev100);
++        if (gap != null && gap.length > 0) return gap[0];
++        if (ev100 < MIN_EV100) return DIM_REFERENCE_CONTROL;
++        return (int) Math.round(INTERCEPT + SLOPE * BRIGHT_HIGH_EV100);
++    }
++
++    String leicaSource464() {
++        if (ev100 == null || !Double.isFinite(ev100)) return "NO_EXPOSURE";
++        if (packetValue != null) return "EXPOSURE_FIT";
++        if (brightComparisonValue() != null) return "EXTRAPOLATED_EXPOSURE_FIT";
++        if (M10RDaylight456.samples(ev100) != null) return "DAYLIGHT_GAP_CENTRE";
++        return ev100 < MIN_EV100 ? "DIM_EDGE" : "BRIGHT_EDGE";
++    }
++
+     static M10RWbExposureTrial fromCapture(Long exposureNs, Integer iso, Float aperture) {
+         if (exposureNs == null || exposureNs <= 0 || iso == null || iso <= 0
+                 || aperture == null || !Float.isFinite(aperture) || aperture <= 0) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfile.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfile.java
+index cdcb6a4..949c874 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfile.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfile.java
+@@ -142,8 +142,13 @@ final class M10RWbPeerProfile {
+         if (profile == null || !profile.getString("physicalFingerprint").equals(raw.optString("physicalFingerprint")))
+             return null;
+         double[] scale = M10RWbShadow3Y.doubles(profile.getJSONArray("sourceScaleRGB"), 3);
+-        JSONObject trial = M10RWbReferenceTrial.peerTrial(raw, adapt(source, scale), exposure,
++        M10RWbShadow3Y.Profile[] adapted = adapt(source, scale);
++        JSONObject trial = M10RWbReferenceTrial.peerTrial(raw, adapted, exposure,
+                 targetA, targetD65, color, config, table);
++        // 4.64: keep the selector's own answer when the strict trial declines. Only here, with a
++        // registered translation: through the camera's unscaled matrices the selector rarely finds
++        // a measured white and would return its preset point for nearly every scene.
++        trial = M10RLeica464.resolve(trial, raw, null, adapted, exposure, targetA, targetD65, color, config, table);
+         return trial.put("profileId", profile.getString("id")).put("sourceScaleRGB", new JSONArray(scale))
+                 .put("source", profile.optString("calibrationSource449", "HISTORICAL_PEER_ESTIMATE"))
+                 .put("currentFramePhoneWhiteUsed", false);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
+index 68a46ea..5b0a33b 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
+@@ -36,14 +36,15 @@ final class M10RWbReferenceTrial {
+     }
+ 
+     // B,G0,G1,R for each of the two recorded target-camera calibration groups.
+-    private static final int[] ANCHORS = {8687,10331,10242,3437,4826,9848,9812,4962};
++    static final int[] ANCHORS = {8687,10331,10242,3437,4826,9848,9812,4962};
+     static final double TARGET_WHITE = 15000.0;
+-    private static final int STEPS = 128, MAX_ITERATIONS = 8;
++    static final int STEPS = 128;
++    private static final int MAX_ITERATIONS = 8;
+     // Keep the 128-step A/D65 grid. The diagnostic daylight extension ends at D75.
+     static final double A_K = 2856, D65_K = 6504, D75_K = 7504;
+-    private static final double RECIPROCAL_KELVIN_SPAN = 1 / A_K - 1 / D65_K;
++    static final double RECIPROCAL_KELVIN_SPAN = 1 / A_K - 1 / D65_K;
+     private static final double D75_FRACTION = (1 / D75_K - 1 / D65_K) / RECIPROCAL_KELVIN_SPAN;
+-    private static final int COOL_STEPS = (int) Math.ceil(-D75_FRACTION * STEPS);
++    static final int COOL_STEPS = (int) Math.ceil(-D75_FRACTION * STEPS);
+     private static final double[] IDENTITY = {1,0,0,0,1,0,0,0,1};
+ 
+     private enum Mode { FIXED_IR, BRIGHT_COMPARISON, IR_RANGE, PEER_RANGE, GAP456 }
+@@ -394,7 +395,7 @@ final class M10RWbReferenceTrial {
+         }
+     }
+ 
+-    private static double[] transformAt(M10RWbSourceProfiles source, double[] targetD65, double[] targetA,
++    static double[] transformAt(M10RWbSourceProfiles source, double[] targetD65, double[] targetA,
+             double fraction, double kelvin) {
+         double weight = M10RRenderedColor1A.factoryWarmWeight(kelvin);
+         return M10RWbShadow3Y.multiply(M10RWbSourceProfiles.blend(targetD65, targetA, weight),
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSelector3Y.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSelector3Y.java
+index d0eba03..596a586 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSelector3Y.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSelector3Y.java
+@@ -415,6 +415,8 @@ public final class M10RWbSelector3Y {
+         // Only an explicit still retry requests the individual IR votes.
+         int[][] traceGains;
+         int[] traceMeasured, traceTotal;
++        // 4.64: IR states whose answer rests only on Leica's configured class points.
++        int presetOnly464;
+         final int effects;
+         double spanStops;
+         IrRange(int effects) { this.effects = effects; }
+@@ -485,6 +487,64 @@ public final class M10RWbSelector3Y {
+         return result;
+     }
+ 
++    /**
++     * 4.64: the same minimax over every IR state as selectAcrossIr, keeping Leica's own answer
++     * when a state has no measured class (preset-only class points or the configured fallback).
++     * Only a state without three positive gains is left out. gains stays null if none remain.
++     */
++    static IrRange selectAcrossIrAll464(Result baseline, byte[] packet, byte[] config, int[] effects) {
++        int[] anchors = new int[8], axes = new int[4];
++        for (int n = 0; n < anchors.length; n++) anchors[n] = u(packet, 0x4c + 2 * n);
++        for (int n = 0; n < axes.length; n++) axes[n] = h(config, 2 * n);
++        byte[] prefix = baseline.workStages.get("after_9540");
++        int[][] rgb = new int[effects.length][];
++        int[] measured = new int[effects.length], total = new int[effects.length];
++        int[] low = {Integer.MAX_VALUE,Integer.MAX_VALUE,Integer.MAX_VALUE}, high = new int[3];
++        IrRange result = new IrRange(effects.length);
++        for (int i = 0; i < effects.length; i++) {
++            byte[] work = prefix.clone();
++            applyControl(effects[i], work);
++            penalties(work);
++            finalWeights(work);
++            mix(config, work);
++            for (int tag : INCLUDED_CLASSES) {
++                int weight = h(work, 0x7a + 2 * (tag - 2));
++                total[i] += weight;
++                if (usesMeasuredMean(tag, baseline.classCounts16)) measured[i] += weight;
++            }
++            tail(packet, config, work);
++            gains(anchors, axes, work);
++            int[] g = {i(work, 0x274), i(work, 0x278), i(work, 0x27C)};
++            if (g[0] <= 0 || g[1] <= 0 || g[2] <= 0) continue;
++            rgb[i] = g;
++            result.supported++;
++            if (measured[i] <= 0) result.presetOnly464++;
++            for (int ch = 0; ch < 3; ch++) {
++                low[ch] = Math.min(low[ch], g[ch]);
++                high[ch] = Math.max(high[ch], g[ch]);
++            }
++        }
++        if (result.supported == 0) return result;
++        int baselineEffect = h(baseline.workStages.get("after_93a8"), 8);
++        double best = Double.POSITIVE_INFINITY;
++        for (int ch = 0; ch < 3; ch++)
++            result.spanStops = Math.max(result.spanStops, Math.log((double) high[ch] / low[ch]) / Math.log(2));
++        for (int i = 0; i < effects.length; i++) {
++            if (rgb[i] == null) continue;
++            double worst = 1;
++            for (int ch = 0; ch < 3; ch++)
++                worst = Math.max(worst, Math.max((double) high[ch] / rgb[i][ch], (double) rgb[i][ch] / low[ch]));
++            if (worst < best || (worst == best && effects[i] == baselineEffect)) {
++                best = worst;
++                result.gains = rgb[i];
++                result.effect = effects[i];
++                result.measuredWeight = measured[i];
++                result.totalWeight = total[i];
++            }
++        }
++        return result;
++    }
++
+     private static void penalties(byte[] work) {
+         int total = h(work, 0x230) + h(work, 0x232) + h(work, 0x234) + h(work, 0x236);
+         for (int offset = 0x3E; offset < 0x5C; offset += 2) put16(work, offset, 0);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java
+index 4bb413f..125d497 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java
+@@ -515,9 +515,15 @@ public final class M10RWbShadow3Y {
+         Assets verified = assets();
+         M10RWbExposureTrial ev = M10RWbExposureTrial.fromCapture(result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
+                 result.get(CaptureResult.SENSOR_SENSITIVITY), result.get(CaptureResult.LENS_APERTURE));
+-        return M10RWbReferenceTrial.estimate(null, means, M10RWbPeerProfile.adapt(cameraProfiles(c), scale),
++        Profile[] adapted = M10RWbPeerProfile.adapt(cameraProfiles(c), scale);
++        JSONObject strict = M10RWbReferenceTrial.estimate(null, means, adapted,
+                 ev, targetA, targetD65,
+                 color, verified.configuration, verified.table);
++        // 4.64: the live view keeps the selector's own answer on the same terms as the photo, and
++        // only with a registered translation (previewScale returns exact unity when none matched).
++        if (!M10RLeica464.calibrated(scale)) return strict;
++        return M10RLeica464.resolve(strict, null, means, adapted, ev, targetA, targetD65, color,
++                verified.configuration, verified.table);
+     }
+ 
+     /** Read only the physical result and buffer belonging to this completed M10-R Auto choice. */
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLeica464Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLeica464Test.java
+new file mode 100644
+index 0000000..ade9169
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLeica464Test.java
+@@ -0,0 +1,250 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.Paths;
++import java.util.Arrays;
++import org.json.JSONArray;
++import org.json.JSONObject;
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++public class M10RLeica464Test {
++    private static final double[] ID = {1,0,0, 0,1,0, 0,0,1};
++    // The M10-R DNG matrices, as in M10RNativeRenderer.
++    private static final double[] CM_A = {
++            0.71240234, -0.25000000, -0.04345703,
++           -0.57373047,  1.55224609,  0.35961914,
++           -0.10961914,  0.29223633,  0.77441406};
++    private static final double[] CM_D65 = {
++            0.48779297, -0.12866211, -0.04858398,
++           -0.58398438,  1.37011719,  0.22070313,
++           -0.18041992,  0.33691406,  0.52514648};
++    private static final double[][] LOCUS = {
++        {0, .18006, .26352, -.24341, 1.029197954},
++        {10,.18066,.26589,-.25479,1.031948615},{20,.18133,.26846,-.26876,1.035486329},
++        {30,.18208,.27119,-.28539,1.039926657},{40,.18293,.27407,-.30470,1.045390879},
++        {50,.18388,.27709,-.32675,1.052029259},{60,.18494,.28021,-.35156,1.059997374},
++        {70,.18611,.28342,-.37915,1.069464690},{80,.18740,.28668,-.40955,1.080616122},
++        {90,.18880,.28997,-.44278,1.093642596},{100,.19032,.29326,-.47888,1.108749771},
++        {125,.19462,.30141,-.58204,1.157052532},{150,.19962,.30921,-.70471,1.223362654},
++        {175,.20525,.31647,-.84901,1.311799520},{200,.21142,.32312,-1.01820,1.427140932},
++        {225,.21807,.32909,-1.21680,1.574992775},{250,.22511,.33439,-1.45120,1.762379482},
++        {275,.23247,.33904,-1.72980,1.998051060},{300,.24010,.34308,-2.06370,2.293219939},
++        {325,.24792,.34655,-2.46810,2.662990350},{350,.25591,.34951,-2.96410,3.128240529},
++        {375,.26400,.35200,-3.58140,3.718390238},{400,.27218,.35407,-4.36330,4.476425682},
++        {425,.28039,.35577,-5.37620,5.468411693},{450,.28863,.35714,-6.72620,6.800129884},
++        {475,.29685,.35823,-8.59550,8.653474461},{500,.30505,.35907,-11.3240,11.368068260},
++        {525,.31320,.35968,-15.6280,15.659961170},{550,.32129,.36011,-23.3250,23.346426390},
++        {575,.32931,.36038,-40.7700,40.782262080},{600,.33724,.36051,-116.450,116.454293600}};
++    private static final M10RRenderedColor1A COLOR = new M10RRenderedColor1A(CM_A, CM_D65, LOCUS);
++    // A synthetic camera with the M10-R's own matrices: no phone data.
++    private static final M10RWbShadow3Y.Profile[] CAMERA = {
++            new M10RWbShadow3Y.Profile(1, 21, ID, CM_D65), new M10RWbShadow3Y.Profile(2, 17, ID, CM_A)};
++    private static final byte[] CONFIG = asset("ca9_default_k3r.bin");
++    private static final byte[] TABLE = asset("classification_table3r.bin");
++
++    private static byte[] asset(String name) {
++        for (String root : new String[]{"src/main/assets", "app/src/main/assets"}) {
++            Path p = Paths.get(root, "m10r_wbselector3y", name);
++            try {
++                if (Files.isRegularFile(p)) return Files.readAllBytes(p);
++            } catch (IOException ignored) {
++                // Try the next root.
++            }
++        }
++        throw new AssertionError("missing asset " + name);
++    }
++
++    private static double[] neutral(double[] cm, double x, double y) {
++        double[] xyz = {x / y, 1, (1 - x - y) / y};
++        double[] c = new double[3];
++        for (int r = 0; r < 3; r++) for (int k = 0; k < 3; k++) c[r] += cm[r * 3 + k] * xyz[k];
++        return new double[]{c[0] / c[1], 1, c[2] / c[1]};
++    }
++
++    private static final double[] D65 = neutral(CM_D65, .3127, .3290), LAMP = neutral(CM_A, .4476, .4074);
++
++    /** 352 cells; paint null is a grey scene, otherwise every cell has that surface colour. */
++    private static double[][] scene(double[] light, double[] paint) {
++        double[][] g = new double[352][3];
++        for (int i = 0; i < 352; i++) {
++            double level = 1200 + 120 * (i % 22);
++            double[] p = paint == null ? new double[]{1, 1, 1} : paint;
++            g[i] = new double[]{level * light[0] * p[0], level * p[1], level * light[2] * p[2]};
++        }
++        return g;
++    }
++
++    private static final double[] GREEN = {.35, 1, .3};
++
++    // f/1, ISO 100: EV100 = log2(1e9 / exposureNs).
++    private static M10RWbExposureTrial ev(double ev) {
++        return M10RWbExposureTrial.fromCapture(Math.round(1e9 / Math.pow(2, ev)), 100, 1f);
++    }
++
++    private static JSONObject strict(double[][] means, M10RWbExposureTrial exposure) throws Exception {
++        return M10RWbReferenceTrial.estimate(null, means, CAMERA, exposure, CM_A, CM_D65, COLOR, CONFIG, TABLE);
++    }
++
++    private static JSONObject resolve(JSONObject strict, double[][] means, M10RWbExposureTrial exposure) {
++        return M10RLeica464.resolve(strict, null, means, CAMERA, exposure, CM_A, CM_D65, COLOR, CONFIG, TABLE);
++    }
++
++    private static void declines(JSONObject trial, String reason) throws Exception {
++        try {
++            M10RPhotoWhiteBalance.candidateNeutral(trial);
++            fail("accepted " + trial);
++        } catch (IllegalArgumentException expected) {
++            assertEquals(reason, expected.getMessage());
++        }
++    }
++
++    @Test public void aMeasuredWhiteIsLeftExactlyAsStrictFoundIt() throws Exception {
++        var exposure = ev(6);
++        var s = strict(scene(D65, null), exposure);
++        String before = s.toString();
++        assertEquals("DIAGNOSTIC_CANDIDATE", s.getString("status"));
++        assertSame(s, resolve(s, scene(D65, null), exposure));
++        assertEquals(before, s.toString());
++        assertFalse(s.has("leica464"));
++    }
++
++    @Test public void aSceneWithNoWhiteGetsTheSelectorsOwnPresetAnswer() throws Exception {
++        var exposure = ev(6);
++        var s = strict(scene(D65, GREEN), exposure);
++        assertEquals("NO_CANDIDATE", s.getString("status"));
++        assertEquals("NO_MEASURED_WHITE_ACROSS_IR_RANGE", s.getString("reason"));
++        var out = resolve(s, scene(D65, GREEN), exposure);
++        assertEquals("DIAGNOSTIC_CANDIDATE", out.getString("status"));
++        assertTrue(M10RLeica464.applied(out));
++        assertEquals("NO_CANDIDATE", M10RLeica464.replaced(out));
++        var note = out.getJSONObject("leica464");
++        assertEquals(106, note.getInt("irStates"));
++        assertEquals(106, note.getInt("presetOnlyIrStates"));
++        assertEquals(106, note.getInt("validIrStates"));
++        assertEquals(0, out.getInt("measuredClassWeight"));
++        double k = out.getDouble("targetKelvin");
++        assertTrue(k > M10RWbReferenceTrial.A_K && k < M10RWbReferenceTrial.D75_K);
++        float[] n = M10RPhotoWhiteBalance.candidateNeutral(out);
++        for (float v : n) assertTrue(v > 0 && Float.isFinite(v));
++    }
++
++    @Test public void thePresetAnswerDoesNotFollowTheLight() throws Exception {
++        var exposure = ev(6);
++        var day = resolve(strict(scene(D65, GREEN), exposure), scene(D65, GREEN), exposure);
++        var lamp = resolve(strict(scene(LAMP, GREEN), exposure), scene(LAMP, GREEN), exposure);
++        assertEquals(day.getDouble("targetKelvin"), lamp.getDouble("targetKelvin"), 0);
++    }
++
++    @Test public void sameInputGivesTheSameAnswer() throws Exception {
++        var exposure = ev(9);
++        var a = resolve(strict(scene(D65, GREEN), exposure), scene(D65, GREEN), exposure);
++        var b = resolve(strict(scene(D65, GREEN), exposure), scene(D65, GREEN), exposure);
++        assertEquals(a.toString(), b.toString());
++    }
++
++    @Test public void brightnessIsHeldAtTheRecordedEdges() {
++        var inRange = ev(6);
++        assertEquals(inRange.packetValue, inRange.leica464());
++        assertEquals("EXPOSURE_FIT", inRange.leicaSource464());
++        assertEquals("EXTRAPOLATED_EXPOSURE_FIT", ev(13).leicaSource464());
++        assertEquals(ev(13).brightComparisonValue(), ev(13).leica464());
++        assertEquals("DAYLIGHT_GAP_CENTRE", ev(12).leicaSource464());
++        assertEquals(Integer.valueOf(M10RDaylight456.samples(ev(12).ev100)[0]), ev(12).leica464());
++        assertEquals("DIM_EDGE", ev(1).leicaSource464());
++        assertEquals(Integer.valueOf(-377), ev(1).leica464());
++        assertEquals("BRIGHT_EDGE", ev(16).leicaSource464());
++        assertEquals(ev(16).leica464(), ev(19).leica464());
++        assertEquals(Integer.valueOf(2354), ev(16).leica464());
++        assertNull(M10RWbExposureTrial.unbound().leica464());
++        assertEquals("NO_EXPOSURE", M10RWbExposureTrial.unbound().leicaSource464());
++    }
++
++    @Test public void brightnessOutsideTheRangeStillGetsLeicasAnswer() throws Exception {
++        for (double e : new double[]{1, 16}) {
++            var exposure = ev(e);
++            var s = strict(scene(D65, null), exposure);
++            assertEquals("OUTSIDE_REFERENCE_RANGE", s.getString("status"));
++            var out = resolve(s, scene(D65, null), exposure);
++            assertTrue(M10RLeica464.applied(out));
++            assertTrue(out.getInt("measuredClassWeight") > 0);
++            assertEquals(e < 2 ? "DIM_EDGE" : "BRIGHT_EDGE", out.getJSONObject("leica464").getString("brightness"));
++        }
++    }
++
++    @Test public void missingExposureOrColourModelKeepsTheStrictResult() throws Exception {
++        var s = strict(scene(D65, GREEN), ev(6));
++        var unbound = M10RWbExposureTrial.unbound();
++        assertSame(s, resolve(s, scene(D65, GREEN), unbound));
++        assertFalse(M10RLeica464.applied(s));
++        assertEquals("NO_EXPOSURE", s.getJSONObject("leica464").getString("reason"));
++        declines(s, "NO_CANDIDATE");
++
++        var t = strict(scene(D65, GREEN), ev(6));
++        assertSame(t, M10RLeica464.resolve(t, null, scene(D65, GREEN), CAMERA, ev(6), CM_A, CM_D65, null, CONFIG, TABLE));
++        assertEquals("TARGET_MODEL_MISSING", t.getJSONObject("leica464").getString("reason"));
++        assertFalse(M10RLeica464.applied(t));
++    }
++
++    @Test public void invalidInputNeverThrows() throws Exception {
++        var exposure = ev(6);
++        var s = strict(scene(D65, GREEN), exposure);
++        assertSame(s, M10RLeica464.resolve(s, null, scene(D65, GREEN), null, exposure, CM_A, CM_D65, COLOR, CONFIG, TABLE));
++        assertFalse(M10RLeica464.applied(s));
++        assertTrue(s.getJSONObject("leica464").getString("reason").length() > 0);
++        var u = strict(scene(D65, GREEN), exposure);
++        assertSame(u, M10RLeica464.resolve(u, null, new double[3][3], CAMERA, exposure, CM_A, CM_D65, COLOR, CONFIG, TABLE));
++        assertFalse(M10RLeica464.applied(u));
++        assertNull(M10RLeica464.resolve(null, null, scene(D65, GREEN), CAMERA, exposure, CM_A, CM_D65, COLOR, CONFIG, TABLE));
++    }
++
++    @Test public void whenEveryIrStateIsMeasuredItPicksTheSameWhiteAsStrict() {
++        var source = M10RWbSourceProfiles.from(CAMERA);
++        for (int p36 : new int[]{-377, 450, 1033}) {
++            byte[] packet = M10RWbShadow3Y.experimentPacket();
++            ByteBuffer header = ByteBuffer.wrap(packet).order(ByteOrder.LITTLE_ENDIAN);
++            header.putShort(0x36, (short) p36);
++            for (int i = 0; i < M10RWbReferenceTrial.ANCHORS.length; i++)
++                header.putShort(0x4c + i * 2, (short) M10RWbReferenceTrial.ANCHORS[i]);
++            int[] effects = M10RWbSelector3Y.irEffects(p36, CONFIG);
++            for (double[] light : new double[][]{D65, LAMP}) {
++                double[] transform = M10RWbReferenceTrial.transformAt(source, CM_D65, CM_A, .5,
++                        1 / (1 / M10RWbReferenceTrial.D65_K + .5 * M10RWbReferenceTrial.RECIPROCAL_KELVIN_SPAN));
++                var result = M10RWbSelector3Y.evaluate(M10RWbShadow3Y.recordsFor(scene(light, null), transform, 1, true),
++                        packet, CONFIG, TABLE);
++                var strict = M10RWbSelector3Y.selectAcrossIr(result, packet, CONFIG, effects);
++                var all = M10RWbSelector3Y.selectAcrossIrAll464(result, packet, CONFIG, effects);
++                assertNotNull(strict.gains);
++                assertArrayEquals(strict.gains, all.gains);
++                assertEquals(strict.effect, all.effect);
++                assertEquals(strict.measuredWeight, all.measuredWeight);
++                assertEquals(strict.totalWeight, all.totalWeight);
++                assertEquals(strict.spanStops, all.spanStops, 0);
++                assertEquals(0, all.presetOnly464);
++                assertEquals(effects.length, all.supported);
++            }
++        }
++    }
++
++    @Test public void onlyARegisteredTranslationCounts() {
++        assertFalse(M10RLeica464.calibrated(new double[]{1, 1, 1}));
++        assertFalse(M10RLeica464.calibrated(null));
++        assertFalse(M10RLeica464.calibrated(new double[]{1.4, 1}));
++        assertTrue(M10RLeica464.calibrated(new double[]{1.45, 1, 1.19}));
++    }
++
++    @Test public void thePhotoTakesAnUnmeasuredWhiteOnlyFromLeica464() throws Exception {
++        var trial = new JSONObject().put("status", "DIAGNOSTIC_CANDIDATE").put("measuredClassWeight", 0)
++                .put("phoneUnitGreenNeutral", new JSONArray(new double[]{.5, 1, .7}));
++        declines(trial, "NO_MEASURED_CLASS_WEIGHT");
++        trial.put("leica464", new JSONObject().put("applied", false));
++        declines(trial, "NO_MEASURED_CLASS_WEIGHT");
++        trial.put("leica464", new JSONObject().put("applied", true));
++        assertTrue(Arrays.equals(new float[]{.5f, 1, .7f}, M10RPhotoWhiteBalance.candidateNeutral(trial)));
++        assertEquals("PROFILE_UNAVAILABLE", M10RLeica464.replaced(null));
++    }
++}
