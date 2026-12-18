@@ -99,6 +99,8 @@ Some earlier comparisons were made in each translation's own Kelvin. That scale 
 - a registered translation stays in charge;
 - 4.64 treats a learned scale as calibrated.
 
+`M10RLeica464Test` (from 4.64) now runs under Robolectric. Five of its tests failed on CI because the selector reads each profile's colour temperature from `Converter.sStandardIlluminates`, an Android `SparseIntArray`. A plain JVM unit test, with `returnDefaultValues = true`, gets 0 from that table, so the source profiles were rejected (`UNKNOWN_DUAL_ILLUMINANT_TEMPERATURE`). 4.64's own CI run was cancelled before its tests finished, so 4.64 never showed the failure. The local harness had a stand-in table with the same values, which hid it. The app on a phone was not affected. No test was changed apart from its runner.
+
 ## Not verified
 
 - On a phone without a registered translation. None has been tested. There the learned translation's temperature is the phone's own reading.
