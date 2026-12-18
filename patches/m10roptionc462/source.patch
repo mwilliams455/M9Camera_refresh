@@ -1,0 +1,899 @@
+diff --git a/app/build.gradle b/app/build.gradle
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27474
++        versionCode 27475
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.61-m10r-preview-probe'
++        versionName '4.62-m10r-option-c-probe'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.61_M10RPreviewProbe-${variant.name}.apk"
++            outputFileName = "M9Cam_4.62_M10ROptionCProbe-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RCamera2C.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RCamera2C.java
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RCamera2C.java
+@@ -0,0 +1,130 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import java.util.Arrays;
++
++/** Still-only Camera2 comparison. No camera IDs, lens data, RAW pixels or saved phone scales. */
++final class M10RCamera2C {
++    private final double[] d65, lamp;
++    private final double[][] locus;
++    private static double norm(double[] a) {
++        double q=0;
++        for (double v:a) q+=v*v;
++        return Math.sqrt(q);
++    }
++    private static double[] source(M10RWbShadow3Y.Profile p) {
++        for (double[] a:new double[][]{p.calibration,p.color}) {
++            M10RWbShadow3Y.requireMatrix(a);
++            // Conservative upper bound on the condition number.
++            require(norm(a)*norm(M10RWbShadow3Y.inverse3(a))<1.e5);
++        }
++        return M10RWbShadow3Y.multiply(p.calibration,p.color);
++    }
++    static void require(boolean ok){ if(!ok)throw new IllegalArgumentException("invalid Camera2 input"); }
++    M10RCamera2C(M10RWbShadow3Y.Profile[] p,double[][] table) {
++        require(p!=null&&p.length==2&&p[0]!=null&&p[1]!=null&&p[0].illuminant!=null&&p[1].illuminant!=null);
++        int i=p[0].illuminant==21?0:1;
++        require(p[i].illuminant==21&&p[1-i].illuminant==17&&Arrays.equals(p[0].calibration,p[1].calibration));
++        d65=source(p[i]);lamp=source(p[1-i]);
++        require(table!=null&&table.length==31);locus=new double[31][];
++        for(int j=0;j<31;j++) {
++            require(table[j]!=null&&table[j].length==5);
++            for(double x:table[j])require(Double.isFinite(x));
++            require(table[j][4]>0&&(j==0||table[j-1][0]<table[j][0]));
++            locus[j]=table[j].clone();
++        }
++    }
++    private static double clip(double x){return Math.max(0.,Math.min(1.,x));}
++    private static double weight(double reciprocalK){
++        return clip((reciprocalK-1./6504)/(1./2856-1./6504));
++    }
++    private static double dot(double[] a,int j,double x,double y,double z){
++        return a[j]*x+a[j+1]*y+a[j+2]*z;
++    }
++    private double interp(int i,int col,double m) {
++        double t=clip((m-locus[i-1][0])/(locus[i][0]-locus[i-1][0]));
++        return locus[i-1][col]+t*(locus[i][col]-locus[i-1][col]);
++    }
++    private static boolean valid(double x){return x>0&&Double.isFinite(x);}
++    // The scale is a row change of basis for the source calibration only.
++    double[] white(double red,double blue,double[] scale) {
++        require(valid(red)&&valid(blue)&&scale!=null&&scale.length==3&&scale[1]==1&&valid(scale[0])&&valid(scale[2]));
++        double[] mtx=new double[9];
++        double k=4500;
++        for(int it=0;it<80;it++) {
++            double w=weight(1./k);
++            for(int j=0;j<9;j++)mtx[j]=(d65[j]+w*(lamp[j]-d65[j]))/scale[j/3];
++            double[] inv=M10RWbShadow3Y.inverse3(mtx);
++            double x=dot(inv,0,red,1,blue),y=dot(inv,3,red,1,blue),z=dot(inv,6,red,1,blue);
++            require(valid(x)&&valid(y)&&valid(z));
++            double den=1.5*(x+y+z)-x+6*y,u=2*x/den,v=3*y/den;
++            double m=600,prev=0;
++            int i=1;
++            for(;i<locus.length;i++){
++                double[] a=locus[i];
++                double d=((v-a[2])-(u-a[1])*a[3])/a[4];
++                if(d<=0){
++                    double f=i==1?0:(prev>d?-d/(prev-d):.5);
++                    m=locus[i-1][0]*f+a[0]*(1.-f);break;
++                }
++                prev=d;
++            }
++            i=Math.min(i,locus.length-1);
++            double t=1e6/m;require(valid(t));
++            if(Math.abs(t-k)<1.e-6){
++                double s=interp(i,3,m);
++                double tint=-((u-interp(i,1,m))+s*(v-interp(i,2,m)))/Math.hypot(1.,s);
++                require(Double.isFinite(tint));
++                return new double[]{t,tint};
++            }
++            k=t;
++        }
++        throw new IllegalArgumentException("white did not settle");
++    }
++    private double predict(double m,double[] out){
++        int i=1;while(i<locus.length-1&&m>locus[i][0])i++;
++        double u=interp(i,1,m),v=interp(i,2,m);
++        double x=1.5*u/v,z=(4-u-10*v)/(2*v),w=weight(m*1.e-6);
++        for(int j=0;j<3;j++){
++            double a=dot(d65,3*j,x,1,z);
++            out[j]=a+w*(dot(lamp,3*j,x,1,z)-a);
++            if(!valid(out[j]))return Double.POSITIVE_INFINITY;
++        }
++        out[0]/=out[1];out[2]/=out[1];out[1]=1.;return 0.;
++    }
++    double[] propose(boolean auto,boolean converged,boolean unlocked,double red,double blue) {
++        double[] unity={1,1,1};
++        if(!(auto&&converged&&unlocked))return unity;
++        try{
++            double[] kt=white(red,blue,unity);
++            if(kt[0]<2000||kt[0]>20000||kt[1]<=.010)return unity;
++            double alpha=clip((kt[1]-.010)/.010);
++            double lo=50,hi=500;
++            double[] tmp=new double[3];double r=0,b=0;
++            for(int count:new int[]{451,31}){
++                double best=Double.POSITIVE_INFINITY,step=(hi-lo)/(count-1);
++                int index=-1;
++                for(int i=0;i<count;i++){
++                    if(predict(i==count-1?hi:lo+i*step,tmp)!=0.)continue;
++                    double x=Math.log(tmp[0]/red),y=Math.log(tmp[2]/blue);
++                    double score=x*x+y*y;
++                    if(score<best){best=score;index=i;r=tmp[0];b=tmp[2];}
++                }
++                require(index>=0);
++                hi=lo+Math.min(count-1,index+1)*step;
++                lo+=Math.max(0,index-1)*step;
++            }
++            return new double[]{Math.pow(r/red,alpha),1,Math.pow(b/blue,alpha)};
++        }catch(IllegalArgumentException invalid){return unity;}
++    }
++    static M10RWbShadow3Y.Profile[] adjusted(M10RWbShadow3Y.Profile[] profiles,double[] scale) {
++        require(scale!=null&&scale.length==3&&scale[1]==1&&valid(scale[0])&&valid(scale[2]));
++        M10RWbShadow3Y.Profile[] a=profiles.clone();
++        for(int i=0;i<a.length;i++) {
++            M10RWbShadow3Y.Profile p=a[i];
++            double[] m=p.calibration.clone();
++            for(int j=0;j<m.length;j++)m[j]/=scale[j/3];
++            a[i]=new M10RWbShadow3Y.Profile(p.index,p.illuminant,m,p.color);
++        }
++        return a;
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -315,6 +315,13 @@
+         JSONObject selector = d.optJSONObject("m10rWbSelector3Y");
+         if (selector != null) selector.put("captureWhiteBalanceAuthority", colour.sourceWhite().authority().name());
+         M10RAutoWhite449.recordPhoto(d, captureRequest, colour.sourceWhite());
++        // The production white is final. This sidecar comparison has no output into PreparedColour.
++        try {
++            if (M10RAutoWhite449.enabled(captureRequest) && !colour.sourceWhite().isManual()) {
++                M10RWbShadow3Y.append462(d, frame, characteristics, captureResult, captureRequest,
++                        M10_CM_A, M10_CM_D65, LOCUS, RENDERED_COLOR);
++            }
++        } catch (Exception | LinkageError | OutOfMemoryError ignored) { /* never reject a photo */ }
+         if (frame.perspectiveDng != null) frame.perspectiveDng.bindColour(frame, characteristics, captureResult, captureRequest, colour, shading);
+         return colour;
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10ROptionC462.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10ROptionC462.java
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10ROptionC462.java
+@@ -0,0 +1,114 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/** Per-shot observation. No retained state or feedback into the camera or renderer. */
++final class M10ROptionC462 {
++    private M10ROptionC462() {}
++
++    interface SensorReader { M10RRetryC.Sensor read() throws Exception; }
++
++    static JSONObject record() throws JSONException {
++        return new JSONObject().put("revision", "M10R_OPTION_C462")
++                .put("diagnosticOnly", true).put("applied", false)
++                .put("controlsPixels", false).put("controlsDngNeutral", false)
++                .put("controlsPreview", false).put("additionalRawFrames", 0)
++                .put("status", "UNAVAILABLE");
++    }
++
++    static boolean auto(Integer requested, Integer delivered, Boolean requestLock, Boolean lock, Integer state) {
++        // Camera2 AWB_MODE_AUTO and AWB_STATE_CONVERGED. A missing result is never convergence.
++        return Integer.valueOf(1).equals(requested) && Integer.valueOf(1).equals(delivered)
++                && !Boolean.TRUE.equals(requestLock) && Boolean.FALSE.equals(lock)
++                && Integer.valueOf(2).equals(state);
++    }
++
++    static boolean bound(JSONObject raw, Long stamp, long image, long number, int width, int height)
++            throws JSONException {
++        return raw != null && stamp != null && stamp > 0 && image == stamp && number >= 0
++                && "PHOTOGRAPHIC_RAW_MEASURED".equals(raw.opt("status"))
++                && Boolean.TRUE.equals(raw.opt("frameTimestampMatched"))
++                && raw.getLong("imageTimestampNs") == image && raw.getLong("resultTimestampNs") == image
++                && raw.getLong("frameNumber") == number && raw.getInt("rawWidth") == width
++                && raw.getInt("rawHeight") == height && raw.getInt("gridColumns") == 22
++                && raw.getInt("gridRows") == 16 && raw.getInt("excludedBorder") == 16;
++    }
++
++    static double[] phaseGains(float[] map, int[] channels) {
++        if (map == null || map.length % 4 != 0 || channels == null || channels.length != 4)
++            throw new IllegalArgumentException("shading layout");
++        double[] gains = new double[map.length];
++        for (int i=0; i<map.length; i++) gains[i] = map[(i & ~3) + channels[i & 3]];
++        return gains;
++    }
++
++    static boolean eligible(JSONObject first, M10RWbExposureTrial exposure) {
++        return M10RRetryC.tie(first) && "EXPOSURE_FIT".equals(first.opt("brightnessSource"))
++                && exposure.packetValue != null && exposure.packetValue >= 0;
++    }
++
++    // Store the selector result, before the app's separate rendering and fallback policies.
++    static void observe(JSONObject out, JSONObject raw, M10RWbShadow3Y.Profile[] profiles,
++            M10RWbExposureTrial exposure, double red, double blue, double[] a, double[] d,
++            double[][] locus, M10RRenderedColor1A color, byte[] config, byte[] table,
++            SensorReader reader) throws Exception {
++        if (!(Double.isFinite(red) && red > 0 && Double.isFinite(blue) && blue > 0)) {
++            out.put("status", "BAD_NEUTRAL");
++            return;
++        }
++        M10RCamera2C model;
++        try {
++            model = new M10RCamera2C(profiles, locus);
++        } catch (IllegalArgumentException bad) {
++            out.put("status", "UNSUPPORTED_PROFILE");
++            return;
++        }
++        double[] scale = model.propose(true, true, true, red, blue);
++        var adjusted = M10RCamera2C.adjusted(profiles, scale);
++        out.put("sourceScaleRGB", new JSONArray(scale))
++                .put("scaleActive", scale[0] != 1.0 || scale[2] != 1.0);
++        long start = System.nanoTime();
++        JSONObject first = M10RWbReferenceTrial.peerTrial(raw, adjusted, exposure, a, d, color, config, table);
++        out.put("firstDurationNs", System.nanoTime()-start).put("firstStatus", first.opt("status"))
++                .put("brightnessSource", first.opt("brightnessSource"));
++        boolean allowed = eligible(first, exposure);
++        JSONObject selected = first;
++        String verdict = "DIAGNOSTIC_CANDIDATE".equals(first.opt("status")) ? "FIRST_PASS" : "INELIGIBLE";
++        int attempts = 0, density = 0;
++        long retryTime = 0;
++        if (allowed) {
++            start = System.nanoTime();
++            try {
++                M10RRetryC.Sensor sensor = reader.read();
++                if (sensor == null) {
++                    verdict = "NO_BOUND_RAW_OR_MAP";
++                } else {
++                    var retry = M10RRetryC.decide(sensor, first, adjusted, exposure, a, d, color,
++                            config, table, model, scale, raw);
++                    selected = retry.result;
++                    verdict = retry.reason;
++                    density = retry.density;
++                    attempts = retry.attempts;
++                }
++            } catch (Exception | LinkageError failure) {
++                verdict = "RETRY_UNAVAILABLE";
++                out.put("errorType", failure.getClass().getSimpleName());
++            }
++            retryTime = System.nanoTime()-start;
++        }
++        out.put("retryEligible", allowed).put("retryDecision", verdict).put("retryAttempts", attempts)
++                .put("retryDensity", density).put("retryDurationNs", retryTime)
++                .put("selectorStatus", selected.opt("status"));
++        if (!"DIAGNOSTIC_CANDIDATE".equals(selected.opt("status"))) {
++            out.put("status", "DECLINED");
++            return;
++        }
++        double[] n = M10RWbShadow3Y.doubles(selected.getJSONArray("phoneUnitGreenNeutral"), 3);
++        double[] kt = model.white(n[0]/n[1], n[2]/n[1], scale);
++        out.put("phoneUnitGreenNeutral", new JSONArray(n))
++                .put("targetKelvin", selected.opt("targetKelvin")).put("targetGainsRGB", selected.opt("targetGainsRGB"))
++                .put("sourceKelvin", kt[0]).put("sourceDuv", kt[1]).put("status", "CANDIDATE");
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RRetryC.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RRetryC.java
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RRetryC.java
+@@ -0,0 +1,219 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import java.nio.ShortBuffer;
++import java.util.Arrays;
++import org.json.*;
++
++/** Still-only shadow decision. The production selector stays authoritative.
++ *  Pass an already bound RAW and results for that exposure on the RAW worker.
++ *  No field on this object is shared between frames or read by a renderer. */
++final class M10RRetryC {
++    private static final int COLS=22,ROWS=16,CELLS=COLS*ROWS;
++    private static final int[] STEPS={12,16,20,24,28,32};
++    private static final double LN2=Math.log(2.);
++    private static boolean candidate(JSONObject o){return "DIAGNOSTIC_CANDIDATE".equals(o.opt("status"));}
++    static boolean tie(JSONObject o){
++        return "PROFILE_CYCLE".equals(o.opt("status"))||"AMBIGUOUS_PROFILE".equals(o.opt("status"));
++    }
++    private static double gap(double a,double b){return Math.abs(Math.log(a/b)/LN2);}
++    private static double gap(double[] a,double[] b,int offset){
++        return Math.max(gap(a[offset],b[offset]),gap(a[offset+1],b[offset+1]));
++    }
++    // Proof format matches the endpoint instrument in the offline study.
++    // Index, successor, target K, accepted cells, lowest measured share,
++    // IR radius, effects, supported, selected, gain R/B, physical R/B,
++    // measured and total weight, gain span.
++    static boolean strong(double[] p){
++        if(p==null||p.length!=16)return false;
++        for(double x:p)if(!Double.isFinite(x))return false;
++        return p[2]>=2856&&p[2]<=4000&&p[3]>=176&&p[3]<=352&&p[4]>=.75&&p[4]<=1
++            &&p[5]>=0&&p[5]<=1./32&&p[6]>0&&p[6]==p[7]&&p[8]==1
++            &&p[9]>0&&p[10]>0&&p[11]>0&&p[12]>0&&p[14]>0&&p[13]>=.75*p[14]
++            &&p[13]<=p[14]&&p[15]>=0&&p[15]<=1./16;
++    }
++    static final class Trace {
++        final boolean measurePair;
++        int count,first=-1,second=-1;
++        double[] a,b,c,d,fixed;
++        Trace(boolean pair){measurePair=pair;}
++        void add(int start,double[] x,double[] y){
++            if(count==0){first=start;a=x;b=y;}else if(count==1){second=start;c=x;d=y;}
++            count++;
++        }
++        boolean valid(boolean loop) {
++            if(!strong(a)||!strong(b))return false;
++            if(loop){
++                if(count!=2||first!=32||second!=96||a[0]!=b[1]||b[0]!=a[1])return false;
++                if(!(Arrays.equals(a,c)&&Arrays.equals(b,d)||Arrays.equals(b,c)&&Arrays.equals(a,d)))return false;
++            }else if(count!=1||first!=0||a[0]!=a[1]||b[0]!=b[1])return false;
++            return a[0]!=b[0]&&Math.abs(a[0]-b[0])<=2&&Math.abs(a[2]-b[2])<=40
++                &&gap(a,b,9)<=1./48&&gap(a,b,11)<=1./48;
++        }
++    }
++    // Samples and gain maps in sensor coordinates. Lens entries in Bayer phase order.
++    // Stride, crop and shifts are in physical pixels. No change to the buffer's position.
++    static final class Sensor {
++        private final ShortBuffer plane;
++        private final int stride,left,top,width,height,cfa,white;
++        private final double[] black,lens;
++        Sensor(ShortBuffer data,int stride,int left,int top,int width,int height,int cfa,int white,
++               double[] blacks,double[] map,int nx,int ny) {
++            if(data==null||width<64||height<64||left<0||top<0||(left|top|width|height)%2!=0
++                   ||stride<(long)left+width||((long)top+height-1)*stride+left+width>data.remaining()
++                   ||cfa<0||cfa>3||white<2||white>65535||blacks==null||blacks.length!=4
++                   ||map==null||nx<2||ny<2||4L*nx*ny!=map.length)throw new IllegalArgumentException("RAW layout");
++            plane=data.slice().asReadOnlyBuffer();this.stride=stride;this.left=left;this.top=top;
++            this.width=width;this.height=height;this.cfa=cfa;this.white=white;
++            black=blacks.clone();lens=new double[4*CELLS];
++            for(double b:black)if(!(b>=0&&b<white))throw new IllegalArgumentException("RAW black");
++            for(double x:map)if(!(x>0&&Double.isFinite(x)))throw new IllegalArgumentException("lens gain");
++            for(int i=0;i<CELLS;i++){
++                double x=(nx-1)*(i%COLS+.5)/COLS,y=(ny-1)*(i/COLS+.5)/ROWS;
++                int j=(int)x+nx*(int)y;x-=(int)x;y-=(int)y;
++                for(int p=0;p<4;p++){
++                    int k=4*j+p;
++                    lens[4*i+p]=(1-y)*((1-x)*map[k]+x*map[k+4])+y*((1-x)*map[k+4*nx]+x*map[k+4*nx+4]);
++                }
++            }
++        }
++        Grid sample(int n){
++            if(n<1||n>32||width<2*COLS*n||height<2*ROWS*n)throw new IllegalArgumentException("density");
++            Grid z=new Grid(this,n);
++            int[] pos=new int[COLS*n];
++            int[] channels=new int[4];
++            for(int p=0;p<4;p++)channels[p]=M10RFirmwareRaw2R.canonicalChannel(cfa,p);
++            for(int i=0;i<pos.length;i++)pos[i]=left+((int)((2L*i+1)*width/(2*COLS*n))&~1);
++            for(int r=0;r<ROWS*n;r++){
++                int base=(top+((int)((2L*r+1)*height/(2*ROWS*n))&~1))*stride;
++                for(int col=0;col<COLS;col++){
++                    int start=4*(r/n*COLS+col);
++                    for(int j=0;j<n;j++){
++                        int off=base+pos[col*n+j];
++                        for(int p=0;p<4;p++){
++                            int value=plane.get(off+(p/2)*stride+p%2)&65535;
++                            double x=Math.max(0,value-black[p]);
++                            z.sums[start+channels[p]]+=x;
++                            if(x>=.98*(white-black[p]))z.clips[start+channels[p]]++;
++                        }
++                    }
++                }
++            }
++            return z;
++        }
++    }
++    static final class Grid {
++        final Sensor sensor;final int n;
++        final double[] sums=new double[4*CELLS];
++        final int[] clips=new int[4*CELLS];
++        Grid(Sensor s,int density){sensor=s;n=density;}
++        boolean matches(JSONObject reference)throws JSONException{
++            int[] counts=M10RWbShadow3Y.integers(reference.getJSONArray("sampleCounts"),CELLS);
++            for(int count:counts)if(count!=n*n)return false;
++            return Arrays.equals(sums,M10RWbShadow3Y.doubles(reference.getJSONArray("blackSubtractedSumsCellMajor"),4*CELLS))
++                && Arrays.equals(clips,M10RWbShadow3Y.integers(reference.getJSONArray("nearWhite98PercentCellMajor"),4*CELLS));
++        }
++        JSONObject json()throws JSONException{
++            int[] counts=new int[CELLS];Arrays.fill(counts,n*n);
++            return new JSONObject().put("cfa",sensor.cfa).put("white",sensor.white)
++                .put("blackByCfaPhase",new JSONArray(sensor.black))
++                .put("sampleCounts",new JSONArray(counts))
++                .put("blackSubtractedSumsCellMajor",new JSONArray(sums))
++                .put("nearWhite98PercentCellMajor",new JSONArray(clips));
++        }
++        static double quantile(double[] a,int n,double q) {
++            Arrays.sort(a,0,n);double ix=q*(n-1);int i=(int)ix;
++            return a[i]+(ix-i)*(a[Math.min(n-1,i+1)]-a[i]);
++        }
++        boolean corroborates(double[] p){
++            double[] levels=new double[CELLS],r=new double[CELLS],b=new double[CELLS];
++            double[] a=new double[CELLS],d=new double[CELLS],v=new double[4];
++            int good=0;
++            for(int j=0;j<CELLS;j++) {
++                boolean valid=true;
++                for(int t=0;t<4;t++){
++                    int i=4*j+t;
++                    int c=M10RFirmwareRaw2R.canonicalChannel(sensor.cfa,t);
++                    v[c]=sums[4*j+c]/(sensor.white-sensor.black[t])/(n*n)*sensor.lens[i];
++                    valid&=clips[4*j+c]==0&&v[c]>.008&&v[c]<.92;
++                }
++                double g=.5*(v[1]+v[2]);
++                if(!valid||!(g>.06))continue;
++                a[good++]=levels[j]=g;
++                r[j]=Math.log(v[0]/g)/LN2;b[j]=Math.log(v[3]/g)/LN2;
++            }
++            if(good<70)return false;
++            double cut=quantile(a,good,.65);
++            int high=0;
++            for(int i=0;i<CELLS;i++)if(levels[i]>=cut){a[high]=r[i];d[high++]=b[i];}
++            double mr=quantile(a,high,.5),mb=quantile(d,high,.5);
++            if(Math.max(Math.abs(Math.log(p[11])/LN2-mr),Math.abs(Math.log(p[12])/LN2-mb))>1./6)return false;
++            int rows=0,cols=0,hits=0,other=0,remote=0,tight=0;
++            for(int i=0;i<CELLS;i++)if(levels[i]>0){
++                double e=Math.max(Math.abs(r[i]-mr),Math.abs(b[i]-mb));
++                if(e>.17)other++;
++                if(e>.085)continue;
++                int y=i/COLS,x=i%COLS;
++                if(levels[i]>=cut){hits++;rows|=1<<y;cols|=1<<x;continue;}
++                boolean far=true;
++                for(int j=Math.max(0,y-1);j<=Math.min(ROWS-1,y+1);j++)
++                  for(int k=Math.max(0,x-1);k<=Math.min(COLS-1,x+1);k++)far&=levels[j*COLS+k]<cut;
++                if(far){remote++;if(e<=1./16)tight++;}
++            }
++            return 10*hits>7*high&&Integer.bitCount(rows)>=5&&Integer.bitCount(cols)>=5&&other>=32&&remote>=2&&tight>=1;
++        }
++    }
++    // Call only for an already bound, unlocked, converged Auto still.
++    // Never pass preview data. A decline preserves the caller's original route.
++    static final class Decision {
++        final JSONObject result; final int density,attempts;
++        final String reason;
++        Decision(JSONObject z,int n,int reruns,String why){
++            result=z;density=n;attempts=reruns;reason=why;
++        }
++    }
++    static Decision decide(Sensor raw,JSONObject first,M10RWbShadow3Y.Profile[] profiles,
++          M10RWbExposureTrial exposure,double[] a,double[] d,M10RRenderedColor1A color,
++          byte[] config,byte[] table,M10RCamera2C model,double[] scale,JSONObject reference)throws JSONException {
++        Decision keep=new Decision(first,0,0,"INELIGIBLE");
++        if(raw==null||first==null||!tie(first)||!"EXPOSURE_FIT".equals(first.opt("brightnessSource"))
++                ||exposure.packetValue==null||exposure.packetValue<0)return keep;
++        int attempts=0;
++        try {
++            int e=exposure.packetValue;
++            Trace pair=new Trace(true);
++            Grid ordinary=raw.sample(8);
++            if(reference==null||!ordinary.matches(reference))return new Decision(first,0,0,"RAW_GRID_MISMATCH");
++            JSONObject scan=M10RWbReferenceTrial.measureC(ordinary.json(),profiles,a,d,e,color,config,table,pair);
++            if(!first.opt("status").equals(scan.opt("status"))||!pair.valid("PROFILE_CYCLE".equals(scan.opt("status"))))
++                return new Decision(first,0,0,"PAIR_REJECTED");
++            JSONObject[] votes=new JSONObject[STEPS.length];int[] density=new int[STEPS.length];
++            double[][] points=new double[STEPS.length+2][];
++            points[0]=pair.a;points[1]=pair.b;
++            int count=0;
++            for(int n:STEPS){
++                attempts++;
++                Grid grid=raw.sample(n);Trace trace=new Trace(false);
++                JSONObject result=M10RWbReferenceTrial.measureC(grid.json(),profiles,a,d,e,color,config,table,trace);
++                if(tie(result))continue;
++                double[] p=trace.fixed;
++                if(!candidate(result)||!strong(p)||p[0]!=p[1])return new Decision(first,0,attempts,"INSUFFICIENT_SUPPORT");
++                double[] kt=model.white(p[11],p[12],scale);
++                if(!(kt[0]>=2856&&kt[0]<=4000&&Math.abs(kt[1])<=.006)||!grid.corroborates(p))
++                    return new Decision(first,0,attempts,"WHITE_OR_SCENE_VETO");
++                for(int i=0;i<count+2;i++)if(Math.abs(points[i][2]-p[2])>40||gap(points[i],p,11)>1./32)
++                    return new Decision(first,0,attempts,"DISAGREEMENT");
++                points[count+2]=p;votes[count]=result;density[count]=n;count++;
++            }
++            if(count<2)return new Decision(first,0,attempts,"TOO_FEW_CONVERGED");
++            int best=-1;double minimum=Double.POSITIVE_INFINITY;
++            for(int i=0;i<count;i++){
++                double score=0.;
++                for(int j=0;j<count;j++)score+=gap(points[i+2],points[j+2],11);
++                if(score<=minimum){best=i;minimum=score;}
++            }
++            return new Decision(votes[best],density[best],attempts,"RECOVERED");
++        }catch(IllegalArgumentException invalid){
++            return new Decision(first,0,attempts,"INVALID_DATA");
++        }
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
+@@ -9,6 +9,32 @@
+ 
+ /** Bounded, per-frame test of the public-DNG calibration in Leica target space. */
+ final class M10RWbReferenceTrial {
++    // Option C trace. Only measureC() enables this observation of the two search starts.
++    private static double[] physical(Trial a,int[] g) throws JSONException {
++        var j=M10RWbShadow3Y.inverseNeutral(a.transform,g);
++        return M10RWbShadow3Y.doubles(j.getJSONArray("phoneUnitGreenNeutral"),3);
++    }
++    private static double gap(double[] x,double[] y) {
++        return Math.max(Math.abs(Math.log(x[0]/y[0])),Math.abs(Math.log(x[2]/y[2])))/Math.log(2);
++    }
++    private static double[] assess(Trial a,int index) throws JSONException {
++        double[] p=physical(a,a.gains);
++        double wt=1,rad=0;
++        var q=a.range;
++        if(q==null || q.traceGains==null || q.supported!=q.effects || q.effects<1)
++            throw new IllegalArgumentException("incomplete IR votes");
++        boolean match=false;
++        java.util.HashSet<String> seen=new java.util.HashSet<>();
++        for(int i=0;i<q.effects;i++){
++            wt=Math.min(wt,q.traceTotal[i]>0?(double)q.traceMeasured[i]/q.traceTotal[i]:0.);
++            int[] g=q.traceGains[i];
++            if(!seen.add(Arrays.toString(g)))continue;
++            if(Arrays.equals(g,a.gains))match=true;
++            rad=Math.max(rad,gap(p,physical(a,g)));
++        }
++        return new double[]{index,a.next,a.kelvin,a.accepted,wt,rad,q.effects,q.supported,match?1:0,a.gains[0],a.gains[2],p[0],p[2],a.measuredWeight,a.totalWeight,q.spanStops};
++    }
++
+     // B,G0,G1,R for each of the two recorded target-camera calibration groups.
+     private static final int[] ANCHORS = {8687,10331,10242,3437,4826,9848,9812,4962};
+     static final double TARGET_WHITE = 15000.0;
+@@ -148,6 +174,18 @@
+     private static JSONObject solve(JSONObject log, JSONObject raw, M10RWbShadow3Y.Profile[] profiles,
+             double[] targetA, double[] targetD65, int p36, M10RRenderedColor1A color,
+             byte[] config, byte[] table, Mode mode, double[][] preview) throws JSONException {
++        return solve(log,raw,profiles,targetA,targetD65,p36,color,config,table,mode,preview,null);
++    }
++    // Never called by the ordinary preview or still solve.
++    static JSONObject measureC(JSONObject raw,M10RWbShadow3Y.Profile[] profiles,
++            double[] a,double[] d,int p36,M10RRenderedColor1A color,byte[] config,byte[] table,
++            M10RRetryC.Trace trace) throws JSONException {
++        if(p36<0||trace==null)throw new IllegalArgumentException("ordinary still only");
++        return solve(rangeLog("EXPOSURE_FIT"),raw,profiles,a,d,p36,color,config,table,Mode.PEER_RANGE,null,trace);
++    }
++    private static JSONObject solve(JSONObject log, JSONObject raw, M10RWbShadow3Y.Profile[] profiles,
++            double[] targetA, double[] targetD65, int p36, M10RRenderedColor1A color,
++            byte[] config, byte[] table, Mode mode, double[][] preview, M10RRetryC.Trace trace) throws JSONException {
+         boolean brightComparison = mode == Mode.BRIGHT_COMPARISON;
+         boolean fullIrRange = mode == Mode.IR_RANGE || mode == Mode.PEER_RANGE || mode == Mode.GAP456;
+         try {
+@@ -194,7 +232,10 @@
+                                 && smallCycle455(index, other, a.kelvin, b.kelvin, a.gains, b.gains);
+                         boolean daylight = mode == Mode.GAP456 && strongDaylight456(a) && strongDaylight456(b)
+                                 && M10RDaylight456.adjacent(index, other, a.kelvin, b.kelvin, a.gains, b.gains);
+-                        if (!dim && !daylight) return log.put("status", "PROFILE_CYCLE");
++                        if (!dim && !daylight) {
++                            if(trace==null||!trace.measurePair)return log.put("status","PROFILE_CYCLE");
++                            trace.add(start,assess(a,index),assess(b,other));
++                        }
+                         // Use a slot id so cool (negative) positions cannot alias the -1 sentinel.
+                         cycle = Math.min(index, other) + COOL_STEPS;
+                         index = a.measuredWeight == b.measuredWeight ? Math.min(index,other) :
+@@ -211,7 +252,7 @@
+                         double searchKelvin = 1.0 / (1.0 / D65_K + f * RECIPROCAL_KELVIN_SPAN);
+                         double[] transform = transformAt(source, targetD65, targetA, f, searchKelvin);
+                         try {
+-                            cache[slot] = new Trial(means, transform, packet, color, config, table, brightComparison, effects, mode == Mode.PEER_RANGE);
++                            cache[slot] = new Trial(means, transform, packet, color, config, table, brightComparison, effects, mode == Mode.PEER_RANGE, trace != null);
+                         } catch (UnsupportedIr failure) {
+                             return log.put("failedProfileIndex", index).put("measuredControlStates", failure.supported)
+                                     .put("status", "NO_CANDIDATE").put("reason", failure.getMessage());
+@@ -227,6 +268,7 @@
+                 agreedCycle = cycle;
+                 if (agreed != null && agreed != index) {
+                     Trial first = cache[agreed + COOL_STEPS], second = cache[index + COOL_STEPS];
++                    if(trace!=null&&trace.measurePair)trace.add(0,assess(first,agreed),assess(second,index));
+                     // Two stable solutions can straddle a quantised preview bin. Accept only
+                     // near-identical gains in display space. RAW still requires exact agreement.
+                     if (mode == Mode.GAP456 || preview == null || !previewAgreement(first.gains, second.gains)
+@@ -238,7 +280,11 @@
+                 }
+                 agreed = index;
+             }
++            if(trace!=null&&trace.measurePair&&trace.count>0)
++                return log.put("status","PROFILE_CYCLE");
+             Trial result = cache[agreed + COOL_STEPS];
++            if(trace!=null&&!trace.measurePair&&agreedCycle<0&&result.kelvin>=2856&&result.kelvin<=4000)
++                trace.fixed=assess(result,agreed);
+             double fraction = temperatureFraction(agreed);
+             double matrixKelvin = 1.0 / (1.0 / D65_K + fraction * RECIPROCAL_KELVIN_SPAN);
+             if (extended && !strongDim455(result))
+@@ -265,7 +311,7 @@
+                     matrixKelvin = result.kelvin;
+                     fraction = (1 / matrixKelvin - 1 / D65_K) / RECIPROCAL_KELVIN_SPAN;
+                     double[] transform = transformAt(source, targetD65, targetA, fraction, matrixKelvin);
+-                    Trial next = new Trial(means, transform, packet, color, config, table, false, effects, true);
++                    Trial next = new Trial(means, transform, packet, color, config, table, false, effects, true, trace != null);
+                     warm.put("checks", pass).put("verifiedKelvin", next.kelvin);
+                     boolean stable = Arrays.equals(result.gains, next.gains);
+                     result = next;
+@@ -412,14 +458,14 @@
+         final M10RWbSelector3Y.IrRange range;
+ 
+         Trial(double[][] means, double[] transform, byte[] packet, M10RRenderedColor1A color,
+-                byte[] config, byte[] table, boolean brightComparison, int[] effects, boolean allowWarmProbe) {
++                byte[] config, byte[] table, boolean brightComparison, int[] effects, boolean allowWarmProbe, boolean collectVotes) {
+             this.transform = transform;
+             long[][] records = M10RWbShadow3Y.recordsFor(means, transform, 1, true);
+             int count = 0;
+             for (long[] record : records) if (record[0] == 0) count++;
+             omitted = count;
+             M10RWbSelector3Y.Result selected = M10RWbSelector3Y.evaluate(records, packet, config, table);
+-            range = effects == null ? null : M10RWbSelector3Y.selectAcrossIr(selected, packet, config, effects);
++            range = effects == null ? null : M10RWbSelector3Y.selectAcrossIr(selected, packet, config, effects, collectVotes);
+             if (range != null && range.supported != range.effects)
+                 throw new UnsupportedIr(range.supported);
+             gains = range == null ? selected.selectedGainsRgb : range.gains;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSelector3Y.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSelector3Y.java
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSelector3Y.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSelector3Y.java
+@@ -412,6 +412,9 @@
+     static final class IrRange {
+         int[] gains;
+         int effect, measuredWeight, totalWeight, supported;
++        // Only an explicit still retry requests the individual IR votes.
++        int[][] traceGains;
++        int[] traceMeasured, traceTotal;
+         final int effects;
+         double spanStops;
+         IrRange(int effects) { this.effects = effects; }
+@@ -419,6 +422,11 @@
+ 
+     /** Replay only the suffix that reads IR. All variants share the same classified RAW grid. */
+     static IrRange selectAcrossIr(Result baseline, byte[] packet, byte[] config, int[] effects) {
++        return selectAcrossIr(baseline, packet, config, effects, false);
++    }
++
++    static IrRange selectAcrossIr(Result baseline, byte[] packet, byte[] config, int[] effects,
++            boolean collectVotes) {
+         int[] anchors = new int[8], axes = new int[4];
+         for (int n = 0; n < anchors.length; n++) anchors[n] = u(packet, 0x4c + 2 * n);
+         for (int n = 0; n < axes.length; n++) axes[n] = h(config, 2 * n);
+@@ -427,6 +435,11 @@
+         int[] measured = new int[effects.length], total = new int[effects.length];
+         int[] low = {Integer.MAX_VALUE,Integer.MAX_VALUE,Integer.MAX_VALUE}, high = new int[3];
+         IrRange result = new IrRange(effects.length);
++        if (collectVotes) {
++            result.traceGains = rgb;
++            result.traceMeasured = measured;
++            result.traceTotal = total;
++        }
+         for (int i = 0; i < effects.length; i++) {
+             byte[] work = prefix.clone();
+             applyControl(effects[i], work);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java
+@@ -520,6 +520,81 @@
+                 color, verified.configuration, verified.table);
+     }
+ 
++    /** Read only the physical result and buffer belonging to this completed M10-R Auto choice. */
++    static void append462(JSONObject d, ImageFrame frame, CameraCharacteristics c, CaptureResult result,
++            CaptureRequest request, double[] a, double[] daylight, double[][] locus,
++            M10RRenderedColor1A color) throws Exception {
++        long start = System.nanoTime();
++        JSONObject out = M10ROptionC462.record();
++        d.put("m10rOptionC462", out);
++        try {
++            if (!M10ROptionC462.auto(request.get(CaptureRequest.CONTROL_AWB_MODE),
++                    result.get(CaptureResult.CONTROL_AWB_MODE), request.get(CaptureRequest.CONTROL_AWB_LOCK),
++                    result.get(CaptureResult.CONTROL_AWB_LOCK), result.get(CaptureResult.CONTROL_AWB_STATE))) {
++                out.put("status", "AWB_NOT_READY");
++                return;
++            }
++            JSONObject binding = d.optJSONObject("rawBinding4A");
++            JSONObject raw = d.optJSONObject("photographicRawResponse2S");
++            Long stamp = result.get(CaptureResult.SENSOR_TIMESTAMP);
++            long number = result.getFrameNumber();
++            Integer cfa = c.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT);
++            if (M10RWbPeerProfile.streamKey(binding, raw) == null
++                    || !binding.optBoolean("resultAndSubmittedRequestShareFrozenContext")
++                    || !binding.optBoolean("physicalAndRendererFrameNumbersAgree")
++                    || !binding.optBoolean("imageTimestampMatchesRendererResult")
++                    || !binding.optBoolean("originalImageTimestampMatchesWorkingFrame")
++                    || cfa == null || raw.optInt("cfa", -1) != cfa
++                    || !M10ROptionC462.bound(raw, stamp, frame.timestamp, number, frame.width, frame.height)) {
++                out.put("status", "UNBOUND");
++                return;
++            }
++            var exposure = exposureFromBinding(binding, stamp, number);
++            if (exposure.ev100 == null) {
++                out.put("status", exposure.status);
++                return;
++            }
++            out.put("sensorTimestampNs", stamp).put("frameNumber", number);
++            android.util.Rational[] n = result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
++            if (n == null || n.length != 3 || n[0] == null || n[1] == null || n[2] == null
++                    || !(n[1].doubleValue() > 0)) {
++                out.put("status", "MISSING_NEUTRAL");
++                return;
++            }
++            double red = n[0].doubleValue() / n[1].doubleValue();
++            double blue = n[2].doubleValue() / n[1].doubleValue();
++            Assets verified = assets();
++            M10ROptionC462.observe(out, raw, cameraProfiles(c), exposure, red, blue,
++                    a, daylight, locus, color, verified.configuration, verified.table, () -> {
++                        // The shading record used by the capture path can originate from a logical
++                        // result. Read the matching physical map here, only on an eligible tie.
++                        var map = result.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP);
++                        if (map == null) return null;
++                        int cols = map.getColumnCount(), rows = map.getRowCount();
++                        if (cols < 2 || rows < 2 || cols > 256 || rows > 256
++                                || map.getGainFactorCount() != 4L * cols * rows) return null;
++                        float[] gains = new float[map.getGainFactorCount()];
++                        map.copyGainFactors(gains, 0);
++                        double[] phases = M10ROptionC462.phaseGains(gains, M10RNativeRenderer.gainChannelsForCfa(cfa));
++                        frame.requireM10rRaw16();
++                        if (frame.cropOriginX != 0 || frame.cropOriginY != 0
++                                || (frame.fullWidth != 0 && frame.fullWidth != frame.width)
++                                || (frame.fullHeight != 0 && frame.fullHeight != frame.height)
++                                || frame.buffer.limit() != 2L * frame.width * frame.height
++                                || frame.buffer.capacity() != frame.buffer.limit()) return null;
++                        ByteBuffer pixels = frame.buffer.asReadOnlyBuffer().order(ByteOrder.LITTLE_ENDIAN);
++                        pixels.position(0);
++                        return new M10RRetryC.Sensor(pixels.asShortBuffer(), frame.width, 16, 16,
++                                frame.width - 32, frame.height - 32, cfa, raw.getInt("white"),
++                                doubles(raw.getJSONArray("blackByCfaPhase"), 4), phases, cols, rows);
++                    });
++        } catch (Exception | LinkageError failure) {
++            out.put("status", "UNAVAILABLE").put("errorType", failure.getClass().getSimpleName());
++        } finally {
++            out.put("durationNs", System.nanoTime() - start);
++        }
++    }
++
+     private static Assets assets() throws IOException {
+         Assets value = cachedAssets;
+         if (value != null) return value;
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10ROptionC462Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10ROptionC462Test.java
+new file mode 100644
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10ROptionC462Test.java
+@@ -0,0 +1,125 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import java.nio.ShortBuffer;
++import java.util.Arrays;
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++public class M10ROptionC462Test {
++    private static final double[] ID = {1,0,0,0,1,0,0,0,1};
++    private static final int[][] ORDER = {{0,1,2,3},{1,0,3,2},{2,3,0,1},{3,2,1,0}};
++    private static void invalid(Runnable fn) {
++        try { fn.run(); } catch (IllegalArgumentException expected) { return; }
++        throw new AssertionError("Accepted unsupported input");
++    }
++    private static M10RRetryC.Sensor sensor(ShortBuffer buf,int cfa,int stride,int left,double[] gains) {
++        return new M10RRetryC.Sensor(buf,stride,left,0,352,256,cfa,1000,new double[]{0,1,2,3},gains,2,2);
++    }
++    private static double[] map() {
++        double[] a=new double[16]; Arrays.fill(a,1); return a;
++    }
++    private static double[] vote(int a,int b) {
++        return new double[]{a,b,3300,280,.9,.01,3,3,1,510,460,.54,.37,90,100,.01};
++    }
++    @Test public void requiresConvergedUnlockedAuto() {
++        assertTrue(M10ROptionC462.auto(1,1,null,false,2));
++        assertTrue(M10ROptionC462.auto(1,1,false,false,2));
++        for(Integer x : new Integer[]{null,0,1,3,4})assertTrue(!M10ROptionC462.auto(1,1,false,false,x));
++    }
++    @Test public void missingModeOrLockDeclines() {
++        assertTrue(!M10ROptionC462.auto(null,1,false,false,2));
++        assertTrue(!M10ROptionC462.auto(1,0,false,false,2));
++        assertTrue(!M10ROptionC462.auto(1,1,true,false,2));
++        assertTrue(!M10ROptionC462.auto(1,1,false,true,2));
++        assertTrue(!M10ROptionC462.auto(1,1,false,null,2));
++    }
++    @Test public void adjustedMatricesNeverAliasOriginals() {
++        var p=new M10RWbShadow3Y.Profile(1,21,ID,ID);
++        var input=new M10RWbShadow3Y.Profile[]{p};
++        var q=M10RCamera2C.adjusted(input,new double[]{2,1,.5})[0];
++        assertTrue(q.calibration[0]==.5 && q.calibration[4]==1 && q.calibration[8]==2);
++        q.color[0]=0;
++        assertTrue(input[0]==p && Arrays.equals(p.calibration,ID) && Arrays.equals(p.color,ID));
++        invalid(()->M10RCamera2C.adjusted(input,new double[]{1,1,Double.NaN}));
++    }
++    @Test public void rejectsUnsupportedSourceProfiles() {
++        var p=new M10RWbShadow3Y.Profile(1,21,ID,ID);
++        var q=new M10RWbShadow3Y.Profile(2,17,ID,ID); q.calibration[4]=2;
++        invalid(()->new M10RCamera2C(new M10RWbShadow3Y.Profile[]{p,p},new double[31][5]));
++        invalid(()->new M10RCamera2C(new M10RWbShadow3Y.Profile[]{p,q},new double[31][5]));
++    }
++    @Test public void channelSumsAcrossFourBayerOrders() {
++        for(int cfa=0;cfa<4;cfa++){
++            ShortBuffer b=ShortBuffer.allocate(352*256);
++            for(int i=0;i<b.capacity();i++){
++                int phase=(i%2)+2*((i/352)%2);
++                int ch=ORDER[cfa][phase];
++                b.put(i,(short)(phase+(ch==3?990:100+ch)));
++            }
++            var z=sensor(b,cfa,352,0,map()).sample(8);
++            for(int i=0;i<z.sums.length;i++){
++                int ch=i%4;
++                assertTrue(z.sums[i]==64*(ch==3?990:100+ch));
++                assertTrue(z.clips[i]==(ch==3?64:0));
++            }
++        }
++    }
++    @Test public void gainMapConvertedToPhysicalPhases() {
++        float[] m={1,2,3,4,5,6,7,8};
++        assertTrue(Arrays.equals(M10ROptionC462.phaseGains(m,new int[]{1,3,0,2}),
++                new double[]{2,4,1,3,6,8,5,7}));
++        assertTrue(m[0]==1 && m[7]==8);
++    }
++    @Test public void preservesPaddedBufferAndWindow() {
++        ShortBuffer b=ShortBuffer.allocate(360*256+7);
++        b.position(7); b.put(9,(short)100);
++        var s=sensor(b,0,360,2,map());
++        assertTrue(s.sample(8).sums[0]==100);
++        assertTrue(b.position()==7 && b.get(9)==100);
++        invalid(()->s.sample(12));
++    }
++    @Test public void rejectsMalformedRawAndMissingShading() {
++        ShortBuffer b=ShortBuffer.allocate(352*256);
++        invalid(()->sensor(b,0,352,1,map()));
++        invalid(()->sensor(b,4,352,0,map()));
++        invalid(()->sensor(b,0,351,0,map()));
++        invalid(()->sensor(b,0,352,0,null));
++        double[] bad=map(); bad[0]=Double.NaN;
++        invalid(()->sensor(b,0,352,0,bad));
++    }
++    @Test public void loopRequiresBothIndependentStarts() {
++        var t=new M10RRetryC.Trace(true);
++        t.add(32,vote(87,88),vote(88,87));
++        assertTrue(!t.valid(true));
++        t.add(96,vote(88,87),vote(87,88));
++        assertTrue(t.valid(true));
++        t.d[2]+=1;
++        assertTrue(!t.valid(true));
++    }
++    @Test public void rejectsWeakOrInconsistentIrVotes() {
++        double[] p=vote(88,88);
++        assertTrue(M10RRetryC.strong(p));
++        for(int key : new int[]{2,3,4,6,7,8,9,11,13,14}){
++            double[] q=p.clone(); q[key]=0;
++            assertTrue(!M10RRetryC.strong(q));
++        }
++        p[5]=.04;
++        assertTrue(!M10RRetryC.strong(p));
++    }
++    @Test public void rejectsProfileDistanceAndTemperatureDisagreement() {
++        var t=new M10RRetryC.Trace(true);
++        t.add(0,vote(60,60),vote(62,62));
++        assertTrue(t.valid(false));
++        t.b[2]+=41;
++        assertTrue(!t.valid(false));
++        t.b[2]-=41; t.b[12]*=1.03;
++        assertTrue(!t.valid(false));
++    }
++    @Test public void uniformBrightSurfaceCannotApproveRetry() {
++        ShortBuffer b=ShortBuffer.allocate(352*256);
++        Arrays.fill(b.array(),(short)350);
++        var z=sensor(b,0,352,0,map()).sample(8);
++        double[] v=vote(87,87);v[11]=v[12]=1;
++        assertTrue(!z.corroborates(v));
++    }
++}
