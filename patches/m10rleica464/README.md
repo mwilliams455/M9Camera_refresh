@@ -26,9 +26,11 @@ A replay of 19 photos from one phone compared three phone-to-M10-R translations:
 |---|---|---|
 | Registered peer profile | 14 of 19 | 17 of 19 |
 | Unscaled camera matrices (unregistered phones) | 0 of 19 | 4 of 19, none usable |
-| Option C, per frame from the phone's neutral | 15 of 19 | 17 of 19 |
+| Option C, per frame from the phone's neutral | 15 of 19 (14 of 19, see the 4.65 correction below) | 17 of 19 |
 
 Through the unscaled matrices the selector almost never finds a white. Its answer is then mostly a preset point that depends only on brightness: 5,845 K for all 10 daylight scenes. Lamp-lit rooms that the registered profile puts at 3,100 to 3,700 K came out at 4,900 to 5,200 K. So 4.64 does nothing on the unregistered route. Those phones keep the phone's white, and live view applies the same rule. Option C would cover any phone. But it sets the translation from the phone's own white, which pulls lamp scenes towards neutral (3,655 K to 4,012 K, 3,337 K to 3,755 K in the replay). It is not used here.
+
+Correction (4.65): this Option C replay read `rendererDiagnostics.sourceSensorNeutral` as the phone's white. That field is the white the app chose, which differs from the phone's own white (`m10rWhiteBalanceProbe1D.sourceSensorNeutral`) for 9 of the 19 photos. With the phone's own white, Option C has 14 of 19 strict candidates and 17 of 19 measured whites. The lamp-room figures above are in each translation's own Kelvin, which is not an image measure. Seen through one fixed translation, Option C's whites in those two rooms are 3 to 8 mired bluer than the registered profile's, not more neutral. See patches/m10rautocal465/README.md.
 
 ## Replay with the registered profile
 
