@@ -20,7 +20,7 @@ The native calibration is the input. This constraint is an experimental interpol
 
 Run the original zone map, brightness and area weights, outside-zone blend and fixed-point limit. Map the final virtual neutral back once if using the phone-domain gain path. Keep lamp gain, added warmth and optional rotations out of this comparison. Class 0 means outside the zones. Rejected blocks have code −1.
 
-**Stable majority** requires all three estimates in 2856–6504 K near the assumed neutral locus (within 0.005 Duv), candidate final neutrals agreeing within 1%, and at least 10 eligible near-neutral cells. At least 10 and a strict majority of those cells must move to the same alternative class in both projections. Repeat at the centre and eight combinations of ±0.5% perturbations of R/G and B/G. All nine decisions must agree with no more than 1% change in the candidate inverse-mapped white. These are exploratory thresholds. They cannot distinguish every LED.
+**Stable majority** requires all three estimates in 2856–6504 K near the assumed neutral locus (within 0.005 Duv), candidate final neutrals agreeing within 1%, and at least 10 eligible near-neutral cells. A strict majority of those cells (at least 10) must change class and agree between the two alternatives for each cell. Repeat at the centre and eight combinations of ±0.5% perturbations of R/G and B/G. All nine decisions must agree with no more than 1% change in the candidate inverse-mapped white. These are exploratory thresholds. They cannot distinguish every LED.
 
 ## Negative controls and limits
 

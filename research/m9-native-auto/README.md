@@ -6,10 +6,23 @@ Can each physical RAW camera supply a better input to the M9 no-flash white esti
 
 ## Resume here
 
+Read [the latest results](FINDINGS.md) first. In the 20-frame forced replay, the step that maps the virtual M9 white back to the phone had the largest effect in nine of 11 skin samples, including all three lamp cases. Holding the downstream matrix fixed left the same count. Requiring support from coloured blocks eliminated the three original peer LED errors but also eliminated the good mixture decision. The rule made no changes in 2,310 peer trials.
+
+**Next experiment** — Separate starting-white drift from the incremental gain chosen by Auto. Keep the original starting phone white fixed and compare the relative change in virtual M9 space with the corresponding change in phone space. Start with identity and round-trip controls. See [the experiment design](FINDINGS.md#next-discriminating-experiment). Preserve the production scene selector, sRGB, skin settings and Tungsten Guard preference. No APK was built.
+
+From the repository root with Python and NumPy installed, run
+
+```shell
+python research/m9-native-auto/check.py
+```
+
+[Replay guide and data definitions](REPLAY.md) · [Prior evidence](BACKGROUND.md) · [Latest measurements](evidence/support.csv) · [Skin and grey results](evidence/region_summary.csv)
+
+## Context and recovery
+
 1. Read [the evidence and decision history](BACKGROUND.md) before changing the renderer. The M9 colour path remains Standard sRGB with Tungsten Guard off in the tests. The separate low-light lamp path can still add warmth.
-2. The working hypothesis is that coloured blocks can distinguish a real change of illumination from a mistaken grey classification. Test on different palettes and lamps. Count both newly corrected and newly broken assignments, then compare the final white and the cast. Reject rules that learn the test chart.
-3. Use the [native projection](native_cal.py), [temperature and tint solver](method.py) and [previous decision rules](guard.py) as the baseline. The project estimator is in [autowhite424](../../patches/autowhite424/) and the separate scene selector is in [scenewhite426](../../patches/scenewhite426/). This branch started at `f7ea2542fd0d627ddfcd8413d9aad38082434371`. The 4.64 study was an offline diagnostic against the 4.63 path. The branch does not install a 4.64 build.
-4. For private replays, locate the owner's existing archives by filename in [the checksum list](private-archives.sha256). See [reproduction notes](BACKGROUND.md#private-replay). No original images, image grids, camera logs, capture identifiers or firmware are published here.
+2. Use the [native projection](native_cal.py), [temperature and tint solver](method.py) and [previous decision rules](guard.py) as the baseline. The project estimator is in [autowhite424](../../patches/autowhite424/) and the separate scene selector is in [scenewhite426](../../patches/scenewhite426/). This branch started at `f7ea2542fd0d627ddfcd8413d9aad38082434371`. The 4.64 study was an offline diagnostic against the 4.63 path. The branch does not install a 4.64 build.
+3. For private replays, locate the owner's existing archives by filename in [the checksum list](private-archives.sha256). See [reproduction notes](BACKGROUND.md#private-replay). No original images, image grids, camera logs, capture identifiers or firmware are published here.
 
 ## Baseline results
 
