@@ -2,25 +2,26 @@
 
 **19 December 2026 · Research only · No change to the app**
 
-Can each physical RAW camera supply a better input to the M9 no-flash white estimator, without an Adobe profile, a phone-specific fit or a fixed warmth adjustment? The two native reference illuminants fix one daylight failure. The change also causes errors under LEDs. Keep it diagnostic.
+Can each physical RAW camera supply a better input to the M9 no-flash estimator without an Adobe profile, a phone-specific fit or a fixed warmth adjustment? Native calibration estimates part of the relative gain. The result depends on the starting neutral, the scene and how we model the M9.
 
 ## Resume here
 
-Read [the chart correction test](CHART.md) first. The improved four-light conversion still contains one third of the historical correction. We tested removing exactly that part, holding the white decision fixed.
+Read [the relative white balance experiment](RELATIVE.md) first. Keep the remaining historical chart correction and current Auto path provisionally. The new estimator and changes to gain placement are offline experiments.
 
-- Keep the current default pending paired physical M9 measurements. Removing the correction shifted all 11 phone skin samples towards yellow. These are directional changes only.
-- With the main simulated Auto path, removal improved mean chart error on all seven other sensor models. Mean skin error rose on six. Three fluorescent cases accounted for most of the loss.
-- The [starting white and gain experiment](CHART.md#which-part-of-white-balance-matters) separates the reference Auto decision from the change relative to the starting white. Recovering that change from native inputs is the next question. Keep the physical selector separate from forced firmware Auto.
+- All seven lamp captures recorded Android Auto. Deliberately applying Sunlight made the greys much yellower. Balancing from a candidate grey removed most of the yellow on grey, yet dropping the correction still shifted all three lamp skin regions towards yellow.
+- Mean relative gain error fell on the 23-light comparison and rose on the older 2,310-scene set. Even with the exact simulated gain, removing the correction helped skin on the seven other models and hurt it on the main calibration.
+- [Measure the physical M9 change](RELATIVE.md#next-physical-comparison) between a measured neutral and Auto alongside two phone sensors. Keep the scene selector separate from forced firmware Auto. No images, logs or firmware are needed for the public checks.
 
-Run the public checks from the repository root. The first command needs only Python 3.10+. The others also need NumPy.
+Run from the repository root with Python 3.10+ and NumPy.
 
 ```shell
+python research/m9-native-auto/check_relative.py
 python research/m9-native-auto/check_chart.py
 python research/m9-native-auto/check_isolation.py
 python research/m9-native-auto/check.py
 ```
 
-[Chart replay instructions](CHART.md#reproduce) · [Controlled white and colour comparison](ISOLATION.md) · [Gain study](TRANSFER.md) · [Earlier replay](REPLAY.md) · [Prior evidence](BACKGROUND.md)
+[Relative replay](RELATIVE.md#reproduce) · [Chart correction](CHART.md) · [White and colour comparison](ISOLATION.md) · [Gain study](TRANSFER.md) · [Earlier replay](REPLAY.md) · [Prior evidence](BACKGROUND.md)
 
 ## Context and recovery
 
