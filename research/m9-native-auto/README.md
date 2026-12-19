@@ -1,14 +1,18 @@
 # M9 Auto white balance research
 
-**19 December 2026 · Research only · No change to the app**
+**19 December 2026 · Research branch · 4.66 app test on a separate branch**
 
 **Test indoor white balance first.** Two white-only alternatives reduced mean grey chroma by about 88% across seven lamp examples. Desktop Java reproduced all 20 full-frame white decisions. Skin, the webcam card and a second physical camera still need validation.
 
 ## Resume here
 
+[4.66 one-RAW comparison](https://github.com/mwilliams455/M9Camera_refresh/tree/claude/m9-compare466/patches/m9compare466) tests A versus B for white balance and B versus C for the chart correction. Keep the original filenames. A fallback set can test the chart correction only.
+
+[Several unknown lights and one outlier](LOCUS.md) improved calibration in controlled simulations. All four phone fits failed on the archive and shifted the seven lamp greys towards yellow. The independent channel adjustment remains off.
+
 [What validation would justify removing the historical chart correction?](VALIDATION.md) The same RAW comparison moved all 11 skin regions towards yellow at three exposures. Simulated LEDs and smooth sources can give opposite answers at matched white. Keep H for now and test it separately from the independent red and blue calibration.
 
-Start with [the comparison against 4.63](FIX.md). Compare the existing lamp path, lamp warmth removed and projected M9 Auto at fixed colour. Keep the experimental native conversion separate. No installer was built.
+Start with [the comparison against 4.63](FIX.md). Compare the existing lamp path, lamp warmth removed and projected M9 Auto at fixed colour. Keep the experimental native conversion separate. That earlier study was a desktop replay.
 
 - [Daylight and LED classification](DAY.md) separated many sources, yet only 7 of 72 unlabelled fits recovered both sensor factors within 3%. Keep illumination detection diagnostic.
 
