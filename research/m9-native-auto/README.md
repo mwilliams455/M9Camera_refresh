@@ -2,11 +2,13 @@
 
 **19 December 2026 · Research only · No change to the app**
 
-**Keep ordinary photos flash off.** A batch of RAW scenes separated many daylight and LED sources, yet only 7 of 72 unlabelled fits recovered both sensor factors within 3%. On the separate phone replay a forced split moved lamp skin hue 9.55° toward yellow. Keep illumination detection diagnostic.
+**Test indoor white balance first.** Two white-only alternatives reduced mean grey chroma by about 88% across seven lamp examples. Desktop Java reproduced all 20 full-frame white decisions. Skin, the webcam card and a second physical camera still need validation.
 
 ## Resume here
 
-Start with [daylight and LED classification](DAY.md). The next test needs an independent reference under broad light on a diffuse neutral per stream. Check repeatability under a second source and hold out an LED and mixed lighting. Preserve the firmware warmth decision.
+Start with [the comparison against 4.63](FIX.md). Compare the existing lamp path, lamp warmth removed and projected M9 Auto at fixed colour. Keep the experimental native conversion separate. No installer was built.
+
+- [Daylight and LED classification](DAY.md) separated many sources, yet only 7 of 72 unlabelled fits recovered both sensor factors within 3%. Keep illumination detection diagnostic.
 
 - [Flash pairs and flash-free calibration](FLASH.md) compared an optional setup pair with ambient references. No verified physical flash pair was available.
 
@@ -23,6 +25,7 @@ Start with [daylight and LED classification](DAY.md). The next test needs an ind
 Run from the repository root with Python 3.10+ and NumPy.
 
 ```shell
+python research/m9-native-auto/check_fix.py
 python research/m9-native-auto/check_day.py
 python research/m9-native-auto/check_flash.py
 python research/m9-native-auto/check_twin.py
@@ -39,7 +42,7 @@ python research/m9-native-auto/check_isolation.py
 python research/m9-native-auto/check.py
 ```
 
-[Daylight and LED replay](DAY.md#reproduce) · [Flash and ambient replay](FLASH.md#reproduce) · [Two-reference replay](TWIN.md#reproduce) · [Multi-light replay](STABLE.md#reproduce) · [Transform and RAW replay](CHROMA.md#reproduce) · [Scale replay](SCALE.md#reproduce) · [Tungsten replay](WARM.md#reproduce) · [Blue response replay](BLUE.md#decision-and-reproduction) · [Firmware packing replay](ROUND.md#reproduce) · [Starting white replay](START.md#reproduce) · [Relative gains](RELATIVE.md) · [Chart correction](CHART.md) · [White and colour comparison](ISOLATION.md) · [Gain study](TRANSFER.md) · [Earlier replay](REPLAY.md) · [Prior evidence](BACKGROUND.md)
+[Indoor rendering and Java checks](FIX.md#reproduce) · [Daylight and LED replay](DAY.md#reproduce) · [Flash and ambient replay](FLASH.md#reproduce) · [Two-reference replay](TWIN.md#reproduce) · [Multi-light replay](STABLE.md#reproduce) · [Transform and RAW replay](CHROMA.md#reproduce) · [Scale replay](SCALE.md#reproduce) · [Tungsten replay](WARM.md#reproduce) · [Blue response replay](BLUE.md#decision-and-reproduction) · [Firmware packing replay](ROUND.md#reproduce) · [Starting white replay](START.md#reproduce) · [Relative gains](RELATIVE.md) · [Chart correction](CHART.md) · [White and colour comparison](ISOLATION.md) · [Gain study](TRANSFER.md) · [Earlier replay](REPLAY.md) · [Prior evidence](BACKGROUND.md)
 
 ## Context and recovery
 
