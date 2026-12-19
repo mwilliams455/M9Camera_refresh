@@ -2,11 +2,13 @@
 
 **19 December 2026 · Research only · No change to the app**
 
-**A common red and blue scale is repeatable on the best sampled stream.** It leaves room for the M9 no-flash estimator to choose the warmth, but it cannot measure red and blue drift independently. The average lamp grey moved closer to neutral while the average absolute deviation increased. Keep the calibration offline.
+**Reference light identification is the remaining problem.** A native matrix and RAW pair search recovered both channel factors within 3% in 142 of 144 simulations containing A and D65. Only 14 of 144 passed when both lights were absent. On separate phone captures, forcing the proposed split moved all seven lamp greys into the M9 limit. Keep this offline.
 
 ## Resume here
 
-Start with [the multi-light study](STABLE.md). It tests 176 camera records, 16 separate RAW files and 12 sensor models. Only two streams had substantial warm and cool coverage. The next decisive check is a neutral under independently characterised lights, with one source held back for validation.
+Start with [automatic recovery of two white references](TWIN.md). It includes the real RAW holdout, the reconstructed no-flash decision, a four-capture check and exact two-light counterexamples. Next, verify the source spectra independently and hold out a third source.
+
+- [The multi-light study](STABLE.md) tests 176 camera records, 16 separate RAW files and 12 sensor models. Only two streams had substantial warm and cool coverage.
 
 - [The matrix and RAW scene study](CHROMA.md) covers 92 device-mode transforms, ten paired DNGs and equal-RAW counterexamples.
 - [The 21% discrepancy](SCALE.md) traces the main stream's white ratios before rendering. All 82 initial main-camera logs fell below 90% of the smooth-light prediction. Seven telephoto logs from two other calibrations did not. The lamps and scenes are uncontrolled.
@@ -17,6 +19,7 @@ Start with [the multi-light study](STABLE.md). It tests 176 camera records, 16 s
 Run from the repository root with Python 3.10+ and NumPy.
 
 ```shell
+python research/m9-native-auto/check_twin.py
 python research/m9-native-auto/check_stable.py
 python research/m9-native-auto/check_chroma.py
 python research/m9-native-auto/check_scale.py
@@ -30,7 +33,7 @@ python research/m9-native-auto/check_isolation.py
 python research/m9-native-auto/check.py
 ```
 
-[Multi-light replay](STABLE.md#reproduce) · [Transform and RAW replay](CHROMA.md#reproduce) · [Scale replay](SCALE.md#reproduce) · [Tungsten replay](WARM.md#reproduce) · [Blue response replay](BLUE.md#decision-and-reproduction) · [Firmware packing replay](ROUND.md#reproduce) · [Starting white replay](START.md#reproduce) · [Relative gains](RELATIVE.md) · [Chart correction](CHART.md) · [White and colour comparison](ISOLATION.md) · [Gain study](TRANSFER.md) · [Earlier replay](REPLAY.md) · [Prior evidence](BACKGROUND.md)
+[Two-reference replay](TWIN.md#reproduce) · [Multi-light replay](STABLE.md#reproduce) · [Transform and RAW replay](CHROMA.md#reproduce) · [Scale replay](SCALE.md#reproduce) · [Tungsten replay](WARM.md#reproduce) · [Blue response replay](BLUE.md#decision-and-reproduction) · [Firmware packing replay](ROUND.md#reproduce) · [Starting white replay](START.md#reproduce) · [Relative gains](RELATIVE.md) · [Chart correction](CHART.md) · [White and colour comparison](ISOLATION.md) · [Gain study](TRANSFER.md) · [Earlier replay](REPLAY.md) · [Prior evidence](BACKGROUND.md)
 
 ## Context and recovery
 
