@@ -2,12 +2,13 @@
 
 **19 December 2026 · Research only · No change to the app**
 
-**The main stream's neutral ratios differ from the prediction before M9 processing.** A frame-only correction brought seven withheld lamp greys close to the model but failed on other lights. Leave production unchanged.
+**Keep the 21% discrepancy in diagnostics.** A capture-time colour transform and the spread of RAW colours helped in some simulated scenes. They also mistook genuine fluorescent colour for a calibration error in portraits. There is no validated automatic replacement for the historical chart term.
 
 ## Resume here
 
-Read [the 21% discrepancy study](SCALE.md) first. All 82 main-camera logs fell below 90% of their predicted scale. Seven telephoto logs from two other calibrations did not. The lamps and scenes are uncontrolled.
+Read [the matrix and RAW scene study](CHROMA.md) first. It covers 92 device-mode transforms across four calibrations, ten paired DNGs, the earlier indoor replay and controlled tests with identical white and even identical colour readings. The next useful physical test holds the materials fixed while changing between independently characterised lights.
 
+- [The 21% discrepancy](SCALE.md) traces the main stream's white ratios before rendering. All 82 initial main-camera logs fell below 90% of the smooth-light prediction. Seven telephoto logs from two other calibrations did not. The lamps and scenes are uncontrolled.
 - Under a simulated continuous lamp and a fluorescent light the same sensor can report identical whites yet need opposite decisions about correction. A single neutral under an independently known source helped in simulation. Test a second source before assuming a constant per-stream scale.
 - [Tungsten response](WARM.md) explains why previous LED weighting overcorrected blue. [Blue response at fixed white](BLUE.md) isolates the channel movement. [Firmware packing](ROUND.md) verifies the arithmetic. [Starting white](START.md) separates scene estimation and projection.
 - No app default, build, firmware, sensor setting or historical chart correction changed.
@@ -15,6 +16,7 @@ Read [the 21% discrepancy study](SCALE.md) first. All 82 main-camera logs fell b
 Run from the repository root with Python 3.10+ and NumPy.
 
 ```shell
+python research/m9-native-auto/check_chroma.py
 python research/m9-native-auto/check_scale.py
 python research/m9-native-auto/check_warm.py
 python research/m9-native-auto/check_blue.py
@@ -26,7 +28,7 @@ python research/m9-native-auto/check_isolation.py
 python research/m9-native-auto/check.py
 ```
 
-[Scale replay](SCALE.md#reproduce) · [Tungsten replay](WARM.md#reproduce) · [Blue response replay](BLUE.md#decision-and-reproduction) · [Firmware packing replay](ROUND.md#reproduce) · [Starting white replay](START.md#reproduce) · [Relative gains](RELATIVE.md) · [Chart correction](CHART.md) · [White and colour comparison](ISOLATION.md) · [Gain study](TRANSFER.md) · [Earlier replay](REPLAY.md) · [Prior evidence](BACKGROUND.md)
+[Transform and RAW replay](CHROMA.md#reproduce) · [Scale replay](SCALE.md#reproduce) · [Tungsten replay](WARM.md#reproduce) · [Blue response replay](BLUE.md#decision-and-reproduction) · [Firmware packing replay](ROUND.md#reproduce) · [Starting white replay](START.md#reproduce) · [Relative gains](RELATIVE.md) · [Chart correction](CHART.md) · [White and colour comparison](ISOLATION.md) · [Gain study](TRANSFER.md) · [Earlier replay](REPLAY.md) · [Prior evidence](BACKGROUND.md)
 
 ## Context and recovery
 
