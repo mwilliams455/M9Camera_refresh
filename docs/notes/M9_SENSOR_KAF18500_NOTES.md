@@ -377,3 +377,61 @@ about 63% of the warmth (greys about a* +2.8, b* +6.3). That is warmer than the 
 "middle panel" preview (about b* +3.3) the user preferred; the amount now comes from the M9
 data rather than a guess. Shade is left to the phone's white, and orange is not turned.
 
+
+## Chart correction refitted at Standard saturation (19 December 2026)
+
+Question: the shipped correction (H in `M9DataSheetColour416.CORRECTION`) was fitted with the app
+at Medium high saturation against the ePhotozine tungsten JPEG, whose camera settings are
+unknown. If that JPEG was taken at Standard, H might partly stand in for the difference between
+the two saturation levels.
+
+Method: the 4.65 M9 colour core on the Linux host (the golden-render natives), with the
+data-sheet colour, Golden browns and Oranges off, the tungsten guard off, Standard contrast and
+no falloff. The input is a simulated ColorChecker (BabelColor average) under CIE A as the shipped
+data-sheet matrices (K_A, K_D65) record it, i.e. an idealised phone. The real chart's greys were
+re-matched (white, exposure, flare) at each saturation level. The correction was fitted to the 11
+unclipped colour patches by Gauss-Newton with a rendered step-size search, every step rendered,
+with leave-one-out refits for the held-out scores. Control: the same fit at Medium high.
+
+Tungsten chart (ePhotozine), median ΔE76 over the 11 unclipped colour patches:
+
+| App saturation | Correction | Fitted | Held out | Colour strength app/real |
+|---|---|---|---|---|
+| Medium high | shipped H | 4.72 | – | 1.05 |
+| Medium high | refitted (control) | 4.21 | 5.14 | 1.03 |
+| Standard | shipped H | 7.80 | – | 0.83 |
+| Standard | refitted at Standard | 4.48 | 5.13 | 1.02 |
+
+The Standard refit's rows are [1.278 −0.288 0.009], [−0.083 1.130 −0.047], [−0.007 0.063 0.944]:
+about 28% more red relative to green, as the December data-sheet-curve refit found (25%). On
+this chart the two routes tie.
+
+Independent check: the LeicaRumors daylight chart, which neither fit used, simulated under D50
+and D65 with its greys re-matched (grey ΔE76 0.8-1.0). Median ΔE76 over all 18 colours:
+
+| App saturation | Correction | D50 | D65 | Colour strength app/real |
+|---|---|---|---|---|
+| Standard | shipped H | 7.90 | 7.41 | 0.93-0.94 |
+| Standard | none | 8.07 | 8.76 | 1.06 |
+| Standard | Medium high refit | 8.57 | 8.30 | 0.93-0.95 |
+| Standard | Standard refit | 11.91 | 14.57 | 1.14-1.16 |
+| Medium high | shipped H | 11.59 | 11.71 | 1.14-1.15 |
+| Medium high | Medium high refit | 12.98 | 13.11 | 1.16-1.17 |
+
+- The Standard refit is the worst option on the daylight chart: skin and reds come out far too
+  strong (D65: dark skin C* 22.8 against 16.6, light skin 19.0 against 12.1, moderate red 58.8
+  against 43.8).
+- The shipped H at Standard is the closest to the daylight chart. Medium high is about 15% more
+  colourful than that photo, while it matches the tungsten chart.
+- The two real charts disagree on overall colour strength: the tungsten JPEG is stronger than the
+  simulation, the daylight JPEG weaker. Both have unknown settings, and the daylight one may be a
+  Lightroom conversion, so neither settles which saturation level a real M9 Standard JPEG matches.
+- Dark skin stays too red on both charts whichever correction is used (daylight: hue 45° against
+  65°); that is what Golden browns addresses, and it was off here.
+
+Result: no evidence that H stands in for a saturation difference that a Standard refit would
+fix. The Standard refit fits the chart it was made from and fails on the independent one, so the
+shipped correction stays. Nothing in the app was changed.
+
+Limits: two published JPEGs of unknown settings; an idealised phone, so the phone's own colour
+errors are not included; simulated chart spectra and illuminants.
