@@ -2,11 +2,13 @@
 
 **19 December 2026 · Research only · No change to the app**
 
-**Reference light identification is the remaining problem.** A native matrix and RAW pair search recovered both channel factors within 3% in 142 of 144 simulations containing A and D65. Only 14 of 144 passed when both lights were absent. On separate phone captures, forcing the proposed split moved all seven lamp greys into the M9 limit. Keep this offline.
+**Normal photos can remain flash off.** A setup pair isolates reflected LED light. Only 33 of 108 simulated sensor and LED combinations recovered both channel factors within 3% from the exact spectrum and native calibration. A neutral under independently characterised broad daylight worked better in the models. Keep the correction experimental.
 
 ## Resume here
 
-Start with [automatic recovery of two white references](TWIN.md). It includes the real RAW holdout, the reconstructed no-flash decision, a four-capture check and exact two-light counterexamples. Next, verify the source spectra independently and hold out a third source.
+Start with [flash pairs and flash-free calibration](FLASH.md). No verified physical flash pair was available. The proposed next measurement is a diffuse neutral under a characterised broad source per stream, then a separate warm source and LED to test transfer without refitting.
+
+- [The two-white search](TWIN.md) recovered both factors within 3% in 142 of 144 simulations containing A and D65. Only 14 of 144 passed when both lights were absent. Forcing the proposed split moved all seven lamp greys into the M9 limit.
 
 - [The multi-light study](STABLE.md) tests 176 camera records, 16 separate RAW files and 12 sensor models. Only two streams had substantial warm and cool coverage.
 
@@ -19,6 +21,7 @@ Start with [automatic recovery of two white references](TWIN.md). It includes th
 Run from the repository root with Python 3.10+ and NumPy.
 
 ```shell
+python research/m9-native-auto/check_flash.py
 python research/m9-native-auto/check_twin.py
 python research/m9-native-auto/check_stable.py
 python research/m9-native-auto/check_chroma.py
@@ -33,7 +36,7 @@ python research/m9-native-auto/check_isolation.py
 python research/m9-native-auto/check.py
 ```
 
-[Two-reference replay](TWIN.md#reproduce) · [Multi-light replay](STABLE.md#reproduce) · [Transform and RAW replay](CHROMA.md#reproduce) · [Scale replay](SCALE.md#reproduce) · [Tungsten replay](WARM.md#reproduce) · [Blue response replay](BLUE.md#decision-and-reproduction) · [Firmware packing replay](ROUND.md#reproduce) · [Starting white replay](START.md#reproduce) · [Relative gains](RELATIVE.md) · [Chart correction](CHART.md) · [White and colour comparison](ISOLATION.md) · [Gain study](TRANSFER.md) · [Earlier replay](REPLAY.md) · [Prior evidence](BACKGROUND.md)
+[Flash and ambient replay](FLASH.md#reproduce) · [Two-reference replay](TWIN.md#reproduce) · [Multi-light replay](STABLE.md#reproduce) · [Transform and RAW replay](CHROMA.md#reproduce) · [Scale replay](SCALE.md#reproduce) · [Tungsten replay](WARM.md#reproduce) · [Blue response replay](BLUE.md#decision-and-reproduction) · [Firmware packing replay](ROUND.md#reproduce) · [Starting white replay](START.md#reproduce) · [Relative gains](RELATIVE.md) · [Chart correction](CHART.md) · [White and colour comparison](ISOLATION.md) · [Gain study](TRANSFER.md) · [Earlier replay](REPLAY.md) · [Prior evidence](BACKGROUND.md)
 
 ## Context and recovery
 
