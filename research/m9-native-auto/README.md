@@ -6,9 +6,14 @@ Can each physical RAW camera supply a better input to the M9 no-flash white esti
 
 ## Resume here
 
-Read [the latest results](FINDINGS.md) first. In the 20-frame forced replay, the step that maps the virtual M9 white back to the phone had the largest effect in nine of 11 skin samples, including all three lamp cases. Holding the downstream matrix fixed left the same count. Requiring support from coloured blocks eliminated the three original peer LED errors but also eliminated the good mixture decision. The rule made no changes in 2,310 peer trials.
+Start with [the gain and classification results](TRANSFER.md). The [previous investigation](FINDINGS.md) isolated the inverse projection as the largest skin term in nine of 11 frames. The incremental-gain experiment is now complete. Rewriting the same inverse around the original neutral gives identical gains. Changing where those gains are applied can change both skin and grey.
 
-**Next experiment** — Separate starting-white drift from the incremental gain chosen by Auto. Keep the original starting phone white fixed and compare the relative change in virtual M9 space with the corresponding change in phone space. Start with identity and round-trip controls. See [the experiment design](FINDINGS.md#next-discriminating-experiment). Preserve the production scene selector, sRGB, skin settings and Tungsten Guard preference. No APK was built.
+- Changing the projected white fixed the D55 greys. Changing the balanced colour response fixed the yellow. The white change introduced 810 grey errors on three other models under LED-V2.
+- Keeping the starting white and revising the colour response reduced mean simulated skin error from 6.26 to 3.89. The same method raised mean chart colour error on all seven other models.
+- Preserving the original Auto decision and matching its gain to the rendering matrix improved mean neutral error on all seven models. Colour improved on five. Keep this as an offline comparison.
+- The 20 phone grids cover one calibration. The earlier 4.63 scene selector gave the firmware path zero weight on all 20. These forced runs cannot establish what caused a particular saved JPEG.
+
+**Next step** — [Test the original decision with the renderer's own matrix](TRANSFER.md#next-experiment) under the real selector, then compare identical surfaces under separate lamps. Keep sRGB, skin controls, the scene selector and the existing Tungsten Guard preference unchanged. No APK was built.
 
 From the repository root with Python and NumPy installed, run
 
@@ -16,7 +21,7 @@ From the repository root with Python and NumPy installed, run
 python research/m9-native-auto/check.py
 ```
 
-[Replay guide and data definitions](REPLAY.md) · [Prior evidence](BACKGROUND.md) · [Latest measurements](evidence/support.csv) · [Skin and grey results](evidence/region_summary.csv)
+[Replay guide and data definitions](REPLAY.md) · [Prior evidence](BACKGROUND.md) · [Class split](evidence/split_classes.csv) · [Skin and grey results](evidence/transfer_regions.csv) · [Simulated skin](evidence/skin_transfer.csv)
 
 ## Context and recovery
 

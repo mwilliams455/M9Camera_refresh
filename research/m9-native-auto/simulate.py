@@ -102,7 +102,7 @@ def score(info, expected, n, u):
                 newX=choice['end'][0], newY=choice['end'][1], refX=end[0], refY=end[1])
 
 
-def simulate():
+def simulate(observe=None):
     prior, fresh = np.random.default_rng(1216), np.random.default_rng(19464)
     records = []
     for bank, model, lamp, cm, n, u, x, y, ax, ay in sources():
@@ -111,7 +111,11 @@ def simulate():
         for layout, variant, a, b in layouts(x, y, ax, ay, prior, fresh):
             info, rule = audit(prepared, a * n)
             # Reference enters only here, after the rule made its decision.
-            result = score(info, evaluate(b * u), n, u)
+            reference = evaluate(b * u)
+            result = score(info, reference, n, u)
+            if observe is not None:
+                observe(bank, model, lamp, layout, variant, n, u, x, y,
+                        info, rule, target(*reference[1]), a*n)
             records.append(dict(bank=bank, layout=layout, variant=variant, model=model,
                                 lamp=lamp, **rule, **result))
     return records

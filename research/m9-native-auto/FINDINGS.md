@@ -66,6 +66,8 @@ When surface identities may change, a stronger counterexample is possible. Use e
 
 ## Next discriminating experiment
 
+The incremental gain experiment is [complete](TRANSFER.md). The physical comparison still needs matched captures.
+
 Keep the original production route untouched. Use the same forced scene and anchor the original starting phone white. Compare the incremental M9 gain change in virtual M9 space against the equivalent relative change mapped back into the phone channels. Include an identity test with identical starting and ending virtual whites, a round trip for a neutral, then each sampled colour. Hold the colour matrix fixed first and then allow its usual lookup. Separate movement of the starting neutral from movement due to Auto. Reject any method whose apparent advantage disappears with a different source model, lamp or palette.
 
 For a physical check, use the same grey, blue and yellow surfaces in fixed positions under daylight, a warm LED and an incandescent source. Include a stationary skin sample. Compare measured white and Auto on a physical M9 with the phone's native RAW grid. Repeat with yellow covered. Record which app white path actually ran. Do not train on the final lamp or second physical stream.

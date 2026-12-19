@@ -32,10 +32,13 @@ def main():
     if not __debug__:
         raise SystemExit("Run without -O.")
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument('--quick', action='store_true', help='Skip the full 4,160-scene benchmark')
+    cli.add_argument('--quick', action='store_true', help='Skip the 4,160 scenes and 1,664 perturbations')
     cli.add_argument('--archive', type=Path, help='Optional extracted M9_Native_Auto_Tests folder')
     cli.add_argument('--firmware', type=Path, help='Existing local 1.216 image for optional colour scoring')
+    cli.add_argument('--gain-archive', type=Path, help='Optional extracted M9_Gain_Order_Tests folder')
     args = cli.parse_args()
+    if args.gain_archive and not args.firmware:
+        cli.error('--gain-archive also requires --archive and --firmware')
     if args.firmware and not args.archive:
         cli.error('--firmware also requires --archive')
     env = dict(os.environ, OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1', PYTHONDONTWRITEBYTECODE='1')
@@ -46,14 +49,17 @@ def main():
     integrity()
     run('matched.py')
     run('pairs.py')
+    run('split_classes.py')
     if args.archive:
         run('private_replay.py', args.archive)
+    local = ['--archive', args.archive, '--firmware', args.firmware] if args.firmware else []
+    run('effects.py', *local)
     if args.firmware:
-        run('effects.py', '--archive', args.archive, '--firmware', args.firmware)
-    else:
-        run('effects.py')
-    if not args.quick:
-        run('simulate.py')
+        run('return_regions.py', *local)
+    if args.gain_archive:
+        run('body_transfer.py', *local, '--gain-archive', args.gain_archive)
+        run('skin_transfer.py', '--gain-archive', args.gain_archive, '--firmware', args.firmware)
+    run('return_bench.py', *(['--quick'] if args.quick else local))
     print("Requested checks passed.")
 
 
