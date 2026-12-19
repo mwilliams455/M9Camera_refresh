@@ -32,6 +32,24 @@ def check():
     assert counts('repeat','portrait','trim')==(63,11,15,0)
     assert counts('warmLED','portrait','trim')[0]==1
     assert counts('broad','portrait','trim')[0]==113
+    regions = index(read('locus_regions'),'area grid white')
+    starts = index(read('locus_starts'),'method trim')
+    assert len(regions)==16 and len(starts)==8
+    for mode,counts in [('full',[0,2,6,4]),('hidden',[0,2,5,5])]:
+        for name,n in zip(('reported','dense','broad','auto'),counts):
+            x = regions['grey',mode,name]
+            y = regions['card',mode,name]
+            assert int(x['n'])==7 and int(x['within'])==n
+            assert int(y['n'])==1 and int(y['within'])==0
+            close(y['worst'],max(abs(float(y['r'])),abs(float(y['b']))))
+            if name=='broad':
+                close(x['worst'],regions['grey',mode,'reported']['worst'])
+    for (name,trim),r in starts.items():
+        assert int(r['passFit'])==0 and float(r['loss'])>.010
+        if name=='supported':
+            study = next(t for t in fits if t['method']=='supported'+('Trim' if int(trim) else 'Full'))
+            for k in ('n','dates','loss','span','left','red','blue'):
+                close(r[k],study[k])
     results = index(raw,'area method')
     old = index(read('day_raw'),'area method mode')
     for area in {r['area'] for r in raw}:
@@ -67,7 +85,7 @@ def check():
             assert np.allclose(moved[0]/clean[0],np.exp(shift),rtol=0,atol=1.e-9)
             assert moved[3:]==clean[3:]
             assert moved[5]==(8 if trim else -1)
-    print('Verified 230 rows, disjoint replay controls and 200 channel translation trials')
+    print('Verified 254 rows, disjoint replay controls and 200 channel translation trials')
 
 
 if __name__=='__main__':

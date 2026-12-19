@@ -32,6 +32,36 @@ We froze each estimate and deliberately tested it on 16 separate earlier main-st
 
 Positive CIELAB b* points towards yellow. The candidate greys and the webcam card are uncertified. Lamp skin samples are hands or forearms. These movement measurements cannot define a physical Leica M9 target. The best fit by loss still failed with 0.025 RMS and 0.123 log span. Its estimated divisors changed by at most 0.0253 log units when omitting one date. A stable estimate can still be biased. The independent colour packing cross-check recorded zero discrepancies across 2,206,720 pixels.
 
+## Does a better starting white also rescue permanent calibration?
+
+[Starting-white test](locus_field.py) · [Measured RAW ratios](evidence/locus_regions.csv) · [Pooled offsets](evidence/locus_starts.csv)
+
+The 4.66 single-frame method compares candidate neutrals with the reported phone white and can retain the original estimate. The sensor calibration trial above uses the densest RAW colour cluster without that anchor. We tested both against the original seven candidate grey regions and the light patch on the webcam card. The error here is the larger absolute percentage difference in R/G or B/G relative to the measured patch. It is measured before JPEG processing.
+
+| White | Within 3% on both channels, seven greys | With measured regions hidden | Full-grid median error | Worst error |
+|---|---:|---:|---:|---:|
+| Phone report | 0 | 0 | 19.90% | 24.68% |
+| Dense RAW cluster | 2 | 2 | 3.08% | 8.89% |
+| Broad starting white | 6 | 5 | 1.94% | 24.68% |
+| Returned M9 Auto white | 4 | 5 | 2.99% | 6.90% |
+
+The broad choice retained the phone white in the worst case. The Auto step reduced that error substantially. A near-neutral start and deliberate warmth at the output can coexist. On the separate webcam patch, broad started at +7.30% red and −5.16% blue. The full Auto result was −10.09% red and +10.58% blue. A webcam card with no reference values cannot establish how far an actual M9 would move the white.
+
+We then substituted DNG AsShotNeutral, the broad estimate anchored on that tag, and just the 16 frames where it moved, into the 51-file calibration study. AsShotNeutral is an imperfect proxy for the camera report because the recorded profile and selected WB can matter. None of these six fits, with and without trimming, passed the loss check. The two supported-cluster controls reproduced the earlier values. Do not store per-frame white balance as a permanent correction.
+
+### What to look for in the three files
+
+The closest offline guide is the [full grid, app look, zero exposure offset](evidence/fix_raw.csv) using the [original replay](FIX.md). We selected current/current for A, forced/current for B and forced/removeH for C. For these scored frames the proposed white passed the validity check. These are region replays of archived decisions at matched settings. They are not photographs from the 4.66 device build.
+
+| Measurement | A | B | C |
+|---|---:|---:|---:|
+| Mean grey chroma, seven indoor samples | 11.37 | 1.41 | 1.50 |
+| Mean lamp skin hue, three samples | 49.90° | 35.40° | 42.30° |
+| Mean window skin hue, two samples | 55.59° | 56.28° | 64.56° |
+| Webcam light patch b* | +6.49 | +6.20 | +7.39 |
+
+In this archive, look for lower grey cast from A to B and a move towards yellow in skin from B to C, even if the grey patches are close. Neither direction establishes the correct target. Use a same-light M9 reference where possible.
+
 ## Simulation with known shifts
 
 [Solver](locus_fit.py) · [Evaluation](locus_test.py) · [Results by sensor group](evidence/locus_series.csv)
@@ -68,5 +98,6 @@ Use the [daylight inputs](DAY.md#reproduce) and the same shell variables, includ
 python check_locus.py
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 python locus_test.py --spectra "$SPECTRA" --lights "$LIGHTS"
+python locus_field.py "${study[@]}" --archive "$AUTO" --skin-archive "$SKIN"
 python locus_raw.py "${study[@]}" --archive "$AUTO" --skin-archive "$SKIN" --replay "$REPLAY" --firmware "$FW"
 ```
