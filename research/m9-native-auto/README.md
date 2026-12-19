@@ -6,6 +6,8 @@
 
 ## Resume here
 
+[What validation would justify removing the historical chart correction?](VALIDATION.md) The same RAW comparison moved all 11 skin regions towards yellow at three exposures. Simulated LEDs and smooth sources can give opposite answers at matched white. Keep H for now and test it separately from the independent red and blue calibration.
+
 Start with [the comparison against 4.63](FIX.md). Compare the existing lamp path, lamp warmth removed and projected M9 Auto at fixed colour. Keep the experimental native conversion separate. No installer was built.
 
 - [Daylight and LED classification](DAY.md) separated many sources, yet only 7 of 72 unlabelled fits recovered both sensor factors within 3%. Keep illumination detection diagnostic.
