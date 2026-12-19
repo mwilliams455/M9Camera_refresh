@@ -2,19 +2,20 @@
 
 **19 December 2026 · Research only · No change to the app**
 
-**A sensor-derived blue row recovers part of the skin hue shift without the historical chart term.** Keep this in diagnostics. A warm-light regression on the peer models and the absence of a physical M9 reference remain open.
+**The previous blue response gave a warm LED template too much weight under simulated tungsten.** Both native matrices help correct it. The latest correction stayed inactive on all 16 real files. Keep it in diagnostics.
 
 ## Resume here
 
-Read [the fixed-white blue response investigation](BLUE.md) first. No renderer, selector, APK or app default changed.
+Start with [the tungsten results and next test](WARM.md). The new experiment changes the colour transform with white balance frozen. Production, including its historical chart correction H, is unchanged.
 
-- With the final M9 Auto gains frozen, use the reported RAW neutral to select the blue-minus-green response. Holding red and green fixed reduced yellow in all 11 phone skin regions by 1.09° on average. The overall shift from dropping H had been 2.44°. Rebuilding red and green from native calibration as well moved only seven of 11 in that direction.
-- Against the nominal target under 23 held-out lights, the blue-only correction lowered skin and colour errors in both model groups on average. Ten extra warm spectra exposed a peer regression. Compare the three [locked-white variants under matched lighting](BLUE.md#decision-and-reproduction) before changing production.
-- The [firmware rounding study](ROUND.md) confirmed that the paired C++ arithmetic already matches the firmware. The [starting white investigation](START.md) explains the separate white projection.
+- At 2350, 2500 and 2700 K the two-matrix reconstruction with a bounded blue adjustment reduced mean skin error from 1.74 to 0.84 across seven comparison models. All 21 cases also improved on the other colours relative to the same reconstruction with the previous lighting model. A second set improved skin in 27 of 28 cases below 2856 K.
+- A different spectrum producing the same RAW white worsened skin on all seven models. The original phone greys also depart substantially from the predicted curve. Check the relative scale of red and blue versus green on real streams before relaxing the rejection rule.
+- [Blue response at fixed white](BLUE.md) isolates the blue contribution and the earlier phone hue changes. [Firmware packing](ROUND.md) verifies the arithmetic. [Starting white](START.md) separates scene estimation and the projection into the virtual M9.
 
 Run from the repository root with Python 3.10+ and NumPy.
 
 ```shell
+python research/m9-native-auto/check_warm.py
 python research/m9-native-auto/check_blue.py
 python research/m9-native-auto/check_round.py
 python research/m9-native-auto/check_start.py
@@ -24,7 +25,7 @@ python research/m9-native-auto/check_isolation.py
 python research/m9-native-auto/check.py
 ```
 
-[Blue response replay](BLUE.md#decision-and-reproduction) · [Firmware packing replay](ROUND.md#reproduce) · [Starting white replay](START.md#reproduce) · [Relative gains](RELATIVE.md) · [Chart correction](CHART.md) · [White and colour comparison](ISOLATION.md) · [Gain study](TRANSFER.md) · [Earlier replay](REPLAY.md) · [Prior evidence](BACKGROUND.md)
+[Tungsten replay](WARM.md#reproduce) · [Blue response replay](BLUE.md#decision-and-reproduction) · [Firmware packing replay](ROUND.md#reproduce) · [Starting white replay](START.md#reproduce) · [Relative gains](RELATIVE.md) · [Chart correction](CHART.md) · [White and colour comparison](ISOLATION.md) · [Gain study](TRANSFER.md) · [Earlier replay](REPLAY.md) · [Prior evidence](BACKGROUND.md)
 
 ## Context and recovery
 
