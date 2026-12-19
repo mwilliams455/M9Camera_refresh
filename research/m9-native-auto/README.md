@@ -2,19 +2,20 @@
 
 **19 December 2026 · Research only · No change to the app**
 
-A single RAW scene plus the active sensor's native A/D65 calibration can substantially improve the estimated starting white. The main risk is misreading a genuine subject or lamp colour as calibration error.
+**The native paired chroma conversion already matches the M9 1.216 firmware.** Keep that arithmetic and retain the historical chart correction provisionally. The improved white projection remains an offline experiment.
 
 ## Resume here
 
-Read [the starting white investigation](START.md) first. This is an offline test. Keep the current app defaults while comparing three separate effects.
+Read [the firmware rounding test and decision](ROUND.md) first, then [the starting white investigation](START.md). No release, APK or app setting changed.
 
-- With all measured skin and grey blocks withheld, mean source ratio discrepancy to the seven candidate greys fell from 20.10% to 5.37%. Correcting only the projected M9 starting white accounted for most of the change in forced Auto.
-- With white locked to the sampled grey, removing the remaining historical chart term reduced blue disproportionately. Skin moved 2.26° towards yellow. A separate integer chroma effect was visible in the paired RAW test.
-- The nearest projection changes the chart result on the simulated models. Removal now improves average Auto skin error, but still hurts the main calibration under an exact measured neutral without Auto. [Compare measured and Auto pairs under the same lights](START.md#how-to-resume) before changing H or the rounding arithmetic.
+- The translated full-colour routine and compiled native arithmetic agreed for all 133,432,831 RGB8 pair sums. Both chroma channels round down.
+- With the improved projection, dropping the chart term moved all 11 phone skin regions towards yellow. The mean shift was +2.438° before packing and +2.442° after packing. The seven candidate greys changed by only +0.035 b* on average.
+- Auto simulations favoured removal under one reference white. Giving both sides the exact same gain hurt main-camera skin when the chart term was removed. The [next measurement](ROUND.md#decision-and-next-measurement) is a physical M9 comparison with measured white and Auto under matched lighting.
 
 Run from the repository root with Python 3.10+ and NumPy.
 
 ```shell
+python research/m9-native-auto/check_round.py
 python research/m9-native-auto/check_start.py
 python research/m9-native-auto/check_relative.py
 python research/m9-native-auto/check_chart.py
@@ -22,7 +23,7 @@ python research/m9-native-auto/check_isolation.py
 python research/m9-native-auto/check.py
 ```
 
-[Starting white replay](START.md#reproduce) · [Relative gains](RELATIVE.md) · [Chart correction](CHART.md) · [White and colour comparison](ISOLATION.md) · [Gain study](TRANSFER.md) · [Earlier replay](REPLAY.md) · [Prior evidence](BACKGROUND.md)
+[Firmware packing replay](ROUND.md#reproduce) · [Starting white replay](START.md#reproduce) · [Relative gains](RELATIVE.md) · [Chart correction](CHART.md) · [White and colour comparison](ISOLATION.md) · [Gain study](TRANSFER.md) · [Earlier replay](REPLAY.md) · [Prior evidence](BACKGROUND.md)
 
 ## Context and recovery
 
