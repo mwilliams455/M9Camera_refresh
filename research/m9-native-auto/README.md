@@ -2,26 +2,27 @@
 
 **19 December 2026 · Research only · No change to the app**
 
-Can each physical RAW camera supply a better input to the M9 no-flash estimator without an Adobe profile, a phone-specific fit or a fixed warmth adjustment? Native calibration estimates part of the relative gain. The result depends on the starting neutral, the scene and how we model the M9.
+A single RAW scene plus the active sensor's native A/D65 calibration can substantially improve the estimated starting white. The main risk is misreading a genuine subject or lamp colour as calibration error.
 
 ## Resume here
 
-Read [the relative white balance experiment](RELATIVE.md) first. Keep the remaining historical chart correction and current Auto path provisionally. The new estimator and changes to gain placement are offline experiments.
+Read [the starting white investigation](START.md) first. This is an offline test. Keep the current app defaults while comparing three separate effects.
 
-- All seven lamp captures recorded Android Auto. Deliberately applying Sunlight made the greys much yellower. Balancing from a candidate grey removed most of the yellow on grey, yet dropping the correction still shifted all three lamp skin regions towards yellow.
-- Mean relative gain error fell on the 23-light comparison and rose on the older 2,310-scene set. Even with the exact simulated gain, removing the correction helped skin on the seven other models and hurt it on the main calibration.
-- [Measure the physical M9 change](RELATIVE.md#next-physical-comparison) between a measured neutral and Auto alongside two phone sensors. Keep the scene selector separate from forced firmware Auto. No images, logs or firmware are needed for the public checks.
+- With all measured skin and grey blocks withheld, mean source ratio discrepancy to the seven candidate greys fell from 20.10% to 5.37%. Correcting only the projected M9 starting white accounted for most of the change in forced Auto.
+- With white locked to the sampled grey, removing the remaining historical chart term reduced blue disproportionately. Skin moved 2.26° towards yellow. A separate integer chroma effect was visible in the paired RAW test.
+- The nearest projection changes the chart result on the simulated models. Removal now improves average Auto skin error, but still hurts the main calibration under an exact measured neutral without Auto. [Compare measured and Auto pairs under the same lights](START.md#how-to-resume) before changing H or the rounding arithmetic.
 
 Run from the repository root with Python 3.10+ and NumPy.
 
 ```shell
+python research/m9-native-auto/check_start.py
 python research/m9-native-auto/check_relative.py
 python research/m9-native-auto/check_chart.py
 python research/m9-native-auto/check_isolation.py
 python research/m9-native-auto/check.py
 ```
 
-[Relative replay](RELATIVE.md#reproduce) · [Chart correction](CHART.md) · [White and colour comparison](ISOLATION.md) · [Gain study](TRANSFER.md) · [Earlier replay](REPLAY.md) · [Prior evidence](BACKGROUND.md)
+[Starting white replay](START.md#reproduce) · [Relative gains](RELATIVE.md) · [Chart correction](CHART.md) · [White and colour comparison](ISOLATION.md) · [Gain study](TRANSFER.md) · [Earlier replay](REPLAY.md) · [Prior evidence](BACKGROUND.md)
 
 ## Context and recovery
 
