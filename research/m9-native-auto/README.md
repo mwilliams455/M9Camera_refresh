@@ -6,23 +6,21 @@ Can each physical RAW camera supply a better input to the M9 no-flash white esti
 
 ## Resume here
 
-Read [the controlled white and colour comparison](ISOLATION.md) first. It supersedes the cross-sensor interpretation of [the previous gain study](TRANSFER.md). The earlier skin and peer results used different surfaces, targets and output matrices.
+Read [the chart correction test](CHART.md) first. The improved four-light conversion still contains one third of the historical correction. We tested removing exactly that part, holding the white decision fixed.
 
-- At a fixed starting white, changing class assignments accounted for +0.432 of the +0.533 earlier peer error. At 3500 K a repeated patch moved into class 13 on one sensor and out of it on another.
-- Replaying the same white decisions without the app's old chart adjustment reversed the original skin result. Check the estimator and colour conversion separately.
-- In mixed scenes with identical materials, revising only the colour response into Auto reduced mean skin, chart and grey error on all seven other models. It still worsened the earlier palette. Keep it diagnostic.
-- In the 4.63 replay the firmware path had zero selector weight on all 20 phone grids. Treat the forced measurements separately from actual output.
+- Keep the current default pending paired physical M9 measurements. Removing the correction shifted all 11 phone skin samples towards yellow. These are directional changes only.
+- With the main simulated Auto path, removal improved mean chart error on all seven other sensor models. Mean skin error rose on six. Three fluorescent cases accounted for most of the loss.
+- The [starting white and gain experiment](CHART.md#which-part-of-white-balance-matters) separates the reference Auto decision from the change relative to the starting white. Recovering that change from native inputs is the next question. Keep the physical selector separate from forced firmware Auto.
 
-**Next step** — [Capture the same physical surfaces under controlled light](ISOLATION.md#phone-samples-and-next-decision). Preserve the original white and inverse. Compare the input-only change against the original and log the actual branch, class transitions and area weights. Preserve sRGB, the existing Tungsten Guard preference and the current skin controls. No app code changed.
-
-From the repository root with Python and NumPy installed, run
+Run the public checks from the repository root. The first command needs only Python 3.10+. The others also need NumPy.
 
 ```shell
+python research/m9-native-auto/check_chart.py
 python research/m9-native-auto/check_isolation.py
 python research/m9-native-auto/check.py
 ```
 
-[New test inputs and full commands](ISOLATION.md#reproduce-the-tests) · [Earlier replay guide](REPLAY.md) · [Prior evidence](BACKGROUND.md) · [New matched results](evidence/common_results.csv) · [Sample shifts](evidence/region_controls.csv)
+[Chart replay instructions](CHART.md#reproduce) · [Controlled white and colour comparison](ISOLATION.md) · [Gain study](TRANSFER.md) · [Earlier replay](REPLAY.md) · [Prior evidence](BACKGROUND.md)
 
 ## Context and recovery
 
