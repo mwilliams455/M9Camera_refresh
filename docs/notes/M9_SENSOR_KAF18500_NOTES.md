@@ -465,8 +465,9 @@ The M9 processing itself reproduces real M9 JPEGs from real M9 DNGs (ΔE 0.44 on
 the data-sheet model without H gives yellows close to the real M9. The loss comes from H. Its blue
 row (0.076 R + 0.107 G + 0.817 B) puts about a fifth of red and green into blue, and yellow's
 saturation is its lack of blue. H was fitted on the 11 unclipped tungsten patches only, so no
-yellow or orange patch constrained it. Orange-yellow, yellow-green and orange lose 6-24 chroma
-units to H in the same way; in daylight H also turns dark skin 13-14° and orange 7-8° towards red.
+yellow or orange patch constrained it. H takes 10-23 chroma units from yellow, and 3-20 from
+orange-yellow, yellow-green and orange; in daylight it also turns dark skin 11-13° and orange 8°
+towards red.
 
 **One correction fitted on both charts.** Gauss-Newton fit at Standard, rendered each round:
 tungsten 11 unclipped patches in full, tungsten 7 clipped patches as chroma lower bounds only,
@@ -481,7 +482,7 @@ linearised leave-one-out in brackets:
 | Shipped H | 7.85 | 7.46 | 7.57 | −17 / −18 / −12 |
 | Joint fit | 7.94 (8.14) | 4.72 (5.11) | 5.23 (5.25) | −8 / −1 / +4 |
 
-- Daylight improves by about 2.3-2.7 ΔE, held out; yellows, orange-yellow and orange come back to
+- Daylight improves by about 2.3 ΔE, held out; yellows, orange-yellow and orange come back to
   within 1-4 chroma units of the daylight chart, and blues lose most of H's shortfall.
 - Tungsten is level overall, but light skin turns back to +12° (H: +6°) and orange to +8° (H: +1°).
   Yellows stay at least 8 units short of the clipped tungsten values, as with no correction.
