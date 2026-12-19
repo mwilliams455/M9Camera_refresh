@@ -1,8 +1,8 @@
 # M9 Auto white balance research
 
-**19 December 2026 · Research branch · 4.66 app test on a separate branch**
+**19 December 2026 · Research branch · 4.66 device results**
 
-**Test indoor white balance first.** Two white-only alternatives reduced mean grey chroma by about 88% across seven lamp examples. Desktop Java reproduced all 20 full-frame white decisions. Skin, the webcam card and a second physical camera still need validation.
+**[Read the 4.66 field test first](FIELD466.md).** All 18 same-RAW comparisons were usable. Projected M9 Auto went too blue on the paper and doorway in mixed light. Keep the chart correction for now. Test full, half and zero additional lamp warmth, and check outdoor exposure and shadow rendering separately. The device trial covers one camera and has no skin or physical M9 reference.
 
 ## Resume here
 
