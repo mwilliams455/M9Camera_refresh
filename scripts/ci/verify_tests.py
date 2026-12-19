@@ -405,6 +405,8 @@ if __name__ == "__main__":
         SUITES.update(M10ROptionC462Test=12)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLeica464Test.java").is_file():
         SUITES.update(M10RLeica464Test=11)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9Compare466Test.java").is_file():
+        SUITES.update(M9Compare466Test=9)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RAutoCal465Test.java").is_file():
         SUITES.update(M10RAutoCal465Test=16)
     results = args.source / "app/build/test-results/testDebugUnitTest"
