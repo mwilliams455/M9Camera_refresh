@@ -2,12 +2,13 @@
 
 **19 December 2026 · Research only · No change to the app**
 
-**Keep the 21% discrepancy in diagnostics.** A capture-time colour transform and the spread of RAW colours helped in some simulated scenes. They also mistook genuine fluorescent colour for a calibration error in portraits. There is no validated automatic replacement for the historical chart term.
+**A common red and blue scale is repeatable on the best sampled stream.** It leaves room for the M9 no-flash estimator to choose the warmth, but it cannot measure red and blue drift independently. The average lamp grey moved closer to neutral while the average absolute deviation increased. Keep the calibration offline.
 
 ## Resume here
 
-Read [the matrix and RAW scene study](CHROMA.md) first. It covers 92 device-mode transforms across four calibrations, ten paired DNGs, the earlier indoor replay and controlled tests with identical white and even identical colour readings. The next useful physical test holds the materials fixed while changing between independently characterised lights.
+Start with [the multi-light study](STABLE.md). It tests 176 camera records, 16 separate RAW files and 12 sensor models. Only two streams had substantial warm and cool coverage. The next decisive check is a neutral under independently characterised lights, with one source held back for validation.
 
+- [The matrix and RAW scene study](CHROMA.md) covers 92 device-mode transforms, ten paired DNGs and equal-RAW counterexamples.
 - [The 21% discrepancy](SCALE.md) traces the main stream's white ratios before rendering. All 82 initial main-camera logs fell below 90% of the smooth-light prediction. Seven telephoto logs from two other calibrations did not. The lamps and scenes are uncontrolled.
 - Under a simulated continuous lamp and a fluorescent light the same sensor can report identical whites yet need opposite decisions about correction. A single neutral under an independently known source helped in simulation. Test a second source before assuming a constant per-stream scale.
 - [Tungsten response](WARM.md) explains why previous LED weighting overcorrected blue. [Blue response at fixed white](BLUE.md) isolates the channel movement. [Firmware packing](ROUND.md) verifies the arithmetic. [Starting white](START.md) separates scene estimation and projection.
@@ -16,6 +17,7 @@ Read [the matrix and RAW scene study](CHROMA.md) first. It covers 92 device-mode
 Run from the repository root with Python 3.10+ and NumPy.
 
 ```shell
+python research/m9-native-auto/check_stable.py
 python research/m9-native-auto/check_chroma.py
 python research/m9-native-auto/check_scale.py
 python research/m9-native-auto/check_warm.py
@@ -28,7 +30,7 @@ python research/m9-native-auto/check_isolation.py
 python research/m9-native-auto/check.py
 ```
 
-[Transform and RAW replay](CHROMA.md#reproduce) · [Scale replay](SCALE.md#reproduce) · [Tungsten replay](WARM.md#reproduce) · [Blue response replay](BLUE.md#decision-and-reproduction) · [Firmware packing replay](ROUND.md#reproduce) · [Starting white replay](START.md#reproduce) · [Relative gains](RELATIVE.md) · [Chart correction](CHART.md) · [White and colour comparison](ISOLATION.md) · [Gain study](TRANSFER.md) · [Earlier replay](REPLAY.md) · [Prior evidence](BACKGROUND.md)
+[Multi-light replay](STABLE.md#reproduce) · [Transform and RAW replay](CHROMA.md#reproduce) · [Scale replay](SCALE.md#reproduce) · [Tungsten replay](WARM.md#reproduce) · [Blue response replay](BLUE.md#decision-and-reproduction) · [Firmware packing replay](ROUND.md#reproduce) · [Starting white replay](START.md#reproduce) · [Relative gains](RELATIVE.md) · [Chart correction](CHART.md) · [White and colour comparison](ISOLATION.md) · [Gain study](TRANSFER.md) · [Earlier replay](REPLAY.md) · [Prior evidence](BACKGROUND.md)
 
 ## Context and recovery
 
