@@ -47,6 +47,8 @@ def main():
         subprocess.run([sys.executable, '-B', str(ROOT/name), *map(str,options)], env=env, check=True)
 
     integrity()
+    from check_isolation import verify_tables
+    verify_tables()
     run('matched.py')
     run('pairs.py')
     run('split_classes.py')

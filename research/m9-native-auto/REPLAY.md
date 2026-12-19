@@ -1,5 +1,7 @@
 # Replaying the study
 
+For the later experiments that isolate white, colour response and return mapping, use [the separate replay commands](ISOLATION.md#reproduce-the-tests).
+
 Run from a checkout of this branch. Python 3.10+ and NumPy are sufficient for the public tests. The verified run used Python 3.12 and NumPy 2.3.5. Keep the repository directory structure. No Android build or network access is needed for the replay.
 
 ```shell

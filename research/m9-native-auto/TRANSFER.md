@@ -100,4 +100,6 @@ Using the available native inputs, colourOnlyPhone reached **3.89** with 14 of 1
 
 ## Next experiment
 
+The [controlled comparison](ISOLATION.md) now separates the starting white, colour response and inverse mapping. The physical capture test below remains open.
+
 Hold the original projection and Auto selection fixed. Compare the current output against matchedOriginal on the same real RAW samples. Log the actual selector weight and score neutral, skin and colour separately. Then test whether independent observations of the same grey, blue and yellow surfaces under daylight, incandescent and warm LED can distinguish the D55 benefit from the LED failure. Pair measured-white and Auto M9 captures with phone RAW, keep exposure and geometry fixed, and repeat with yellow covered. Reserve a separate physical sensor and lamp for validation. Keep the original decision when the evidence is ambiguous.
