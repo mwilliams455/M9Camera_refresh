@@ -2,19 +2,20 @@
 
 **19 December 2026 · Research only · No change to the app**
 
-**The native paired chroma conversion already matches the M9 1.216 firmware.** Keep that arithmetic and retain the historical chart correction provisionally. The improved white projection remains an offline experiment.
+**A sensor-derived blue row recovers part of the skin hue shift without the historical chart term.** Keep this in diagnostics. A warm-light regression on the peer models and the absence of a physical M9 reference remain open.
 
 ## Resume here
 
-Read [the firmware rounding test and decision](ROUND.md) first, then [the starting white investigation](START.md). No release, APK or app setting changed.
+Read [the fixed-white blue response investigation](BLUE.md) first. No renderer, selector, APK or app default changed.
 
-- The translated full-colour routine and compiled native arithmetic agreed for all 133,432,831 RGB8 pair sums. Both chroma channels round down.
-- With the improved projection, dropping the chart term moved all 11 phone skin regions towards yellow. The mean shift was +2.438° before packing and +2.442° after packing. The seven candidate greys changed by only +0.035 b* on average.
-- Auto simulations favoured removal under one reference white. Giving both sides the exact same gain hurt main-camera skin when the chart term was removed. The [next measurement](ROUND.md#decision-and-next-measurement) is a physical M9 comparison with measured white and Auto under matched lighting.
+- With the final M9 Auto gains frozen, use the reported RAW neutral to select the blue-minus-green response. Holding red and green fixed reduced yellow in all 11 phone skin regions by 1.09° on average. The overall shift from dropping H had been 2.44°. Rebuilding red and green from native calibration as well moved only seven of 11 in that direction.
+- Against the nominal target under 23 held-out lights, the blue-only correction lowered skin and colour errors in both model groups on average. Ten extra warm spectra exposed a peer regression. Compare the three [locked-white variants under matched lighting](BLUE.md#decision-and-reproduction) before changing production.
+- The [firmware rounding study](ROUND.md) confirmed that the paired C++ arithmetic already matches the firmware. The [starting white investigation](START.md) explains the separate white projection.
 
 Run from the repository root with Python 3.10+ and NumPy.
 
 ```shell
+python research/m9-native-auto/check_blue.py
 python research/m9-native-auto/check_round.py
 python research/m9-native-auto/check_start.py
 python research/m9-native-auto/check_relative.py
@@ -23,7 +24,7 @@ python research/m9-native-auto/check_isolation.py
 python research/m9-native-auto/check.py
 ```
 
-[Firmware packing replay](ROUND.md#reproduce) · [Starting white replay](START.md#reproduce) · [Relative gains](RELATIVE.md) · [Chart correction](CHART.md) · [White and colour comparison](ISOLATION.md) · [Gain study](TRANSFER.md) · [Earlier replay](REPLAY.md) · [Prior evidence](BACKGROUND.md)
+[Blue response replay](BLUE.md#decision-and-reproduction) · [Firmware packing replay](ROUND.md#reproduce) · [Starting white replay](START.md#reproduce) · [Relative gains](RELATIVE.md) · [Chart correction](CHART.md) · [White and colour comparison](ISOLATION.md) · [Gain study](TRANSFER.md) · [Earlier replay](REPLAY.md) · [Prior evidence](BACKGROUND.md)
 
 ## Context and recovery
 
