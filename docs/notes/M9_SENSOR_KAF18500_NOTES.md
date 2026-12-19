@@ -435,3 +435,61 @@ shipped correction stays. Nothing in the app was changed.
 
 Limits: two published JPEGs of unknown settings; an idealised phone, so the phone's own colour
 errors are not included; simulated chart spectra and illuminants.
+
+## Weak yellows: correction H removes them (19 December 2026)
+
+Desktop check with the same chart harness as the Standard refit, at Standard saturation and
+contrast, with Golden browns and Oranges on (as shipped). Each case was re-matched to the chart's
+greys (grey ΔE76 0.5-2.4).
+
+**Golden browns and Oranges, on or off.** Each changes only its own patches, and on both charts
+each brings those patches closer to the real M9 (dark skin ΔE 5.8/5.6/4.7 on against 8.0/7.5/6.3
+off under tungsten/D50/D65; orange 16.4/11.8/13.1 against 16.8/15.7/17.4). Both were fitted on
+these charts, so this is not an independent test. On the user's 4.67 photos, Oranges touched
+0.17% and 0% of pixels; Golden browns touched 5-6% (darker skin, browns, wood) and turned them
+about 9-10° towards yellow.
+
+**Where yellow is lost.** Both real charts put yellow and orange-yellow 12-17 chroma units below the
+real M9. The ePhotozine tungsten JPEG clips those patches, so its values are lower bounds: a real M9
+is at least that saturated. The LeicaRumors daylight JPEG clips no patch. Chroma of the yellow patch,
+app minus real M9:
+
+| Sensor model in the harness | Tungsten | D50 | D65 |
+|---|---|---|---|
+| Exact M9 ColorMatrix round trip | −4 | +9 | +8 |
+| Data-sheet K matrices, no correction | −7 | +5 | +6 |
+| Data-sheet K matrices + shipped H | −17 | −18 | −12 |
+| Data-sheet curves, no correction | −6 | +5 | +6 |
+
+The M9 processing itself reproduces real M9 JPEGs from real M9 DNGs (ΔE 0.44 on 11 pairs), and
+the data-sheet model without H gives yellows close to the real M9. The loss comes from H. Its blue
+row (0.076 R + 0.107 G + 0.817 B) puts about a fifth of red and green into blue, and yellow's
+saturation is its lack of blue. H was fitted on the 11 unclipped tungsten patches only, so no
+yellow or orange patch constrained it. Orange-yellow, yellow-green and orange lose 6-24 chroma
+units to H in the same way; in daylight H also turns dark skin 13-14° and orange 7-8° towards red.
+
+**One correction fitted on both charts.** Gauss-Newton fit at Standard, rendered each round:
+tungsten 11 unclipped patches in full, tungsten 7 clipped patches as chroma lower bounds only,
+daylight 18 colours under D50 and D65 at half weight each. Six rounds; the last still improved the
+cost by about 1%. Rows [1.014 0.110 −0.124], [−0.004 1.171 −0.167], [0.032 0.096 0.872].
+Median ΔE76 (tungsten over the 11 unclipped patches, daylight over all 18), held-out by
+linearised leave-one-out in brackets:
+
+| Correction | Tungsten | D50 | D65 | Yellow chroma vs M9 (T / D50 / D65) |
+|---|---|---|---|---|
+| None | 9.03 | 7.42 | 9.00 | −7 / +5 / +6 |
+| Shipped H | 7.85 | 7.46 | 7.57 | −17 / −18 / −12 |
+| Joint fit | 7.94 (8.14) | 4.72 (5.11) | 5.23 (5.25) | −8 / −1 / +4 |
+
+- Daylight improves by about 2.3-2.7 ΔE, held out; yellows, orange-yellow and orange come back to
+  within 1-4 chroma units of the daylight chart, and blues lose most of H's shortfall.
+- Tungsten is level overall, but light skin turns back to +12° (H: +6°) and orange to +8° (H: +1°).
+  Yellows stay at least 8 units short of the clipped tungsten values, as with no correction.
+- Greens stay too strong in daylight (+10/+14, as with no correction) and are the weakest
+  held-out colours (11.7/15.4) along with cyan.
+
+Nothing in the app was changed.
+
+Limits: two published JPEGs of unknown settings (the daylight one may be a Lightroom conversion);
+one chart counted under two illuminants; an idealised phone, so the phone's own colour errors,
+including how it records yellows, are not included; simulated chart spectra and illuminants.
