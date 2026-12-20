@@ -1,0 +1,937 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 2ea9d19..596793f 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27488
++        versionCode 27489
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.75-m9-late-pair'
++        versionName '4.76-m9-gpu-noise-test'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.75_LatePair-${variant.name}.apk"
++            outputFileName = "M9Cam_4.76_GpuNoiseTest-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/cpp/CMakeLists.txt b/app/src/main/cpp/CMakeLists.txt
+index 3c78496..4815c28 100644
+--- a/app/src/main/cpp/CMakeLists.txt
++++ b/app/src/main/cpp/CMakeLists.txt
+@@ -283,6 +283,15 @@ target_sources(m9color PRIVATE
+     ${CMAKE_CURRENT_SOURCE_DIR}/colourtrial1c/upstream/amaze.cc
+     ${CMAKE_CURRENT_SOURCE_DIR}/colourtrial1c/upstream/border.cc)
+ target_include_directories(m9color PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/colourtrial1c/upstream/include)
++# GPUNOISE476: test path that runs the RAW noise filter on the GPU (OpenGL ES 3.1 compute
++# through EGL) and recomputes on the processor every pixel near a rounding boundary.
++target_sources(m9color PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/colourtrial1c/phase_noise_gpu.cpp)
++find_library(M9_GPU476_EGL_LIB EGL)
++find_library(M9_GPU476_GLES3_LIB GLESv3)
++if(NOT M9_GPU476_EGL_LIB OR NOT M9_GPU476_GLES3_LIB)
++    message(FATAL_ERROR "GPUNOISE476 requires libEGL and libGLESv3")
++endif()
++target_link_libraries(m9color PRIVATE ${M9_GPU476_EGL_LIB} ${M9_GPU476_GLES3_LIB})
+ target_compile_options(m9color PRIVATE -fopenmp)
+ execute_process(COMMAND "${CMAKE_CXX_COMPILER}" -print-resource-dir
+     OUTPUT_VARIABLE M9_TRIAL_CLANG_DIR OUTPUT_STRIP_TRAILING_WHITESPACE)
+diff --git a/app/src/main/cpp/colourtrial1c/native.inc b/app/src/main/cpp/colourtrial1c/native.inc
+index 1d9ad24..0f46244 100644
+--- a/app/src/main/cpp/colourtrial1c/native.inc
++++ b/app/src/main/cpp/colourtrial1c/native.inc
+@@ -1,4 +1,5 @@
+ #include <cstring>
++#include <utility>
+ #include <thread>
+ #include <vector>
+ // Included after the original kernel definitions to reuse the frozen transforms,
+@@ -8,6 +9,11 @@ extern "C" int trial_variance_parallel(const uint16_t*,int,int,int,int,const flo
+ extern "C" int trial_reconstruct(const uint16_t*,const float*,const uint8_t*,int,int,int,double,double,double,uint16_t*,int,double*);
+ extern "C" int trial_reconstruct_perf(const uint16_t*,const float*,const uint8_t*,int,int,int,double,double,double,uint16_t*,int,double*,double*);
+ extern "C" int trial_reconstruct_perf_release(const uint16_t*,const float*,const uint8_t*,int,int,int,double,double,double,uint16_t*,int,double*,double*,void(*)(void*),void*);
++extern "C" int trial_reconstruct_perf_release476(const uint16_t*,const float*,const uint8_t*,int,int,int,double,double,double,uint16_t*,int,double*,double*,void(*)(void*),void*,
++ int(*)(const uint16_t*,const float*,const uint8_t*,int,int,uint16_t*,int,void*),void*);
++// GPUNOISE476: phase_noise_gpu.cpp.
++extern "C" int phase_noise_engine476(const uint16_t*,const float*,const uint8_t*,int,int,uint16_t*,int,int,double*);
++extern "C" const char* phase_noise_gpu476_info();
+ extern "C" int partial_chroma(const uint16_t*,int,int,double,uint16_t*);
+ extern "C" int partial_chroma_parallel(const uint16_t*,int,int,double,uint16_t*,int);
+ 
+@@ -156,9 +162,10 @@ extern "C" JNIEXPORT jint JNICALL
+ Java_com_particlesdevs_photoncamera_m9_render_M9ColourTrial1C_reconstruct(JNIEnv* env,jclass,
+  jshortArray norm,jobject sensorBuffer,jobject rgbBuffer,jint w,jint h,jint cfa,jint originY,
+  jfloatArray blackArray,jint white,jdoubleArray profileArray,jdoubleArray gainsArray,jint mw,jint mh,
+- jdouble scale,jdouble nr,jdouble nb,jint workers,jdoubleArray statsArray) {
++ jdouble scale,jdouble nr,jdouble nb,jint workers,jint noiseEngine,jdoubleArray statsArray) {
++    // GPUNOISE476: stats[14..33] carry the GPU noise filter report.
+     if(!norm||!rgbBuffer||!statsArray||w<64||h<64||w>8192||h>8192||cfa<0||cfa>3||
+-       env->GetArrayLength(norm)!=w*h||env->GetArrayLength(statsArray)<14)return -1;
++       env->GetArrayLength(norm)!=w*h||env->GetArrayLength(statsArray)<34)return -1;
+     auto* out=static_cast<uint16_t*>(env->GetDirectBufferAddress(rgbBuffer));
+     if(!out||env->GetDirectBufferCapacity(rgbBuffer)<int64_t(w)*h*6)return -2;
+     try {
+@@ -190,21 +197,28 @@ Java_com_particlesdevs_photoncamera_m9_render_M9ColourTrial1C_reconstruct(JNIEnv
+                 varianceMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-varianceStart).count();
+             }
+         }
+-        double stats[14]={},perf[5]={};
++        double stats[14]={},perf[5]={},gpuStats[20]={};
++        std::pair<int,double*> engine476{int(noiseEngine),gpuStats};
+         // LARGERAW381: the noise planes (5 bytes/pixel) are freed as soon as the blend has used them.
+         struct NoisePlanes {std::vector<float>* variance;std::vector<uint8_t>* censored;} planes{&variance,&censored};
+-        int rc=trial_reconstruct_perf_release(raw,noise?variance.data():nullptr,noise?censored.data():nullptr,
++        int rc=trial_reconstruct_perf_release476(raw,noise?variance.data():nullptr,noise?censored.data():nullptr,
+                 w,h,cfa,nr,nb,scale,out,workers,stats,perf,[](void* context){
+                     auto* p=static_cast<NoisePlanes*>(context);
+                     std::vector<float>().swap(*p->variance);std::vector<uint8_t>().swap(*p->censored);
+-                },&planes);if(rc)return rc;
++                },&planes,noiseEngine==1||noiseEngine==2?
++                [](const uint16_t* r,const float* v,const uint8_t* c,int fw,int fh,uint16_t* o,int n,void* e)->int{
++                    const auto* engine=static_cast<const std::pair<int,double*>*>(e);
++                    return phase_noise_engine476(r,v,c,fw,fh,o,n,engine->first,engine->second);
++                }:static_cast<int(*)(const uint16_t*,const float*,const uint8_t*,int,int,uint16_t*,int,void*)>(nullptr),
++                &engine476);if(rc)return rc;
+         const auto borderStart=std::chrono::steady_clock::now();
+         trialBorder(reinterpret_cast<const jshort*>(raw),w,h,cfa,nr,nb,out);
+         const double borderMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-borderStart).count();
+         stats[4]=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+         stats[5]=rawCopyMs;stats[6]=varianceMs;stats[7]=perf[0];stats[8]=perf[1];stats[9]=perf[2];
+         stats[10]=perf[3];stats[11]=perf[4];stats[12]=borderMs;stats[13]=workers;
+-        env->SetDoubleArrayRegion(statsArray,0,14,stats);return env->ExceptionCheck()?-3:0;
++        env->SetDoubleArrayRegion(statsArray,0,14,stats);env->SetDoubleArrayRegion(statsArray,14,20,gpuStats);
++        return env->ExceptionCheck()?-3:0;
+     }catch(...){return -30;}
+ }
+ extern "C" JNIEXPORT jint JNICALL
+@@ -254,6 +268,12 @@ Java_com_particlesdevs_photoncamera_m9_render_M9ColourTrial1C_renderBitmap(JNIEn
+     }catch(...){env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),"COLOURTRIAL1C bitmap rendering failed");return JNI_FALSE;}
+ }
+ 
++// GPUNOISE476: the GPU the noise filter last used (renderer, version), or why it could not.
++extern "C" JNIEXPORT jstring JNICALL
++Java_com_particlesdevs_photoncamera_m9_render_M9ColourTrial1C_gpuNoiseInfo(JNIEnv* env,jclass){
++    return env->NewStringUTF(phase_noise_gpu476_info());
++}
++
+ // AMAZESIMD350: report which AMaZE path (portable vector on arm64, scalar otherwise) is compiled in.
+ extern "C" const char* m9_amaze_simd_path();
+ extern "C" JNIEXPORT jstring JNICALL
+diff --git a/app/src/main/cpp/colourtrial1c/phase_noise_gpu.cpp b/app/src/main/cpp/colourtrial1c/phase_noise_gpu.cpp
+new file mode 100644
+index 0000000..6cbcb63
+--- /dev/null
++++ b/app/src/main/cpp/colourtrial1c/phase_noise_gpu.cpp
+@@ -0,0 +1,465 @@
++// GPUNOISE476: test path that runs the same-phase RAW noise filter of phase_noise.cpp on the GPU
++// (OpenGL ES 3.1 compute shader) and still returns exactly the processor's values.
++//
++// Why the result is identical: the filter's output is round(weighted mean). The GPU computes the
++// weighted mean's offset from the centre sample (delta) in single precision, together with a
++// bound on its own rounding error derived from the arithmetic it did (weights, distances and the
++// sample differences that entered the mean). The processor adds delta to the centre sample. Only
++// a value within (bound + 2e-4) of a rounding boundary (x.5) could round differently from the
++// exact double-precision filter; those pixels are recomputed exactly here, with the same code as
++// phase_noise(). Every other pixel rounds the same way whichever precision computed it.
++//
++// The bound assumes the GPU meets the OpenGL ES precision rules (division within 2.5 ULP,
++// exp within 3 + 2|x| ULP, + - * correctly rounded) and carries a further margin of about 8x.
++// Every photo also recomputes a sparse grid of pixels exactly (1 in 37 columns x 1 in 41 rows);
++// if any sampled GPU value is off by more than half its allowed band the GPU result is not used.
++//
++// The GPU never decides anything discrete: censored samples, the 6-pixel border, the count >= 7
++// rule and variance > 0 give the same answers in both precisions, because they depend only on the
++// censored flags and the stored float variance, which both paths read unchanged.
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <vector>
++#include <omp.h>
++
++#if defined(__ANDROID__) || defined(M9_GPU476_HOST_EGL)
++#define M9_GPU476_EGL 1
++#include <EGL/egl.h>
++#include <GLES3/gl31.h>
++#endif
++
++extern "C" int phase_noise_symtile_adaptive_exact(const uint16_t*,const float*,const uint8_t*,int,int,uint16_t*,int);
++
++namespace {
++
++constexpr double kBandFloor=2e-4;
++// Error bound written by the shader: (K1*A1 + K2*A2)/W + K3*|delta|, where A1 = sum of w*|d|,
++// A2 = sum of w*|x|*|d| over the neighbours that entered the mean (d: neighbour minus centre,
++// x: the exp() argument, W: 1 + sum of w). First-order worst case with every operation at the
++// error OpenGL ES allows and all errors adding up: 4.3e-6, 1.44e-6 and 1.75e-5. The constants
++// are twice that.
++constexpr double kBoundK1=9e-6,kBoundK2=3e-6,kBoundK3=3.5e-5;
++constexpr double kSampleRatioLimit=.5;
++constexpr int kSampleX=37,kSampleY=41;
++
++// The per-pixel arithmetic of phase_noise(), unchanged (same order, double precision).
++inline double exactMean(const uint16_t* raw,const float* variance,const uint8_t* clipped,int w,int i){
++ double sum=raw[i],ws=1.;
++ for(int dy=-4;dy<=4;dy+=2)for(int dx=-4;dx<=4;dx+=2){
++  if(!dx&&!dy)continue;
++  const int j=i+dy*w+dx;if(clipped[j])continue;
++  double distance=0.;int count=0;
++  for(int py=-2;py<=2;py+=2)for(int px=-2;px<=2;px+=2){
++   const int a=i+py*w+px,b=j+py*w+px;
++   if(clipped[a]||clipped[b])continue;
++   const double v=double(variance[a])+variance[b];if(v<=0)continue;
++   const double d=double(raw[a])-raw[b];distance+=d*d/v;count++;
++  }
++  if(count<7)continue;
++  const double weight=std::exp(-2.*std::max(0.,distance/count-1.));
++  sum+=weight*raw[j];ws+=weight;
++ }
++ return sum/ws;
++}
++
++using Clock=std::chrono::steady_clock;
++inline double msSince(Clock::time_point t){return std::chrono::duration<double,std::milli>(Clock::now()-t).count();}
++
++} // namespace
++
++// Turns one strip of GPU output (delta, bound pairs for rows [y0, y0+rows)) into filtered samples.
++// acc[0..5] accumulate: rechecked, sampled, eligible, sample max |error|, sample max error/band, invalid.
++extern "C" int phase_noise_gpu476_finalize(const uint16_t* raw,const float* variance,const uint8_t* clipped,
++ int w,int h,const float* deltaBound,int y0,int rows,uint16_t* out,int workers,double* acc){
++ if(!raw||!variance||!clipped||!deltaBound||!out||!acc||w<16||h<16||y0<0||rows<1||y0+rows>h||workers<1)return -1;
++ uint64_t rechecked=0,sampled=0,eligible=0;double maxErr=0,maxRatio=0;int invalid=0;
++ #pragma omp parallel for num_threads(workers) schedule(dynamic,2) reduction(+:rechecked,sampled,eligible) reduction(max:maxErr,maxRatio) reduction(|:invalid)
++ for(int y=y0;y<y0+rows;y++){
++  const float* g=deltaBound+size_t(y-y0)*size_t(w)*2;
++  for(int x=0;x<w;x++){
++   const int i=y*w+x;
++   if(x<6||x>=w-6||y<6||y>=h-6||clipped[i]||!(variance[i]>0)){out[i]=raw[i];continue;}
++   eligible++;
++   const double delta=g[2*x],bound=g[2*x+1];
++   if(!std::isfinite(delta)||!std::isfinite(bound)||bound<0||std::fabs(delta)>65536.){
++    invalid=1;out[i]=uint16_t(std::llround(exactMean(raw,variance,clipped,w,i)));continue;
++   }
++   const double value=double(raw[i])+delta,band=kBandFloor+bound,frac=value-std::floor(value);
++   double exact=0.;bool haveExact=false;
++   if(std::fabs(frac-.5)<band){
++    exact=exactMean(raw,variance,clipped,w,i);haveExact=true;rechecked++;
++    out[i]=uint16_t(std::llround(exact));
++   }else{
++    const double r=std::floor(value+.5);
++    if(r<0||r>65535){invalid=1;out[i]=uint16_t(std::llround(exactMean(raw,variance,clipped,w,i)));continue;}
++    out[i]=uint16_t(r);
++   }
++   if((x%kSampleX)==0&&(y%kSampleY)==0){
++    if(!haveExact)exact=exactMean(raw,variance,clipped,w,i);
++    sampled++;const double err=std::fabs(value-exact);
++    maxErr=std::max(maxErr,err);maxRatio=std::max(maxRatio,err/band);
++   }
++  }
++ }
++ acc[0]+=double(rechecked);acc[1]+=double(sampled);acc[2]+=double(eligible);
++ acc[3]=std::max(acc[3],maxErr);acc[4]=std::max(acc[4],maxRatio);if(invalid)acc[5]=1;
++ return 0;
++}
++
++extern "C" double phase_noise_gpu476_band_floor(){return kBandFloor;}
++extern "C" double phase_noise_gpu476_sample_ratio_limit(){return kSampleRatioLimit;}
++extern "C" void phase_noise_gpu476_bound_constants(double* k){if(k){k[0]=kBoundK1;k[1]=kBoundK2;k[2]=kBoundK3;}}
++
++#if M9_GPU476_EGL
++namespace {
++
++// One 16x16 output tile per work group. Shared memory holds the tile with a 6-sample halo
++// (neighbour offset up to 4, patch offset up to 2), then, for one neighbour displacement at a
++// time, the comparison term of every patch sample the tile needs. barrier() is only called
++// outside flow control (each displacement is a separate macro expansion), as GLSL ES 3.10 asks.
++const char* kShaderBody=R"GLSL(
++precision highp float;
++precision highp int;
++layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
++uniform highp usampler2D rawTex;
++uniform highp sampler2D varTex;
++uniform highp usampler2D clipTex;
++layout(std430, binding = 0) writeonly buffer OutBuf { vec2 outv[]; };
++uniform ivec4 geom;   // image width, image height, first output row, output rows in this strip
++uniform ivec2 texRowsInfo; // image row held in texture row 0, rows held
++const int T = 28;
++const int P = 20;
++shared float sRaw[T * T];
++shared float sVar[T * T];
++shared uint sClip[T * T];
++shared float sTerm[P * P];
++#define ROUND(DY, DX) \
++ for (int k = lid; k < P * P; k += 256) { \
++  int py = k / P; int px = k - py * P; \
++  int a = (py + 4) * T + (px + 4); int b = a + (DY) * T + (DX); \
++  float t = -1.0; \
++  if (sClip[a] == 0u && sClip[b] == 0u) { \
++   float v = sVar[a] + sVar[b]; \
++   if (v > 0.0) { float d = sRaw[a] - sRaw[b]; t = d * d / v; } \
++  } \
++  sTerm[k] = t; \
++ } \
++ barrier(); \
++ if (filt && sClip[ci + (DY) * T + (DX)] == 0u) { \
++  float dist = 0.0; int cnt = 0; \
++  for (int qy = -2; qy <= 2; qy += 2) for (int qx = -2; qx <= 2; qx += 2) { \
++   float t = sTerm[(ly + 2 + qy) * P + (lx + 2 + qx)]; \
++   if (t >= 0.0) { dist += t; cnt++; } \
++  } \
++  if (cnt >= 7) { \
++   float xarg = -2.0 * max(0.0, dist / float(cnt) - 1.0); \
++   float wgt = exp(xarg); \
++   float d = sRaw[ci + (DY) * T + (DX)] - centre; \
++   float ad = abs(d); \
++   S += wgt * d; W += wgt; A1 += wgt * ad; A2 += wgt * abs(xarg) * ad; \
++  } \
++ } \
++ barrier();
++void main() {
++ int lx = int(gl_LocalInvocationID.x), ly = int(gl_LocalInvocationID.y);
++ int lid = ly * 16 + lx;
++ int gx0 = int(gl_WorkGroupID.x) * 16, gy0 = geom.z + int(gl_WorkGroupID.y) * 16;
++ int texLast = texRowsInfo.y - 1;
++ for (int k = lid; k < T * T; k += 256) {
++  int ty = k / T; int tx = k - ty * T;
++  ivec2 c = ivec2(clamp(gx0 - 6 + tx, 0, geom.x - 1), clamp(gy0 - 6 + ty - texRowsInfo.x, 0, texLast));
++  sRaw[k] = float(texelFetch(rawTex, c, 0).r);
++  sVar[k] = texelFetch(varTex, c, 0).r;
++  sClip[k] = texelFetch(clipTex, c, 0).r;
++ }
++ barrier();
++ int x = gx0 + lx, y = gy0 + ly;
++ int ci = (ly + 6) * T + (lx + 6);
++ float centre = sRaw[ci];
++ bool inStrip = x < geom.x && y < geom.z + geom.w;
++ bool filt = inStrip && x >= 6 && x < geom.x - 6 && y >= 6 && y < geom.y - 6 && sClip[ci] == 0u && sVar[ci] > 0.0;
++ float S = 0.0, W = 1.0, A1 = 0.0, A2 = 0.0;
++ ROUND(-4,-4) ROUND(-4,-2) ROUND(-4,0) ROUND(-4,2) ROUND(-4,4)
++ ROUND(-2,-4) ROUND(-2,-2) ROUND(-2,0) ROUND(-2,2) ROUND(-2,4)
++ ROUND(0,-4) ROUND(0,-2) ROUND(0,2) ROUND(0,4)
++ ROUND(2,-4) ROUND(2,-2) ROUND(2,0) ROUND(2,2) ROUND(2,4)
++ ROUND(4,-4) ROUND(4,-2) ROUND(4,0) ROUND(4,2) ROUND(4,4)
++ if (inStrip) {
++  int o = (y - geom.z) * geom.x + x;
++  if (filt) {
++   float delta = S / W;
++   outv[o] = vec2(delta, (K1 * A1 + K2 * A2) / W + K3 * abs(delta));
++  } else {
++   outv[o] = vec2(0.0, 0.0);
++  }
++ }
++}
++)GLSL";
++
++struct GpuState {
++ EGLDisplay display=EGL_NO_DISPLAY;EGLContext context=EGL_NO_CONTEXT;EGLSurface surface=EGL_NO_SURFACE;
++ GLuint program=0;GLint uRaw=-1,uVar=-1,uClip=-1,uGeom=-1,uTex=-1;
++ int failed=0;   // a set-up failure is kept: later photos use the processor without retrying
++ std::string info;
++};
++std::mutex g_gpuMutex;
++GpuState g_gpu;
++std::mutex g_infoMutex;
++std::string g_info="not used yet";
++
++void setInfo(const std::string& s){std::lock_guard<std::mutex> lock(g_infoMutex);g_info=s;}
++
++// Restores whatever EGL context the calling thread had (the app's own GL work may run here).
++struct CurrentContextGuard {
++ EGLDisplay display;EGLSurface draw,read;EGLContext context;EGLDisplay mine;
++ explicit CurrentContextGuard(EGLDisplay own):display(eglGetCurrentDisplay()),draw(eglGetCurrentSurface(EGL_DRAW)),
++  read(eglGetCurrentSurface(EGL_READ)),context(eglGetCurrentContext()),mine(own){}
++ ~CurrentContextGuard(){
++  if(context!=EGL_NO_CONTEXT)eglMakeCurrent(display,draw,read,context);
++  else if(mine!=EGL_NO_DISPLAY)eglMakeCurrent(mine,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);
++ }
++};
++
++int createContext(GpuState& s){
++ s.display=eglGetDisplay(EGL_DEFAULT_DISPLAY);
++ EGLint major=0,minor=0;
++ if(s.display==EGL_NO_DISPLAY||!eglInitialize(s.display,&major,&minor)){s.display=EGL_NO_DISPLAY;return -4;}
++ if(!eglBindAPI(EGL_OPENGL_ES_API))return -4;
++ const EGLint configAttribs[]={EGL_RENDERABLE_TYPE,0x40/*EGL_OPENGL_ES3_BIT*/,EGL_SURFACE_TYPE,EGL_PBUFFER_BIT,EGL_NONE};
++ EGLConfig config=nullptr;EGLint n=0;
++ if(!eglChooseConfig(s.display,configAttribs,&config,1,&n)||n<1)return -5;
++ const EGLint es31[]={0x3098/*EGL_CONTEXT_MAJOR_VERSION*/,3,0x30FB/*EGL_CONTEXT_MINOR_VERSION*/,1,EGL_NONE};
++ const EGLint es3[]={0x3098,3,EGL_NONE};
++ s.context=eglCreateContext(s.display,config,EGL_NO_CONTEXT,es31);
++ if(s.context==EGL_NO_CONTEXT)s.context=eglCreateContext(s.display,config,EGL_NO_CONTEXT,es3);
++ if(s.context==EGL_NO_CONTEXT)return -5;
++ const EGLint pbuffer[]={EGL_WIDTH,1,EGL_HEIGHT,1,EGL_NONE};
++ s.surface=eglCreatePbufferSurface(s.display,config,pbuffer);
++ if(s.surface==EGL_NO_SURFACE)return -5;
++ return 0;
++}
++
++// Needs the context current.
++int createProgram(GpuState& s,std::string& why){
++ GLint major=0,minor=0;glGetIntegerv(GL_MAJOR_VERSION,&major);glGetIntegerv(GL_MINOR_VERSION,&minor);
++ if(major<3||(major==3&&minor<1)){why="OpenGL ES "+std::to_string(major)+"."+std::to_string(minor)+" has no compute shaders";return -5;}
++ GLuint shader=glCreateShader(GL_COMPUTE_SHADER);
++ char head[160];
++ std::snprintf(head,sizeof(head),"#version 310 es\n#define K1 %.9g\n#define K2 %.9g\n#define K3 %.9g\n",kBoundK1,kBoundK2,kBoundK3);
++ const std::string source=std::string(head)+kShaderBody;
++ const char* text=source.c_str();
++ glShaderSource(shader,1,&text,nullptr);glCompileShader(shader);
++ GLint ok=0;glGetShaderiv(shader,GL_COMPILE_STATUS,&ok);
++ if(!ok){
++  char log[1024]={};glGetShaderInfoLog(shader,sizeof(log)-1,nullptr,log);why=std::string("compile: ")+log;
++  glDeleteShader(shader);return -6;
++ }
++ s.program=glCreateProgram();glAttachShader(s.program,shader);glLinkProgram(s.program);glDeleteShader(shader);
++ glGetProgramiv(s.program,GL_LINK_STATUS,&ok);
++ if(!ok){
++  char log[1024]={};glGetProgramInfoLog(s.program,sizeof(log)-1,nullptr,log);why=std::string("link: ")+log;
++  glDeleteProgram(s.program);s.program=0;return -6;
++ }
++ s.uRaw=glGetUniformLocation(s.program,"rawTex");s.uVar=glGetUniformLocation(s.program,"varTex");
++ s.uClip=glGetUniformLocation(s.program,"clipTex");s.uGeom=glGetUniformLocation(s.program,"geom");
++ s.uTex=glGetUniformLocation(s.program,"texRowsInfo");
++ if(s.uGeom<0||s.uTex<0){why="uniforms missing";return -6;}
++ return 0;
++}
++
++void destroy(GpuState& s){
++ if(s.display!=EGL_NO_DISPLAY){
++  if(s.context!=EGL_NO_CONTEXT)eglDestroyContext(s.display,s.context);
++  if(s.surface!=EGL_NO_SURFACE)eglDestroySurface(s.display,s.surface);
++ }
++ // Never eglTerminate: the display is shared with the app's own GL work.
++ s.context=EGL_NO_CONTEXT;s.surface=EGL_NO_SURFACE;s.program=0;
++}
++
++struct StripSet {GLuint raw=0,var=0,clip=0,out=0;};
++
++void makeTexture(GLuint& t,GLenum format,int w,int rows){
++ glGenTextures(1,&t);glBindTexture(GL_TEXTURE_2D,t);
++ glTexStorage2D(GL_TEXTURE_2D,1,format,w,rows);
++ glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
++ glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
++ glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
++ glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
++}
++
++} // namespace
++#endif
++
++// The GPU filter. Returns 0 when out holds exactly what phase_noise() would write. Otherwise a
++// negative code (also in g[0]); g[19] says whether out was still filled completely (the compare
++// mode reports such results without using them). g has 20 entries (see the JNI caller).
++extern "C" int phase_noise_gpu476(const uint16_t* raw,const float* variance,const uint8_t* clipped,
++ int w,int h,uint16_t* out,int workers,double* g){
++ if(!g)return -1;
++ std::fill(g,g+20,0.);
++ const auto start=Clock::now();
++ auto finish=[&](int code){g[0]=code==0?1.:double(code);g[5]=msSince(start);return code;};
++ if(!raw||!variance||!clipped||!out||w<16||h<16||w>8192||h>8192||workers<1)return finish(-1);
++#if !M9_GPU476_EGL
++ (void)workers;
++ return finish(-11);
++#else
++ std::unique_lock<std::mutex> lock(g_gpuMutex,std::try_to_lock);
++ if(!lock.owns_lock())return finish(-3);
++ GpuState& s=g_gpu;
++ if(s.failed)return finish(-2);
++ try {
++  const auto setupStart=Clock::now();
++  bool fresh=false;
++  if(s.context==EGL_NO_CONTEXT){
++   int rc=createContext(s);
++   if(rc){s.failed=rc;destroy(s);setInfo("EGL set-up failed ("+std::to_string(rc)+")");return finish(rc);}
++   fresh=true;
++  }
++  CurrentContextGuard guard(s.display);
++  if(!eglMakeCurrent(s.display,s.surface,s.surface,s.context)){
++   s.failed=-5;destroy(s);setInfo("eglMakeCurrent failed");return finish(-5);
++  }
++  if(!s.program){
++   std::string why;int rc=createProgram(s,why);
++   if(rc){
++    s.failed=rc;setInfo(why);
++    eglMakeCurrent(s.display,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);destroy(s);return finish(rc);
++   }
++   const char* renderer=reinterpret_cast<const char*>(glGetString(GL_RENDERER));
++   const char* version=reinterpret_cast<const char*>(glGetString(GL_VERSION));
++   GLint shared=0;glGetIntegerv(GL_MAX_COMPUTE_SHARED_MEMORY_SIZE,&shared);
++   setInfo(std::string(renderer?renderer:"?")+" | "+(version?version:"?")+" | shared "+std::to_string(shared));
++  }
++  g[1]=msSince(setupStart);g[13]=fresh?0.:1.;
++  GLint maxTexture=0;glGetIntegerv(GL_MAX_TEXTURE_SIZE,&maxTexture);
++  if(w>maxTexture)return finish(-10);
++
++  const int stripRows=std::clamp(((1<<21)/w)&~15,16,1024);
++  const int texRows=stripRows+12;
++  StripSet sets[2];
++  for(auto& set:sets){
++   makeTexture(set.raw,GL_R16UI,w,texRows);makeTexture(set.var,GL_R32F,w,texRows);makeTexture(set.clip,GL_R8UI,w,texRows);
++   glGenBuffers(1,&set.out);glBindBuffer(GL_SHADER_STORAGE_BUFFER,set.out);
++   glBufferData(GL_SHADER_STORAGE_BUFFER,GLsizeiptr(size_t(stripRows)*w*2*sizeof(float)),nullptr,GL_DYNAMIC_READ);
++  }
++  auto release=[&](){
++   for(auto& set:sets){
++    GLuint t[3]={set.raw,set.var,set.clip};glDeleteTextures(3,t);glDeleteBuffers(1,&set.out);set=StripSet{};
++   }
++  };
++  glUseProgram(s.program);
++  glUniform1i(s.uRaw,0);glUniform1i(s.uVar,1);glUniform1i(s.uClip,2);
++  glPixelStorei(GL_UNPACK_ALIGNMENT,1);
++  const int strips=(h+stripRows-1)/stripRows;
++  g[10]=strips;g[11]=stripRows;
++  double acc[6]={};double uploadMs=0,waitMs=0,finalizeMs=0;
++  int glFailure=0;
++  auto finalizeStrip=[&](int strip)->bool{
++   const StripSet& set=sets[strip&1];
++   const int y0=strip*stripRows,rows=std::min(stripRows,h-y0);
++   auto t=Clock::now();
++   glBindBuffer(GL_SHADER_STORAGE_BUFFER,set.out);
++   const void* mapped=glMapBufferRange(GL_SHADER_STORAGE_BUFFER,0,GLsizeiptr(size_t(rows)*w*2*sizeof(float)),GL_MAP_READ_BIT);
++   waitMs+=msSince(t);
++   if(!mapped)return false;
++   t=Clock::now();
++   phase_noise_gpu476_finalize(raw,variance,clipped,w,h,static_cast<const float*>(mapped),y0,rows,out,workers,acc);
++   finalizeMs+=msSince(t);
++   return glUnmapBuffer(GL_SHADER_STORAGE_BUFFER)==GL_TRUE;
++  };
++  for(int strip=0;strip<strips&&!glFailure;strip++){
++   const StripSet& set=sets[strip&1];
++   const int y0=strip*stripRows,rows=std::min(stripRows,h-y0);
++   const int top=std::max(0,y0-6),end=std::min(h,y0+rows+6),held=end-top;
++   auto t=Clock::now();
++   glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,set.raw);
++   glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,held,GL_RED_INTEGER,GL_UNSIGNED_SHORT,raw+size_t(top)*w);
++   glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,set.var);
++   glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,held,GL_RED,GL_FLOAT,variance+size_t(top)*w);
++   glActiveTexture(GL_TEXTURE2);glBindTexture(GL_TEXTURE_2D,set.clip);
++   glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,held,GL_RED_INTEGER,GL_UNSIGNED_BYTE,clipped+size_t(top)*w);
++   glUniform4i(s.uGeom,w,h,y0,rows);glUniform2i(s.uTex,top,held);
++   glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,set.out);
++   glDispatchCompute(GLuint((w+15)/16),GLuint((rows+15)/16),1);
++   glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
++   glFlush();
++   uploadMs+=msSince(t);
++   if(glGetError()!=GL_NO_ERROR){glFailure=1;break;}
++   // The processor finishes the previous strip while the GPU works on this one.
++   if(strip>0&&!finalizeStrip(strip-1))glFailure=1;
++  }
++  if(!glFailure&&!finalizeStrip(strips-1))glFailure=1;
++  if(glGetError()!=GL_NO_ERROR)glFailure=1;
++  release();
++  glUseProgram(0);
++  g[2]=uploadMs;g[3]=waitMs;g[4]=finalizeMs;
++  g[6]=acc[0];g[7]=acc[1];g[12]=acc[2];g[8]=acc[3];g[9]=acc[4];
++  if(glFailure)return finish(-7);
++  g[19]=1.;   // every sample of out has been written
++  if(acc[5]!=0)return finish(-8);
++  if(acc[4]>kSampleRatioLimit)return finish(-9);
++  return finish(0);
++ }catch(...){
++  return finish(-12);
++ }
++#endif
++}
++
++extern "C" const char* phase_noise_gpu476_info(){
++#if M9_GPU476_EGL
++ static thread_local std::string copy;
++ {std::lock_guard<std::mutex> lock(g_infoMutex);copy=g_info;}
++ return copy.c_str();
++#else
++ return "built without GPU support";
++#endif
++}
++
++// The filter as the photo render asks for it: engine 0 = processor (unchanged), 1 = GPU checked
++// against the processor (the processor's result is used; the GPU's is compared pixel by pixel),
++// 2 = GPU (the processor's filter runs only if the GPU path fails).
++extern "C" int phase_noise_engine476(const uint16_t* raw,const float* variance,const uint8_t* clipped,
++ int w,int h,uint16_t* out,int workers,int engine,double* g){
++ if(engine!=1&&engine!=2){
++  if(g){std::fill(g,g+20,0.);g[14]=-1;}
++  return phase_noise_symtile_adaptive_exact(raw,variance,clipped,w,h,out,workers);
++ }
++ double local[20];if(!g)g=local;
++ if(engine==2){
++  int rc=phase_noise_gpu476(raw,variance,clipped,w,h,out,workers,g);
++  g[14]=-1;g[17]=2;
++  if(rc==0){g[18]=2;return 0;}
++  g[18]=0;
++  const auto t=Clock::now();
++  rc=phase_noise_symtile_adaptive_exact(raw,variance,clipped,w,h,out,workers);
++  g[16]=msSince(t);
++  return rc;
++ }
++ std::vector<uint16_t> gpu;
++ try{gpu.resize(size_t(w)*h);}catch(...){
++  std::fill(g,g+20,0.);g[0]=-12;g[14]=-1;g[17]=1;
++  return phase_noise_symtile_adaptive_exact(raw,variance,clipped,w,h,out,workers);
++ }
++ phase_noise_gpu476(raw,variance,clipped,w,h,gpu.data(),workers,g);
++ const auto t=Clock::now();
++ const int rc=phase_noise_symtile_adaptive_exact(raw,variance,clipped,w,h,out,workers);
++ g[16]=msSince(t);g[17]=1;g[18]=0;
++ if(rc)return rc;
++ if(g[19]==1.){
++  uint64_t differ=0;int maxDiff=0;const size_t count=size_t(w)*h;
++  #pragma omp parallel for num_threads(workers) schedule(static) reduction(+:differ) reduction(max:maxDiff)
++  for(int64_t ii=0;ii<int64_t(count);ii++){
++   const int d=std::abs(int(gpu[size_t(ii)])-int(out[size_t(ii)]));
++   differ+=d!=0;maxDiff=std::max(maxDiff,d);
++  }
++  g[14]=double(differ);g[15]=maxDiff;
++ }else g[14]=-1;
++ return 0;
++}
+diff --git a/app/src/main/cpp/colourtrial1c/reconstruct.cpp b/app/src/main/cpp/colourtrial1c/reconstruct.cpp
+index d6f1925..08bf88b 100644
+--- a/app/src/main/cpp/colourtrial1c/reconstruct.cpp
++++ b/app/src/main/cpp/colourtrial1c/reconstruct.cpp
+@@ -11,6 +11,9 @@ extern "C" int phase_noise(const uint16_t*,const float*,const uint8_t*,int,int,u
+ extern "C" int phase_noise_banded_exact(const uint16_t*,const float*,const uint8_t*,int,int,uint16_t*,int);
+ extern "C" int phase_noise_symtile_exact(const uint16_t*,const float*,const uint8_t*,int,int,uint16_t*,int);
+ extern "C" int phase_noise_symtile_adaptive_exact(const uint16_t*,const float*,const uint8_t*,int,int,uint16_t*,int);
++// GPUNOISE476: the caller may supply the RAW noise filter (the JNI layer passes the GPU test path,
++// phase_noise_gpu.cpp). It must write exactly what phase_noise_symtile_adaptive_exact writes.
++typedef int (*trial_noise_filter476)(const uint16_t*,const float*,const uint8_t*,int,int,uint16_t*,int,void*);
+ 
+ extern "C" int trial_variance(const uint16_t* sensor,int w,int h,int cfa,int originY,
+  const float* black,int white,const double* profile,const double* gains,int mw,int mh,
+@@ -131,9 +134,11 @@ extern "C" int trial_variance_parallel(const uint16_t* sensor,int w,int h,int cf
+ //   once with the same expression; the 32 shared rows move to the next window.
+ // - release(context), when given, runs once the noise blend has consumed
+ //   variance and censored, so the caller can free those planes before AMaZE.
+-extern "C" int trial_reconstruct_perf_release(const uint16_t* raw,const float* variance,const uint8_t* censored,
++// GPUNOISE476: as trial_reconstruct_perf_release, with the RAW noise filter supplied by the caller
++// (null: the processor filter, as before).
++extern "C" int trial_reconstruct_perf_release476(const uint16_t* raw,const float* variance,const uint8_t* censored,
+  int w,int h,int cfa,double nr,double nb,double scale,uint16_t* out,int workers,double* stats,double* perf,
+- void (*release)(void*),void* context) {
++ void (*release)(void*),void* context,trial_noise_filter476 noiseFilter,void* noiseContext) {
+  if(!raw||!out||!stats||!perf||w<64||h<64||w>8192||h>8192||cfa<0||cfa>3||workers<1||workers>8||
+     !std::isfinite(nr)||!std::isfinite(nb)||nr<.0625||nb<.0625||nr>16||nb>16||
+     !std::isfinite(scale)||scale<=0||scale>64||(bool(variance)!=bool(censored)))return -1;
+@@ -147,7 +152,9 @@ extern "C" int trial_reconstruct_perf_release(const uint16_t* raw,const float* v
+   if(variance){
+    corrected.resize(count);
+    auto t0=Clock::now();
+-   int rc=phase_noise_symtile_adaptive_exact(raw,variance,censored,w,h,corrected.data(),workers);if(rc)return rc;
++   int rc=noiseFilter?noiseFilter(raw,variance,censored,w,h,corrected.data(),workers,noiseContext)
++                     :phase_noise_symtile_adaptive_exact(raw,variance,censored,w,h,corrected.data(),workers);
++   if(rc)return rc;
+    perf[0]=elapsed(t0,Clock::now());
+    uint64_t changed=0,censoredCount=0;int maxCorrection=0;
+    t0=Clock::now();
+@@ -230,6 +237,12 @@ extern "C" int trial_reconstruct_perf_release(const uint16_t* raw,const float* v
+  return 0;
+ }
+ 
++extern "C" int trial_reconstruct_perf_release(const uint16_t* raw,const float* variance,const uint8_t* censored,
++ int w,int h,int cfa,double nr,double nb,double scale,uint16_t* out,int workers,double* stats,double* perf,
++ void (*release)(void*),void* context) {
++ return trial_reconstruct_perf_release476(raw,variance,censored,w,h,cfa,nr,nb,scale,out,workers,stats,perf,release,context,0,nullptr);
++}
++
+ extern "C" int trial_reconstruct_perf(const uint16_t* raw,const float* variance,const uint8_t* censored,
+  int w,int h,int cfa,double nr,double nb,double scale,uint16_t* out,int workers,double* stats,double* perf) {
+  return trial_reconstruct_perf_release(raw,variance,censored,w,h,cfa,nr,nb,scale,out,workers,stats,perf,nullptr,nullptr);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9ColourTrial1C.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9ColourTrial1C.java
+index a16a6a3..d1c649b 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9ColourTrial1C.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9ColourTrial1C.java
+@@ -14,7 +14,12 @@ final class M9ColourTrial1C {
+     private M9ColourTrial1C() {}
+     private static native int reconstruct(short[] norm, ByteBuffer sensor, ByteBuffer rgb,
+             int w,int h,int cfa,int originY,float[] black,int white,double[] profile,
+-            double[] gains,int mw,int mh,double scale,double nr,double nb,int workers,double[] stats);
++            double[] gains,int mw,int mh,double scale,double nr,double nb,int workers,int noiseEngine,double[] stats);
++    /** GPUNOISE476: the GPU the RAW noise filter last used, or why it could not. */
++    private static native String gpuNoiseInfo();
++    static String gpuNoiseInfoOrUnavailable() {
++        try { return gpuNoiseInfo(); } catch (Throwable unavailable) { return "unavailable"; }
++    }
+     /** AMAZESIMD350: the AMaZE path compiled into libm9color. */
+     private static native String amazeSimdPath();
+     static String amazeSimdPathOrUnavailable() {
+@@ -38,9 +43,10 @@ final class M9ColourTrial1C {
+         boolean noise=profile!=null&&gains!=null&&mw>0&&mh>0&&mw<=256&&mh<=256&&gains.length==mw*mh*4;
+         int cfa=((sourceCfa&1)^(originX&1))+2*((sourceCfa>>1)^(originY&1));
+         double nr=(double)neutral[0]/neutral[1],nb=(double)neutral[2]/neutral[1];
+-        double[] stats=new double[14];
++        double[] stats=new double[14+M9GpuNoise476.STATS];
++        int noiseEngine=M9GpuNoise476.engine();
+         int rc=reconstruct(norm,sensor,rgb,w,h,cfa,originY,black,white,noise?profile:null,
+-                noise?gains:null,mw,mh,scale,nr,nb,workers,stats);
++                noise?gains:null,mw,mh,scale,nr,nb,workers,noiseEngine,stats);
+         if(rc!=0)throw new IllegalStateException(ID+" reconstruction failure "+rc);
+         JSONObject d=new JSONObject();d.put("id",ID);d.put("demosaic","librtprocess_AMaZE_9a858270");
+         d.put("sharpApplied",false);d.put("clippedRatioRepairApplied",false);
+@@ -69,6 +75,8 @@ final class M9ColourTrial1C {
+         d.put("phaseNoisePerfDirtySubtileCols",128);
+         d.put("phaseNoisePerfPolicy","adaptive_dirty_tile_subdivision_512_to_128_symmetric_pair_exact");
+         d.put("phaseNoisePerfParentRevision","M9PHASENOISEPERF1C_ADAPTIVE128_EXACT");
++        d.put("gpuNoise476",M9GpuNoise476.report(noiseEngine,stats[0]==1.?stats:null,14,
++                noiseEngine==M9GpuNoise476.PROCESSOR?null:gpuNoiseInfoOrUnavailable()));
+         d.put("amazeQuarterBlendMs",stats[8]);
+         d.put("amazeFloatInputMs",stats[9]);
+         d.put("amazeCoreMs",stats[10]);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9GpuNoise476.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9GpuNoise476.java
+new file mode 100644
+index 0000000..9865adc
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9GpuNoise476.java
+@@ -0,0 +1,121 @@
++package com.particlesdevs.photoncamera.m9.render;
++
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/**
++ * GPUNOISE476: test setting for running the M9 colour render's RAW noise filter on the GPU
++ * (colourtrial1c/phase_noise_gpu.cpp). Every engine gives the same photo: the GPU path recomputes
++ * on the processor any pixel whose value lies near a rounding boundary, and falls back to the
++ * processor filter if it cannot run or a sampled pixel is off by more than allowed.
++ */
++public final class M9GpuNoise476 {
++    public static final String KEY = "pref_m9_gpu_noise_test476";
++    /** Processor filter, as in 4.75. */
++    public static final int PROCESSOR = 0;
++    /** GPU and processor both run; the processor's result is used and the two are compared. */
++    public static final int GPU_CHECKED = 1;
++    /** GPU result used; the processor filter runs only if the GPU path fails. */
++    public static final int GPU = 2;
++    public static final int DEFAULT = GPU_CHECKED;
++    /** Entries the native report fills after the 14 demosaic statistics. */
++    static final int STATS = 20;
++
++    private M9GpuNoise476() {}
++
++    public static int engine() {
++        return engine(PhotonCamera.getSettingsManagerStatic());
++    }
++
++    static int engine(SettingsManager settings) {
++        if (settings == null) return PROCESSOR;
++        try {
++            return parse(settings.getString(SettingsManager.SCOPE_GLOBAL, KEY, String.valueOf(DEFAULT)));
++        } catch (RuntimeException malformed) {
++            return PROCESSOR;
++        }
++    }
++
++    static int parse(String value) {
++        if (value == null) return DEFAULT;
++        switch (value.trim()) {
++            case "0": return PROCESSOR;
++            case "1": return GPU_CHECKED;
++            case "2": return GPU;
++            default: return PROCESSOR;
++        }
++    }
++
++    static String engineName(int engine) {
++        switch (engine) {
++            case GPU_CHECKED: return "gpu_checked_against_processor";
++            case GPU: return "gpu";
++            default: return "processor";
++        }
++    }
++
++    static String statusName(int code) {
++        switch (code) {
++            case 0: return "not_run";
++            case 1: return "ok";
++            case -1: return "invalid_input";
++            case -2: return "gpu_set_up_failed_earlier";
++            case -3: return "gpu_busy_with_another_photo";
++            case -4: return "no_egl_display";
++            case -5: return "no_opengl_es_3_1_compute";
++            case -6: return "shader_not_accepted";
++            case -7: return "gpu_error_during_run";
++            case -8: return "gpu_returned_invalid_values";
++            case -9: return "sampled_pixels_outside_error_band";
++            case -10: return "image_wider_than_gpu_textures";
++            case -11: return "built_without_gpu";
++            case -12: return "native_exception";
++            default: return "unknown_" + code;
++        }
++    }
++
++    /** The sidecar record. g holds the native report (STATS entries); null if the filter did not run. */
++    static JSONObject report(int requested, double[] g, int offset, String gpuInfo) throws JSONException {
++        JSONObject d = new JSONObject();
++        d.put("revision", "GPUNOISE476");
++        d.put("engineRequested", engineName(requested));
++        if (g == null || requested == PROCESSOR) {
++            d.put("engineUsedForPhoto", "processor");
++            d.put("status", requested == PROCESSOR ? "not_requested" : "not_run");
++            return d;
++        }
++        int status = (int) g[offset];
++        d.put("engineUsedForPhoto", g[offset + 18] == 2 ? "gpu" : "processor");
++        d.put("status", statusName(status));
++        d.put("statusCode", status);
++        d.put("gpu", gpuInfo == null ? "unavailable" : gpuInfo);
++        d.put("gpuPathMs", g[offset + 5]);
++        d.put("setupMs", g[offset + 1]);
++        d.put("uploadAndDispatchMs", g[offset + 2]);
++        d.put("waitForGpuMs", g[offset + 3]);
++        d.put("finaliseOnProcessorMs", g[offset + 4]);
++        d.put("processorFilterMs", g[offset + 16]);
++        d.put("strips", (int) g[offset + 10]);
++        d.put("stripRows", (int) g[offset + 11]);
++        d.put("contextReused", g[offset + 13] == 1);
++        long eligible = (long) g[offset + 12];
++        long rechecked = (long) g[offset + 6];
++        d.put("filteredPixels", eligible);
++        d.put("recheckedExactlyPixels", rechecked);
++        d.put("recheckedExactlyPercent", eligible > 0 ? 100.0 * rechecked / eligible : 0.0);
++        d.put("sampledPixels", (long) g[offset + 7]);
++        d.put("sampleMaxError", g[offset + 8]);
++        d.put("sampleMaxErrorOfBand", g[offset + 9]);
++        double compared = g[offset + 14];
++        if (requested == GPU_CHECKED && compared >= 0) {
++            d.put("comparedPixelsDiffering", (long) compared);
++            d.put("comparedMaxDifference", (int) g[offset + 15]);
++            d.put("identicalToProcessor", compared == 0);
++        } else {
++            d.put("comparedPixelsDiffering", JSONObject.NULL);
++        }
++        return d;
++    }
++}
+diff --git a/app/src/main/res/values/arrays.xml b/app/src/main/res/values/arrays.xml
+index 8695e8a..31815ae 100644
+--- a/app/src/main/res/values/arrays.xml
++++ b/app/src/main/res/values/arrays.xml
+@@ -218,6 +218,9 @@
+         <item>gradient</item>
+         <item>blur</item>
+     </string-array>
++    <!-- GPUNOISE476 -->
++    <string-array name="m9_gpu_noise_test476_entries"><item>Processor (as before)</item><item>GPU, checked against processor</item><item>GPU</item></string-array>
++    <string-array name="m9_gpu_noise_test476_values"><item>0</item><item>1</item><item>2</item></string-array>
+     <string-array name="m9_bracket_enabled_entries"><item>Off</item><item>On</item></string-array>
+     <string-array name="m9_bracket_enabled_values"><item>0</item><item>1</item></string-array>
+     <string-array name="m9_bracket_frames_entries"><item>3 photographs</item><item>5 photographs</item><item>7 photographs</item></string-array>
+diff --git a/app/src/main/res/values/m9_output.xml b/app/src/main/res/values/m9_output.xml
+index 1ac3482..1fc143a 100644
+--- a/app/src/main/res/values/m9_output.xml
++++ b/app/src/main/res/values/m9_output.xml
+@@ -11,4 +11,7 @@
+     <string name="m9_share_recent_logs">Share recent logs</string>
+     <string name="m9_share_recent_logs_summary">Share messages from this session, even when file saving is off. Logs may include device details and file paths.</string>
+     <string name="m9_share_recent_logs_error">Could not share recent logs. Please try again.</string>
++    <!-- GPUNOISE476: test setting for the M9 colour RAW noise filter on the GPU. -->
++    <string name="m9_gpu_noise_test476_title">RAW noise filter on the GPU (test)</string>
++    <string name="m9_gpu_noise_test476_summary">%s. M9 colour photos come out the same with every choice: pixels the GPU cannot settle exactly are recomputed on the processor. Checked runs both and records in the sidecar whether every pixel matched; GPU records how long it took.</string>
+ </resources>
+diff --git a/app/src/main/res/xml/preferences_m9.xml b/app/src/main/res/xml/preferences_m9.xml
+index 42248bb..bb0c5ab 100644
+--- a/app/src/main/res/xml/preferences_m9.xml
++++ b/app/src/main/res/xml/preferences_m9.xml
+@@ -138,6 +138,7 @@
+     <PreferenceScreen android:key="pref_m9_advanced_screen" android:title="@string/m9_menu_advanced" android:summary="@string/m9_menu_advanced_summary" android:layout="@layout/preference_with_margin" android:icon="@drawable/ic_tune_black_24dp" android:orderingFromXml="true">
+         <PreferenceCategory android:key="pref_m9_diagnostics_category" android:title="@string/m9_menu_diagnostics" android:layout="@layout/preference_category_layout">
+             <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_save_diagnostic_files" android:title="@string/m9_save_diagnostic_files_title" android:summary="@string/m9_save_diagnostic_files_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
++            <ListPreference android:key="pref_m9_gpu_noise_test476" android:title="@string/m9_gpu_noise_test476_title" android:summary="@string/m9_gpu_noise_test476_summary" android:dialogTitle="@string/m9_gpu_noise_test476_title" android:entries="@array/m9_gpu_noise_test476_entries" android:entryValues="@array/m9_gpu_noise_test476_values" android:defaultValue="1" android:layout="@layout/preference_with_margin" />
+             <Preference android:key="pref_logical_raw_448d" android:title="@string/m9_logical_raw_test" android:summary="@string/m9_logical_raw_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+             <Preference android:key="pref_share_recent_logs" android:title="@string/m9_share_recent_logs" android:summary="@string/m9_share_recent_logs_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+             <Preference android:key="pref_export_tracking_trace" android:title="@string/m9_export_tracking_trace" android:persistent="false" android:layout="@layout/preference_with_margin" />
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9GpuNoise476Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9GpuNoise476Test.java
+new file mode 100644
+index 0000000..2bdcdb1
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9GpuNoise476Test.java
+@@ -0,0 +1,71 @@
++package com.particlesdevs.photoncamera.m9.render;
++
++import org.json.JSONObject;
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++public class M9GpuNoise476Test {
++    @Test public void settingValuesMapToEngines() {
++        assertEquals(M9GpuNoise476.PROCESSOR, M9GpuNoise476.parse("0"));
++        assertEquals(M9GpuNoise476.GPU_CHECKED, M9GpuNoise476.parse("1"));
++        assertEquals(M9GpuNoise476.GPU, M9GpuNoise476.parse(" 2 "));
++        assertEquals(M9GpuNoise476.DEFAULT, M9GpuNoise476.parse(null));
++        assertEquals(M9GpuNoise476.GPU_CHECKED, M9GpuNoise476.DEFAULT);
++    }
++
++    @Test public void unknownValuesAndNoSettingsUseTheProcessor() {
++        assertEquals(M9GpuNoise476.PROCESSOR, M9GpuNoise476.parse("3"));
++        assertEquals(M9GpuNoise476.PROCESSOR, M9GpuNoise476.parse("gpu"));
++        assertEquals(M9GpuNoise476.PROCESSOR, M9GpuNoise476.engine(null));
++    }
++
++    @Test public void processorEngineReportsNotRequested() throws Exception {
++        JSONObject d = M9GpuNoise476.report(M9GpuNoise476.PROCESSOR, new double[34], 14, null);
++        assertEquals("processor", d.getString("engineRequested"));
++        assertEquals("processor", d.getString("engineUsedForPhoto"));
++        assertEquals("not_requested", d.getString("status"));
++    }
++
++    @Test public void checkedRunReportsComparisonAndKeepsProcessorResult() throws Exception {
++        double[] stats = new double[34];
++        double[] g = {1, 40, 120, 300, 90, 600, 12000, 30000, .004, .08, 24, 256, 50000000, 1,
++                0, 0, 1300, 1, 0, 1};
++        System.arraycopy(g, 0, stats, 14, 20);
++        JSONObject d = M9GpuNoise476.report(M9GpuNoise476.GPU_CHECKED, stats, 14, "Adreno | ES 3.2");
++        assertEquals("gpu_checked_against_processor", d.getString("engineRequested"));
++        assertEquals("processor", d.getString("engineUsedForPhoto"));
++        assertEquals("ok", d.getString("status"));
++        assertEquals(0, d.getLong("comparedPixelsDiffering"));
++        assertTrue(d.getBoolean("identicalToProcessor"));
++        assertEquals(1300, d.getDouble("processorFilterMs"), 0);
++        assertEquals(600, d.getDouble("gpuPathMs"), 0);
++        assertEquals(.024, d.getDouble("recheckedExactlyPercent"), 1e-9);
++        assertEquals(24, d.getInt("strips"));
++        assertTrue(d.getBoolean("contextReused"));
++    }
++
++    @Test public void gpuRunReportsGpuUsedOrWhyNot() throws Exception {
++        double[] stats = new double[34];
++        stats[14] = 1; stats[14 + 14] = -1; stats[14 + 17] = 2; stats[14 + 18] = 2;
++        JSONObject used = M9GpuNoise476.report(M9GpuNoise476.GPU, stats, 14, "gpu");
++        assertEquals("gpu", used.getString("engineUsedForPhoto"));
++        assertTrue(used.isNull("comparedPixelsDiffering"));
++        stats[14] = -9; stats[14 + 18] = 0;
++        JSONObject fellBack = M9GpuNoise476.report(M9GpuNoise476.GPU, stats, 14, "gpu");
++        assertEquals("processor", fellBack.getString("engineUsedForPhoto"));
++        assertEquals("sampled_pixels_outside_error_band", fellBack.getString("status"));
++        assertEquals(-9, fellBack.getInt("statusCode"));
++    }
++
++    @Test public void filterThatDidNotRunIsReportedAsSuch() throws Exception {
++        JSONObject d = M9GpuNoise476.report(M9GpuNoise476.GPU, null, 14, "gpu");
++        assertEquals("not_run", d.getString("status"));
++        assertEquals("processor", d.getString("engineUsedForPhoto"));
++    }
++
++    @Test public void everyNativeStatusHasAName() {
++        for (int code = -12; code <= 1; code++) {
++            assertFalse(M9GpuNoise476.statusName(code).startsWith("unknown_"));
++        }
++    }
++}
