@@ -1,0 +1,783 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index bd1f9df..34fb69a 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27485
++        versionCode 27486
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.72-m9-yellow-refit'
++        versionName '4.73-crash-capture'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.72_M9YellowRefit-${variant.name}.apk"
++            outputFileName = "M9Cam_4.73_CrashCapture-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/app/PhotonCamera.java b/app/src/main/java/com/particlesdevs/photoncamera/app/PhotonCamera.java
+index 1906cd7..796e1be 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/app/PhotonCamera.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/app/PhotonCamera.java
+@@ -46,6 +46,11 @@ import java.util.concurrent.ExecutorService;
+ import java.util.concurrent.Executors;
+ 
+ public class PhotonCamera extends Application {
++    // OMPDUP473: allow both packaged OpenMP copies before any native library starts one.
++    static {
++        com.particlesdevs.photoncamera.crash.OpenMpCopies473.allow();
++    }
++
+     public static final boolean DEBUG = false;
+     private static PhotonCamera sPhotonCamera;
+     //    private final ExecutorService executorService = Executors.newFixedThreadPool(Runtime.getRuntime().availableProcessors());
+@@ -233,6 +238,7 @@ public class PhotonCamera extends Application {
+         sPhotonCamera = this;
+         Log.initPrivate(this);
+         com.particlesdevs.photoncamera.m9.render.M9RenderCrash1D.install(this);
++        Log.d("PhotonCamera", "OMPDUP473: second OpenMP copy " + com.particlesdevs.photoncamera.crash.OpenMpCopies473.status());
+         Log.d("PhotonCamera", "Initializing PhotonCamera Modules");
+         initModules();
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/crash/CrashReports.java b/app/src/main/java/com/particlesdevs/photoncamera/crash/CrashReports.java
+index 5ba335d..581afdd 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/crash/CrashReports.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/crash/CrashReports.java
+@@ -188,8 +188,12 @@ public final class CrashReports {
+         long timestamp = exit.getTimestamp();
+         SharedPreferences prefs = context.getSharedPreferences("recovery", Context.MODE_PRIVATE);
+         if (timestamp < installed || timestamp <= prefs.getLong("lastNativeCrash", 0)) return;
+-        File report = save(context, timestamp, exit.getPid(), out ->
+-                out.println("Native crash: " + exit.getDescription() + " (status " + exit.getStatus() + ")"));
++        File report = save(context, timestamp, exit.getPid(), out -> {
++            out.println("Native crash: " + exit.getDescription() + " (status " + exit.getStatus() + ")");
++            NativeCrashEvidence473.writeExitDetails(out, exit);
++        });
++        // CRASHCAPTURE473: Android often keeps no trace, so add the logs from before the crash.
++        if (M9OutputSettings.diagnosticsEnabled()) NativeCrashEvidence473.appendLogs(context, report, exit);
+         if (Build.VERSION.SDK_INT >= 31) {
+             try (InputStream trace = exit.getTraceInputStream()) {
+                 if (trace != null) copyTrace(report, trace);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/crash/NativeCrashEvidence473.java b/app/src/main/java/com/particlesdevs/photoncamera/crash/NativeCrashEvidence473.java
+new file mode 100644
+index 0000000..f3b7788
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/crash/NativeCrashEvidence473.java
+@@ -0,0 +1,269 @@
++package com.particlesdevs.photoncamera.crash;
++
++import android.app.ActivityManager;
++import android.app.ApplicationExitInfo;
++import android.content.Context;
++
++import androidx.annotation.RequiresApi;
++
++import java.io.BufferedReader;
++import java.io.File;
++import java.io.IOException;
++import java.io.InputStreamReader;
++import java.io.PrintWriter;
++import java.io.RandomAccessFile;
++import java.io.Writer;
++import java.nio.channels.Channels;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.StandardOpenOption;
++import java.text.SimpleDateFormat;
++import java.util.ArrayDeque;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Date;
++import java.util.List;
++import java.util.Locale;
++import java.util.TimeZone;
++import java.util.concurrent.TimeUnit;
++
++/**
++ * CRASHCAPTURE473: evidence for a native crash, gathered on the first launch after it.
++ *
++ * Android records a native crash only as a signal and an optional trace. When it keeps no trace,
++ * the report said nothing about what the app was doing. This adds, to that one report:
++ * how Android saw the process when it died (foreground or not, memory, the last M9 render step),
++ * the app's own log for the minutes before the crash, and whatever Android's system log still
++ * holds for the dead process. The logs are added only while diagnostics are on, like the
++ * Java crash report's log; the report leaves the phone only if the user shares it.
++ */
++public final class NativeCrashEvidence473 {
++    public static final String REVISION = "CRASHCAPTURE473";
++    /** The app log window: five minutes before Android recorded the exit, two seconds after. */
++    static final long BEFORE_MS = 5 * 60 * 1000L, AFTER_MS = 2000L;
++    static final int JOURNAL_MAX_LINES = 6000, JOURNAL_MAX_BYTES = 1536 * 1024;
++    static final int SYSTEM_MAX_LINES = 3000, SYSTEM_MAX_BYTES = 512 * 1024;
++    static final long LOGCAT_TIMEOUT_MS = 2000L;
++    private static final int STAMP_LENGTH = 23;
++
++    private NativeCrashEvidence473() {}
++
++    /** Plain facts about the exit. No log content; always written. */
++    @RequiresApi(30)
++    static void writeExitDetails(PrintWriter out, ApplicationExitInfo exit) {
++        out.println("Crash evidence: " + REVISION);
++        int importance = exit.getImportance();
++        out.println("App state when it died: " + importanceName(importance) + " (importance " + importance + ")");
++        out.println("Memory when it died: PSS " + (exit.getPss() / 1024) + " MB, RSS " + (exit.getRss() / 1024) + " MB");
++        byte[] summary = exit.getProcessStateSummary();
++        out.println("Last M9 render step: " + (summary == null ? "none recorded" : printable(summary, 200)));
++    }
++
++    static String importanceName(int importance) {
++        if (importance <= 0) return "unknown";
++        if (importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND) return "on screen";
++        if (importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE) return "foreground service";
++        if (importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE) return "visible";
++        if (importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_PERCEPTIBLE) return "perceptible";
++        if (importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_SERVICE) return "background service";
++        return "in the background";
++    }
++
++    static String printable(byte[] bytes, int max) {
++        String text = new String(bytes, StandardCharsets.UTF_8);
++        StringBuilder out = new StringBuilder();
++        for (int i = 0; i < text.length() && out.length() < max; i++) {
++            char c = text.charAt(i);
++            out.append(c >= 0x20 && c != 0x7f ? c : '?');
++        }
++        return out.toString();
++    }
++
++    /** Appends both logs to a saved report. Failures are written into the report, never thrown. */
++    @RequiresApi(30)
++    static void appendLogs(Context context, File report, ApplicationExitInfo exit) {
++        long crashMs = exit.getTimestamp();
++        try (Writer out = Files.newBufferedWriter(report.toPath(), StandardCharsets.UTF_8, StandardOpenOption.APPEND);
++             PrintWriter print = new PrintWriter(out)) {
++            writeJournal(print, journalDirectory(context), crashMs, TimeZone.getDefault());
++        } catch (IOException | RuntimeException e) {
++            appendLine(report, "App log unavailable: " + e);
++        }
++        File dir = report.getParentFile();
++        appendSystemLog(report, dir, "System log for process " + exit.getPid(),
++                logcatCommand(exit.getPid(), crashMs - BEFORE_MS, false));
++        appendSystemLog(report, dir, "System crash log",
++                logcatCommand(exit.getPid(), crashMs - BEFORE_MS, true));
++    }
++
++    static File journalDirectory(Context context) {
++        return new File(context.getFilesDir(), "m9_logs");
++    }
++
++    static void writeJournal(PrintWriter out, File dir, long crashMs, TimeZone zone) throws IOException {
++        SimpleDateFormat stamp = format("yyyy-MM-dd HH:mm:ss.SSS", zone);
++        String from = stamp.format(new Date(crashMs - BEFORE_MS)), to = stamp.format(new Date(crashMs + AFTER_MS));
++        List<String> lines = journalExcerpt(dir, crashMs, zone);
++        out.println();
++        out.println("--- App log before the crash (" + REVISION + "): " + from + " to " + to + ", "
++                + lines.size() + " lines ---");
++        if (lines.isEmpty()) out.println("(none kept)");
++        for (String line : lines) out.println(line);
++        if (out.checkError()) throw new IOException("Failed to write the app log");
++    }
++
++    /** The journal lines inside the crash window, newest kept when over the caps. */
++    static List<String> journalExcerpt(File dir, long crashMs, TimeZone zone) throws IOException {
++        SimpleDateFormat day = format("yyyy-MM-dd", zone), stamp = format("yyyy-MM-dd HH:mm:ss.SSS", zone);
++        long fromMs = crashMs - BEFORE_MS, toMs = crashMs + AFTER_MS;
++        String from = stamp.format(new Date(fromMs)), to = stamp.format(new Date(toMs));
++        List<String> days = new ArrayList<>(Arrays.asList(day.format(new Date(fromMs))));
++        String last = day.format(new Date(toMs));
++        if (!days.contains(last)) days.add(last);
++        ArrayDeque<String> kept = new ArrayDeque<>();
++        long[] bytes = {0};
++        for (String d : days) {
++            File file = new File(dir, "log-" + d + ".txt");
++            if (file.isFile()) excerpt(file, from, to, kept, bytes);
++        }
++        return new ArrayList<>(kept);
++    }
++
++    /** A journal line's timestamp, or null for a continuation line such as a stack frame. */
++    static String stampOf(String line) {
++        if (line == null || line.length() < STAMP_LENGTH) return null;
++        for (int i = 0; i < STAMP_LENGTH; i++) {
++            char c = line.charAt(i);
++            boolean ok;
++            switch (i) {
++                case 4: case 7: ok = c == '-'; break;
++                case 10: ok = c == ' '; break;
++                case 13: case 16: ok = c == ':'; break;
++                case 19: ok = c == '.'; break;
++                default: ok = c >= '0' && c <= '9';
++            }
++            if (!ok) return null;
++        }
++        return line.substring(0, STAMP_LENGTH);
++    }
++
++    static void excerpt(File file, String from, String to, ArrayDeque<String> kept, long[] bytes) throws IOException {
++        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
++            long start = searchStart(raf, from);
++            raf.seek(start);
++            BufferedReader reader = new BufferedReader(new InputStreamReader(
++                    Channels.newInputStream(raf.getChannel()), StandardCharsets.UTF_8), 65536);
++            if (start > 0) reader.readLine(); // the line the search landed inside
++            boolean inside = false;
++            for (String line; (line = reader.readLine()) != null; ) {
++                String s = stampOf(line);
++                if (s != null) {
++                    if (s.compareTo(to) > 0) break;
++                    inside = s.compareTo(from) >= 0;
++                }
++                if (!inside) continue;
++                kept.addLast(line);
++                bytes[0] += line.length() + 1;
++                while (kept.size() > JOURNAL_MAX_LINES || bytes[0] > JOURNAL_MAX_BYTES) {
++                    bytes[0] -= kept.removeFirst().length() + 1;
++                }
++            }
++        }
++    }
++
++    /**
++     * A byte offset at or before the first line stamped at or after {@code from}. The journal is
++     * written in time order, so a binary search finds it without reading a whole day's log.
++     */
++    static long searchStart(RandomAccessFile raf, String from) throws IOException {
++        long lo = 0, hi = raf.length();
++        while (hi - lo > 64 * 1024) {
++            long mid = lo + (hi - lo) / 2;
++            String s = nextStamp(raf, mid);
++            if (s == null || s.compareTo(from) >= 0) hi = mid;
++            else lo = mid;
++        }
++        return lo;
++    }
++
++    private static String nextStamp(RandomAccessFile raf, long offset) throws IOException {
++        raf.seek(offset);
++        if (offset > 0) raf.readLine();
++        for (int i = 0; i < 4096; i++) {
++            String line = raf.readLine();
++            if (line == null) return null;
++            String s = stampOf(line);
++            if (s != null) return s;
++        }
++        return null;
++    }
++
++    /** logcat for the dead process (its own lines), or the crash buffer (any of this app's lines). */
++    static List<String> logcatCommand(int pid, long fromMs, boolean crashBuffer) {
++        String since = String.format(Locale.US, "%d.%03d", fromMs / 1000, fromMs % 1000);
++        List<String> command = new ArrayList<>(Arrays.asList("logcat", "-d", "-v", "threadtime", "-v", "year"));
++        if (crashBuffer) {
++            command.addAll(Arrays.asList("-b", "crash"));
++        } else {
++            command.addAll(Arrays.asList("-b", "main,system,crash", "--pid=" + pid));
++        }
++        command.addAll(Arrays.asList("-t", since));
++        return command;
++    }
++
++    private static void appendSystemLog(File report, File dir, String title, List<String> command) {
++        File temp = null;
++        java.lang.Process process = null;
++        try {
++            temp = File.createTempFile("logcat", ".tmp", dir);
++            process = new ProcessBuilder(command).redirectErrorStream(true)
++                    .redirectOutput(ProcessBuilder.Redirect.to(temp)).start();
++            boolean done = process.waitFor(LOGCAT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
++            List<String> lines = tail(temp, SYSTEM_MAX_LINES, SYSTEM_MAX_BYTES);
++            StringBuilder text = new StringBuilder();
++            text.append('\n').append("--- ").append(title).append(" (").append(REVISION).append("), ")
++                    .append(lines.size()).append(" lines")
++                    .append(done ? "" : ", stopped after " + LOGCAT_TIMEOUT_MS + " ms").append(" ---\n");
++            if (lines.isEmpty()) text.append("(none kept)\n");
++            for (String line : lines) text.append(line).append('\n');
++            Files.write(report.toPath(), text.toString().getBytes(StandardCharsets.UTF_8), StandardOpenOption.APPEND);
++        } catch (IOException | RuntimeException e) {
++            appendLine(report, title + " unavailable: " + e);
++        } catch (InterruptedException e) {
++            Thread.currentThread().interrupt();
++        } finally {
++            if (process != null) process.destroyForcibly();
++            if (temp != null) temp.delete();
++        }
++    }
++
++    /** The last lines of a file within both caps. */
++    static List<String> tail(File file, int maxLines, int maxBytes) throws IOException {
++        ArrayDeque<String> kept = new ArrayDeque<>();
++        long bytes = 0;
++        // A lenient decoder: system log lines can hold bytes that are not UTF-8.
++        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
++                Files.newInputStream(file.toPath()), StandardCharsets.UTF_8))) {
++            for (String line; (line = reader.readLine()) != null; ) {
++                kept.addLast(line);
++                bytes += line.length() + 1;
++                while (kept.size() > maxLines || bytes > maxBytes) bytes -= kept.removeFirst().length() + 1;
++            }
++        }
++        return new ArrayList<>(kept);
++    }
++
++    private static void appendLine(File report, String line) {
++        try {
++            Files.write(report.toPath(), ("\n" + line + "\n").getBytes(StandardCharsets.UTF_8), StandardOpenOption.APPEND);
++        } catch (IOException ignored) {
++            // The report itself is already saved.
++        }
++    }
++
++    private static SimpleDateFormat format(String pattern, TimeZone zone) {
++        SimpleDateFormat f = new SimpleDateFormat(pattern, Locale.US);
++        f.setTimeZone(zone);
++        return f;
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/crash/OpenMpCopies473.java b/app/src/main/java/com/particlesdevs/photoncamera/crash/OpenMpCopies473.java
+new file mode 100644
+index 0000000..9ad5a62
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/crash/OpenMpCopies473.java
+@@ -0,0 +1,48 @@
++package com.particlesdevs.photoncamera.crash;
++
++import android.system.Os;
++
++/**
++ * OMPDUP473: two packaged native libraries each carry their own copy of the OpenMP threading
++ * runtime: libm9color (the M9 colour render) and libncnnMl (the FlowNet and KernelNet networks).
++ * A copy that starts while the other copy is still in use aborts the app with "OMP: Error #15".
++ * The networks warm up on their own threads for the first seconds after the app starts, so an
++ * M9 photo rendered in that time crashed the app, and a photo waiting to be rendered at every
++ * restart crashed it again. KMP_DUPLICATE_LIB_OK=TRUE lets the second copy start. Each library
++ * still resolves its own copy and threads, so nothing either library computes changes.
++ */
++public final class OpenMpCopies473 {
++    public static final String REVISION = "OMPDUP473";
++    static final String NAME = "KMP_DUPLICATE_LIB_OK";
++    static final String VALUE = "TRUE";
++
++    interface Env {
++        void set(String name, String value) throws Exception;
++    }
++
++    private static volatile String status = "not set";
++
++    private OpenMpCopies473() {
++    }
++
++    /** Called by the app class as it loads, before any native library can start OpenMP. */
++    public static boolean allow() {
++        return allow((name, value) -> Os.setenv(name, value, true));
++    }
++
++    static boolean allow(Env env) {
++        try {
++            env.set(NAME, VALUE);
++            status = "allowed";
++            return true;
++        } catch (Throwable t) {
++            status = "failed: " + t.getClass().getSimpleName();
++            return false;
++        }
++    }
++
++    /** For the start-up log line. */
++    public static String status() {
++        return status;
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/util/M9LocalLog1E.java b/app/src/main/java/com/particlesdevs/photoncamera/util/M9LocalLog1E.java
+index dc0fff8..b910761 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/util/M9LocalLog1E.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/util/M9LocalLog1E.java
+@@ -10,7 +10,10 @@ import java.util.function.BooleanSupplier;
+ /** Private log journal with bounded, foreground-only publication. No Android IPC here. */
+ public final class M9LocalLog1E {
+     public interface Sink { boolean append(String filename,byte[] bytes)throws Exception; }
+-    public static final int MAX_EXPORT_BYTES=256*1024;
++    /** CRASHCAPTURE473: 1 MB per step (was 256 KB), so a day's log reaches the public folder in minutes. */
++    public static final int MAX_EXPORT_BYTES=1024*1024;
++    /** Private logs older than this are removed even if never copied out. */
++    static final long KEEP_MS=10L*24*3600*1000;
+     private final File dir;
+     private final SimpleDateFormat day=new SimpleDateFormat("yyyy-MM-dd",Locale.US);
+     private final SimpleDateFormat time=new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS",Locale.US);
+@@ -84,7 +87,9 @@ public final class M9LocalLog1E {
+         File selected=null;long start=0;byte[] chunk=null;
+         synchronized(this){
+             flush();File[] files=dir.listFiles((d,n)->n.matches("log-\\d{4}-\\d{2}-\\d{2}\\.txt"));
+-            if(files==null)return false;Arrays.sort(files,Comparator.comparing(File::getName));
++            // CRASHCAPTURE473: newest day first, so today's log (and a crash in it) is copied out before
++            // any backlog of older days. Older days continue once today's has caught up.
++            if(files==null)return false;Arrays.sort(files,Comparator.comparing(File::getName).reversed());
+             for(File file:files){long pos=offset(file);if(pos<0||pos>file.length())pos=0;
+                 if(pos==file.length())continue;int n=(int)Math.min(MAX_EXPORT_BYTES,file.length()-pos);chunk=new byte[n];
+                 try(RandomAccessFile input=new RandomAccessFile(file,"r")){input.seek(pos);input.readFully(chunk);}selected=file;start=pos;break;}
+@@ -98,7 +103,9 @@ public final class M9LocalLog1E {
+     }
+     public synchronized void cleanup(long now){
+         File[] files=dir.listFiles((d,n)->n.matches("log-\\d{4}-\\d{2}-\\d{2}\\.txt"));if(files==null)return;
+-        for(File f:files)if(!f.getName().equals(current)&&now-f.lastModified()>10L*24*3600*1000&&offset(f)==f.length()){
++        // CRASHCAPTURE473: with newest-first copying an old day may never finish, so days past
++        // KEEP_MS go whether or not they were copied out; the private folder stays bounded.
++        for(File f:files)if(!f.getName().equals(current)&&now-f.lastModified()>KEEP_MS){
+             if(f.delete())new File(dir,f.getName()+".offset").delete();
+         }
+     }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/crash/NativeCrashEvidence473Test.java b/app/src/test/java/com/particlesdevs/photoncamera/crash/NativeCrashEvidence473Test.java
+new file mode 100644
+index 0000000..21878d9
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/crash/NativeCrashEvidence473Test.java
+@@ -0,0 +1,194 @@
++package com.particlesdevs.photoncamera.crash;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertNull;
++import static org.junit.Assert.assertTrue;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
++
++import android.app.Application;
++import android.app.ApplicationExitInfo;
++
++import org.junit.Before;
++import org.junit.Rule;
++import org.junit.Test;
++import org.junit.rules.TemporaryFolder;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.annotation.Config;
++
++import java.io.File;
++import java.io.PrintWriter;
++import java.io.StringWriter;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.text.SimpleDateFormat;
++import java.util.ArrayList;
++import java.util.Date;
++import java.util.List;
++import java.util.Locale;
++import java.util.TimeZone;
++
++/** CRASHCAPTURE473: synthetic journals and exits only. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class NativeCrashEvidence473Test {
++    private static final TimeZone UTC = TimeZone.getTimeZone("UTC");
++    /** 2026-12-20 13:53:05.233 UTC. */
++    private static final long CRASH = 1797774785233L;
++
++    @Rule public TemporaryFolder tmp = new TemporaryFolder();
++    private Application app;
++
++    @Before public void setup() {
++        app = RuntimeEnvironment.getApplication();
++        app.getSharedPreferences("recovery", 0).edit().clear().commit();
++    }
++
++    private static String stamp(long ms) {
++        SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US);
++        f.setTimeZone(UTC);
++        return f.format(new Date(ms));
++    }
++
++    /** One journal line every {@code stepMs}, padded so the file is large enough to search. */
++    private static void journal(File dir, long fromMs, long toMs, long stepMs) throws Exception {
++        SimpleDateFormat day = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
++        day.setTimeZone(UTC);
++        StringBuilder text = null;
++        String name = null;
++        for (long t = fromMs; t <= toMs; t += stepMs) {
++            String n = "log-" + day.format(new Date(t)) + ".txt";
++            if (!n.equals(name)) {
++                if (text != null) Files.write(new File(dir, name).toPath(), text.toString().getBytes(StandardCharsets.UTF_8));
++                name = n;
++                text = new StringBuilder();
++            }
++            text.append(stamp(t)).append(" D/Synthetic: step ").append(t).append(" padding-padding-padding-padding\n");
++            if ((t / stepMs) % 50 == 0) text.append("\tat synthetic.Frame.line(").append(t).append(")\n");
++        }
++        if (text != null) Files.write(new File(dir, name).toPath(), text.toString().getBytes(StandardCharsets.UTF_8));
++    }
++
++    @Test public void stampOfRecognisesOnlyJournalLines() {
++        assertEquals("2026-12-20 13:53:05.233", NativeCrashEvidence473.stampOf("2026-12-20 13:53:05.233 D/Tag: message"));
++        assertNull(NativeCrashEvidence473.stampOf("\tat synthetic.Frame.line(1)"));
++        assertNull(NativeCrashEvidence473.stampOf("2026-12-20 13:53"));
++        assertNull(NativeCrashEvidence473.stampOf("2026-12-20T13:53:05.233 D/Tag: message"));
++        assertNull(NativeCrashEvidence473.stampOf(null));
++    }
++
++    @Test public void excerptKeepsTheWindowBeforeTheCrashWithItsStackFrames() throws Exception {
++        File dir = tmp.newFolder("m9_logs");
++        journal(dir, CRASH - 40 * 60_000L, CRASH + 20 * 60_000L, 200);
++        List<String> lines = NativeCrashEvidence473.journalExcerpt(dir, CRASH, UTC);
++        String from = stamp(CRASH - NativeCrashEvidence473.BEFORE_MS), to = stamp(CRASH + NativeCrashEvidence473.AFTER_MS);
++        List<String> dated = new ArrayList<>();
++        int frames = 0;
++        for (String line : lines) {
++            String s = NativeCrashEvidence473.stampOf(line);
++            if (s == null) frames++;
++            else dated.add(s);
++        }
++        assertTrue(dated.get(0).compareTo(from) >= 0);
++        assertTrue(dated.get(dated.size() - 1).compareTo(to) <= 0);
++        // Every 200 ms over 5 min 2 s, both ends included where a step lands on them.
++        assertEquals((NativeCrashEvidence473.BEFORE_MS + NativeCrashEvidence473.AFTER_MS) / 200 + 1, dated.size(), 1);
++        assertTrue(frames > 0);
++        assertFalse(NativeCrashEvidence473.stampOf(lines.get(0)) == null);
++    }
++
++    @Test public void excerptReadsBothDaysAcrossMidnight() throws Exception {
++        File dir = tmp.newFolder("m9_logs");
++        long crash = 1797811320000L; // 2026-12-21 00:02:00 UTC
++        journal(dir, crash - 30 * 60_000L, crash + 10 * 60_000L, 1000);
++        assertTrue(new File(dir, "log-2026-12-20.txt").isFile());
++        List<String> lines = NativeCrashEvidence473.journalExcerpt(dir, crash, UTC);
++        assertTrue(lines.get(0).startsWith("2026-12-20 23:57:00"));
++        assertTrue(lines.get(lines.size() - 1).startsWith("2026-12-21 00:02:0"));
++    }
++
++    @Test public void overTheCapsTheNewestLinesAreKept() throws Exception {
++        File dir = tmp.newFolder("m9_logs");
++        journal(dir, CRASH - 6 * 60_000L, CRASH, 20);
++        List<String> lines = NativeCrashEvidence473.journalExcerpt(dir, CRASH, UTC);
++        assertEquals(NativeCrashEvidence473.JOURNAL_MAX_LINES, lines.size());
++        assertTrue(lines.get(lines.size() - 1).startsWith(stamp(CRASH)));
++    }
++
++    @Test public void missingJournalGivesAnEmptySection() throws Exception {
++        File dir = tmp.newFolder("m9_logs");
++        StringWriter text = new StringWriter();
++        NativeCrashEvidence473.writeJournal(new PrintWriter(text), dir, CRASH, UTC);
++        assertTrue(text.toString().contains("0 lines"));
++        assertTrue(text.toString().contains("(none kept)"));
++    }
++
++    private static ApplicationExitInfo exit(int importance, long pssKb, byte[] summary) {
++        ApplicationExitInfo info = mock(ApplicationExitInfo.class);
++        when(info.getImportance()).thenReturn(importance);
++        when(info.getPss()).thenReturn(pssKb);
++        when(info.getRss()).thenReturn(337896L);
++        when(info.getProcessStateSummary()).thenReturn(summary);
++        return info;
++    }
++
++    @Test public void exitDetailsNameTheStateMemoryAndLastRenderStep() {
++        StringWriter text = new StringWriter();
++        NativeCrashEvidence473.writeExitDetails(new PrintWriter(text), exit(100, 680573,
++                "1D|16652|1797774000000|render_complete\n".getBytes(StandardCharsets.UTF_8)));
++        String s = text.toString();
++        assertTrue(s.contains("CRASHCAPTURE473"));
++        assertTrue(s.contains("on screen (importance 100)"));
++        assertTrue(s.contains("PSS 664 MB, RSS 329 MB"));
++        assertTrue(s.contains("1D|16652|1797774000000|render_complete?"));
++        StringWriter none = new StringWriter();
++        NativeCrashEvidence473.writeExitDetails(new PrintWriter(none), exit(400, 0, null));
++        assertTrue(none.toString().contains("in the background"));
++        assertTrue(none.toString().contains("none recorded"));
++    }
++
++    @Test public void logcatAsksForTheDeadProcessAndTheCrashBufferFromTheWindowStart() {
++        List<String> own = NativeCrashEvidence473.logcatCommand(16652, CRASH - NativeCrashEvidence473.BEFORE_MS, false);
++        assertTrue(own.contains("--pid=16652"));
++        assertTrue(own.contains("main,system,crash"));
++        assertEquals("1797774485.233", own.get(own.indexOf("-t") + 1));
++        assertTrue(own.contains("-d"));
++        List<String> crash = NativeCrashEvidence473.logcatCommand(16652, 1797774485005L, true);
++        assertFalse(crash.contains("--pid=16652"));
++        assertEquals("crash", crash.get(crash.indexOf("-b") + 1));
++        assertEquals("1797774485.005", crash.get(crash.indexOf("-t") + 1));
++    }
++
++    @Test public void tailKeepsTheLastLinesWithinBothCaps() throws Exception {
++        File f = tmp.newFile("log.txt");
++        StringBuilder text = new StringBuilder();
++        for (int i = 0; i < 100; i++) text.append("line ").append(i).append('\n');
++        Files.write(f.toPath(), text.toString().getBytes(StandardCharsets.UTF_8));
++        List<String> byLines = NativeCrashEvidence473.tail(f, 10, 1 << 20);
++        assertEquals(10, byLines.size());
++        assertEquals("line 99", byLines.get(9));
++        List<String> byBytes = NativeCrashEvidence473.tail(f, 1000, 40);
++        assertEquals("line 99", byBytes.get(byBytes.size() - 1));
++        assertTrue(byBytes.size() <= 5);
++    }
++
++    @Test public void nativeReportCarriesExitDetailsWithoutLogsWhileDiagnosticsAreOff() throws Exception {
++        ApplicationExitInfo info = exit(100, 680573, "1D|16652|1|render_complete".getBytes(StandardCharsets.UTF_8));
++        when(info.getProcessName()).thenReturn(app.getPackageName());
++        when(info.getReason()).thenReturn(ApplicationExitInfo.REASON_CRASH_NATIVE);
++        when(info.getTimestamp()).thenReturn(500L);
++        when(info.getDescription()).thenReturn("crash");
++        when(info.getStatus()).thenReturn(6);
++        CrashReports.recordNative(app, info, 10);
++        File report = CrashReports.newest(CrashReports.directory(app));
++        String s = new String(Files.readAllBytes(report.toPath()), StandardCharsets.UTF_8);
++        assertTrue(s.contains("Native crash: crash (status 6)"));
++        assertTrue(s.contains("on screen"));
++        assertTrue(s.contains("render_complete"));
++        assertFalse(s.contains("App log before the crash"));
++        CrashReports.dismiss(report);
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/crash/OpenMpCopies473Test.java b/app/src/test/java/com/particlesdevs/photoncamera/crash/OpenMpCopies473Test.java
+new file mode 100644
+index 0000000..1d6aecb
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/crash/OpenMpCopies473Test.java
+@@ -0,0 +1,46 @@
++package com.particlesdevs.photoncamera.crash;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertTrue;
++
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.Paths;
++import java.util.ArrayList;
++import java.util.List;
++
++import org.junit.Test;
++
++public class OpenMpCopies473Test {
++    @Test
++    public void allowSetsTheOpenMpSwitch() {
++        List<String> set = new ArrayList<>();
++        assertTrue(OpenMpCopies473.allow((name, value) -> set.add(name + "=" + value)));
++        assertEquals(List.of("KMP_DUPLICATE_LIB_OK=TRUE"), set);
++        assertEquals("allowed", OpenMpCopies473.status());
++    }
++
++    @Test
++    public void aFailedSetIsReportedAndNeverThrown() {
++        assertFalse(OpenMpCopies473.allow((name, value) -> {
++            throw new IllegalStateException("no environment");
++        }));
++        assertEquals("failed: IllegalStateException", OpenMpCopies473.status());
++    }
++
++    @Test
++    public void theAppClassAllowsItAsItLoadsBeforeAnyStartUpWork() throws Exception {
++        String s = null;
++        for (String candidate : new String[] {"src/main/", "app/src/main/"}) {
++            Path source = Paths.get(candidate + "java/com/particlesdevs/photoncamera/app/PhotonCamera.java");
++            if (Files.isRegularFile(source)) s = new String(Files.readAllBytes(source), StandardCharsets.UTF_8);
++        }
++        assertTrue("PhotonCamera.java found", s != null);
++        int allow = s.indexOf("static {\n        com.particlesdevs.photoncamera.crash.OpenMpCopies473.allow();");
++        assertTrue("static allow() in the app class", allow > 0);
++        assertTrue("before attachBaseContext", allow < s.indexOf("protected void attachBaseContext("));
++        assertTrue("before the networks warm up", allow < s.indexOf("FlowNetNcnnProcessor.start(this)"));
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/util/M9LocalLogCopy473Test.java b/app/src/test/java/com/particlesdevs/photoncamera/util/M9LocalLogCopy473Test.java
+new file mode 100644
+index 0000000..f104fb3
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/util/M9LocalLogCopy473Test.java
+@@ -0,0 +1,84 @@
++package com.particlesdevs.photoncamera.util;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertTrue;
++
++import org.junit.Rule;
++import org.junit.Test;
++import org.junit.rules.TemporaryFolder;
++
++import java.io.File;
++import java.text.SimpleDateFormat;
++import java.util.ArrayList;
++import java.util.Date;
++import java.util.List;
++import java.util.Locale;
++
++/** CRASHCAPTURE473: the private log is copied out newest day first, in 1 MB steps. */
++public class M9LocalLogCopy473Test {
++    @Rule public TemporaryFolder tmp = new TemporaryFolder();
++
++    private static final long DAY = 24L * 3600 * 1000;
++    /** Midday, so the day is the same in any time zone the tests run in. */
++    private static final long OLD = 1796904000000L - (1796904000000L % DAY) + DAY / 2;
++    private static final long TODAY = OLD + 10 * DAY;
++
++    private static String name(long ms) {
++        return "log-" + new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date(ms)) + ".txt";
++    }
++
++    private static void fill(M9LocalLog1E log, long ms, int bytes) throws Exception {
++        StringBuilder line = new StringBuilder();
++        while (line.length() < 1000) line.append('x');
++        String text = line.toString();
++        for (int written = 0; written < bytes; written += text.length() + 40) log.append(ms, "D", "Synthetic", text);
++        log.flush();
++    }
++
++    @Test public void todaysLogIsCopiedBeforeAnOlderBacklog() throws Exception {
++        File dir = tmp.newFolder("m9_logs");
++        M9LocalLog1E log = new M9LocalLog1E(dir);
++        fill(log, OLD, 3 * M9LocalLog1E.MAX_EXPORT_BYTES);
++        fill(log, TODAY, 2 * M9LocalLog1E.MAX_EXPORT_BYTES + 1000);
++        List<String> copied = new ArrayList<>();
++        List<Integer> sizes = new ArrayList<>();
++        while (log.exportOne(() -> true, (file, bytes) -> { copied.add(file); sizes.add(bytes.length); return true; })) {}
++        assertEquals(name(TODAY), copied.get(0));
++        assertEquals(M9LocalLog1E.MAX_EXPORT_BYTES, (int) sizes.get(0));
++        assertEquals(1024 * 1024, M9LocalLog1E.MAX_EXPORT_BYTES);
++        int firstOld = copied.indexOf(name(OLD));
++        assertTrue(firstOld > 0);
++        for (int i = 0; i < firstOld; i++) assertEquals(name(TODAY), copied.get(i));
++        for (int i = firstOld; i < copied.size(); i++) assertEquals(name(OLD), copied.get(i));
++        long total = 0;
++        for (int s : sizes) total += s;
++        assertEquals(new File(dir, name(TODAY)).length() + new File(dir, name(OLD)).length(), total);
++    }
++
++    @Test public void aRefusedCopyIsRetriedFromTheSamePlace() throws Exception {
++        File dir = tmp.newFolder("m9_logs");
++        M9LocalLog1E log = new M9LocalLog1E(dir);
++        fill(log, TODAY, 5000);
++        assertFalse(log.exportOne(() -> true, (file, bytes) -> false));
++        List<Integer> sizes = new ArrayList<>();
++        assertTrue(log.exportOne(() -> true, (file, bytes) -> { sizes.add(bytes.length); return true; }));
++        assertEquals(new File(dir, name(TODAY)).length(), (long) sizes.get(0));
++    }
++
++    @Test public void daysPastTheKeepTimeGoEvenIfNeverCopied() throws Exception {
++        File dir = tmp.newFolder("m9_logs");
++        M9LocalLog1E log = new M9LocalLog1E(dir);
++        fill(log, OLD - DAY, 2000);
++        fill(log, OLD, 2000);
++        fill(log, TODAY, 2000);
++        long now = TODAY + 3600_000L;
++        File stale = new File(dir, name(OLD - DAY)), recent = new File(dir, name(OLD)), today = new File(dir, name(TODAY));
++        assertTrue(stale.setLastModified(now - M9LocalLog1E.KEEP_MS - 60_000L));
++        assertTrue(recent.setLastModified(now - M9LocalLog1E.KEEP_MS + 60_000L));
++        log.cleanup(now);
++        assertFalse(stale.exists());
++        assertTrue(recent.exists());
++        assertTrue(today.exists());
++    }
++}

@@ -599,6 +599,12 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'm10r/M10RLeica464;', b'M10R_LEICA464', b'selectAcrossIrAll464',
                        b'presetOnlyIrStates', b'replacedStatus', b'DAYLIGHT_GAP_CENTRE'):
             assert marker in dex, marker
+    if version == '4.73-crash-capture':
+        for marker in (b'crash/OpenMpCopies473;', b'OMPDUP473', b'KMP_DUPLICATE_LIB_OK',
+                       b'crash/NativeCrashEvidence473;', b'CRASHCAPTURE473', b'main,system,crash',
+                       b'Last M9 render step: ', b'App log before the crash', b'M9YELLOWLIFT472', b'liftTurnDeg',
+                       b'm9/preview/M9PlainMeter471;', b'uM9Floor471', b'M9BACKLIGHT470'):
+            assert marker in dex, marker
     if version == '4.72-m9-yellow-refit':
         for marker in (b'm9/render/M9YellowFix468;', b'M9YELLOWLIFT472', b'liftTurnDeg', b'liftRevision',
                        b'M9_YELLOW_TEST468', b'pref_m9_compare_yellow_468', b'm9/preview/M9PlainMeter471;',

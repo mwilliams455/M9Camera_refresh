@@ -422,6 +422,8 @@ if __name__ == "__main__":
         SUITES.update(M9Backlight470Test=3)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9PlainMeter471Test.java").is_file():
         SUITES.update(M9PlainMeter471Test=9, M9LiveDisplay471Test=7)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/crash/NativeCrashEvidence473Test.java").is_file():
+        SUITES.update(NativeCrashEvidence473Test=9, M9LocalLogCopy473Test=3, OpenMpCopies473Test=3)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
