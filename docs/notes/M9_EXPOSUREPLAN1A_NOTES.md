@@ -44,3 +44,7 @@ Expected: auto scene assist can be nonzero in backlight; EV changes keep the sam
 Processed OES preview still has the inherited empirical color/tone fit and can clip differently from single RAW. Matching the exposure plan does not prove matching scene reproduction. GL submission is recorded honestly; a presented GPU frame is not timestamp-acknowledged. Preview exposure simulation retains its inherited +/-4EV limit, with a diagnostic flag. Normalizing scalar RAW statistics cannot reconstruct clipped highlights or scene changes after the plan. No post-RAW boost calibration has been invented.
 
 Evaluate this build before another curve adjustment. If exposure responds correctly but preview/JPEG tone remains inconsistent, investigate processed-preview/source-domain parity with the paired data rather than retuning EV or appending another rescue curve.
+
+## 4.69: backlit subject test (20 December 2026)
+
+4.69 (patches/m9backlight469) adds an off-by-default switch, Backlit subject (test). With it on, M9 Auto raises the single capture exposure in backlit scenes until the darker 60% of the frame lands at about 47/255 in the JPEG. The background is let go white, with no HDR. The live meter's whole-frame 30th percentile reads brighter than the photo in bright-background scenes (0.40–0.93 EV on stored photos). The rule assumes 0.65 EV, so photos may land about 0.3 EV either side of the target. The README has the rule, the check on 52 stored sidecars and the sidecar fields to tune it from.

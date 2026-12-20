@@ -413,6 +413,8 @@ if __name__ == "__main__":
         SUITES.update(M10RAutoCal465Test=16)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9YellowFix468Test.java").is_file():
         SUITES.update(M9YellowFix468Test=12, M9YellowMenu468Test=2)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9Backlight469Test.java").is_file():
+        SUITES.update(M9Backlight469Test=10, M9BacklightMenu469Test=2)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
