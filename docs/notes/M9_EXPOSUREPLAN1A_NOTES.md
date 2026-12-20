@@ -48,3 +48,7 @@ Evaluate this build before another curve adjustment. If exposure responds correc
 ## 4.69: backlit subject test (20 December 2026)
 
 4.69 (patches/m9backlight469) adds an off-by-default switch, Backlit subject (test). With it on, M9 Auto raises the single capture exposure in backlit scenes until the darker 60% of the frame lands at about 47/255 in the JPEG. The background is let go white, with no HDR. The live meter's whole-frame 30th percentile reads brighter than the photo in bright-background scenes (0.40–0.93 EV on stored photos). The rule assumes 0.65 EV, so photos may land about 0.3 EV either side of the target. The README has the rule, the check on 52 stored sidecars and the sidecar fields to tune it from.
+
+## 4.70: backlit subject fix (20 December 2026)
+
+On the first 4.69 test (flowers against a window, 20 Dec 08:53) the rule never switched on. The phone had exposed for the window, so only 2.2% of the frame was near white, under the 8% 4.69 required. The meter there over-read the darker part by 0.26 EV, not the assumed 0.65. 4.70 (patches/m9backlight470) also switches on when the frame's median is 3+ EV below its brightest tenth. It replaces the fixed over-read with 0.28 EV + 1.6 EV × near-white fraction (0.23 EV scatter on 47 stored photos). Offline, the flowers get +3.15 EV and one more stored scene switches on (a bus window); 47 of 52 stay off.

@@ -596,6 +596,11 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'm10r/M10RLeica464;', b'M10R_LEICA464', b'selectAcrossIrAll464',
                        b'presetOnlyIrStates', b'replacedStatus', b'DAYLIGHT_GAP_CENTRE'):
             assert marker in dex, marker
+    if version == '4.70-m9-backlight-fix':
+        for marker in (b'm9/preview/M9Backlight469;', b'M9BACKLIGHT470', b'backlight469_subject_target',
+                       b'pref_m9_backlight_469', b'median_below_bright', b'medianToBrightGapEv',
+                       b'meterOverReadModelEv', b'frameQ30Code', b'm9/render/M9YellowFix468;'):
+            assert marker in dex, marker
     if version == '4.69-m9-backlight-test':
         for marker in (b'm9/preview/M9Backlight469;', b'M9BACKLIGHT469', b'backlight469_subject_target',
                        b'pref_m9_backlight_469', b'userEvAddsToAuto469', b'frameQ30Code',
