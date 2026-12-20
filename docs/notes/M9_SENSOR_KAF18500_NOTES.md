@@ -503,11 +503,11 @@ Errors below are ΔE76 against the real chart, held-out (linearised leave-one-ou
 
 | Correction | Light | Dark skin (H) | Light skin (H) | Yellow chroma (H) | Median (H) | Colour vs H |
 |---|---|---|---|---|---|---|
-| One for all lights, rows [0.994 0.094 −0.088] [−0.012 1.157 −0.145] [0.060 0.094 0.847] | tungsten | 4.0 (4.3) | 9.2 (7.8) | −12 (−17) | 7.22 (7.85) | 1.04 |
+| One for all lights, rows [0.994 0.094 −0.088] [−0.012 1.157 −0.145] [0.060 0.094 0.846] | tungsten | 4.0 (4.3) | 9.2 (7.8) | −12 (−17) | 7.22 (7.85) | 1.04 |
 | | D50 | 3.9 (4.7) | 6.3 (5.3) | −8 (−18) | 5.33 (7.46) | 1.10 |
 | | D65 | 3.0 (4.4) | 5.3 (5.1) | −1 (−12) | 5.69 (7.57) | 1.10 |
 | Lamp only, rows [1.270 −0.184 −0.086] [0.028 0.950 0.022] [0.114 −0.275 1.161] | tungsten | 3.6 [4.2] (4.3) | 5.0 [5.7] (7.8) | −3 (−17) | 5.04 [5.47] (7.85) | 1.17 |
-| Daylight only, fitted on D50 and D65 | D50 | 3.4 [3.3] (4.7) | 6.4 [8.7] (5.3) | −9 (−18) | 4.96 [3.72] (7.46) | 1.08 |
+| Daylight only, rows [0.924 0.084 −0.009] [−0.016 1.166 −0.150] [0.056 0.110 0.834] | D50 | 3.4 [3.3] (4.7) | 6.4 [8.7] (5.3) | −9 (−18) | 4.96 [3.72] (7.46) | 1.08 |
 | | D65 | 3.5 [2.3] (4.4) | 5.9 [8.2] (5.1) | −3 (−12) | 5.61 [5.18] (7.57) | 1.08 |
 
 - Under lamp light a separate correction meets the requirement: both skin patches better than H,
