@@ -596,6 +596,29 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'm10r/M10RLeica464;', b'M10R_LEICA464', b'selectAcrossIrAll464',
                        b'presetOnlyIrStates', b'replacedStatus', b'DAYLIGHT_GAP_CENTRE'):
             assert marker in dex, marker
+    if version == '4.67-m9-lamp-test':
+        lamp_pins = json.loads((patches / later_stage / 'source-fingerprints.json').read_text())[version]
+        extra = scope['resolvedChanges']
+        assert set(extra) == set(lamp_pins['parents'])
+        assert {Path(p).name for p in extra} == {'build.gradle', 'M9CaptureParameters.java',
+                'M9PrimaryRenderQueue.java', 'PreferenceKeys.java', 'preferences.xml', 'preferences_m9.xml'}
+        for path, change in extra.items():
+            assert change['before'] == lamp_pins['parents'][path]
+            assert sha((root / path).read_bytes()) == change['after'], path
+        for marker in (b'm9/render/M9LampTest467;', b'M9_LAMP_TEST467', b'm9LampTest467',
+                       b'pref_m9_compare_lamp_467', b'pref_m9_lamp_warmth_467',
+                       b'A_FullWarmth', b'B_HalfWarmth', b'C_NoExtraWarmth', b'projectionOnly466'):
+            assert marker in dex, marker
+    if version == '4.66-m9-comparison':
+        comparison_pins = json.loads((patches / later_stage / 'source-fingerprints.json').read_text())[version]
+        extra = scope['resolvedChanges']
+        assert {Path(p).name for p in extra} == {'build.gradle', 'M9CaptureParameters.java', 'M9PrimaryRenderQueue.java'}
+        for path, change in extra.items():
+            assert change['before'] == comparison_pins['parents'][path]
+            assert sha((root / path).read_bytes()) == change['after'], path
+        for marker in (b'm9/render/M9Compare466;', b'm9/render/M9Projection466;', b'M9_COMPARE466',
+                       b'A_Current', b'B_WB_Chart', b'C_WB_NoChart', b'm9Compare466'):
+            assert marker in dex, marker
     if version_number(version) >= 465:
         for marker in (b'm10r/M10RAutoCal465;', b'M10R_AUTOCAL465', b'LEARNED_465',
                        b'm10r_auto_calibration465', b'fallbackCalibration', b'NOT_DAYLIGHT'):
