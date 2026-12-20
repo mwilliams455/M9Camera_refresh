@@ -411,8 +411,11 @@ if __name__ == "__main__":
         SUITES.update(M9Compare466Test=9)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RAutoCal465Test.java").is_file():
         SUITES.update(M10RAutoCal465Test=16)
-    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9YellowFix468Test.java").is_file():
-        SUITES.update(M9YellowFix468Test=12, M9YellowMenu468Test=2)
+    yellow_suite = args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9YellowFix468Test.java"
+    if yellow_suite.is_file():
+        # 4.72 adds the Lab hue check for the refitted lift.
+        SUITES.update(M9YellowFix468Test=13 if "liftKeepsTheHueOfEveryYellowItRaises" in yellow_suite.read_text() else 12,
+                      M9YellowMenu468Test=2)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9Backlight469Test.java").is_file():
         SUITES.update(M9Backlight469Test=10, M9BacklightMenu469Test=2)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9Backlight470Test.java").is_file():

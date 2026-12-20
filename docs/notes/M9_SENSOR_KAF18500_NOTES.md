@@ -540,3 +540,20 @@ lamp correction. Light skin there went from ΔE 6.5 to 7.3, and the yellow lift 
 it left skin unchanged. The ramp is now full at 3400 K and zero at 4400 K. With that ramp, both
 skin patches are unchanged under D50 and D65. Under tungsten, dark skin improves from 6.0 to 4.3
 and light skin from 9.3 to 3.7. Yellow improves under all three lights.
+
+## 4.72: the yellow lift keeps hue (20 December 2026)
+
+In the user's 4.71 photos, the 4.68 lift turned golden yellows about 10° towards lemon: flowers
+from h89 to h96–98, a yellow toy car from h86 to h96 (Lab hue). The 9° turn came from the
+LeicaRumors daylight chart alone. Compared like-for-like with grey-matched simulations, that chart
+renders orange about 11°, orange-yellow about 10° and yellow about 4° further towards yellow than
+the app. The ePhotozine tungsten chart shows no such turn (−1 to −2°). Both charts agree only on
+richness: the M9's yellows are 12 to 18 chroma stronger than the app's.
+
+4.72 (patches/m9yellow472) keeps that agreement and drops the turn. The gain at full weight goes
+from 0.25 to 0.35, fitted to the daylight chart's yellow and orange-yellow chroma under D50 and D65.
+The turn goes from 9° to 2°, which only cancels the 2° that a pure Cb/Cr gain moves Lab hue
+towards orange. Over every colour the lift touches at half weight or more, Lab hue now moves
+−1.1 to +2.3° (5th to 95th percentile). On the daylight chart, orange yellow scores ΔE 12 with
+4.72, against 3 with 4.68, because that chart wants the turn. Yellow scores about 5–6 with both.
+Whether the M9 turns orange-yellows in daylight is still open. The README has the figures.

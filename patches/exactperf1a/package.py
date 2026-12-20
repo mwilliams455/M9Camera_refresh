@@ -599,6 +599,11 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'm10r/M10RLeica464;', b'M10R_LEICA464', b'selectAcrossIrAll464',
                        b'presetOnlyIrStates', b'replacedStatus', b'DAYLIGHT_GAP_CENTRE'):
             assert marker in dex, marker
+    if version == '4.72-m9-yellow-refit':
+        for marker in (b'm9/render/M9YellowFix468;', b'M9YELLOWLIFT472', b'liftTurnDeg', b'liftRevision',
+                       b'M9_YELLOW_TEST468', b'pref_m9_compare_yellow_468', b'm9/preview/M9PlainMeter471;',
+                       b'M9PLAINMETER471', b'm9/preview/M9LiveDisplay471;', b'uM9Floor471', b'M9BACKLIGHT470'):
+            assert marker in dex, marker
     if version == '4.71-m9-plain-meter':
         for marker in (b'm9/preview/M9PlainMeter471;', b'M9PLAINMETER471', b'plain_m9_meter471',
                        b'pref_m9_plain_meter_471', b'plainMeter471', b'plain_meter471_owns_exposure',
