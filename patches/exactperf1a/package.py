@@ -602,6 +602,17 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'm10r/M10RLeica464;', b'M10R_LEICA464', b'selectAcrossIrAll464',
                        b'presetOnlyIrStates', b'replacedStatus', b'DAYLIGHT_GAP_CENTRE'):
             assert marker in dex, marker
+    if version == '4.75-m9-late-pair':
+        for marker in (b'm9/preview/M9LatePair475;', b'M9LATEPAIR475', b'latePair475', b'latePaired475',
+                       b'meterConfirmed', b'toneConfirmed', b'M9YELLOWFIXED474', b'M9SETTINGSFIXED474',
+                       b'uM9YellowLift468', b'm9/render/M9YellowFix468;', b'M9YELLOWLIFT472',
+                       b'm9/preview/M9PlainMeter471;', b'uM9Floor471', b'M9BACKLIGHT470',
+                       b'crash/OpenMpCopies473;', b'crash/NativeCrashEvidence473;', b'CRASHCAPTURE473'):
+            assert marker in dex, marker
+        # The 4.74 test switches and the A/B pair stay gone.
+        for gone in (b'pref_m9_compare_yellow_468', b'pref_m9_backlight_469', b'pref_m9_plain_meter_471',
+                     b'pref_m9_compare_lamp_467', b'pref_m9_lamp_warmth_467', b'A_Current', b'B_YellowFix'):
+            assert gone not in dex, gone
     if version == '4.74-m9-settings-fixed':
         for marker in (b'M9YELLOWFIXED474', b'M9SETTINGSFIXED474', b'uM9YellowLift468', b'fixedRevision',
                        b'm9/render/M9YellowFix468;', b'M9YELLOWLIFT472', b'm9/preview/M9PlainMeter471;',
