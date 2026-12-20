@@ -262,8 +262,11 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         assert expected[preview_shader] == sha((root / 'app/src/main' / preview_shader).read_bytes())
         # 4.15 added the M9 white balance presets; 4.18 adds the optional golden browns turn;
         # 4.23 adds the optional oranges turn; 4.29 halves the golden browns turn;
-        # 4.71 removes the preview's black floor on the display draw (uM9Floor471).
-        shader_hash = ('d72f34d390b204176e21d72499419b899f8d724def84b106c7422f95e565b9b7'
+        # 4.71 removes the preview's black floor on the display draw (uM9Floor471);
+        # 4.74 adds the daylight yellow lift (uM9YellowLift468).
+        shader_hash = ('66c2823421fc096d9179b5ea57716a5b1987664fe2c9c650db1f83f38d9d37a8'
+                       if version_number(version) >= 474 else
+                       'd72f34d390b204176e21d72499419b899f8d724def84b106c7422f95e565b9b7'
                        if version_number(version) >= 471 else
                        'c801ba3dd0f5f5b636ae4bc726fe3f5079f9b6f8d7354763fce6d0b6c3695215'
                        if version_number(version) >= 429 else
@@ -599,6 +602,16 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'm10r/M10RLeica464;', b'M10R_LEICA464', b'selectAcrossIrAll464',
                        b'presetOnlyIrStates', b'replacedStatus', b'DAYLIGHT_GAP_CENTRE'):
             assert marker in dex, marker
+    if version == '4.74-m9-settings-fixed':
+        for marker in (b'M9YELLOWFIXED474', b'M9SETTINGSFIXED474', b'uM9YellowLift468', b'fixedRevision',
+                       b'm9/render/M9YellowFix468;', b'M9YELLOWLIFT472', b'm9/preview/M9PlainMeter471;',
+                       b'uM9Floor471', b'M9BACKLIGHT470', b'crash/OpenMpCopies473;', b'OMPDUP473',
+                       b'KMP_DUPLICATE_LIB_OK', b'crash/NativeCrashEvidence473;', b'CRASHCAPTURE473'):
+            assert marker in dex, marker
+        # The five test switches and the A/B pair are gone.
+        for gone in (b'pref_m9_compare_yellow_468', b'pref_m9_backlight_469', b'pref_m9_plain_meter_471',
+                     b'pref_m9_compare_lamp_467', b'pref_m9_lamp_warmth_467', b'A_Current', b'B_YellowFix'):
+            assert gone not in dex, gone
     if version == '4.73-crash-capture':
         for marker in (b'crash/OpenMpCopies473;', b'OMPDUP473', b'KMP_DUPLICATE_LIB_OK',
                        b'crash/NativeCrashEvidence473;', b'CRASHCAPTURE473', b'main,system,crash',

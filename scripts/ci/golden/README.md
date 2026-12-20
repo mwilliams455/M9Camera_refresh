@@ -64,12 +64,18 @@ The test also checks the harness itself:
   Monochrom cases change on purpose; neutral greys and output sizes are unchanged. Lamp-lit
   scenes (3500 K and below) would render as before. Up to 4.32 these pins came from 3.68, and
   the 50 MP case from 3.82.
-- **M9 colour:** 4.29. It halves the golden browns turn to 7° (GOLDENHALF429,
-  `patches/goldenhalf429/README.md`), so all 23 M9 colour cases change on purpose and none
-  changes size. Only dark brown pixels move: 0 to 10.5% of each image, by up to 8 code values
-  (ΔE up to 6.3 on the chart preview); greys are unchanged. The 50 MP chart still matches the
-  12.5 MP chart (0.266). 4.28 (LOOKFIXED428, `patches/lookfixed428/README.md`) made M9 sensor
-  colour, golden browns and oranges always on. From 4.12 to 4.27 these pins came from 4.12
+- **M9 colour:** 4.74. It makes the 4.72 yellow fix every M9 colour photo's colour
+  (M9SETTINGSFIXED474, `patches/settingsfixed474/README.md`). The golden scenes are lit at about
+  daylight, where the fix is the yellow lift, so 20 of the 23 M9 colour cases change on purpose
+  and none changes size. Only strong yellow, yellow-green and orange-yellow pixels move: 0 to
+  16.7% of each preview, by up to 54 code values (the ramp) and up to 38 on the charts, with
+  colour strength up by a median 3 to 17%. No grey pixel moves. The high-contrast and both
+  mid-tone scenes have no colour in the lift's range and are unchanged. Monochrom is unchanged.
+  From 4.29 to 4.73 these pins came from 4.29, which halved the golden browns turn to 7°
+  (GOLDENHALF429, `patches/goldenhalf429/README.md`): only dark brown pixels moved, 0 to 10.5%
+  of each image, by up to 8 code values (ΔE up to 6.3 on the chart preview). 4.28
+  (LOOKFIXED428, `patches/lookfixed428/README.md`) made M9 sensor colour, golden browns and
+  oranges always on. From 4.12 to 4.27 these pins came from 4.12
   (TONEPLACEMENT412, `patches/toneplacement412/README.md`), which removed the TC20 brightness
   normaliser from the photo; before 4.12 from 3.68, 3.82 (50 MP) and 3.94 (noise-profile and
   look-setting cases).

@@ -406,24 +406,40 @@ if __name__ == "__main__":
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLeica464Test.java").is_file():
         SUITES.update(M10RLeica464Test=11)
     if (args.source / "app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9LampTest467.java").is_file():
-        SUITES.update(M9LampTest467Test=8, M9LampMenu467Test=2)
+        SUITES.update(M9LampTest467Test=8)
+        # 4.74 (M9SETTINGSFIXED474) removes the lamp, yellow and backlight menu suites with their switches.
+        if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9LampMenu467Test.java").is_file():
+            SUITES.update(M9LampMenu467Test=2)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9Compare466Test.java").is_file():
         SUITES.update(M9Compare466Test=9)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RAutoCal465Test.java").is_file():
         SUITES.update(M10RAutoCal465Test=16)
     yellow_suite = args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9YellowFix468Test.java"
     if yellow_suite.is_file():
-        # 4.72 adds the Lab hue check for the refitted lift.
-        SUITES.update(M9YellowFix468Test=13 if "liftKeepsTheHueOfEveryYellowItRaises" in yellow_suite.read_text() else 12,
-                      M9YellowMenu468Test=2)
+        # 4.72 adds the Lab hue check for the refitted lift; 4.74 drops the three comparison tests
+        # and adds one always-on test.
+        yellow_text = yellow_suite.read_text()
+        if "alwaysOnSince474" in yellow_text:
+            SUITES.update(M9YellowFix468Test=11)
+        else:
+            SUITES.update(M9YellowFix468Test=13 if "liftKeepsTheHueOfEveryYellowItRaises" in yellow_text else 12)
+        if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9YellowMenu468Test.java").is_file():
+            SUITES.update(M9YellowMenu468Test=2)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9Backlight469Test.java").is_file():
-        SUITES.update(M9Backlight469Test=10, M9BacklightMenu469Test=2)
+        SUITES.update(M9Backlight469Test=10)
+        if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9BacklightMenu469Test.java").is_file():
+            SUITES.update(M9BacklightMenu469Test=2)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9Backlight470Test.java").is_file():
         SUITES.update(M9Backlight470Test=3)
-    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9PlainMeter471Test.java").is_file():
-        SUITES.update(M9PlainMeter471Test=9, M9LiveDisplay471Test=7)
+    plain_suite = args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9PlainMeter471Test.java"
+    if plain_suite.is_file():
+        # 4.74 drops the menu test with the switch.
+        SUITES.update(M9PlainMeter471Test=9 if "bothM9MenusOfferOneSwitchOffByDefault" in plain_suite.read_text() else 8,
+                      M9LiveDisplay471Test=7)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/crash/NativeCrashEvidence473Test.java").is_file():
         SUITES.update(NativeCrashEvidence473Test=9, M9LocalLogCopy473Test=3, OpenMpCopies473Test=3)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9SettingsFixed474Test.java").is_file():
+        SUITES.update(M9SettingsFixed474Test=5)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
