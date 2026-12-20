@@ -52,3 +52,9 @@ Evaluate this build before another curve adjustment. If exposure responds correc
 ## 4.70: backlit subject fix (20 December 2026)
 
 On the first 4.69 test (flowers against a window, 20 Dec 08:53) the rule never switched on. The phone had exposed for the window, so only 2.2% of the frame was near white, under the 8% 4.69 required. The meter there over-read the darker part by 0.26 EV, not the assumed 0.65. 4.70 (patches/m9backlight470) also switches on when the frame's median is 3+ EV below its brightest tenth. It replaces the fixed over-read with 0.28 EV + 1.6 EV × near-white fraction (0.23 EV scatter on 47 stored photos). Offline, the flowers get +3.15 EV and one more stored scene switches on (a bus window); 47 of 52 stay off.
+
+## 4.71: plain M9 meter test and the lifted live view (20 December 2026)
+
+4.71 (patches/m9meter471) adds an off-by-default switch, Plain M9 meter (test). With it on, M9 Auto meters as a real M9 does. It takes a centre-weighted average of the frame's linear brightness, with a Gaussian weight of sigma a quarter of the short side, and sets the exposure that brings it to 0.122. That level was measured on 30 real M9 JPEGs. The switch replaces the scene placement, tone placement and face trim. Compensation adds on top. Backlit subject, when on and engaged, still decides.
+
+The same stage fixes the M9 colour live view at large lifts, where the preview is multiplied up to 16× on the GPU. It removes a measured per-channel black floor of the preview: red and blue sit above green near black. It also takes the meter's over-read off the display gain. Both corrections fade in from +1 EV to full at +3 EV. The probes and photos are unchanged.

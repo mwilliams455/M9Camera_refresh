@@ -261,8 +261,11 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # The released 3.44 shader is the only optical asset changed since the native baseline.
         assert expected[preview_shader] == sha((root / 'app/src/main' / preview_shader).read_bytes())
         # 4.15 added the M9 white balance presets; 4.18 adds the optional golden browns turn;
-        # 4.23 adds the optional oranges turn; 4.29 halves the golden browns turn.
-        shader_hash = ('c801ba3dd0f5f5b636ae4bc726fe3f5079f9b6f8d7354763fce6d0b6c3695215'
+        # 4.23 adds the optional oranges turn; 4.29 halves the golden browns turn;
+        # 4.71 removes the preview's black floor on the display draw (uM9Floor471).
+        shader_hash = ('d72f34d390b204176e21d72499419b899f8d724def84b106c7422f95e565b9b7'
+                       if version_number(version) >= 471 else
+                       'c801ba3dd0f5f5b636ae4bc726fe3f5079f9b6f8d7354763fce6d0b6c3695215'
                        if version_number(version) >= 429 else
                        '26454120f8e493c60ed74cf6ba14c4bfa8045e0cb309d719994e1274db6056b9'
                        if version_number(version) >= 423 else
@@ -595,6 +598,13 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
     if version_number(version) >= 464:
         for marker in (b'm10r/M10RLeica464;', b'M10R_LEICA464', b'selectAcrossIrAll464',
                        b'presetOnlyIrStates', b'replacedStatus', b'DAYLIGHT_GAP_CENTRE'):
+            assert marker in dex, marker
+    if version == '4.71-m9-plain-meter':
+        for marker in (b'm9/preview/M9PlainMeter471;', b'M9PLAINMETER471', b'plain_m9_meter471',
+                       b'pref_m9_plain_meter_471', b'plainMeter471', b'plain_meter471_owns_exposure',
+                       b'm9/preview/M9LiveDisplay471;', b'M9LIVEDISPLAY471', b'liveDisplay471',
+                       b'uM9Floor471', b'blackFloorAppliedLinear', b'M9BACKLIGHT470',
+                       b'm9/render/M9YellowFix468;'):
             assert marker in dex, marker
     if version == '4.70-m9-backlight-fix':
         for marker in (b'm9/preview/M9Backlight469;', b'M9BACKLIGHT470', b'backlight469_subject_target',
