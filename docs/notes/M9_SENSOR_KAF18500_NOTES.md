@@ -494,3 +494,31 @@ Nothing in the app was changed.
 Limits: two published JPEGs of unknown settings (the daylight one may be a Lightroom conversion);
 one chart counted under two illuminants; an idealised phone, so the phone's own colour errors,
 including how it records yellows, are not included; simulated chart spectra and illuminants.
+
+### Skin-protected refits (20 December 2026)
+
+Same harness. Requirement: neither skin patch may end up worse than shipped H under any light.
+Skin patches at triple weight, plus a steep penalty whenever a skin patch's error exceeds H's.
+Errors below are ΔE76 against the real chart, held-out (linearised leave-one-out) in brackets.
+
+| Correction | Light | Dark skin (H) | Light skin (H) | Yellow chroma (H) | Median (H) | Colour vs H |
+|---|---|---|---|---|---|---|
+| One for all lights, rows [0.994 0.094 −0.088] [−0.012 1.157 −0.145] [0.060 0.094 0.847] | tungsten | 4.0 (4.3) | 9.2 (7.8) | −12 (−17) | 7.22 (7.85) | 1.04 |
+| | D50 | 3.9 (4.7) | 6.3 (5.3) | −8 (−18) | 5.33 (7.46) | 1.10 |
+| | D65 | 3.0 (4.4) | 5.3 (5.1) | −1 (−12) | 5.69 (7.57) | 1.10 |
+| Lamp only, rows [1.270 −0.184 −0.086] [0.028 0.950 0.022] [0.114 −0.275 1.161] | tungsten | 3.6 [4.2] (4.3) | 5.0 [5.7] (7.8) | −3 (−17) | 5.04 [5.47] (7.85) | 1.17 |
+| Daylight only, fitted on D50 and D65 | D50 | 3.4 [3.3] (4.7) | 6.4 [8.7] (5.3) | −9 (−18) | 4.96 [3.72] (7.46) | 1.08 |
+| | D65 | 3.5 [2.3] (4.4) | 5.9 [8.2] (5.1) | −3 (−12) | 5.61 [5.18] (7.57) | 1.08 |
+
+- Under lamp light a separate correction meets the requirement: both skin patches better than H,
+  held out included, and the yellows come back. It also raises overall colour by about 17%, to
+  match the tungsten chart. If that review used a stronger saturation setting than the daylight
+  one, part of that rise is the reviewer's setting rather than the M9.
+- In daylight no correction of this form meets it. Starting from H with light skin held at H's
+  error, the fit recovered no yellow at all (−17 / −12). Every version renders the daylight light
+  skin patch too yellow (H +10° / +17°, the daylight-only fit +20° / +22°), and both charts agree
+  on that direction (tungsten +6°).
+- A local adjustment turning light skin towards pink would act opposite to Golden browns on
+  darker skin, the two-tone effect that halved Golden browns in 4.29.
+
+Nothing in the app was changed.
