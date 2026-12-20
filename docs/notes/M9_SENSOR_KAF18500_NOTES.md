@@ -522,3 +522,21 @@ Errors below are ΔE76 against the real chart, held-out (linearised leave-one-ou
   darker skin, the two-tone effect that halved Golden browns in 4.29.
 
 Nothing in the app was changed.
+
+## 4.68: yellow fix as a comparison JPEG (20 December 2026)
+
+4.68 (patches/m9yellow468) adds the lamp-only correction and the daylight yellow lift behind a
+compare switch that is off by default. With the switch on, each M9 photo saves a second JPEG,
+B_YellowFix, from the same RAW. The README has the check on the 4.68 renderer itself.
+
+The lamp share is set by the photo's render white, not the light's colour temperature. The M9
+keeps some lamp warmth, so lamp-lit photos render whiter than the lamp: the real tungsten chart's
+grey-matched white reads 3346 K, and the user's lamp photos from 4.31 to 4.67 read 3100–3900 K.
+Daylight renders lower than the light: the LeicaRumors chart reads 4707 K under D50 and 6058 K
+under D65, and a midday photo read 5426 K.
+
+A first ramp of 2856–5000 K, set from the lights' own temperatures, gave the D50 chart 8% of the
+lamp correction. Light skin there went from ΔE 6.5 to 7.3, and the yellow lift was not the cause:
+it left skin unchanged. The ramp is now full at 3400 K and zero at 4400 K. With that ramp, both
+skin patches are unchanged under D50 and D65. Under tungsten, dark skin improves from 6.0 to 4.3
+and light skin from 9.3 to 3.7. Yellow improves under all three lights.
