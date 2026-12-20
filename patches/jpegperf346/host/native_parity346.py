@@ -57,6 +57,9 @@ def build_colour(root, out, name):
                     str(REPO / 'patches/prepperf1b/host.cpp'),
                     *[str(ct / f) for f in ['reconstruct.cpp', 'phase_noise.cpp', 'chroma.cpp',
                                             'upstream/amaze.cc', 'upstream/border.cc']],
+                    # GPUNOISE476: the JNI file references the GPU noise filter; on the host it is
+                    # built without its EGL path, as in the golden render.
+                    *[str(f) for f in [ct / 'phase_noise_gpu.cpp'] if f.is_file()],
                     '-o', str(so)], check=True)
     lib = C.CDLL(str(so))
     for fn, args in {
