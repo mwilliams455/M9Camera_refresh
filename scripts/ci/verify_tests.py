@@ -448,6 +448,8 @@ if __name__ == "__main__":
         SUITES.update(M9GpuNoise476Test=7)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/PhotoSaveService479Test.java").is_file():
         SUITES.update(PhotoSaveService479Test=4)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWhiteTest480Test.java").is_file():
+        SUITES.update(M10RWhiteTest480Test=13, M10RWhiteTestMenu480Test=2)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
