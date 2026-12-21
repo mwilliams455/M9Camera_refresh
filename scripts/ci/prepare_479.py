@@ -1,4 +1,4 @@
-"""4.79: M10-R Auto white balance test. A switch, off by default, saves up to two extra JPEGs of each M10-R Auto photo from the same RAW: B keeps the white's temperature and takes the phone white's tint, C is B with lamp-lit rooms balanced towards neutral (patches/m10rwhitetest479/README.md). Photos, DNGs and live view are unchanged with the switch off. On top of the verified 4.78 source."""
+"""4.79: more photographs may wait while Android reports free memory for another RAW and a render's working set (the 3.81 limits stay the minimum), and a foreground service with the existing save notification keeps accepted photographs saving after the camera screen is left. Rendering is unchanged. On top of the verified 4.78 source."""
 import json
 from pathlib import Path
 import shutil
@@ -8,11 +8,11 @@ import sys
 from prepare_314 import REPO, apply_exposure_stage
 from prepare_source import fingerprint, inventory
 
-VERSION = '4.79-m10r-white-test'
+VERSION = '4.79-m9-queue-keepalive'
 PARENT = '4.78-m9-dng-tag-once'
 
 dest = Path(sys.argv[1]).resolve()
-stage = REPO / 'patches/m10rwhitetest479'
+stage = REPO / 'patches/queuekeep479'
 subprocess.run([sys.executable, REPO / 'scripts/ci/prepare_478.py', dest], check=True)
 parent = dest / 'PhotonCamera_478'
 candidate = dest / 'PhotonCamera_479'

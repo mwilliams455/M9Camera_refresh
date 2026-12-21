@@ -153,8 +153,10 @@ if __name__ == "__main__":
         SUITES["DngGainMapAreaTest"] = 4
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/processing/RawSensitivityPushTest.java").is_file():
         SUITES["RawSensitivityPushTest"] = 6
-    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/RawCaptureBudgetTest.java").is_file():
-        SUITES["RawCaptureBudgetTest"] = 4
+    budget_suite = args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/RawCaptureBudgetTest.java"
+    if budget_suite.is_file():
+        # 4.79 adds the free-memory admission cases.
+        SUITES["RawCaptureBudgetTest"] = 8 if "minimumIsAdmittedWithoutMemory" in budget_suite.read_text() else 4
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPreviewControlsTest.java").is_file():
         SUITES.update(M10RPreviewControlsTest=2, MonoExposureReadinessTest=31)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLateMetadataDisplayTest.java").is_file():
@@ -444,8 +446,8 @@ if __name__ == "__main__":
         SUITES.update(M9LatePair475Test=8)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9GpuNoise476Test.java").is_file():
         SUITES.update(M9GpuNoise476Test=7)
-    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWhiteTest479Test.java").is_file():
-        SUITES.update(M10RWhiteTest479Test=13)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/PhotoSaveService479Test.java").is_file():
+        SUITES.update(PhotoSaveService479Test=4)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
