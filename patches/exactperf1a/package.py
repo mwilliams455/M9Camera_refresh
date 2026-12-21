@@ -602,6 +602,19 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'm10r/M10RLeica464;', b'M10R_LEICA464', b'selectAcrossIrAll464',
                        b'presetOnlyIrStates', b'replacedStatus', b'DAYLIGHT_GAP_CENTRE'):
             assert marker in dex, marker
+    if version == '4.79-m9-queue-keepalive':
+        # QUEUEMEM479 + QUEUEKEEP479: the free-memory queue rule and the save service; 4.78 stays.
+        for marker in (b'capture/PhotoSaveService;', b'QUEUEKEEP479_FOREGROUND_SAVE', b'QUEUEMEM479_FREE_MEMORY_ADMISSION',
+                       b'queueMemory479', b'keepAlive479', b'M9Cam:photoSave',
+                       b'dngTagOnce478', b'DNGTAGONCE478_later_write_replaces',
+                       b'colourCores477', b'COLOURCORES477_rows16_claimed_tiled_rotated_writes',
+                       b'm9/render/M9GpuNoise476;', b'GPUNOISE476', b'pref_m9_gpu_noise_test476', b'gpuNoise476',
+                       b'm9/preview/M9LatePair475;', b'M9LATEPAIR475', b'M9YELLOWFIXED474', b'M9SETTINGSFIXED474',
+                       b'M9YELLOWLIFT472', b'M9BACKLIGHT470', b'CRASHCAPTURE473'):
+            assert marker in dex, marker
+        for gone in (b'pref_m9_compare_yellow_468', b'pref_m9_backlight_469', b'pref_m9_plain_meter_471',
+                     b'pref_m9_compare_lamp_467', b'pref_m9_lamp_warmth_467', b'A_Current', b'B_YellowFix'):
+            assert gone not in dex, gone
     if version == '4.78-m9-dng-tag-once':
         # DNGTAGONCE478: the push record names the writer that keeps one entry per tag; 4.77 stays.
         for marker in (b'dngTagOnce478', b'DNGTAGONCE478_later_write_replaces',

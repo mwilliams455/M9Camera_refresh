@@ -1,0 +1,873 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index aee0e44d824fba3cfa916932211a0490e76f5483..ede8b9a4a6d4e359c6e3f90679a747478b5fb1b9 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27491
++        versionCode 27492
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.78-m9-dng-tag-once'
++        versionName '4.79-m9-queue-keepalive'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.78_DngTagOnce-${variant.name}.apk"
++            outputFileName = "M9Cam_4.79_QueueKeepAlive-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index f50d1a5a20e6667813de7af1070c1983925afcdf..2bdfffbff3f0c75cfc2a0ee06a1e5874d3d9dbb2 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -16,6 +16,9 @@
+     <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" tools:ignore="HighSamplingRate" />
+     <uses-permission android:name="android.permission.INTERNET" />
+     <uses-permission android:name="android.permission.WAKE_LOCK" />
++    <!-- QUEUEKEEP479: photographs keep saving after the camera screen is left. -->
++    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
++    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING" />
+     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+     
+     <!-- Removed MANAGE_EXTERNAL_STORAGE - now using Storage Access Framework (SAF)
+@@ -195,6 +198,12 @@
+                 android:resource="@xml/filepaths" />
+         </provider>
+ 
++        <!-- QUEUEKEEP479: media processing on Android 15+, a short service on Android 14. -->
++        <service
++            android:name="com.particlesdevs.photoncamera.capture.PhotoSaveService"
++            android:exported="false"
++            android:foregroundServiceType="mediaProcessing|shortService" />
++
+         <meta-data
+             android:name="firebase_performance_logcat_enabled"
+             android:value="false" />
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/PhotoSaveService.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/PhotoSaveService.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..377bb6982fbda6df4f93d4ac0a168abf66cc6535
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/PhotoSaveService.java
+@@ -0,0 +1,205 @@
++package com.particlesdevs.photoncamera.capture;
++
++import android.app.Notification;
++import android.app.Service;
++import android.content.Context;
++import android.content.Intent;
++import android.content.pm.ServiceInfo;
++import android.os.Build;
++import android.os.IBinder;
++import android.os.PowerManager;
++import androidx.core.app.NotificationManagerCompat;
++import com.particlesdevs.photoncamera.util.Log;
++import java.util.concurrent.atomic.AtomicLong;
++
++/**
++ * QUEUEKEEP479: while any photograph accepted at the shutter is still saving (M9, M10-R or
++ * Monochrom; {@code M9SaveStatus} counts them), Android keeps the app running as a foreground
++ * service that shows the existing "N photos saving" notification, and a partial wake lock
++ * keeps the CPU running with the screen off. When the count reaches zero the service leaves
++ * the foreground and stops; the notification stays with its owner, M9SaveFeedback, which
++ * updates or removes it as before.
++ *
++ * <p>Every static method runs on the main thread (M9SaveFeedback posts there). Android
++ * requires startForeground after startForegroundService, so onStartCommand always calls it,
++ * even when the count already reached zero, and only then stops.
++ */
++public final class PhotoSaveService extends Service {
++    public static final String REVISION = "QUEUEKEEP479_FOREGROUND_SAVE";
++    private static final String TAG = "PhotoSaveService";
++    /** Longest the wake lock is held without a fresh save; Android also limits the service. */
++    private static final long WAKE_LIMIT_MS = 10L * 60L * 1000L;
++
++    private static PhotoSaveService running;
++    private static boolean requested;
++    private static boolean wanted;
++    private static int notificationId;
++    private static Notification latest;
++    private static final AtomicLong STARTED = new AtomicLong();
++    private static final AtomicLong REFUSED = new AtomicLong();
++    private static volatile String lastEvent = "none";
++    private static Runnable refresher;
++
++    private PowerManager.WakeLock wake;
++
++    /** How the notification's owner redraws it, used when the service started after the count reached zero. */
++    public static void setRefresher(Runnable refresh) {
++        refresher = refresh;
++    }
++
++    /**
++     * Photographs are saving: keep the app running with {@code notification} as the
++     * foreground notification. Returns true when the service will post it (a start is under
++     * way); false when the caller must post it itself, either because the service already
++     * runs (posting the same id updates it) or because Android refused the start.
++     */
++    public static boolean hold(Context context, int id, Notification notification) {
++        wanted = true;
++        notificationId = id;
++        latest = notification;
++        if (running != null) {
++            running.renewWake();
++            return false;
++        }
++        if (requested) return true;
++        try {
++            context.startForegroundService(new Intent(context, PhotoSaveService.class));
++            requested = true;
++            STARTED.incrementAndGet();
++            lastEvent = "start_requested";
++            return true;
++        } catch (RuntimeException refused) {
++            // ForegroundServiceStartNotAllowedException (Android 12+) when the app was already in
++            // the background; photographs keep saving while Android keeps the process.
++            REFUSED.incrementAndGet();
++            lastEvent = "start_refused " + refused.getClass().getSimpleName();
++            Log.w(TAG, "QUEUEKEEP479 foreground start refused", refused);
++            return false;
++        }
++    }
++
++    /** No photograph is saving: leave the foreground and stop, keeping the notification. */
++    public static void release() {
++        wanted = false;
++        if (running != null) running.finish(false);
++    }
++
++    public static boolean isRunning() {
++        return running != null;
++    }
++
++    /** Unit tests only: forget a service a previous test left behind. */
++    static void resetForTest() {
++        running = null;
++        requested = false;
++        wanted = false;
++        latest = null;
++        refresher = null;
++    }
++
++    public static org.json.JSONObject toJson() {
++        org.json.JSONObject j = new org.json.JSONObject();
++        try {
++            j.put("revision", REVISION).put("running", running != null).put("requested", requested)
++                    .put("started", STARTED.get()).put("refused", REFUSED.get()).put("lastEvent", lastEvent);
++        } catch (org.json.JSONException ignored) { }
++        return j;
++    }
++
++    @Override
++    public int onStartCommand(Intent intent, int flags, int startId) {
++        requested = false;
++        final Notification notification = latest;
++        try {
++            if (notification == null) throw new IllegalStateException("no save notification");
++            if (Build.VERSION.SDK_INT >= 35) {
++                startForeground(notificationId, notification,
++                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING);
++            } else if (Build.VERSION.SDK_INT >= 34) {
++                startForeground(notificationId, notification,
++                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE);
++            } else {
++                startForeground(notificationId, notification);
++            }
++        } catch (RuntimeException refused) {
++            REFUSED.incrementAndGet();
++            lastEvent = "foreground_refused " + refused.getClass().getSimpleName();
++            Log.w(TAG, "QUEUEKEEP479 startForeground refused", refused);
++            postPlain(notification);
++            stopSelf();
++            return START_NOT_STICKY;
++        }
++        running = this;
++        lastEvent = "foreground";
++        renewWake();
++        if (!wanted) {
++            // The count reached zero while Android was starting the service: the notification
++            // just posted is stale, so remove it and let its owner draw the current one.
++            finish(true);
++            Runnable refresh = refresher;
++            if (refresh != null) refresh.run();
++        }
++        return START_NOT_STICKY;
++    }
++
++    private void renewWake() {
++        try {
++            if (wake == null) {
++                PowerManager power = (PowerManager) getSystemService(Context.POWER_SERVICE);
++                if (power == null) return;
++                wake = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "M9Cam:photoSave");
++                wake.setReferenceCounted(false);
++            }
++            wake.acquire(WAKE_LIMIT_MS);
++        } catch (RuntimeException unavailable) {
++            Log.w(TAG, "QUEUEKEEP479 wake lock unavailable", unavailable);
++        }
++    }
++
++    private void finish(boolean removeNotification) {
++        if (running == this) running = null;
++        lastEvent = "stopped";
++        try {
++            if (wake != null && wake.isHeld()) wake.release();
++        } catch (RuntimeException ignored) { }
++        try {
++            stopForeground(removeNotification ? STOP_FOREGROUND_REMOVE : STOP_FOREGROUND_DETACH);
++        } catch (RuntimeException ignored) { }
++        stopSelf();
++    }
++
++    private void postPlain(Notification notification) {
++        if (notification == null) return;
++        try {
++            NotificationManagerCompat.from(this).notify(notificationId, notification);
++        } catch (RuntimeException ignored) { }
++    }
++
++    /** Android 14's limit for a short service, about three minutes. */
++    @Override
++    public void onTimeout(int startId) {
++        lastEvent = "timeout_short";
++        finish(false);
++    }
++
++    /** Android 15's daily limit for media processing. */
++    @Override
++    public void onTimeout(int startId, int foregroundServiceType) {
++        lastEvent = "timeout_" + foregroundServiceType;
++        finish(false);
++    }
++
++    @Override
++    public void onDestroy() {
++        if (running == this) running = null;
++        try {
++            if (wake != null && wake.isHeld()) wake.release();
++        } catch (RuntimeException ignored) { }
++        super.onDestroy();
++    }
++
++    @Override
++    public IBinder onBind(Intent intent) {
++        return null;
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/RawCaptureBudget.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/RawCaptureBudget.java
+index 24890db750767a4a9816582a84edf82b58525a53..f0654598279124ed6de2402a634c802062468828 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/RawCaptureBudget.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/RawCaptureBudget.java
+@@ -51,4 +51,113 @@ public final class RawCaptureBudget {
+     public static boolean dngMayWait(long sites) {
+         return !isLarge(sites);
+     }
++
++    // QUEUEMEM479: above the 3.81 limits (which stay as the minimum on every phone), another
++    // photograph may wait when Android reports room for one more RAW copy while still keeping
++    // one render's working memory spare. Rendering is unchanged; only how many RAWs wait.
++    public static final String MEMORY_REVISION = "QUEUEMEM479_FREE_MEMORY_ADMISSION";
++    /** Most photographs held at once for a stream up to 16.8 MP, whatever the free memory. */
++    public static final int STANDARD_MEMORY_CAP = 8;
++    /** Most photographs held at once for a larger (50 MP) stream, whatever the free memory. */
++    public static final int LARGE_MEMORY_CAP = 6;
++    /** Waiting places every render executor must offer: the largest cap less the one rendering. */
++    public static final int QUEUE_CAPACITY = STANDARD_MEMORY_CAP - 1;
++    /**
++     * Free memory kept spare beyond Android's low-memory threshold, in RAW copies: one render's
++     * working images plus one DNG write. An estimate; the sidecar records memory at each step.
++     */
++    public static final long RESERVE_RAW_COPIES = 10L;
++
++    private static final java.util.concurrent.atomic.AtomicLong MEMORY_ADMITTED =
++            new java.util.concurrent.atomic.AtomicLong();
++    private static final java.util.concurrent.atomic.AtomicLong MEMORY_REFUSED =
++            new java.util.concurrent.atomic.AtomicLong();
++    private static volatile String lastDecision = "none";
++
++    /** Bytes in one RAW16 copy of the stream; 0 when the stream is unknown. */
++    public static long rawBytes(long sites) {
++        return sites > 0 ? sites * 2L : 0L;
++    }
++
++    public static int memoryCap(long sites) {
++        return isLarge(sites) ? LARGE_MEMORY_CAP : STANDARD_MEMORY_CAP;
++    }
++
++    /**
++     * The whole rule, free of Android: {@code held} photographs already between the shutter and
++     * a finished save. Below the 3.81 limit a photograph is always admitted. Above it, only for a
++     * known stream, below the cap, outside Android's low-memory state, and when free memory less
++     * one more RAW copy still covers Android's threshold plus the render reserve.
++     */
++    public static boolean admits(long held, long sites, long availBytes, long thresholdBytes, boolean lowMemory) {
++        if (held < maxInFlight(sites)) return true;
++        if (sites <= 0 || held >= memoryCap(sites) || lowMemory || availBytes <= 0) return false;
++        long raw = rawBytes(sites);
++        long spare = availBytes - raw;
++        return spare >= Math.max(0L, thresholdBytes) + RESERVE_RAW_COPIES * raw;
++    }
++
++    /** Shutter-side admission for the configured stream, reading Android's memory only above the minimum. */
++    public static boolean mayAdmit(long held) {
++        final long sites = configuredSites;
++        if (held < maxInFlight(sites)) return true;
++        long[] memory = sites > 0 && held < memoryCap(sites) ? readMemory() : null;
++        boolean admitted = memory != null && admits(held, sites, memory[0], memory[1], memory[2] != 0);
++        (admitted ? MEMORY_ADMITTED : MEMORY_REFUSED).incrementAndGet();
++        lastDecision = (admitted ? "admitted" : "refused") + " held=" + held + " sites=" + sites
++                + (memory == null ? " memory=not_read" : " availMb=" + (memory[0] >> 20)
++                + " thresholdMb=" + (memory[1] >> 20) + " low=" + (memory[2] != 0));
++        return admitted;
++    }
++
++    /** {availMem, threshold, lowMemory 0/1, totalMem} from ActivityManager, or null when it cannot be read. */
++    public static long[] readMemory() {
++        try {
++            android.content.Context context = com.particlesdevs.photoncamera.app.PhotonCamera.getAppContext();
++            android.app.ActivityManager manager = context == null ? null
++                    : (android.app.ActivityManager) context.getSystemService(android.content.Context.ACTIVITY_SERVICE);
++            if (manager == null) return null;
++            android.app.ActivityManager.MemoryInfo info = new android.app.ActivityManager.MemoryInfo();
++            manager.getMemoryInfo(info);
++            if (info.availMem <= 0) return null;
++            return new long[]{info.availMem, info.threshold, info.lowMemory ? 1 : 0, info.totalMem};
++        } catch (RuntimeException | LinkageError unavailable) {
++            return null;
++        }
++    }
++
++    /** Sidecar record of the queue limits and this process's memory at one step. */
++    public static org.json.JSONObject memoryJson(String step, long held) {
++        org.json.JSONObject j = new org.json.JSONObject();
++        try {
++            long sites = configuredSites;
++            j.put("revision", MEMORY_REVISION).put("step", step).put("held", held)
++                    .put("configuredSites", sites).put("minimum", maxInFlight(sites))
++                    .put("cap", sites > 0 ? memoryCap(sites) : maxInFlight(sites))
++                    .put("rawMb", rawBytes(sites) >> 20).put("reserveRawCopies", RESERVE_RAW_COPIES)
++                    .put("memoryAdmitted", MEMORY_ADMITTED.get()).put("memoryRefused", MEMORY_REFUSED.get())
++                    .put("lastDecision", lastDecision);
++            long[] memory = readMemory();
++            if (memory != null) {
++                j.put("availMb", memory[0] >> 20).put("thresholdMb", memory[1] >> 20)
++                        .put("lowMemory", memory[2] != 0).put("totalMb", memory[3] >> 20);
++            }
++            try {
++                j.put("nativeHeapMb", android.os.Debug.getNativeHeapAllocatedSize() >> 20);
++            } catch (RuntimeException | LinkageError ignored) { }
++            readStatus(j);
++        } catch (org.json.JSONException ignored) { }
++        return j;
++    }
++
++    private static void readStatus(org.json.JSONObject j) {
++        try (java.io.BufferedReader in = new java.io.BufferedReader(new java.io.FileReader("/proc/self/status"))) {
++            for (String line; (line = in.readLine()) != null; ) {
++                if (line.startsWith("VmHWM:") || line.startsWith("VmRSS:")) {
++                    String[] parts = line.trim().split("\\s+");
++                    if (parts.length >= 2) j.put(parts[0].replace(":", "") + "Mb", Long.parseLong(parts[1]) >> 10);
++                }
++            }
++        } catch (java.io.IOException | RuntimeException | org.json.JSONException ignored) { }
++    }
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/M9SaveFeedback.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/M9SaveFeedback.java
+index b058909cacde1d771b858519cfe5e5908ac98800..5340c9253b5f0e3b28052d7f5fd8767f2714eb67 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/M9SaveFeedback.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/M9SaveFeedback.java
+@@ -23,6 +23,7 @@ public final class M9SaveFeedback {
+     public static synchronized void initialize() {
+         if (initialized) return;
+         initialized = true;
++        com.particlesdevs.photoncamera.capture.PhotoSaveService.setRefresher(M9SaveFeedback::refreshNotification);
+         M9SaveStatus.INSTANCE.addObserver(() -> MAIN.post(M9SaveFeedback::refreshNotification));
+         MAIN.post(M9SaveFeedback::refreshNotification);
+     }
+@@ -66,7 +67,11 @@ public final class M9SaveFeedback {
+             NotificationManagerCompat manager = NotificationManagerCompat.from(context);
+             manager.createNotificationChannel(new NotificationChannel(CHANNEL,
+                     context.getString(R.string.m9_save_channel), NotificationManager.IMPORTANCE_LOW));
+-            if (state.pending == 0 && state.failed == 0) { manager.cancel(NOTIFICATION); return; }
++            if (state.pending == 0 && state.failed == 0) {
++                com.particlesdevs.photoncamera.capture.PhotoSaveService.release();
++                manager.cancel(NOTIFICATION);
++                return;
++            }
+             NotificationCompat.Builder builder = new NotificationCompat.Builder(context, CHANNEL)
+                     .setSmallIcon(R.drawable.ic_round_photo_camera_24)
+                     .setContentTitle(context.getString(R.string.app_name))
+@@ -79,7 +84,15 @@ public final class M9SaveFeedback {
+             Intent open = context.getPackageManager().getLaunchIntentForPackage(context.getPackageName());
+             if (open != null) builder.setContentIntent(PendingIntent.getActivity(context, NOTIFICATION,
+                     open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
+-            manager.notify(NOTIFICATION, builder.build());
++            android.app.Notification built = builder.build();
++            // QUEUEKEEP479: while photographs save, this notification keeps the app running
++            // after the camera screen is left. The service posts it when it starts.
++            if (state.pending > 0) {
++                if (com.particlesdevs.photoncamera.capture.PhotoSaveService.hold(context, NOTIFICATION, built)) return;
++            } else {
++                com.particlesdevs.photoncamera.capture.PhotoSaveService.release();
++            }
++            manager.notify(NOTIFICATION, built);
+         } catch (RuntimeException ignored) {
+             // The camera status remains available if notifications are disabled.
+         }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java
+index 65944e726d3282678271820736f0726fecd676a0..845054797760bf963b73b9695fe3b8377756b0d9 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java
+@@ -32,6 +32,14 @@ public final class M10RCaptureTiming {
+     long rawBegin, rawWriteBegin, rawWritten, profileDone, rawPublished, saveEnd;
+     long rawPrepared, dngOffered, dngWriterArrival, dngWriterBegin;
+     String dngExecution, jpegExecution;
++    private final JSONObject queueMemory479 = new JSONObject();
++
++    /** QUEUEMEM479: free memory and this process's memory at one save step. */
++    synchronized void memory479(String step, long held) {
++        try {
++            queueMemory479.put(step, com.particlesdevs.photoncamera.capture.RawCaptureBudget.memoryJson(step, held));
++        } catch (org.json.JSONException ignored) { }
++    }
+ 
+     public synchronized void shutter(long dispatchNs, long admissionNs, long handlerNs) {
+         dispatch = dispatchNs;
+@@ -216,6 +224,8 @@ public final class M10RCaptureTiming {
+                 .put("jpegRequested", outputs.jpeg).put("dngRequested", outputs.dng)
+                 .put("jpegSaved", jpegSaved).put("dngSaved", dngSaved).put("lookSaved", lookSaved)
+                 .put("queueRejected", queueRejected).put("error", value(error))
+-                .put("timingMs", times).put("drive", value(drive)).put("rendererDiagnostics", value(completedRenderer));
++                .put("timingMs", times).put("drive", value(drive)).put("rendererDiagnostics", value(completedRenderer))
++                .put("queueMemory479", queueMemory479)
++                .put("keepAlive479", com.particlesdevs.photoncamera.capture.PhotoSaveService.toJson());
+     }
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java
+index f0bd498702c635158abd344ee0ce2edd0016e77a..668f13c56db3b985e1e54774bdb1b6c2f8b74e26 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java
+@@ -118,6 +118,7 @@ public final class M10RSaveJob {
+             timing.prepare(rawPath, output, frame.width, frame.height, frame.timestamp, camera, result,
+                     benchmark == null ? snapshot.drive : null);
+             timing.queued = SystemClock.elapsedRealtimeNanos();
++            timing.memory479("enqueue", M9PrimaryRenderQueue.inFlightCount());
+         }
+         var save = new Photograph(frame, ticket, events, timing, benchmark);
+         if (benchmark == null) {
+@@ -148,7 +149,10 @@ public final class M10RSaveJob {
+                         frame.perspectiveDng = settings.perspective == M10RJpegSettings.Perspective.JPEG && guide != null
+                                 ? new M10RPerspectiveDng(frame, guide, rotation) : new M10RPerspectiveDng(rotation);
+                     M10RBenchmarkResources.Clock cpuStart = benchmark == null ? null : M10RBenchmarkResources.clock();
+-                    if (timing != null) timing.renderBegin = SystemClock.elapsedRealtimeNanos();
++                    if (timing != null) {
++                        timing.renderBegin = SystemClock.elapsedRealtimeNanos();
++                        timing.memory479("renderStart", M9PrimaryRenderQueue.inFlightCount());
++                    }
+                     M10RNativeRenderer.Result rendered;
+                     if (benchmark != null)
+                         rendered = M10RNativeRenderer.renderForBenchmark(frame, camera, result, request, rotation);
+@@ -158,6 +162,7 @@ public final class M10RSaveJob {
+                         rendered = M10RNativeRenderer.prepareDng(frame, camera, result, request);
+                     if (timing != null) {
+                         timing.renderEnd = SystemClock.elapsedRealtimeNanos();
++                        timing.memory479("renderEnd", M9PrimaryRenderQueue.inFlightCount());
+                         if (cpuStart != null)
+                             timing.renderResources = M10RBenchmarkResources.elapsed(cpuStart, M10RBenchmarkResources.clock());
+                         timing.rendered(rendered.diagnostics);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
+index 0fede8fd385a0fd56d3e96ae1937535b3700a7a3..ac32d6d4b40c859da7cd6d555f3559027905aa51 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
+@@ -63,8 +63,9 @@ public final class M9PrimaryRenderQueue {
+     private static final String DNG_TAG = "M9PrimaryDng";
+     private static final String OWNERSHIP_MODEL = "direct_Photon_ImageFrame_transfer";
+ 
+-    private static final int MAX_PENDING = 2;
+-    private static final int MAX_IN_FLIGHT = 1 + MAX_PENDING;
++    // QUEUEMEM479: the queue offers the largest number of waiting places; the shutter-side
++    // preflight decides how many photographs are held, from the stream size and free memory.
++    private static final int MAX_PENDING = com.particlesdevs.photoncamera.capture.RawCaptureBudget.QUEUE_CAPACITY;
+     private static final AtomicLong IN_FLIGHT_COUNT = new AtomicLong(0L);
+     private static final AtomicLong QUEUE_FULL_COUNT = new AtomicLong(0L);
+     private static final AtomicLong ADMISSION_REJECT_COUNT = new AtomicLong(0L);
+@@ -118,15 +119,15 @@ public final class M9PrimaryRenderQueue {
+         final int active = EXECUTOR.getActiveCount();
+         final int pending = EXECUTOR.getQueue().size();
+         final long inFlight = IN_FLIGHT_COUNT.get();
+-        // LARGERAW381: 3 below 16.8 MP (unchanged); 2 for a 50 MP stream.
+-        final int maxInFlight = Math.min(MAX_IN_FLIGHT,
+-                com.particlesdevs.photoncamera.capture.RawCaptureBudget.maxInFlight());
+-        final boolean accepted = inFlight < maxInFlight;
++        // LARGERAW381 minimum (3 below 16.8 MP, 2 for a 50 MP stream), then QUEUEMEM479:
++        // more while Android reports the free memory for another RAW and a render's working set.
++        final boolean accepted = com.particlesdevs.photoncamera.capture.RawCaptureBudget.mayAdmit(inFlight);
+         if (!accepted) {
+             final long rejected = ADMISSION_REJECT_COUNT.incrementAndGet();
+             Log.d(TAG, "PRIMARY2.4 QUEUE1B shutter admission rejected before RAW capture; "
+                     + "pending=" + pending + "; active=" + active
+-                    + "; inFlight=" + inFlight + "; maxInFlight=" + maxInFlight
++                    + "; inFlight=" + inFlight + "; minimum="
++                    + com.particlesdevs.photoncamera.capture.RawCaptureBudget.maxInFlight()
+                     + "; admissionRejectCount=" + rejected);
+         }
+         return accepted;
+@@ -374,6 +375,8 @@ public final class M9PrimaryRenderQueue {
+                 bracket==null?PreferenceKeys.isSaveRaw():bracket.saveMode,
+                 bracket==null?M9OutputSettings.saveUnfilteredDng():bracket.unfiltered);
+         final long enqueueStartedNs = System.nanoTime();
++        final org.json.JSONObject memoryAtEnqueue479 =
++                com.particlesdevs.photoncamera.capture.RawCaptureBudget.memoryJson("enqueue", IN_FLIGHT_COUNT.get());
+         final QueueTelemetry queueTelemetry = new QueueTelemetry(
+                 EXECUTOR.getQueue().size(),
+                 EXECUTOR.getActiveCount(),
+@@ -416,6 +419,8 @@ public final class M9PrimaryRenderQueue {
+                         + "; depthAtEnqueue=" + queueTelemetry.queueDepthAtEnqueue
+                         + "; activeAtEnqueue=" + queueTelemetry.activeRenderCountAtEnqueue);
+ 
++                final org.json.JSONObject memoryAtRender479 =
++                        com.particlesdevs.photoncamera.capture.RawCaptureBudget.memoryJson("renderStart", IN_FLIGHT_COUNT.get());
+                 // Finished image remains first and photographically unchanged.
+                 long renderStartedNs = System.nanoTime();
+                 M9PhotonBoundary2Q.frame(ownedFrame, "rendererEntry", captureResult, null);
+@@ -440,6 +445,13 @@ public final class M9PrimaryRenderQueue {
+                 if (renderResult != null && renderResult.diagnostics != null) {
+                     try { renderResult.diagnostics.put("captureRequest1A", m9CaptureAudit); }
+                     catch (org.json.JSONException ignored) { }
++                    try {
++                        renderResult.diagnostics.put("queueMemory479", new org.json.JSONObject()
++                                .put("enqueue", memoryAtEnqueue479).put("renderStart", memoryAtRender479)
++                                .put("renderEnd", com.particlesdevs.photoncamera.capture.RawCaptureBudget
++                                        .memoryJson("renderEnd", IN_FLIGHT_COUNT.get()))
++                                .put("keepAlive", com.particlesdevs.photoncamera.capture.PhotoSaveService.toJson()));
++                    } catch (org.json.JSONException ignored) { }
+                 }
+ 
+                 final Path jpegPath = renderResult != null ? renderResult.jpegPath : null;
+@@ -929,6 +941,11 @@ public final class M9PrimaryRenderQueue {
+         return EXECUTOR.getQueue().size();
+     }
+ 
++    /** Photographs admitted and not yet released by their render (M10-R: until its DNG is written). */
++    public static long inFlightCount() {
++        return IN_FLIGHT_COUNT.get();
++    }
++
+     public static long queueFullCount() {
+         return QUEUE_FULL_COUNT.get();
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoSaveQueue.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoSaveQueue.java
+index a61be594904c2d96a16d63aee927f7197333dd04..1841ae1c8ebb984c7e4c16799f06fbe341e5888d 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoSaveQueue.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoSaveQueue.java
+@@ -21,13 +21,16 @@ import org.json.JSONObject;
+ public final class MonoSaveQueue {
+     private static final AtomicInteger pending=new AtomicInteger();
+     private static final ThreadPoolExecutor worker=new ThreadPoolExecutor(1,1,0,TimeUnit.SECONDS,
+-            new ArrayBlockingQueue<>(2),r->{Thread t=new Thread(r,"MonochromSave");t.setDaemon(true);return t;});
++            new ArrayBlockingQueue<>(com.particlesdevs.photoncamera.capture.RawCaptureBudget.QUEUE_CAPACITY),
++            r->{Thread t=new Thread(r,"MonochromSave");t.setDaemon(true);return t;});
+     private static final ThreadPoolExecutor completionWorker=new ThreadPoolExecutor(1,1,0,TimeUnit.SECONDS,
+-            new ArrayBlockingQueue<>(2),r->{Thread t=new Thread(r,"MonochromSaveCompletion");t.setDaemon(true);return t;});
++            new ArrayBlockingQueue<>(com.particlesdevs.photoncamera.capture.RawCaptureBudget.QUEUE_CAPACITY),
++            r->{Thread t=new Thread(r,"MonochromSaveCompletion");t.setDaemon(true);return t;});
+     private MonoSaveQueue(){}
+-    // LARGERAW381: 3 below 16.8 MP (unchanged); 2 for a 50 MP stream.
++    // LARGERAW381 minimum (3 below 16.8 MP, 2 for a 50 MP stream), then QUEUEMEM479:
++    // more while Android reports the free memory for another RAW and a render's working set.
+     public static boolean preflightCaptureAdmission(){
+-        return pending.get()<Math.min(3,com.particlesdevs.photoncamera.capture.RawCaptureBudget.maxInFlight())
++        return com.particlesdevs.photoncamera.capture.RawCaptureBudget.mayAdmit(pending.get())
+                 && MonoDngExport1A.canAdmitCapture1B();
+     }
+     public static boolean enqueue(Path path,ImageFrame frame,CameraCharacteristics chars,CaptureResult result,
+@@ -40,14 +43,17 @@ public final class MonoSaveQueue {
+             output=M9SaveSelection.fromMonoMode(PreferenceKeys.getMonoSaveMode(),PreferenceKeys.isMonoOriginalSensorRawEnabled());
+         }
+         final com.particlesdevs.photoncamera.capture.CaptureController controller=PhotonCamera.getCaptureController();
++        // QUEUEKEEP479: the save notification (and the service it holds) covers Monochrom too.
++        com.particlesdevs.photoncamera.m9.M9SaveFeedback.initialize();
+         final M9SaveStatus.Ticket ticket=M9SaveStatus.INSTANCE.begin(output,
+                 issues->{if(controller!=null)controller.onMonoSaveCompleted(issues);});
++        final JSONObject memory479=com.particlesdevs.photoncamera.capture.RawCaptureBudget.memoryJson("enqueue",pending.get());
+         pending.incrementAndGet();
+         try {
+             worker.execute(()->{
+                 try {
+                     Completion completion=render(path,frame,chars,result,request,rotation,ownershipMs,
+-                            metadataMs,events,settings,parameters,output,ticket,enqueued);
++                            metadataMs,events,settings,parameters,output,ticket,enqueued,memory479);
+                     // render() has closed its RAW and scopes before this handoff. The queued object
+                     // cannot capture a renderer Result, capture metadata, Bitmap, or ImageFrame.
+                     try {completionWorker.execute(completion);}
+@@ -64,8 +70,9 @@ public final class MonoSaveQueue {
+     private static Completion render(Path path,ImageFrame frame,CameraCharacteristics chars,CaptureResult result,
+             CaptureRequest request,int rotation,long ownershipMs,long metadataMs,ProcessingEventsListener events,
+             ProfileCapture.Snapshot settings,M9CaptureParameters parameters,M9SaveSelection output,
+-            M9SaveStatus.Ticket ticket,long enqueued) throws Exception {
++            M9SaveStatus.Ticket ticket,long enqueued,JSONObject memoryAtEnqueue479) throws Exception {
+         final long started=System.nanoTime();
++        final JSONObject memoryAtRender479=com.particlesdevs.photoncamera.capture.RawCaptureBudget.memoryJson("renderStart",pending.get());
+         try(ProfileCapture.Scope scope=settings.open();M9CaptureParameters.Scope inputs=parameters.open()) {
+             M9R35Renderer.Result rendered=M9R35Renderer.renderAndSavePrimary(path,frame,chars,result,request,rotation);
+             if(rendered==null||!rendered.success)throw new IllegalStateException(rendered==null?"Missing rendered image":rendered.error);
+@@ -90,6 +97,10 @@ public final class MonoSaveQueue {
+             boolean staged=export!=null&&export.optBoolean("privateStageComplete",false);
+             JSONObject diagnostic=PreferenceKeys.isMonoDiagnosticsEnabled()?new JSONObject():null;
+             if(diagnostic!=null) {
++                diagnostic.put("queueMemory479",new JSONObject().put("enqueue",memoryAtEnqueue479)
++                        .put("renderStart",memoryAtRender479)
++                        .put("renderEnd",com.particlesdevs.photoncamera.capture.RawCaptureBudget.memoryJson("renderEnd",pending.get()))
++                        .put("keepAlive",com.particlesdevs.photoncamera.capture.PhotoSaveService.toJson()));
+                 diagnostic.put("integrationRevision","MONOSAVEPIPE1A").put("renderer","Monochrom")
+                         .put("rendererDiagnostics",rendered.diagnostics).put("settingsFrozenAtShutter",true)
+                         .put("ownershipTransferMs",ownershipMs).put("captureMetadataMs",metadataMs)
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
+index 21f5488fd962e0cfd14f3452ab4ea6db3e3586e0..a8e9bd09a9763e2e7b4095da33b86f936e2d2280 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
+@@ -2110,7 +2110,7 @@ public class CameraFragment extends Fragment {
+     }
+ 
+     private void stopNotification() {
+-        notificationManager.cancel(NOTIFICATION_ID);
++        if (notificationManager != null) notificationManager.cancel(NOTIFICATION_ID);
+     }
+ 
+     //*****************************************************************************************************************
+@@ -2161,8 +2161,11 @@ public class CameraFragment extends Fragment {
+         @Override
+         public void onProcessingStarted(String processName) {
+             logD("onProcessingStarted: " + processName + " Processing Started");
+-            mCameraUIView.setProcessingProgressBarIndeterminate(true);
+-            mCameraUIView.activateShutterButton(!(captureController!=null && captureController.isM9BracketActive()));
++            // QUEUEKEEP479: photographs may finish after the camera screen has gone.
++            final CameraUIView ui = mCameraUIView;
++            if (ui == null) return;
++            ui.setProcessingProgressBarIndeterminate(true);
++            ui.activateShutterButton(!(captureController!=null && captureController.isM9BracketActive()));
+             showNotification(processName);
+         }
+ 
+@@ -2242,9 +2245,12 @@ public class CameraFragment extends Fragment {
+             // DefaultSaver releases RAW to an async writer; that is not photo completion.
+             if(captureController!=null && captureController.isM9BracketActive())return;
+             logD("onProcessingFinished: " + obj);
+-            mCameraUIView.setProcessingProgressBarIndeterminate(false);
+-            mCameraUIView.activateShutterButton(true);
+-            mCameraUIView.lockUIForBurst(false);
++            final CameraUIView ui = mCameraUIView;
++            if (ui != null) {
++                ui.setProcessingProgressBarIndeterminate(false);
++                ui.activateShutterButton(true);
++                ui.lockUIForBurst(false);
++            }
+             stopNotification();
+ 
+         }
+@@ -2277,7 +2283,8 @@ public class CameraFragment extends Fragment {
+             if(captureController!=null)captureController.cancelM9Bracket("processing_error");
+             if (obj instanceof String)
+                 showToast((String) obj);
+-            mCameraUIView.lockUIForBurst(false);
++            final CameraUIView ui = mCameraUIView;
++            if (ui != null) ui.lockUIForBurst(false);
+             onProcessingFinished("Processing Finished Unexpectedly!!");
+             if (obj instanceof com.particlesdevs.photoncamera.monochrom.MonoReadinessReport1D)
+                 MonoReadinessDialog1D.show(CameraFragment.this,
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/PhotoSaveService479Test.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/PhotoSaveService479Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..27ca87e6e2ae155703fbb1735b3d9a80bdf3174b
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/PhotoSaveService479Test.java
+@@ -0,0 +1,98 @@
++package com.particlesdevs.photoncamera.capture;
++
++import static org.junit.Assert.*;
++import static org.robolectric.Shadows.shadowOf;
++
++import android.app.Application;
++import android.app.Notification;
++import android.content.Intent;
++import android.os.PowerManager;
++import java.util.concurrent.atomic.AtomicInteger;
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.Robolectric;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.android.controller.ServiceController;
++import org.robolectric.annotation.Config;
++import org.robolectric.shadows.ShadowPowerManager;
++import org.robolectric.shadows.ShadowService;
++
++/** QUEUEKEEP479: the foreground service follows the count of photographs still saving. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class PhotoSaveService479Test {
++    private final Application app = RuntimeEnvironment.getApplication();
++
++    @Before @After public void reset() {
++        PhotoSaveService.resetForTest();
++    }
++
++    private Notification saving(String text) {
++        return new Notification.Builder(app, "m9_final_save")
++                .setSmallIcon(android.R.drawable.ic_menu_camera).setContentText(text).build();
++    }
++
++    private ServiceController<PhotoSaveService> startRequested() {
++        Intent started = shadowOf(app).getNextStartedService();
++        assertNotNull("hold must start the service", started);
++        assertEquals(PhotoSaveService.class.getName(), started.getComponent().getClassName());
++        return Robolectric.buildService(PhotoSaveService.class, started).create().startCommand(0, 1);
++    }
++
++    @Test public void savingPhotographHoldsTheForegroundWithTheSaveNotification() {
++        Notification first = saving("1 photo saving");
++        assertTrue("the service posts the notification", PhotoSaveService.hold(app, 925, first));
++        assertTrue("a second update waits for the same start", PhotoSaveService.hold(app, 925, saving("2 photos saving")));
++        ServiceController<PhotoSaveService> controller = startRequested();
++        assertNull("one start only", shadowOf(app).getNextStartedService());
++        ShadowService service = shadowOf(controller.get());
++        assertEquals(925, service.getLastForegroundNotificationId());
++        assertEquals("2 photos saving", service.getLastForegroundNotification().extras.getString(Notification.EXTRA_TEXT));
++        assertTrue(PhotoSaveService.isRunning());
++        PowerManager.WakeLock wake = ShadowPowerManager.getLatestWakeLock();
++        assertNotNull(wake);
++        assertTrue("the CPU keeps running with the screen off", wake.isHeld());
++        assertFalse("while running, the owner posts updates under the same id",
++                PhotoSaveService.hold(app, 925, saving("3 photos saving")));
++        assertTrue(PhotoSaveService.toJson().optBoolean("running"));
++    }
++
++    @Test public void lastSaveStopsTheServiceAndKeepsTheNotification() {
++        PhotoSaveService.hold(app, 925, saving("1 photo saving"));
++        ServiceController<PhotoSaveService> controller = startRequested();
++        PowerManager.WakeLock wake = ShadowPowerManager.getLatestWakeLock();
++        PhotoSaveService.release();
++        ShadowService service = shadowOf(controller.get());
++        assertTrue(service.isStoppedBySelf());
++        assertTrue(service.isForegroundStopped());
++        assertFalse("detached: the owner updates or removes it", service.getNotificationShouldRemoved());
++        assertFalse(PhotoSaveService.isRunning());
++        assertFalse(wake.isHeld());
++    }
++
++    @Test public void startAfterTheCountReachedZeroRemovesTheStaleNotification() {
++        AtomicInteger redrawn = new AtomicInteger();
++        PhotoSaveService.setRefresher(redrawn::incrementAndGet);
++        assertTrue(PhotoSaveService.hold(app, 925, saving("1 photo saving")));
++        PhotoSaveService.release();
++        ServiceController<PhotoSaveService> controller = startRequested();
++        ShadowService service = shadowOf(controller.get());
++        assertEquals("Android still requires startForeground", 925, service.getLastForegroundNotificationId());
++        assertTrue(service.isStoppedBySelf());
++        assertTrue(service.getNotificationShouldRemoved());
++        assertEquals("the owner draws the current state", 1, redrawn.get());
++        assertFalse(PhotoSaveService.isRunning());
++    }
++
++    @Test public void timeoutStopsTheService() {
++        PhotoSaveService.hold(app, 925, saving("1 photo saving"));
++        ServiceController<PhotoSaveService> controller = startRequested();
++        controller.get().onTimeout(1, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING);
++        assertTrue(shadowOf(controller.get()).isStoppedBySelf());
++        assertFalse(PhotoSaveService.isRunning());
++        assertTrue(PhotoSaveService.toJson().optString("lastEvent").startsWith("stopped"));
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/RawCaptureBudgetTest.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/RawCaptureBudgetTest.java
+index ddf58fcbc545bdda8ae7031667b528b9d6cef9e0..b1bd48df5de996e6b2b8d3a69e679b3cc8212ad8 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/capture/RawCaptureBudgetTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/RawCaptureBudgetTest.java
+@@ -48,4 +48,55 @@ public class RawCaptureBudgetTest {
+             assertTrue(RawCaptureBudget.maxInFlight(sites) >= 2);
+         }
+     }
++
++    private static final long MB = 1L << 20;
++    private static final long FIFTY = 8192L * 6144L;
++    private static final long TWELVE = 4096L * 3072L;
++
++    // QUEUEMEM479: the 3.81 limits stay the minimum, whatever Android reports.
++    @Test
++    public void minimumIsAdmittedWithoutMemory() {
++        assertTrue(RawCaptureBudget.admits(0, FIFTY, 0, 0, true));
++        assertTrue(RawCaptureBudget.admits(1, FIFTY, 0, 0, true));
++        assertFalse(RawCaptureBudget.admits(2, FIFTY, 0, 0, true));
++        assertTrue(RawCaptureBudget.admits(2, TWELVE, 0, 0, true));
++        assertFalse(RawCaptureBudget.admits(3, TWELVE, 0, 0, true));
++        assertFalse(RawCaptureBudget.admits(3, 0, 64000 * MB, 0, false));
++        assertTrue(RawCaptureBudget.admits(2, 0, 0, 0, true));
++    }
++
++    @Test
++    public void freeMemoryAdmitsUpToTheCap() {
++        for (int held = 2; held < 6; held++) assertTrue(RawCaptureBudget.admits(held, FIFTY, 8000 * MB, 300 * MB, false));
++        assertFalse(RawCaptureBudget.admits(6, FIFTY, 64000 * MB, 0, false));
++        for (int held = 3; held < 8; held++) assertTrue(RawCaptureBudget.admits(held, TWELVE, 8000 * MB, 300 * MB, false));
++        assertFalse(RawCaptureBudget.admits(8, TWELVE, 64000 * MB, 0, false));
++        assertEquals(RawCaptureBudget.STANDARD_MEMORY_CAP - 1, RawCaptureBudget.QUEUE_CAPACITY);
++        assertTrue(RawCaptureBudget.LARGE_MEMORY_CAP <= RawCaptureBudget.QUEUE_CAPACITY + 1);
++    }
++
++    @Test
++    public void memoryEdgeKeepsTheRenderReserve() {
++        long raw = RawCaptureBudget.rawBytes(FIFTY);
++        assertEquals(FIFTY * 2, raw);
++        long threshold = 400 * MB;
++        long needed = threshold + RawCaptureBudget.RESERVE_RAW_COPIES * raw + raw;
++        assertTrue(RawCaptureBudget.admits(2, FIFTY, needed, threshold, false));
++        assertFalse(RawCaptureBudget.admits(2, FIFTY, needed - 1, threshold, false));
++        assertFalse("Android's low-memory state refuses", RawCaptureBudget.admits(2, FIFTY, 64000 * MB, threshold, true));
++        assertFalse(RawCaptureBudget.admits(2, FIFTY, -1, threshold, false));
++    }
++
++    @Test
++    public void unreadableMemoryKeepsTheMinimum() {
++        // Unit tests have no Android memory service: only the 3.81 limits are admitted.
++        RawCaptureBudget.configure(8192, 6144);
++        assertTrue(RawCaptureBudget.mayAdmit(1));
++        assertFalse(RawCaptureBudget.mayAdmit(2));
++        RawCaptureBudget.configure(4096, 3072);
++        assertTrue(RawCaptureBudget.mayAdmit(2));
++        assertFalse(RawCaptureBudget.mayAdmit(3));
++        org.json.JSONObject j = RawCaptureBudget.memoryJson("test", 3);
++        assertEquals(RawCaptureBudget.MEMORY_REVISION, j.optString("revision"));
++    }
+ }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDngHandoffTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDngHandoffTest.java
+index 5f90545169d2ab857edddee45f8129cf56f1ff99..930ff15b7a2b15aba0a6912c179128442a4dc9c8 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDngHandoffTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDngHandoffTest.java
+@@ -590,9 +590,11 @@ public class M10RDngHandoffTest {
+         first.holdRender = first.holdJpeg = true;
+         enqueue(first);
+         await(first.renderEntered);
+-        var intervening = new CountDownLatch(2);
+-        M9PrimaryRenderQueue.executeCameraRender(intervening::countDown);
+-        M9PrimaryRenderQueue.executeCameraRender(intervening::countDown);
++        // QUEUEMEM479: fill every waiting place the render queue offers, so the follower meets
++        // the executor's own full-queue rejection (the safety net behind the shutter preflight).
++        int waiting = RawCaptureBudget.QUEUE_CAPACITY;
++        var intervening = new CountDownLatch(waiting);
++        for (int i = 0; i < waiting; i++) M9PrimaryRenderQueue.executeCameraRender(intervening::countDown);
+         enqueue(rejected);
+         verify(rejected.frame).close();
+         assertEquals(1, status.snapshot().failed);

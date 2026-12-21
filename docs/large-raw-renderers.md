@@ -30,6 +30,10 @@ Memory scales with the frame. Each byte per pixel of working memory costs 12.6 M
 6. **Admit photographs through the shared capture budget.** Use `M9PrimaryRenderQueue` or
    `MonoSaveQueue`, or read `RawCaptureBudget` in your own queue (a class named `...SaveQueue`
    or `...RenderQueue`). At 50 MP the budget allows two photographs in flight instead of three.
+   From 4.79 those numbers are the minimum: admit through `RawCaptureBudget.mayAdmit(held)`,
+   which accepts more (up to 6 at 50 MP, 8 below) while Android reports free memory for one
+   more RAW plus a render's working set, and give your executor `RawCaptureBudget.QUEUE_CAPACITY`
+   waiting places.
 7. **Work in bands where the algorithm allows.** AMaZE converts one 256-row band window at a
    time (3.81) instead of the whole frame.
 8. **Prove it in the golden render.** Add a 12.5 MP case and a 50 MP case to
