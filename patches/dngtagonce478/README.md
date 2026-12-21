@@ -34,6 +34,8 @@ ISOTAG391 intended.
 
 This header is ignored by `app/src/main/cpp/deps/.gitignore` in the app tree. Its diff is carried
 in `source.patch` like any other file, and is pinned in `source-hashes.json`.
+`app/src/main/cpp/CMakeLists.txt` pins the header by SHA-256 (M9UPSTREAM2R); the pin moves to
+the 4.78 header.
 
 Markers:
 - `m9_dng_tag_once478` is exported from `libdngCreator.so`, which carries the string
