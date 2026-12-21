@@ -36,6 +36,9 @@ This header is ignored by `app/src/main/cpp/deps/.gitignore` in the app tree. It
 in `source.patch` like any other file, and is pinned in `source-hashes.json`.
 `app/src/main/cpp/CMakeLists.txt` pins the header by SHA-256 (M9UPSTREAM2R); the pin moves to
 the 4.78 header.
+The native delta gate (`patches/jpegperf346/native_delta.py`) now takes a comma-separated list of
+changed libraries; from 4.78 it expects `libdngCreator.so`'s code to differ from 3.64 as well as
+`libm9color.so`'s. Every other library must still match 3.64.
 
 Markers:
 - `m9_dng_tag_once478` is exported from `libdngCreator.so`, which carries the string
