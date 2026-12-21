@@ -74,7 +74,15 @@ Memory scales with the frame. Each byte per pixel of working memory costs 12.6 M
     finds none when it draws. Use the newest result for what the view shows, and keep anything
     the shutter relies on to exact pairs. In 3.91 the M10-R live view needed a result within
     100 ms of its frame, so at 50 MP it showed the camera's own picture instead of the M10-R
-    look.
+    look. A live reading that sets exposure must not be thrown away for arriving late: up to
+    4.74 the M9 colour meter and tone probe needed a result within 150 ms of the frame, so at
+    50 MP they never ran and M9 Auto exposure fell back to the phone's (the 7 December 18:47
+    sidecar: result 0.30 s after the frame, `rendered_meter_unavailable_or_stale`). From 4.75
+    (`M9LatePair475`) such a reading waits up to 1 s for its frame's own result, looked up by
+    exact sensor time, and is used only if that result has the exposure and white balance the
+    reading was drawn with. The Monochrom meter already takes results up to 1 s old. The
+    M10-R live view still treats a late draw as display only, so at 50 MP its live meter does
+    not run.
 
 ## Not yet checked on a device
 

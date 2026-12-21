@@ -21,5 +21,6 @@ jinc=$(dirname "$(dirname "$(readlink -f "$(which javac)")")")/include
   -I"$stub" -I"$jinc" -I"$jinc/linux" -I"$cpp" -I"$ct/upstream/include" \
   "$here/amaze_simd_parity.cpp" "$here/../../prepperf1b/host.cpp" \
   "$ct/reconstruct.cpp" "$ct/phase_noise.cpp" "$ct/chroma.cpp" "$ct/upstream/amaze.cc" "$ct/upstream/border.cc" \
+  $(test -f "$ct/phase_noise_gpu.cpp" && echo "$ct/phase_noise_gpu.cpp") \
   -o "$out" 2> >(grep -v -i "warning\|note:\|^ *|\|^ *[0-9]* |\|~~~\|\^" >&2)
 rm -rf "$stub"

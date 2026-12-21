@@ -2,7 +2,8 @@
 # Build the M9 colour, Monochrom and sharpness native libraries for the Linux host, for the
 # golden-render harness (M9GoldenRenderTest). Same sources and photographic compiler flags as the
 # app (-O3 -ffp-contract=off -fno-fast-math), x86-64 baseline only, so results do not depend on
-# the CPU. The Android bitmap API is provided by bitmap_host.cpp.
+# the CPU. The Android bitmap API is provided by bitmap_host.cpp. GPUNOISE476: phase_noise_gpu.cpp is
+# built without its EGL path here, so the golden render always uses the processor filter.
 #   build_natives.sh SOURCE_TREE OPENCV_JAVA_SO OUT_DIR
 set -euo pipefail
 src=$(realpath "$1"); opencv=$(realpath "$2"); out=$3
@@ -16,6 +17,7 @@ g++ "${flags[@]}" -fopenmp -I"$cpp/colourtrial1c/upstream/include" -shared -o "$
     "$cpp/m9color_jni.cpp" "$cpp/m9detail1h.cpp" "$cpp/m9detail1h_rb.cpp" "$cpp/m9detail1h_guard.cpp" \
     "$cpp/m9noisecancel1b.cpp" "$cpp/colourtrial1c/reconstruct.cpp" "$cpp/colourtrial1c/phase_noise.cpp" \
     "$cpp/colourtrial1c/chroma.cpp" "$cpp/colourtrial1c/upstream/amaze.cc" "$cpp/colourtrial1c/upstream/border.cc" \
+    $(test -f "$cpp/colourtrial1c/phase_noise_gpu.cpp" && echo "$cpp/colourtrial1c/phase_noise_gpu.cpp") \
     "$out/bitmap_host.o" -lpthread
 g++ "${flags[@]}" -shared -o "$out/libmonocolor.so" "$cpp/monochrom/monocolor_jni.cpp" "$out/bitmap_host.o" -lpthread
 g++ "${flags[@]}" -I"$cpp" -shared -o "$out/libm9sharpness.so" "$cpp/m9_sharpness.cpp" "$out/bitmap_host.o" -lpthread

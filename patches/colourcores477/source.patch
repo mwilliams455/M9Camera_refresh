@@ -1,0 +1,209 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 596793f16cf7b347225c46e69f70b1cf4856999b..50048cb7960ef413b48abb9aa5c2a80b05bfc79c 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27489
++        versionCode 27490
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.76-m9-gpu-noise-test'
++        versionName '4.77-m9-colour-cores'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.76_GpuNoiseTest-${variant.name}.apk"
++            outputFileName = "M9Cam_4.77_ColourCores-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/cpp/m9color_jni.cpp b/app/src/main/cpp/m9color_jni.cpp
+index 4b0134199f590fcba8163d9e631e4d86a0c8f990..3da9373807f693686fa16c654306b3e621215c7a 100644
+--- a/app/src/main/cpp/m9color_jni.cpp
++++ b/app/src/main/cpp/m9color_jni.cpp
+@@ -2,6 +2,7 @@
+ #include <android/bitmap.h>
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <cmath>
+ #include <cstdint>
+ #include <cstdlib>
+@@ -1047,6 +1048,99 @@ void writeCompletedSubrangeToBitmap(const jint* sourceArgb,
+     }
+ }
+ 
++// COLOURCORES477 (4.77): the M9 colour block render's worker loop and rotated write.
++// Rows are claimed kColourChunkRows477 at a time by whichever worker is free, instead of one
++// fixed equal slice per worker, so a slower or busier core no longer sets each block's pace.
++constexpr int kColourChunkRows477 = 16;
++
++// Same destinations and values as writeCompletedSubrangeToBitmap. At 90 and 270 degrees each
++// source row is a destination column, so writing row by row puts consecutive pixels a whole
++// bitmap row apart; here each destination row receives the chunk's rows as one contiguous run.
++// 0 and 180 degrees are already contiguous and use the original writer.
++void writeCompletedRowsTiled477(const jint* sourceArgb,
++                                uint8_t* bitmapPixels,
++                                uint32_t bitmapStride,
++                                int blockRows,
++                                int width,
++                                int blockY0,
++                                int sourceHeight,
++                                int y0,
++                                int y1,
++                                int cameraRotation) {
++    int rotation = cameraRotation % 360;
++    if (rotation < 0) rotation += 360;
++    if (rotation != 90 && rotation != 270) {
++        writeCompletedSubrangeToBitmap(sourceArgb, bitmapPixels, bitmapStride, blockRows, width,
++                                       blockY0, sourceHeight, y0, y1, cameraRotation);
++        return;
++    }
++    for (int x = 0; x < width; ++x) {
++        const int dy = rotation == 90 ? x : width - 1 - x;
++        uint8_t* const destinationRow = bitmapPixels
++                + static_cast<size_t>(dy) * static_cast<size_t>(bitmapStride);
++        if (rotation == 90) {
++            // dx = sourceHeight - 1 - globalY, which rises as y falls.
++            for (int y = y1 - 1; y >= y0; --y) {
++                const int dx = sourceHeight - 1 - (blockY0 + y);
++                storeArgbAsRgba8888(destinationRow + static_cast<size_t>(dx) * 4u, sourceArgb[y * width + x]);
++            }
++        } else {
++            // dx = globalY.
++            for (int y = y0; y < y1; ++y) {
++                const int dx = blockY0 + y;
++                storeArgbAsRgba8888(destinationRow + static_cast<size_t>(dx) * 4u, sourceArgb[y * width + x]);
++            }
++        }
++    }
++}
++
++// One worker's share of a block. renderStripScalar reads only the rows it renders, so which
++// worker renders which rows cannot change a pixel. statsOut is added to; renderNs and writeNs
++// are set to this worker's totals.
++void colourRenderClaimedRows477(const ColorContext& ctx,
++                                const jshort* camBase,
++                                int rows,
++                                int width,
++                                jint* argbBase,
++                                uint8_t* bitmapBase,
++                                uint32_t bitmapStride,
++                                int blockY0,
++                                int sourceHeight,
++                                double gain,
++                                double tgCbGain,
++                                double tgCrGain,
++                                int cameraRotation,
++                                std::atomic<int>& nextRow,
++                                int64_t* statsOut,
++                                int64_t& renderNs,
++                                int64_t& writeNs) {
++    renderNs = 0;
++    writeNs = 0;
++    for (int y0; (y0 = nextRow.fetch_add(kColourChunkRows477)) < rows;) {
++        const int y1 = std::min(rows, y0 + kColourChunkRows477);
++        const size_t pixelOffset = static_cast<size_t>(y0) * static_cast<size_t>(width);
++        int64_t chunk[3] = {0, 0, 0};
++        const auto started = std::chrono::steady_clock::now();
++        renderStripScalar(ctx, camBase + pixelOffset * 3u, (y1 - y0) * width, width,
++                          argbBase + pixelOffset, gain, tgCbGain, tgCrGain, chunk);
++        const auto rendered = std::chrono::steady_clock::now();
++        writeCompletedRowsTiled477(argbBase, bitmapBase, bitmapStride, rows, width, blockY0,
++                                   sourceHeight, y0, y1, cameraRotation);
++        const auto written = std::chrono::steady_clock::now();
++        statsOut[0] += chunk[0];
++        statsOut[1] += chunk[1];
++        statsOut[2] += chunk[2];
++        renderNs += static_cast<int64_t>(
++                std::chrono::duration_cast<std::chrono::nanoseconds>(rendered - started).count());
++        writeNs += static_cast<int64_t>(
++                std::chrono::duration_cast<std::chrono::nanoseconds>(written - rendered).count());
++    }
++}
++
++extern "C" const char* m9_colour_cores477() {
++    return "COLOURCORES477_rows16_claimed_tiled_rotated_writes";
++}
++
+ 
+ // SATDOMAIN1A: read-only saturation-domain audit. This code never writes rendered pixels.
+ // It reuses the exact post-bridge M9 vectors and frozen TC20 gain, then evaluates the
+@@ -2778,33 +2872,17 @@ Java_com_particlesdevs_photoncamera_m9_render_M9NativeColorCore_renderBlockParal
+     jint* const argbBase = argbScratch.data();
+     auto* const bitmapBase = static_cast<uint8_t*>(rawPixels);
+     const auto workerWallStarted = std::chrono::steady_clock::now();
++    // COLOURCORES477: rows are handed out 16 at a time to whichever worker is free, and rotated
++    // pixels are written in contiguous runs (colourRenderClaimedRows477). Same pixels as 4.76.
++    std::atomic<int> nextRow477{0};
+     for (int worker = 0; worker < workerCount; ++worker) {
+-        const int y0 = (rows * worker) / workerCount;
+-        const int y1 = (rows * (worker + 1)) / workerCount;
+-        threads.emplace_back([&, worker, y0, y1, camBase, argbBase, bitmapBase]() {
+-            const int localRows = y1 - y0;
+-            const int localPixels = localRows * width;
+-            const size_t pixelOffset = static_cast<size_t>(y0) * static_cast<size_t>(width);
+-            const size_t camOffset = pixelOffset * 3u;
+-            const auto started = std::chrono::steady_clock::now();
+-            renderStripScalar(*ctx,
+-                              camBase + camOffset,
+-                              localPixels,
+-                              width,
+-                              argbBase + pixelOffset,
+-                              gain, tgCbGain, tgCrGain,
+-                              workerStats[static_cast<size_t>(worker)].data());
+-            const auto renderEnded = std::chrono::steady_clock::now();
+-            writeCompletedSubrangeToBitmap(argbBase, bitmapBase, info.stride,
+-                                           rows, width, blockY0, sourceHeight,
+-                                           y0, y1, cameraRotation);
+-            const auto ended = std::chrono::steady_clock::now();
+-            workerElapsedNs[static_cast<size_t>(worker)] =
+-                    static_cast<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(renderEnded - started).count());
+-            orientationElapsedNs[static_cast<size_t>(worker)] =
+-                    static_cast<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(ended - renderEnded).count());
+-            combinedElapsedNs[static_cast<size_t>(worker)] =
+-                    static_cast<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(ended - started).count());
++        threads.emplace_back([&, worker, camBase, argbBase, bitmapBase]() {
++            const size_t index = static_cast<size_t>(worker);
++            colourRenderClaimedRows477(*ctx, camBase, rows, width, argbBase, bitmapBase, info.stride,
++                                       blockY0, sourceHeight, gain, tgCbGain, tgCrGain, cameraRotation,
++                                       nextRow477, workerStats[index].data(),
++                                       workerElapsedNs[index], orientationElapsedNs[index]);
++            combinedElapsedNs[index] = workerElapsedNs[index] + orientationElapsedNs[index];
+         });
+     }
+     for (auto& thread : threads) thread.join();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java
+index 8a59bb1122ecfec2a580245207291568c7bc634e..440504e7503edde4ef098fcd72ffdc4e8169b578 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java
+@@ -2865,6 +2865,8 @@ public final class M9R35Renderer {
+             d.put("nativeColorBitmapLockCount", nativeColorPersistentFrameActive ? 1 : nativeColorBitmapDirectBlocks);
+             d.put("performanceForensics", "PERF3I_BITMAPDIRECT1A_CVDIRECT1A_ORIENTFUSE8A_EXIFASYNC1A_JPEGBUF64K1A_TC20LUMA8A_COLOR8A");
+             d.put("nativeColorOrientationMode", "orientfuse8a_worker_subranges_exact");
++            // COLOURCORES477: rows claimed 16 at a time by free workers; rotated writes in contiguous runs.
++            d.put("colourCores477", "COLOURCORES477_rows16_claimed_tiled_rotated_writes");
+             d.put("nativeColorOrientationTimingMode", "sum_worker_local_fused_copy_ns");
+             d.put("nativeColorSerialOrientationPass", false);
+             d.put("performanceExperiment", "retained_color8a_tc20luma8a_jpegbuf64k1a_exifasync1a_orientfuse8a_cvdirect1a_plus_exact_androidbitmap_rgba8888_direct_output_with_fallback");
+@@ -5256,6 +5258,8 @@ public final class M9R35Renderer {
+             d.put("nativeColorPersistentExpectedBlocks", nativeColorPersistentBlockCount);
+             d.put("performanceForensics", "PERF3I_BITMAPDIRECT1A_CVDIRECT1A_ORIENTFUSE8A_EXIFASYNC1A_JPEGBUF64K1A_TC20LUMA8A_COLOR8A");
+             d.put("nativeColorOrientationMode", "orientfuse8a_worker_subranges_exact");
++            // COLOURCORES477: rows claimed 16 at a time by free workers; rotated writes in contiguous runs.
++            d.put("colourCores477", "COLOURCORES477_rows16_claimed_tiled_rotated_writes");
+             d.put("nativeColorOrientationTimingMode", "sum_worker_local_fused_copy_ns");
+             d.put("nativeColorSerialOrientationPass", false);
+             d.put("performanceExperiment", "retained_color8a_tc20luma8a_jpegbuf64k1a_exifasync1a_orientfuse8a_cvdirect1a_plus_exact_androidbitmap_rgba8888_direct_output_with_fallback");

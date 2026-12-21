@@ -1,0 +1,665 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index a2df2bb..2ea9d19 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27487
++        versionCode 27488
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.74-m9-settings-fixed'
++        versionName '4.75-m9-late-pair'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,12 +119,18 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.74_SettingsFixed-${variant.name}.apk"
++            outputFileName = "M9Cam_4.75_LatePair-${variant.name}.apk"
+         }
+     }
+     testOptions {
+         unitTests.returnDefaultValues = true
+         unitTests.includeAndroidResources = true
++        // Some tests mock with MockMakers.SUBCLASS; later tests use the default inline maker. An
++        // inline mock of an interface carries its interceptor through MockAccess, so both makers
++        // return the same handler for it, but MockUtil's internal consistency assert fires when the
++        // subclass maker is asked first. Mockito's maker map is keyed by Class (identity hash), so
++        // that order changes from run to run and about half of full runs failed at random.
++        unitTests.all { jvmArgs '-da:org.mockito.internal.util.MockUtil' }
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9AutoExposure2D.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9AutoExposure2D.java
+index d0cb6c3..870cc40 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9AutoExposure2D.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9AutoExposure2D.java
+@@ -295,12 +295,23 @@ public final class M9AutoExposure2D {
+         }
+         public Sample(String camera,String mode,long submittedNs,long textureNs,long resultNs,
+                 double referenceEnergy,Stats[] stats,M9TapMeter1A.Probe tapProbe) {
++            this(camera,mode,submittedNs,textureNs,resultNs,referenceEnergy,stats,tapProbe,false);
++        }
++        /** M9LATEPAIR475: latePaired when the frame's own result arrived after the reading (50 MP). */
++        public final boolean latePaired475;
++        public Sample(String camera,String mode,long submittedNs,long textureNs,long resultNs,
++                double referenceEnergy,Stats[] stats,M9TapMeter1A.Probe tapProbe,boolean latePaired) {
++            this.latePaired475=latePaired;
+             this.tapProbe=tapProbe;
+             this.camera=camera;this.mode=mode;this.submittedNs=submittedNs;
+             this.textureNs=textureNs;this.resultNs=resultNs;this.referenceEnergy=referenceEnergy;
+             this.stats=stats.clone();
+         }
+         public Stats stats(int i) { return stats[i]; }
++        /** M9LATEPAIR475: this reading, exactly paired with its frame's own late result. */
++        Sample pairedWith475(long ownResultNs) {
++            return new Sample(camera,mode,submittedNs,textureNs,ownResultNs,referenceEnergy,stats,tapProbe,true);
++        }
+         boolean matches(String camera,String mode,long nowNs,double energy) {
+             if (!this.camera.equals(camera)||!this.mode.equals(mode)||nowNs<submittedNs
+                     || nowNs-submittedNs>MAX_AGE_NS||referenceEnergy<=0||energy<=0
+@@ -1043,11 +1054,13 @@ public final class M9AutoExposure2D {
+                     .put("backlightSelectedStep",backlightChosen)
+                     .put("backgroundLossPolicy",
+                             "multifield_body_background_qualified_then_incremental_highlight_retention")
+-                    .put("leicaMeterNumericalParity",false);
++                    .put("leicaMeterNumericalParity",false)
++                    .put("latePair475",M9LatePair475.json(nowNs));
+             if(valid) {
+                 o.put("sampleAgeMs",(nowNs-sample.submittedNs)/1e6)
+                         .put("textureTimestampNs",sample.textureNs)
+                         .put("resultTimestampNs",sample.resultNs)
++                        .put("latePaired475",sample.latePaired475)
+                         .put("referenceEnergy",sample.referenceEnergy);
+                 JSONArray a=new JSONArray();
+                 for(Stats s:sample.stats)a.put(s.json());
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9LatePair475.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9LatePair475.java
+new file mode 100644
+index 0000000..00d6159
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9LatePair475.java
+@@ -0,0 +1,168 @@
++package com.particlesdevs.photoncamera.m9.preview;
++
++import com.particlesdevs.photoncamera.m9.M9ExposurePlan1A;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/**
++ * M9LATEPAIR475: with the 50 MP RAW stream configured, the 15 Ultra reports a preview frame's own
++ * capture result 0.27 to 0.46 s after the frame (docs/large-raw-renderers.md rule 13; 12.5 MP:
++ * within 33 ms). The M9 colour meter and tone probes draw a frame with the newest result, and
++ * a reading counts only when that result is the frame's own, within 150 ms. At 50 MP none ever
++ * was, so the photo kept the phone's exposure plus the user's EV.
++ *
++ * <p>A reading whose result trails its frame by more than 150 ms (and at most 1 s) now waits,
++ * up to 1 s, for the frame's own result. It counts only if that result has the exposure and
++ * white balance the probe drew with; it is then exactly paired. Otherwise it is dropped. A
++ * reading paired within 150 ms is used at once, as before.
++ */
++public final class M9LatePair475 {
++    public static final String REVISION = "M9LATEPAIR475";
++    /** The existing pairing window, unchanged. */
++    public static final long PAIR_NS = 150_000_000L;
++    /** How far the drawn result may trail its frame, and how long a reading may wait. */
++    public static final long MAX_WAIT_NS = 1_000_000_000L;
++    /** Largest relative difference in exposure energy or a white balance gain still the same. */
++    public static final double TOLERANCE = 0.01;
++    /** Readings the meter keeps waiting at once (four probe intervals). */
++    public static final int MAX_WAITING = 4;
++
++    private static long meterWaited, meterConfirmed, meterDiffered, meterExpired;
++    private static long toneWaited, toneConfirmed, toneDiffered, toneExpired;
++    private static long lastLagNs = -1, lastConfirmNs = -1;
++    private static String lastDifference = "";
++
++    private M9LatePair475() {}
++
++    /** The drawn result is the frame's own, or within the existing 150 ms window. */
++    public static boolean paired(long textureNs, long resultNs) {
++        return textureNs > 0 && resultNs > 0 && Math.abs(textureNs - resultNs) <= PAIR_NS;
++    }
++
++    /** The drawn result trails the frame by more than 150 ms; its own result is still to come. */
++    public static boolean late(long textureNs, long resultNs) {
++        long lag = textureNs - resultNs;
++        return textureNs > 0 && resultNs > 0 && lag > PAIR_NS && lag <= MAX_WAIT_NS;
++    }
++
++    /**
++     * Why the frame's own state differs from the one its probe was drawn with, or null when
++     * the probe is exactly what the frame's own result would have drawn.
++     */
++    public static String difference(M9PreviewFrameState1W drawn, M9PreviewFrameState1W own) {
++        if (drawn == null || own == null || drawn.plan == null || own.plan == null) return "state_missing";
++        M9ExposurePlan1A a = drawn.plan, b = own.plan;
++        if (!a.cameraId.equals(b.cameraId) || !a.mode.equals(b.mode)) return "camera_or_mode";
++        if (Double.doubleToLongBits(a.userEv) != Double.doubleToLongBits(b.userEv)
++                || a.manualIso != b.manualIso || a.manualExposureNs != b.manualExposureNs) return "controls";
++        if (!near(M9ExposurePlan1A.energy(a.observedIso, a.observedExposureNs),
++                M9ExposurePlan1A.energy(b.observedIso, b.observedExposureNs))) return "exposure";
++        if (!near(M9ExposurePlan1A.energy(a.referenceIso, a.referenceExposureNs),
++                M9ExposurePlan1A.energy(b.referenceIso, b.referenceExposureNs))) return "reference_exposure";
++        if (a.postRawBoost != b.postRawBoost) return "post_raw_boost";
++        M9GpuPreview2A.Frame s = drawn.source2A, t = own.source2A;
++        if (s.ready != t.ready || s.continuityHeld != t.continuityHeld
++                || !s.cameraId.equals(t.cameraId) || s.postRawBoost != t.postRawBoost) return "colour_contract";
++        float[] w = s.white(), v = t.white();
++        if (w.length != v.length) return "white_balance";
++        for (int i = 0; i < w.length; i++) if (!near(w[i], v[i])) return "white_balance";
++        return null;
++    }
++
++    /** Receives a confirmed reading with its frame's own state. */
++    public interface Confirmed<T> { void accept(T value, M9PreviewFrameState1W own); }
++
++    /**
++     * Late readings waiting for their frame's own result, oldest first. GL thread only. A
++     * reading behind an unanswered older one waits, so confirmations never go back in time.
++     */
++    public static final class Queue<T> {
++        private static final class Entry<T> {
++            final M9PreviewFrameState1W drawn;
++            final long submittedNs, textureNs;
++            final T value;
++            Entry(M9PreviewFrameState1W drawn, long submittedNs, long textureNs, T value) {
++                this.drawn = drawn; this.submittedNs = submittedNs; this.textureNs = textureNs; this.value = value;
++            }
++        }
++        private final java.util.ArrayDeque<Entry<T>> entries = new java.util.ArrayDeque<>();
++        private final boolean tone;
++
++        public Queue(boolean tone) { this.tone = tone; }
++
++        public int size() { return entries.size(); }
++        public boolean full() { return entries.size() >= MAX_WAITING; }
++        public void clear() { entries.clear(); }
++
++        /** Adds a reading drawn with {@code drawn}; when full the oldest is dropped. */
++        public void add(M9PreviewFrameState1W drawn, long submittedNs, long textureNs, T value) {
++            if (full()) { entries.removeFirst(); expired(); }
++            entries.addLast(new Entry<>(drawn, submittedNs, textureNs, value));
++            long lag = drawn == null ? -1 : textureNs - drawn.resultTimestampNs;
++            if (tone) toneWaiting(lag); else meterWaiting(lag);
++        }
++
++        /**
++         * Hands each reading whose frame's own state ({@code own}) has arrived to {@code out}
++         * if nothing differs; drops it otherwise, or after {@link #MAX_WAIT_NS}.
++         */
++        public void drain(java.util.function.LongFunction<M9PreviewFrameState1W> own, long nowNs,
++                Confirmed<T> out) {
++            while (!entries.isEmpty()) {
++                Entry<T> e = entries.peekFirst();
++                if (nowNs < e.submittedNs || nowNs - e.submittedNs > MAX_WAIT_NS) {
++                    entries.removeFirst(); expired(); continue;
++                }
++                M9PreviewFrameState1W state = own == null ? null : own.apply(e.textureNs);
++                if (state == null || state.resultTimestampNs != e.textureNs) return;
++                entries.removeFirst();
++                String why = difference(e.drawn, state);
++                if (why != null) {
++                    if (tone) toneDiffered(why); else meterDiffered(why);
++                    continue;
++                }
++                if (tone) toneConfirmed(nowNs); else meterConfirmed(nowNs);
++                out.accept(e.value, state);
++            }
++        }
++
++        private void expired() { if (tone) toneExpired(); else meterExpired(); }
++    }
++
++    private static boolean near(double a, double b) {
++        if (!(a > 0) || !(b > 0) || !Double.isFinite(a) || !Double.isFinite(b)) return a == b;
++        return Math.abs(a / b - 1.0) <= TOLERANCE;
++    }
++
++    static synchronized void meterWaiting(long lagNs) { meterWaited++; lastLagNs = lagNs; }
++    static synchronized void meterConfirmed(long now) { meterConfirmed++; lastConfirmNs = now; }
++    static synchronized void meterDiffered(String why) { meterDiffered++; lastDifference = why; }
++    static synchronized void meterExpired() { meterExpired++; }
++    static synchronized void toneWaiting(long lagNs) { toneWaited++; lastLagNs = lagNs; }
++    static synchronized void toneConfirmed(long now) { toneConfirmed++; lastConfirmNs = now; }
++    static synchronized void toneDiffered(String why) { toneDiffered++; lastDifference = why; }
++    static synchronized void toneExpired() { toneExpired++; }
++
++    /** Counts since the app started; for the sidecar. */
++    public static synchronized JSONObject json(long nowNs) {
++        try {
++            return new JSONObject().put("revision", REVISION)
++                    .put("pairWindowMs", PAIR_NS / 1_000_000L).put("maxWaitMs", MAX_WAIT_NS / 1_000_000L)
++                    .put("tolerance", TOLERANCE)
++                    .put("meterWaited", meterWaited).put("meterConfirmed", meterConfirmed)
++                    .put("meterDiffered", meterDiffered).put("meterExpired", meterExpired)
++                    .put("toneWaited", toneWaited).put("toneConfirmed", toneConfirmed)
++                    .put("toneDiffered", toneDiffered).put("toneExpired", toneExpired)
++                    .put("lastLagMs", lastLagNs < 0 ? JSONObject.NULL : lastLagNs / 1e6)
++                    .put("lastConfirmAgeMs", lastConfirmNs < 0 ? JSONObject.NULL : (nowNs - lastConfirmNs) / 1e6)
++                    .put("lastDifference", lastDifference);
++        } catch (JSONException e) { throw new IllegalStateException(e); }
++    }
++
++    /** Test hook. */
++    static synchronized void reset() {
++        meterWaited = meterConfirmed = meterDiffered = meterExpired = 0;
++        toneWaited = toneConfirmed = toneDiffered = toneExpired = 0;
++        lastLagNs = lastConfirmNs = -1; lastDifference = "";
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewEvidence2E.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewEvidence2E.java
+index c3c43ac..950265b 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewEvidence2E.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewEvidence2E.java
+@@ -33,6 +33,10 @@ public final class M9PreviewEvidence2E {
+     private int pendingDataSpace=-1;
+     private float pendingReferenceScale,pendingDisplayGain;
+     private volatile Evidence latest;
++    /** M9LATEPAIR475: late evidence waiting for its frame's own result (50 MP), oldest first. */
++    private final M9LatePair475.Queue<Evidence> waiting475=new M9LatePair475.Queue<>(true);
++    /** M9LATEPAIR475: the newest late evidence re-bound to its frame's own result. */
++    private volatile Evidence confirmed475;
+     private volatile String unavailableReason="awaiting_gpu_evidence";
+     private final M9PreviewToneContinuity1A placement=new M9PreviewToneContinuity1A(
+             M9TonePlacement412.MIN_EV,M9TonePlacement412.MAX_EV);
+@@ -51,7 +55,7 @@ public final class M9PreviewEvidence2E {
+     public float predictedTc20Gain(M9PreviewFrameState1W frame) {
+         long now=SystemClock.elapsedRealtimeNanos();
+         poll(now);
+-        Evidence e=latest;
++        Evidence e=evidence475(now);
+         boolean fresh=e!=null&&e.tc20.valid&&frame!=null&&frame.plan!=null
+                 &&e.state!=null&&e.state.plan!=null
+                 &&e.state.source2A!=null&&e.state.source2A.ready
+@@ -223,6 +227,10 @@ public final class M9PreviewEvidence2E {
+                 M9LiveDisplay471.update(M9LiveDisplay471.measureFloor(pixels,W,H,W*STEPS,0,inverse),now);
+                 latest=new Evidence(pending,pendingNs,pendingTextureNs,pendingDataSpace,
+                         pendingReferenceScale,pendingDisplayGain,pixels,tc20);
++                // M9LATEPAIR475: drawn with a result trailing the frame (50 MP); the tone placement
++                // pairs it only once the frame's own result confirms the same exposure and white.
++                if(M9LatePair475.late(pendingTextureNs,pending.resultTimestampNs))
++                    waiting475.add(pending,pendingNs,pendingTextureNs,latest);
+             }
+         }catch(RuntimeException e){fail(e);}
+         finally{
+@@ -233,7 +241,33 @@ public final class M9PreviewEvidence2E {
+         }
+     }
+ 
++    /**
++     * M9LATEPAIR475, GL thread, once per draw before {@link #predictedTc20Gain}: when the waiting
++     * evidence's own result has arrived with the exposure and white balance it was drawn with,
++     * the evidence is re-bound to that result, so it is exactly paired. A newer evidence, a
++     * difference or 1 s without the result drops it.
++     */
++    public void confirmLate(M9PreviewFrameHistory1A history){
++        if(history==null)return;
++        waiting475.drain(history::exact,SystemClock.elapsedRealtimeNanos(),
++                (e,own)->confirmed475=new Evidence(own,e.submittedNs,e.textureNs,e.dataSpace,
++                        e.referenceScale,e.displayGain,e.rgba,e.tc20));
++    }
++
++    /**
++     * M9LATEPAIR475: the newest evidence when it is paired within 150 ms (12.5 MP, unchanged);
++     * when it was drawn with a late result (50 MP), the newest confirmed evidence under 1 s old,
++     * else the newest evidence as before (unpaired: the placement holds, then returns to unity).
++     */
++    private Evidence evidence475(long now){
++        Evidence e=latest,c=confirmed475;
++        if(e==null||e.state==null||!M9LatePair475.late(e.textureNs,e.state.resultTimestampNs))return e;
++        if(c!=null&&now>=c.submittedNs&&now-c.submittedNs<=FRESH_NS&&c.submittedNs<=e.submittedNs)return c;
++        return e;
++    }
++
+     private void fail(RuntimeException error){
++        waiting475.clear();confirmed475=null;
+         disabled=true;latest=null;unavailableReason=error.getMessage();
+         placement.reset();appliedTc20Gain=1;M9TonePlacement412.clear();
+         if(fence!=0)GLES30.glDeleteSync(fence);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewFrameHistory1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewFrameHistory1A.java
+index 201cdf3..de1d9fd 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewFrameHistory1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewFrameHistory1A.java
+@@ -49,6 +49,20 @@ public final class M9PreviewFrameHistory1A {
+         return latest;
+     }
+ 
++    /**
++     * M9LATEPAIR475: the frame's own published state, whatever its age, or null if its result has
++     * not arrived (or the controls changed since). Never a neighbour; never used for display.
++     */
++    public synchronized M9PreviewFrameState1W exact(long textureNs) {
++        if (textureNs <= 0) return null;
++        if (latest.plan != null && latest.resultTimestampNs == textureNs) return latest;
++        for (int offset = 1; offset <= count; offset++) {
++            M9PreviewFrameState1W state = frames[(next - offset + CAPACITY) % CAPACITY];
++            if (state != null && state.resultTimestampNs == textureNs) return state;
++        }
++        return null;
++    }
++
+     public synchronized void clear() {
+         clearEntries();
+         latest = M9PreviewFrameState1W.defaults();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewMeter2D.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewMeter2D.java
+index 18b0a18..fc42c94 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewMeter2D.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PreviewMeter2D.java
+@@ -21,6 +21,10 @@ public final class M9PreviewMeter2D {
+     private TrackingGeometry pendingSubject;
+     private int pendingBytes;
+     private byte[] spareSubjectPixels;
++    /** M9LATEPAIR475: true when the pending probe's drawn result trails its frame (50 MP). */
++    private boolean pendingLate;
++    /** M9LATEPAIR475: measured late readings waiting for their frame's own result, oldest first. */
++    private final M9LatePair475.Queue<M9AutoExposure2D.Sample> waiting475=new M9LatePair475.Queue<>(false);
+ 
+     /** GL-thread state only: used to guarantee at most one preview readback is in flight. */
+     public boolean isBusy() { return fence != 0; }
+@@ -44,8 +48,11 @@ public final class M9PreviewMeter2D {
+                 // it keeps metering while compensation is set (always in M9 colour mode since 4.74).
+                 || (Math.abs(plan.userEv)>1e-6 && !M9PlainMeter471.userEvAddsToAuto())
+                 || plan.manualIso!=0 || plan.manualExposureNs!=0
+-                || textureNs<=0 || frame.resultTimestampNs<=0
+-                || Math.abs(textureNs-frame.resultTimestampNs)>150000000L)return false;
++                || textureNs<=0 || frame.resultTimestampNs<=0)return false;
++        // M9LATEPAIR475: within 150 ms, as before; a later result (50 MP) waits for the frame's own.
++        final boolean late=!M9LatePair475.paired(textureNs,frame.resultTimestampNs);
++        if(late && (!M9LatePair475.late(textureNs,frame.resultTimestampNs)
++                || waiting475.full()))return false;
+         double referenceScale=M9ExposurePlan1A.energy(plan.referenceIso,plan.referenceExposureNs)
+                 /M9ExposurePlan1A.energy(plan.observedIso,plan.observedExposureNs);
+         if(!Double.isFinite(referenceScale) || referenceScale<.0625
+@@ -92,7 +99,7 @@ public final class M9PreviewMeter2D {
+             GLES30.glReadPixels(0,0,W*STEPS,readHeight,GLES30.GL_RGBA,GLES30.GL_UNSIGNED_BYTE,0);
+             fence=GLES30.glFenceSync(GLES30.GL_SYNC_GPU_COMMANDS_COMPLETE,0);
+             if(fence==0 || GLES30.glGetError()!=GLES30.GL_NO_ERROR)throw new IllegalStateException("meter readback failed");
+-            pending=frame;pendingNs=now;pendingTextureNs=textureNs;
++            pending=frame;pendingNs=now;pendingTextureNs=textureNs;pendingLate=late;
+             pendingTap=M9TapMeter1A.selection(now);
+             GLES30.glFlush(); // Submit only; readback is mapped after a later zero-timeout fence poll.
+             return true;
+@@ -155,19 +162,37 @@ public final class M9PreviewMeter2D {
+             if(!intact)throw new IllegalStateException("meter mapping invalid");
+             if (subject != null) spareSubjectPixels = M9SubjectMeterFrames.publish(pendingSubject, subject, now);
+             M9ExposurePlan1A p=pending.plan;
+-            if(now-pendingNs<=M9AutoExposure2D.MAX_AGE_NS)
++            double referenceEnergy=M9ExposurePlan1A.energy(p.referenceIso,p.referenceExposureNs);
++            if(pendingLate)
++                // Drawn with an earlier result: kept until the frame's own result confirms it.
++                waiting475.add(pending,pendingNs,pendingTextureNs,new M9AutoExposure2D.Sample(p.cameraId,
++                        p.mode,pendingNs,pendingTextureNs,pending.resultTimestampNs,referenceEnergy,stats,tap));
++            else if(now-pendingNs<=M9AutoExposure2D.MAX_AGE_NS)
+                 M9AutoExposure2D.publish(new M9AutoExposure2D.Sample(p.cameraId,p.mode,pendingNs,
+-                        pendingTextureNs,pending.resultTimestampNs,
+-                        M9ExposurePlan1A.energy(p.referenceIso,p.referenceExposureNs),stats,tap));
++                        pendingTextureNs,pending.resultTimestampNs,referenceEnergy,stats,tap));
+         } catch(RuntimeException e) {fail(e);}
+         finally {
+             if(mapped)GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER);
+             GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER,pack[0]);
+             if(fence!=0)GLES30.glDeleteSync(fence);
+-            fence=0;pending=null;pendingTap=null;
++            fence=0;pending=null;pendingTap=null;pendingLate=false;
+         }
+     }
++
++    /**
++     * M9LATEPAIR475, GL thread, once per draw: a waiting reading whose frame's own result has
++     * arrived is published, exactly paired, if that result has the exposure and white balance
++     * the probe was drawn with; otherwise it is dropped. Readings are taken oldest first, so
++     * the published reading never goes back in time. Unanswered after 1 s, a reading is dropped.
++     */
++    public void confirmLate(M9PreviewFrameHistory1A history) {
++        if(history==null)return;
++        waiting475.drain(history::exact,SystemClock.elapsedRealtimeNanos(),
++                (sample,own)->M9AutoExposure2D.publish(sample.pairedWith475(own.resultTimestampNs)));
++    }
++
+     private void fail(RuntimeException error) {
++        waiting475.clear();pendingLate=false;
+         disabled=true;M9AutoExposure2D.invalidate(error.getMessage());
+         if(fence!=0)GLES30.glDeleteSync(fence);
+         fence=0;pending=null;pendingTap=null;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MainRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MainRenderer.java
+index 104919c..57645e1 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MainRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MainRenderer.java
+@@ -328,6 +328,10 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
+         final long textureTimestamp1W = mSTexture.getTimestamp();
+         final M9PreviewFrameState1W frame1W = mM9FrameHistory1A.forTexture(
+                 textureTimestamp1W, android.os.SystemClock.elapsedRealtimeNanos());
++        // M9LATEPAIR475: at 50 MP a frame's own result arrives after the frame. Readings drawn
++        // with an earlier result are used once that result confirms the same exposure and white.
++        if (mM9Meter2D != null) mM9Meter2D.confirmLate(mM9FrameHistory1A);
++        if (mM9Evidence2E != null) mM9Evidence2E.confirmLate(mM9FrameHistory1A);
+         int peakEnabled = getPeakEnabled();
+         final float previewTc20Gain1A = mM9Evidence2E != null
+                 ? mM9Evidence2E.predictedTc20Gain(frame1W) : 1.0f;
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9LatePair475Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9LatePair475Test.java
+new file mode 100644
+index 0000000..cff0e7d
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9LatePair475Test.java
+@@ -0,0 +1,211 @@
++package com.particlesdevs.photoncamera.m9.preview;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertNotNull;
++import static org.junit.Assert.assertNull;
++import static org.junit.Assert.assertSame;
++import static org.junit.Assert.assertTrue;
++
++import com.particlesdevs.photoncamera.m9.M9ExposurePlan1A;
++import java.io.File;
++import java.io.IOException;
++import java.lang.reflect.Constructor;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import org.json.JSONObject;
++import org.junit.Before;
++import org.junit.Test;
++
++/**
++ * M9LATEPAIR475: at 50 MP a preview frame's own result arrives 0.27 to 0.46 s after the frame.
++ * Synthetic frame states only: no camera, GPU or photo data.
++ */
++public class M9LatePair475Test {
++    private static final long MS = 1_000_000L;
++    private static final long T0 = 10_000 * MS;
++
++    @Before public void reset() { M9LatePair475.reset(); }
++
++    private static M9ExposurePlan1A plan(int observedIso, long observedNs, int referenceIso, long referenceNs,
++            double userEv, int boost) {
++        return new M9ExposurePlan1A(1L, 2L, 3L, "0", "PHOTO", observedIso, observedNs,
++                referenceIso, referenceNs, observedIso, observedNs, userEv, 0.0, "test", 0L, 0, boost);
++    }
++
++    private static M9ExposurePlan1A plan() { return plan(203, 20 * MS, 125, 32_480_000L, 0.0, 100); }
++
++    private static M9PreviewFrameState1W state(M9ExposurePlan1A plan, long resultNs) {
++        return new M9PreviewFrameState1W(plan, resultNs, -1, 1, 0, 0, -.30f, 0, 1.12f, .2f, null);
++    }
++
++    private static M9PreviewFrameState1W state(M9ExposurePlan1A plan, long resultNs, M9GpuPreview2A.Frame source) {
++        return new M9PreviewFrameState1W(plan, resultNs, -1, 1, 0, 0, -.30f, 0, 1.12f, .2f, null, source);
++    }
++
++    /** A ready colour contract with the given white balance gains (private constructor). */
++    private static M9GpuPreview2A.Frame source(double red, double blue) throws Exception {
++        Constructor<M9GpuPreview2A.Frame> c = M9GpuPreview2A.Frame.class.getDeclaredConstructor(
++                String.class, float[].class, float[].class, float[].class, double[].class,
++                float.class, float.class, byte[].class, int.class, float[][].class, float[].class, double.class);
++        c.setAccessible(true);
++        float[] id = {1, 0, 0, 0, 1, 0, 0, 0, 1};
++        float[] curve = {0, 0, 1, 1};
++        return c.newInstance("0", id, id, id, new double[] {red, 1, blue}, 0f, 0f, new byte[0], 100,
++                new float[][] {curve, curve, curve}, curve, 0.0);
++    }
++
++    @Test public void pairingWindowIsUnchangedAndLateMeansTheFrameIsAhead() {
++        assertTrue(M9LatePair475.paired(T0, T0));
++        assertTrue(M9LatePair475.paired(T0, T0 - 150 * MS));
++        assertTrue(M9LatePair475.paired(T0, T0 + 150 * MS));
++        assertFalse(M9LatePair475.paired(T0, T0 - 150 * MS - 1));
++        assertFalse(M9LatePair475.late(T0, T0 - 150 * MS));
++        assertTrue(M9LatePair475.late(T0, T0 - 150 * MS - 1));
++        // 50 MP sidecars: 266 to 456 ms.
++        assertTrue(M9LatePair475.late(T0, T0 - 300 * MS));
++        assertTrue(M9LatePair475.late(T0, T0 - 1000 * MS));
++        assertFalse(M9LatePair475.late(T0, T0 - 1000 * MS - 1));
++        // A result from after the frame is never waited for.
++        assertFalse(M9LatePair475.late(T0, T0 + 300 * MS));
++        assertFalse(M9LatePair475.late(T0, -1));
++        assertFalse(M9LatePair475.late(-1, T0));
++    }
++
++    @Test public void sameExposureAndWhiteIsTheSameDrawing() throws Exception {
++        assertNull(M9LatePair475.difference(state(plan(), T0 - 300 * MS), state(plan(), T0)));
++        M9GpuPreview2A.Frame white = source(2.0, 1.6);
++        assertNull(M9LatePair475.difference(state(plan(), T0 - 300 * MS, white),
++                state(plan(), T0, source(2.0 * 1.005, 1.6))));
++        // Same energy, different split: the probe scaled only by energy, so it is the same.
++        assertNull(M9LatePair475.difference(state(plan(203, 20 * MS, 125, 32_480_000L, 0, 100), T0 - 300 * MS),
++                state(plan(406, 10 * MS, 125, 32_480_000L, 0, 100), T0)));
++    }
++
++    @Test public void anyChangeTheProbeDependsOnDropsTheReading() throws Exception {
++        M9PreviewFrameState1W drawn = state(plan(), T0 - 300 * MS);
++        assertEquals("exposure", M9LatePair475.difference(drawn,
++                state(plan(208, 20 * MS, 125, 32_480_000L, 0, 100), T0)));
++        assertEquals("reference_exposure", M9LatePair475.difference(drawn,
++                state(plan(203, 20 * MS, 128, 32_480_000L, 0, 100), T0)));
++        assertEquals("controls", M9LatePair475.difference(drawn,
++                state(plan(203, 20 * MS, 125, 32_480_000L, 0.3, 100), T0)));
++        assertEquals("post_raw_boost", M9LatePair475.difference(drawn,
++                state(plan(203, 20 * MS, 125, 32_480_000L, 0, 200), T0)));
++        assertEquals("colour_contract", M9LatePair475.difference(drawn, state(plan(), T0, source(2, 1.6))));
++        assertEquals("white_balance", M9LatePair475.difference(state(plan(), T0 - 300 * MS, source(2, 1.6)),
++                state(plan(), T0, source(2, 1.65))));
++        assertEquals("state_missing", M9LatePair475.difference(drawn, null));
++        assertEquals("state_missing", M9LatePair475.difference(drawn, M9PreviewFrameState1W.defaults()));
++    }
++
++    private static final class Lookup {
++        final Map<Long, M9PreviewFrameState1W> own = new HashMap<>();
++        M9PreviewFrameState1W get(long textureNs) { return own.get(textureNs); }
++    }
++
++    @Test public void aReadingWaitsForItsOwnResultThenCountsExactlyPaired() throws Exception {
++        M9LatePair475.Queue<String> q = new M9LatePair475.Queue<>(false);
++        Lookup lookup = new Lookup();
++        List<String> out = new ArrayList<>();
++        List<Long> pairedTo = new ArrayList<>();
++        // Frame at T0 drawn with the result of a frame 300 ms earlier (as at 50 MP).
++        q.add(state(plan(), T0 - 300 * MS), T0, T0, "a");
++        q.drain(lookup::get, T0 + 100 * MS, (v, own) -> { out.add(v); pairedTo.add(own.resultTimestampNs); });
++        assertTrue(out.isEmpty());
++        assertEquals(1, q.size());
++        lookup.own.put(T0, state(plan(), T0));
++        q.drain(lookup::get, T0 + 400 * MS, (v, own) -> { out.add(v); pairedTo.add(own.resultTimestampNs); });
++        assertEquals(List.of("a"), out);
++        assertEquals(List.of(T0), pairedTo);
++        assertEquals(0, q.size());
++        JSONObject j = M9LatePair475.json(T0 + 400 * MS);
++        assertEquals(1, j.getLong("meterWaited"));
++        assertEquals(1, j.getLong("meterConfirmed"));
++        assertEquals(300.0, j.getDouble("lastLagMs"), 1e-9);
++    }
++
++    @Test public void aChangedExposureOrNoAnswerDropsTheReading() throws Exception {
++        M9LatePair475.Queue<String> q = new M9LatePair475.Queue<>(true);
++        Lookup lookup = new Lookup();
++        List<String> out = new ArrayList<>();
++        q.add(state(plan(), T0 - 300 * MS), T0, T0, "changed");
++        q.add(state(plan(), T0 - 50 * MS), T0 + 250 * MS, T0 + 250 * MS, "never");
++        lookup.own.put(T0, state(plan(406, 20 * MS, 125, 32_480_000L, 0, 100), T0));
++        q.drain(lookup::get, T0 + 400 * MS, (v, own) -> out.add(v));
++        assertTrue(out.isEmpty());
++        assertEquals(1, q.size());
++        q.drain(lookup::get, T0 + 250 * MS + M9LatePair475.MAX_WAIT_NS + 1, (v, own) -> out.add(v));
++        assertTrue(out.isEmpty());
++        assertEquals(0, q.size());
++        JSONObject j = M9LatePair475.json(T0);
++        assertEquals(1, j.getLong("toneDiffered"));
++        assertEquals(1, j.getLong("toneExpired"));
++        assertEquals("exposure", j.getString("lastDifference"));
++        assertEquals(0, j.getLong("meterWaited"));
++    }
++
++    @Test public void readingsAreConfirmedOldestFirstAndTheQueueIsBounded() throws Exception {
++        M9LatePair475.Queue<Integer> q = new M9LatePair475.Queue<>(false);
++        Lookup lookup = new Lookup();
++        List<Integer> out = new ArrayList<>();
++        for (int i = 0; i < M9LatePair475.MAX_WAITING; i++)
++            q.add(state(plan(), T0 + i * 250 * MS - 300 * MS), T0 + i * 250 * MS, T0 + i * 250 * MS, i);
++        assertTrue(q.full());
++        // The second frame's result is in, the first's is not: nothing goes out of order.
++        lookup.own.put(T0 + 250 * MS, state(plan(), T0 + 250 * MS));
++        q.drain(lookup::get, T0 + 600 * MS, (v, own) -> out.add(v));
++        assertTrue(out.isEmpty());
++        lookup.own.put(T0, state(plan(), T0));
++        q.drain(lookup::get, T0 + 650 * MS, (v, own) -> out.add(v));
++        assertEquals(List.of(0, 1), out);
++        // A fifth reading pushes out the oldest still waiting.
++        q.add(state(plan(), T0 + 700 * MS), T0 + 1000 * MS, T0 + 1000 * MS, 4);
++        q.add(state(plan(), T0 + 950 * MS), T0 + 1250 * MS, T0 + 1250 * MS, 5);
++        q.add(state(plan(), T0 + 1200 * MS), T0 + 1500 * MS, T0 + 1500 * MS, 6);
++        assertEquals(M9LatePair475.MAX_WAITING, q.size());
++        assertEquals(1, M9LatePair475.json(T0).getLong("meterExpired"));
++    }
++
++    @Test public void historyFindsOnlyTheFramesOwnState() {
++        M9PreviewFrameHistory1A history = new M9PreviewFrameHistory1A();
++        M9PreviewFrameState1W a = state(plan(), T0), b = state(plan(), T0 + 33 * MS);
++        history.publish(a, 1);
++        history.publish(b, 2);
++        assertSame(a, history.exact(T0));
++        assertSame(b, history.exact(T0 + 33 * MS));
++        assertNull(history.exact(T0 + 16 * MS));
++        assertNull(history.exact(-1));
++        // Changed controls retire the older states: their readings cannot be confirmed.
++        history.publish(state(plan(203, 20 * MS, 125, 32_480_000L, 0.3, 100), T0 + 66 * MS), 3);
++        assertNull(history.exact(T0));
++        assertNotNull(history.exact(T0 + 66 * MS));
++    }
++
++    private static String main(String rel) throws IOException {
++        for (String candidate : new String[] {"src/main/" + rel, "app/src/main/" + rel}) {
++            File file = new File(candidate);
++            if (file.isFile()) return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
++        }
++        throw new IOException(rel + " not found from " + new File(".").getAbsolutePath());
++    }
++
++    @Test public void theLiveViewConfirmsBeforeTheReadingsAreUsed() throws Exception {
++        String renderer = main("java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MainRenderer.java");
++        int meter = renderer.indexOf("mM9Meter2D.confirmLate(mM9FrameHistory1A)");
++        int tone = renderer.indexOf("mM9Evidence2E.confirmLate(mM9FrameHistory1A)");
++        int used = renderer.indexOf("predictedTc20Gain(frame1W)");
++        assertTrue(meter > 0 && tone > 0 && used > tone && used > meter);
++        String probe = main("java/com/particlesdevs/photoncamera/m9/preview/M9PreviewMeter2D.java");
++        assertFalse(probe.contains("Math.abs(textureNs-frame.resultTimestampNs)>150000000L"));
++        assertTrue(probe.contains("M9LatePair475.paired(textureNs,frame.resultTimestampNs)"));
++        String decision = main("java/com/particlesdevs/photoncamera/m9/preview/M9AutoExposure2D.java");
++        assertTrue(decision.contains(".put(\"latePair475\",M9LatePair475.json(nowNs))"));
++        // The decision's own 150 ms check is unchanged: a confirmed reading passes it exactly.
++        assertTrue(decision.contains("Math.abs(textureNs-resultNs)>150000000L"));
++    }
++}

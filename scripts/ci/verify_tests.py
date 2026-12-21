@@ -440,6 +440,10 @@ if __name__ == "__main__":
         SUITES.update(NativeCrashEvidence473Test=9, M9LocalLogCopy473Test=3, OpenMpCopies473Test=3)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9SettingsFixed474Test.java").is_file():
         SUITES.update(M9SettingsFixed474Test=5)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9LatePair475Test.java").is_file():
+        SUITES.update(M9LatePair475Test=8)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9GpuNoise476Test.java").is_file():
+        SUITES.update(M9GpuNoise476Test=7)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
