@@ -602,6 +602,17 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'm10r/M10RLeica464;', b'M10R_LEICA464', b'selectAcrossIrAll464',
                        b'presetOnlyIrStates', b'replacedStatus', b'DAYLIGHT_GAP_CENTRE'):
             assert marker in dex, marker
+    if version == '4.78-m9-dng-tag-once':
+        # DNGTAGONCE478: the push record names the writer that keeps one entry per tag; 4.77 stays.
+        for marker in (b'dngTagOnce478', b'DNGTAGONCE478_later_write_replaces',
+                       b'colourCores477', b'COLOURCORES477_rows16_claimed_tiled_rotated_writes',
+                       b'm9/render/M9GpuNoise476;', b'GPUNOISE476', b'pref_m9_gpu_noise_test476', b'gpuNoise476',
+                       b'm9/preview/M9LatePair475;', b'M9LATEPAIR475', b'M9YELLOWFIXED474', b'M9SETTINGSFIXED474',
+                       b'M9YELLOWLIFT472', b'M9BACKLIGHT470', b'CRASHCAPTURE473'):
+            assert marker in dex, marker
+        for gone in (b'pref_m9_compare_yellow_468', b'pref_m9_backlight_469', b'pref_m9_plain_meter_471',
+                     b'pref_m9_compare_lamp_467', b'pref_m9_lamp_warmth_467', b'A_Current', b'B_YellowFix'):
+            assert gone not in dex, gone
     if version == '4.77-m9-colour-cores':
         # COLOURCORES477: the sidecar names the new colour worker loop; 4.76's GPU setting stays.
         for marker in (b'colourCores477', b'COLOURCORES477_rows16_claimed_tiled_rotated_writes',
@@ -815,6 +826,10 @@ with zipfile.ZipFile(final) as signed:
             # COLOURCORES477: the colour worker loop that claims rows, in both ABIs.
             assert 'm9_colour_cores477' in symbols, name
             assert b'COLOURCORES477_rows16_claimed_tiled_rotated_writes' in lib.read_bytes(), name
+        if version_number(version) >= 478 and Path(name).name == 'libdngCreator.so':
+            # DNGTAGONCE478: the DNG writer that keeps one entry per tag, in both ABIs.
+            assert 'm9_dng_tag_once478' in symbols, name
+            assert b'DNGTAGONCE478_later_write_replaces' in lib.read_bytes(), name
         lib.unlink()
 report = dict(status='PASS', version=version, versionCode=code, sha256=sha(final.read_bytes()),
               bytes=final.stat().st_size, parent=parent,
