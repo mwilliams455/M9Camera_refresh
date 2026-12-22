@@ -452,6 +452,10 @@ if __name__ == "__main__":
         SUITES.update(M10RWhiteTest480Test=13, M10RWhiteTestMenu480Test=2)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWhiteFix481Test.java").is_file():
         SUITES.update(M10RWhiteFix481Test=13, M10RWhiteFixMenu481Test=2)
+        # WHITE485: the fix is the Auto white. Its switch, second JPEG and their tests are gone.
+        if not (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWhiteFixMenu481Test.java").is_file():
+            SUITES.pop('M10RWhiteFixMenu481Test')
+            SUITES.update(M10RWhiteFix481Test=11)
     # BACKLIGHT483: optional M10-R backlit exposure, and the M10-R exposure record.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RBacklight483Test.java").is_file():
         SUITES.update(M10RBacklight483Test=14, M10RBacklightViewfinder483Test=7)

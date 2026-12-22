@@ -148,5 +148,10 @@ profile bytes: the AMaZE noise weighting builds a row at a time (about 20% faste
 the diagnostic RAW fingerprints are skipped with diagnostics off and read the buffer directly
 with them on, and the DNG profile's look table is built on up to four threads.
 
+In 4.85 the M10-R render uses up to 8 workers instead of 4, with the same pixels. Its noise filter needs
+42 MB of planes per worker at 50 MP, so the number of band workers there is limited by memory
+(`BAND_SCRATCH_BYTES` in `m10rDetail4A.h`): 4 at 50 MP, 303 MB in total, as before. Raising that limit
+raises the peak of a 50 MP save.
+
 The M9 live RAW preview is switched off (`M9LivePreview1A.ENABLED`). Zero-shutter-lag RAW buffering
 is never used by an M9-pipeline camera (`CaptureController.isZslMode`).

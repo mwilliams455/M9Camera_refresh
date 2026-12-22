@@ -8,7 +8,9 @@
 > run, three photos: the phone's 25 answers equal the computer replay's and take under 0.1 s; window light comes
 > out less green (white box a\* -4.3 to -2.7); with a lamp and a window together (about 4,400 to 4,700 K) the fix
 > changes little or nothing, because the two reds blend to about the old number there. Still open: how firm 1.55
-> is, and phone pairs under lamps only and outdoors. The rest of this note is the state before that.
+> is, and phone pairs under lamps only and outdoors. From 4.85 (`patches/m10rwhitebalance485/README.md`) the
+> fix is the photo itself, its DNG and the live view, and the second JPEG is gone. The rest of this note is the
+> state before that.
 
 No solution was coded after the first 4.80 photo. This note records what that photo showed, what is
 still unknown, and the investigation steps to run before any further build.

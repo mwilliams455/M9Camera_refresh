@@ -60,6 +60,6 @@ for case in suite.iter('testcase'):
         node = case.find(kind)
         if node is not None:
             print(kind + ':', node.get('message') or '')
-if counts != {'tests': 2, 'failures': 0, 'errors': 0, 'skipped': 0}:
+if counts != {'tests': 3, 'failures': 0, 'errors': 0, 'skipped': 0}:
     sys.exit('M10-R golden render check failed or did not run')
 PY

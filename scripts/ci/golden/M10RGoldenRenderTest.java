@@ -117,7 +117,7 @@ public class M10RGoldenRenderTest {
         long exposureNs = 8_000_000L;
         White white = White.AUTO_BOUND;
         float[] neutral = DAYLIGHT;
-        boolean auto449, flatLight453;
+        boolean auto449, flatLight453, identified485;
         float[] reportedNeutral;
         String contrast = "standard", saturation = "standard", sharpness = "1";
 
@@ -505,12 +505,48 @@ public class M10RGoldenRenderTest {
         retained.bitmap.recycle();
     }
 
+    /**
+     * WHITE485: a lens registered with one red number per calibration light. The photo, its DNG and
+     * the live view (compared inside render) use the middle selector answer and both numbers.
+     */
+    @Test
+    public void aRegisteredLensUsesTheMiddleWhiteInThePhotoDngAndLiveView() throws Exception {
+        String natives = System.getenv("M10R_GOLDEN_NATIVES");
+        boolean present = natives != null;
+        for (String lib : LIBRARIES) present &= natives != null && new File(natives, lib).isFile();
+        assumeTrue("M10R_GOLDEN_NATIVES not set; M10-R registered lens check skipped", present);
+        assertTrue("OpenCV did not load", org.opencv.android.OpenCVLoader.initLocal());
+        double lampRed = .97, daylightRed = 1.03;
+        CameraCharacteristics chars = characteristics(W, H);
+        for (Case c : new Case[]{new Case("white485-daylight"), new Case("white485-tungsten").tungsten()}) {
+            c.auto449 = c.identified485 = true;
+            Rendered plain = render(c, -1);
+            JSONObject none = plain.diagnostics.getJSONObject("m10rPhotoWhiteBalance").getJSONObject("whiteFix481");
+            assertEquals("NO_NUMBERS_FOR_THIS_LENS", none.getString("status"));
+            String before = M9GoldenRenderTest.hash(plain.bitmap);
+            plain.bitmap.recycle();
+            try (AutoCloseable registered = com.particlesdevs.photoncamera.m10r.M10RWhiteFix481Test
+                    .register(chars, plain.diagnostics, lampRed, daylightRed)) {
+                Rendered r = render(c, -1);
+                com.particlesdevs.photoncamera.m10r.M10RWhiteFix481Test.checkPhoto(chars, r.diagnostics, r.dngProfile,
+                        lampRed, daylightRed);
+                String hash = M9GoldenRenderTest.hash(r.bitmap);
+                assertNotEquals(c.name + ": the two numbers did not reach the picture", before, hash);
+                System.out.println(REVISION + " " + c.name + " " + hash + " "
+                        + r.diagnostics.getJSONObject("m10rPhotoWhiteBalance").getJSONObject("whiteFix481"));
+                r.bitmap.recycle();
+            }
+        }
+    }
+
     static final class Rendered {
         final Bitmap bitmap;
         final String white;
         final JSONObject diagnostics;
-        Rendered(Bitmap bitmap, String white, JSONObject diagnostics) {
-            this.bitmap = bitmap; this.white = white; this.diagnostics = diagnostics;
+        final com.particlesdevs.photoncamera.m10r.M10RPhotoDngProfile dngProfile;
+        Rendered(Bitmap bitmap, String white, JSONObject diagnostics,
+                com.particlesdevs.photoncamera.m10r.M10RPhotoDngProfile dngProfile) {
+            this.bitmap = bitmap; this.white = white; this.diagnostics = diagnostics; this.dngProfile = dngProfile;
         }
     }
 
@@ -543,6 +579,10 @@ public class M10RGoldenRenderTest {
         v.put(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL, new float[] {M9GoldenRenderTest.BLACK, M9GoldenRenderTest.BLACK,
                 M9GoldenRenderTest.BLACK, M9GoldenRenderTest.BLACK});
         v.put(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL, M9GoldenRenderTest.WHITE);
+        if (c.identified485) { // as the phone reports, so that a registered lens can be matched
+            v.put(CaptureResult.SENSOR_PIXEL_MODE, 0);
+            v.put(CaptureResult.SENSOR_RAW_BINNING_FACTOR_USED, true);
+        }
         if (manual) v.put(CaptureResult.COLOR_CORRECTION_GAINS, gains);
         CaptureResult result = mock(CaptureResult.class);
         CaptureRequest request = mock(CaptureRequest.class);
@@ -606,7 +646,7 @@ public class M10RGoldenRenderTest {
             if (status.equals("APPLIED")) white = status + (guard != null && guard.optBoolean("applied") ? "/tintGuard" : "/unguarded");
             else white = status + "/" + decision.optString("authority", "none") + "/" + decision.optString("reason", "none");
         }
-        return new Rendered(r.bitmap, white, r.diagnostics);
+        return new Rendered(r.bitmap, white, r.diagnostics, r.dngProfile);
     }
 
     static Rational rational(float x) {
