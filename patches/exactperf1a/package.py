@@ -223,6 +223,12 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
     if version_number(scope['version']) >= 373:
         # Verify the isolated M10-R port additions while retaining every existing camera/model gate.
         port_stage = json.loads((patches / 'm10rcamera373/source-hashes.json').read_text())
+        if version_number(scope['version']) >= 481:
+            # WHITEFIX481 adds the white fix's two red numbers to the lens table. The stage being
+            # packaged pins the table when it sets them again; otherwise 4.81's table stands.
+            table = 'app/src/main/assets/m10r_wbselector3y/peer_stream_profiles.json'
+            port_stage[table]['after'] = scope['sourceHashes'].get(table, json.loads(
+                (patches / 'm10rwhitefix481/source-hashes.json').read_text())[table])['after']
         for path, pins in port_stage.items():
             if path.startswith('app/src/main/assets/') and pins['before'] is None:
                 name = path.removeprefix('app/src/main/')

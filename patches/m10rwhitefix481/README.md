@@ -38,6 +38,11 @@ Both are app logic, not recovered Leica firmware behaviour.
 daylight. It moves photos under lamps by 3 mired or less over 1.35 to 1.60, so lamp results do not
 depend on it. If the paper asks for another value, only `daylightRed` changes, in a new version.
 
+First reading, 22 December: printer paper by a window at sunrise, four shots, asks for 1.51 to 1.53, so
+1.4547 is probably too low and leaves daylight whites slightly green. Brighteners in printer paper push the
+true value higher and green window glass pushes it lower, so it stays open until a white without
+brighteners is photographed outdoors next to the paper.
+
 ## Use
 
 In M10-R mode: Settings, Advanced, Diagnostics and comparisons, **M10-R white balance fix

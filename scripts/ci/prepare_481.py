@@ -21,4 +21,8 @@ assert fingerprint(inventory(parent)) == pins[PARENT], 'Unexpected 4.80 parent'
 shutil.copytree(parent, candidate, ignore=shutil.ignore_patterns('.git'))
 apply_exposure_stage(candidate, dest / 'verification', stage.name, VERSION, PARENT)
 assert fingerprint(inventory(candidate)) == pins[VERSION], 'Unexpected 4.81 candidate'
+# The workflow finds the APK by its file name only after the long build, so check the names here.
+gradle = (candidate / 'app/build.gradle').read_text()
+for name in (f"versionName '{VERSION}'", f'"M9Cam_{VERSION.split("-")[0]}_', 'versionCode 27494'):
+    assert name in gradle, f'app/build.gradle does not carry {name}'
 print('Verified 4.81 candidate', pins[VERSION])
