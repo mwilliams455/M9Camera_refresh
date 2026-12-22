@@ -1,0 +1,1047 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 26e95060e8f14ca0d4bf231a99dd04547fe440eb..e2c27a07c8baa884dea484a58c8ebb630abf167c 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27495
++        versionCode 27496
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.82-m10r-white-daylight'
++        versionName '4.83-m10r-backlight'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.82_M10RWhiteDaylight-${variant.name}.apk"
++            outputFileName = "M9Cam_4.83_M10RBacklight-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 9dfaf0f8ff1ccf5d71aa956dc6f1f4f5382ce892..ec0bcaaf68cd71af85c6ef7f111106520bc9051d 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -6461,6 +6461,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             final boolean plannedCapture1A = !m10Port && paramController.useM9ExposurePlan1A();
+             final M10RHostPreview.Pair m10Pair = m10Port ? M10RHostPreview.shutter(mCaptureSession,physicalID) : null;
+             if (m10Port && !prepareM10RExposureReadiness(attempt, m10Pair)) return;
++            if (m10Pair != null && shutterSettings.m10rTiming != null)
++                shutterSettings.m10rTiming.exposure483(M10RHostPreview.record483(m10Pair));
+             final long shutterDrawLockNs1A = m9LivePairShutterElapsedNs1P > 0L
+                     ? m9LivePairShutterElapsedNs1P : SystemClock.elapsedRealtimeNanos();
+             final M9ExposurePlan1A latestCameraPlan1A = plannedCapture1A
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RBacklight483.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RBacklight483.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b6beaa1c6e5c43689374bbed10b05e79f0908efc
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RBacklight483.java
+@@ -0,0 +1,252 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import java.util.Arrays;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/**
++ * BACKLIGHT483: an optional M10-R exposure for a subject in front of a blown-out window. Off by
++ * default ({@link #SWITCH}), M10-R Auto exposure with Multi-Field metering only.
++ *
++ * <p>The M10-R Multi-Field correction may brighten the phone's exposure by up to 0.75 EV, but the
++ * live meter drops it completely once {@link M10RPreviewLevel451#CLIP} of the frame is blown out.
++ * A bright window behind the subject does that, and the subject stays at the phone's exposure.
++ * With the switch on, that case instead raises the one global exposure until the darker 60% of
++ * the frame (its median, the 30th percentile of the meter cells) sits at {@link #TARGET_GREEN}.
++ * The window is allowed to go white. No HDR and no local tone mapping.
++ *
++ * <p>Evidence: re-exposing a dark phone RAW by 1.25, 1.75 and 2.25 EV through the shipping
++ * M10-R renderer put its darker 60% at 36, 51 and 71 of 255, so 0.05 linear green gives about
++ * 48, the level the M9 rule (M9BACKLIGHT470) took from real M9 photos. This is a practical aid,
++ * not known Leica M10-R behaviour.
++ *
++ * <p>The viewfinder reads shadows brighter than the RAW does. Both looks ask the phone for the
++ * same preview curve, so the over-read model measured for the M9 look is reused here. It has not
++ * been measured for the M10-R look; every photo's record keeps the readings needed to check it.
++ *
++ * <p>Unlike the M9 rule this needs a blown-out area. A dark room around one lit subject has the
++ * same dark-to-bright distance and must stay dark.
++ *
++ * <p>State belongs to the GL thread. The published note is immutable.
++ */
++public final class M10RBacklight483 {
++    public static final String SWITCH = "pref_m10r_backlight483";
++    public static final String REVISION = "M10R_BACKLIGHT483";
++    /** The meter state name while this rule sets the exposure. */
++    static final String KIND = "backlight483";
++
++    /** Linear sensor green wanted at the frame's 30th percentile. */
++    static final double TARGET_GREEN = .05;
++    /** The frame's 55th percentile may not be raised past this linear green (about 205 of 255). */
++    static final double GUARD_GREEN = .35;
++    static final double MAX_EV = 2.5, MIN_LIFT_EV = .25;
++    static final double ENGAGE_BLOWN = M10RPreviewLevel451.CLIP, RELEASE_BLOWN = .025;
++    /** M9BACKLIGHT470: how much brighter the viewfinder reads shadows than the photo. */
++    static final double OVERREAD_BASE_EV = .28, OVERREAD_PER_BLOWN_EV = 1.6;
++    static final double OVERREAD_MIN_EV = .2, OVERREAD_MAX_EV = .95;
++
++    static final double AGREE_EV = .30, RETARGET_EV = .20, SCENE_CHANGED_EV = 1.0;
++    static final int ENGAGE_READINGS = 3, RETARGET_READINGS = 2, RELEASE_READINGS = 3, CHANGED_READINGS = 2;
++    static final long ENGAGE_NS = 160_000_000L, RELEASE_NS = 450_000_000L;
++    /** A gap in readings keeps the decision for this long. */
++    static final long HOLD_NS = 1_500_000_000L;
++    /** After a release the viewfinder glides back to the normal level instead of jumping. */
++    static final long GLIDE_NS = 2 * M10RLiveMeterTiming162.PERIOD_NS + 100_000_000L;
++    /** Preview codes below about 2 of 255 carry no level. Treat them as that dark, not as black. */
++    private static final double FLOOR_GREEN = 6e-4;
++
++    /** One meter grid, reduced to what the rule needs. */
++    static final class Reading {
++        final boolean valid;
++        final double blown, q30, q55, q90, overReadEv;
++        /** Shutter (ns) x ISO that puts the darker area on target, at zero exposure compensation. */
++        final double targetProduct;
++        /** Lift over the phone's own uncompensated exposure; planned is after guard and maximum. */
++        final double wantedEv, guardEv, plannedEv;
++        final boolean engages, holds;
++
++        /**
++         * @param green linear sensor green of the 352 cells, at the delivered exposure
++         * @param blown share of cells with a channel at white
++         * @param delivered shutter x ISO of the metered frame
++         * @param compensationEv compensation the phone had already applied to that frame
++         */
++        Reading(double[] green, double blown, double delivered, double compensationEv) {
++            this.blown = blown;
++            boolean usable = green != null && green.length == 22 * 16 && blown >= 0 && blown <= 1
++                    && delivered > 0 && Double.isFinite(delivered) && Double.isFinite(compensationEv);
++            double[] sorted = usable ? green.clone() : null;
++            if (usable) {
++                Arrays.sort(sorted);
++                usable = sorted[0] >= 0 && sorted[sorted.length - 1] <= 1;
++            }
++            valid = usable;
++            if (!usable) {
++                q30 = q55 = q90 = overReadEv = targetProduct = wantedEv = guardEv = plannedEv = 0;
++                engages = holds = false;
++                return;
++            }
++            q30 = Math.max(FLOOR_GREEN, quantile(sorted, .30));
++            q55 = Math.max(FLOOR_GREEN, quantile(sorted, .55));
++            q90 = Math.max(FLOOR_GREEN, quantile(sorted, .90));
++            overReadEv = overRead(blown);
++            wantedEv = log2(TARGET_GREEN / q30) + overReadEv + compensationEv;
++            guardEv = log2(GUARD_GREEN / q55) + overReadEv + compensationEv;
++            plannedEv = Math.max(0, Math.min(MAX_EV, Math.min(wantedEv, guardEv)));
++            targetProduct = delivered * Math.pow(2, plannedEv - compensationEv);
++            engages = blown >= ENGAGE_BLOWN && plannedEv >= MIN_LIFT_EV;
++            holds = blown >= RELEASE_BLOWN && plannedEv > 0;
++        }
++    }
++
++    /** What a photo's record needs. Never changes after publication. */
++    static final class Note {
++        final boolean on, active;
++        final String state;
++        final double product;
++        final Reading reading;
++        Note(boolean on, boolean active, String state, double product, Reading reading) {
++            this.on = on; this.active = active; this.state = state; this.product = product; this.reading = reading;
++        }
++        JSONObject json() throws JSONException {
++            JSONObject o = new JSONObject().put("revision", REVISION).put("switchOn", on)
++                    .put("active", active).put("state", state)
++                    .put("targetGreen", TARGET_GREEN).put("guardGreen", GUARD_GREEN)
++                    .put("maxEv", MAX_EV).put("engageBlownShare", ENGAGE_BLOWN)
++                    .put("singleGlobalExposureNoHdr", true);
++            if (active) o.put("heldExposureProduct", product);
++            if (reading != null) o.put("viewfinder", new JSONObject().put("blownShare", reading.blown)
++                    .put("greenQ30", reading.q30).put("greenQ55", reading.q55).put("greenQ90", reading.q90)
++                    .put("assumedOverReadEv", reading.overReadEv).put("wantedEv", reading.wantedEv)
++                    .put("subjectGuardEv", reading.guardEv).put("plannedEv", reading.plannedEv)
++                    .put("qualifies", reading.engages));
++            return o;
++        }
++    }
++
++    private boolean on, active;
++    private String state = "waiting";
++    /** Shutter x ISO held while active, at zero compensation. Independent of the phone's AE. */
++    private double product;
++    private Reading last;
++    private long lastNs, floor = -1, glideUntilNs;
++    private int agreeing, leaving, changed;
++    private double pendingLog;
++    private long agreeingSinceNs, leavingSinceNs;
++    private Note note = new Note(false, false, "waiting", 0, null);
++
++    static double overRead(double blown) {
++        return Math.max(OVERREAD_MIN_EV, Math.min(OVERREAD_MAX_EV, OVERREAD_BASE_EV + OVERREAD_PER_BLOWN_EV * blown));
++    }
++
++    /** Never throws: without readable settings the rule is off. */
++    static boolean enabled() {
++        try {
++            SettingsManager settings = PhotonCamera.getSettingsManagerStatic();
++            return settings != null && settings.getBoolean(SettingsManager.SCOPE_GLOBAL, SWITCH, false);
++        } catch (RuntimeException unavailable) {
++            return false;
++        }
++    }
++
++    void clear() {
++        drop("waiting");
++        last = null;
++        lastNs = glideUntilNs = 0;
++        publish();
++    }
++
++    /**
++     * The live meter restarts on every exposure compensation step. The held level does not depend
++     * on compensation, so it survives that; another camera, meter mode or look clears it.
++     */
++    void restarted(long identityFloor) {
++        if (identityFloor != floor) clear();
++        floor = identityFloor;
++    }
++
++    private void drop(String why) {
++        active = false; product = 0; state = why;
++        agreeing = leaving = changed = 0;
++    }
++
++    /** One meter grid. {@code eligible}: Auto exposure with Multi-Field metering. */
++    void observe(Reading r, long now, boolean switchOn, boolean eligible) {
++        on = switchOn;
++        boolean usable = r != null && r.valid;
++        if (usable) last = r;
++        if (!switchOn || !eligible) {
++            release(now, eligible ? "switched_off" : "not_auto_multi_field");
++        } else if (!usable) {
++            // follow() ends a decision that no reading renews.
++            if (!active) state = "no_reading";
++        } else {
++            lastNs = now;
++            if (active) stay(r, now); else engage(r, now);
++        }
++        publish();
++    }
++
++    private void engage(Reading r, long now) {
++        if (!r.engages) {
++            agreeing = 0;
++            state = r.blown < ENGAGE_BLOWN ? "nothing_blown_out" : "bright_enough";
++            return;
++        }
++        double level = log2(r.targetProduct);
++        if (agreeing == 0 || Math.abs(level - pendingLog) > AGREE_EV) {
++            agreeing = 1; agreeingSinceNs = now; pendingLog = level;
++        } else agreeing++;
++        if (agreeing >= ENGAGE_READINGS && now - agreeingSinceNs >= ENGAGE_NS) {
++            active = true; product = r.targetProduct; state = "engaged";
++            agreeing = leaving = changed = 0;
++        } else state = "engage_pending";
++    }
++
++    private void stay(Reading r, long now) {
++        double level = log2(r.targetProduct), held = log2(product);
++        if (!r.holds) {
++            if (leaving++ == 0) leavingSinceNs = now;
++            // A pan away from the window must not leave the viewfinder far too bright.
++            changed = held - level >= SCENE_CHANGED_EV ? changed + 1 : 0;
++            agreeing = 0;
++            if ((leaving >= RELEASE_READINGS && now - leavingSinceNs >= RELEASE_NS) || changed >= CHANGED_READINGS)
++                release(now, "released");
++            else state = "release_pending";
++            return;
++        }
++        leaving = changed = 0;
++        if (Math.abs(level - held) <= RETARGET_EV) { agreeing = 0; state = "holding"; return; }
++        if (agreeing == 0 || Math.abs(level - pendingLog) > AGREE_EV) {
++            agreeing = 1; pendingLog = level; state = "retarget_pending";
++        } else if (++agreeing >= RETARGET_READINGS) {
++            product = r.targetProduct; agreeing = 0; state = "retargeted";
++        }
++    }
++
++    private void release(long now, String why) {
++        if (active) glideUntilNs = now + GLIDE_NS;
++        drop(why);
++    }
++
++    private void publish() { note = new Note(on, active, state, product, last); }
++    Note note() { return note; }
++
++    /** The level to show and shoot: the normal one, or the backlit one when that is brighter. */
++    double follow(double normalProduct, double userEv, long now) {
++        if (active && (now < lastNs || now - lastNs > HOLD_NS)) { release(now, "readings_stopped"); publish(); }
++        return active ? Math.max(normalProduct, product * Math.pow(2, userEv)) : normalProduct;
++    }
++
++    /** True while this rule, or the glide back from it, places the viewfinder. */
++    boolean shows(long now) { return active || now < glideUntilNs; }
++
++    private static double quantile(double[] sorted, double q) {
++        double at = q * (sorted.length - 1);
++        int low = (int) at;
++        return low + 1 >= sorted.length ? sorted[low] : sorted[low] + (at - low) * (sorted[low + 1] - sorted[low]);
++    }
++    private static double log2(double v) { return Math.log(v) / Math.log(2); }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureRecord483.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureRecord483.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..579d5a7ce8e7f4dd009786af817ce30492c7d628
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureRecord483.java
+@@ -0,0 +1,56 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/**
++ * EXPOSURERECORD483: why an M10-R photo got its exposure. Until 4.82 the sidecar did not say which
++ * metering mode was used, or that a blown-out window had switched the Multi-Field brightening off.
++ *
++ * <p>An instance holds the live meter's numbers behind one drawn viewfinder frame. The GL thread
++ * creates it; the shutter turns it into JSON. It changes no exposure.
++ *
++ * @param meterState which rule placed the viewfinder, as named by the live meter
++ * @param metered false for a frame drawn without the live meter (manual exposure, a lock)
++ * @param askedEv the metering mode's correction to the phone's exposure
++ * @param blownShare the metered share of the frame with a channel at white
++ */
++record M10RExposureRecord483(String meterState, boolean metered, double askedEv, double blownShare,
++        M10RBacklight483.Note backlight) {
++    static final String REVISION = "M10R_EXPOSURERECORD483";
++
++    static JSONObject json(M10RHostPreview.Pair pair, M10RPreviewState1A.Observation o,
++            M10RExposureRecord483 r, String from, long now) {
++        JSONObject out = new JSONObject();
++        try {
++            out.put("revision", REVISION).put("exposureFrom", from);
++            if (pair != null) out.put("photoExposureNs", pair.time()).put("photoIso", pair.iso());
++            if (o == null || pair == null) return out;
++            out.put("meteringMode", o.timingMeter == null ? "NONE" : o.timingMeter.mode.name())
++                    .put("manualExposure", o.manual())
++                    .put("phoneExposureNs", o.exposureNs).put("phoneIso", o.iso)
++                    .put("userEv", o.userEv).put("phoneCompensationEv", o.referenceEv)
++                    .put("frameAgeMs", (now - o.observedNs) / 1e6);
++            // Everything the app added beyond the exposure compensation dial, after ISO and shutter limits.
++            double plain = (double) o.exposureNs * o.iso * Math.pow(2, o.userEv - o.referenceEv);
++            if (!o.manual()) put(out, "liftInPhotoEv", log2((double) pair.time() * pair.iso() / plain));
++            if (r == null) return out;
++            put(out, "blownShare", r.blownShare);
++            out.put("meterState", r.meterState == null ? "none" : r.meterState).put("liveMeter", r.metered);
++            if (r.metered) {
++                boolean dropped = r.askedEv > 0 && r.blownShare >= M10RLiveMeterTiming162.CLIP_FRACTION;
++                put(out, "meteringCorrectionAskedEv", r.askedEv);
++                out.put("brighteningDroppedForBlownArea", dropped);
++            }
++            if (r.backlight != null) out.put("backlight483", r.backlight.json());
++        } catch (JSONException | RuntimeException unavailable) {
++            try { out.put("error", unavailable.toString()); } catch (JSONException ignored) { /* Keep what there is. */ }
++        }
++        return out;
++    }
++
++    private static void put(JSONObject out, String name, double value) throws JSONException {
++        if (Double.isFinite(value)) out.put(name, value);
++    }
++    private static double log2(double v) { return Math.log(v) / Math.log(2); }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RHostPreview.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RHostPreview.java
+index d4bb0e71c98648687c40d90246e381afbada4ad7..130755f049eeceb1a29f3c611257f41329bd7c29 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RHostPreview.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RHostPreview.java
+@@ -11,7 +11,7 @@ import com.particlesdevs.photoncamera.settings.PreferenceKeys;
+ public final class M10RHostPreview {
+     private M10RHostPreview() {}
+     public record Pair(long time, int iso) {}
+-    private record Reading(M10RPreviewState1A.Observation observation, Pair pair) {}
++    private record Reading(M10RPreviewState1A.Observation observation, Pair pair, M10RExposureRecord483 record) {}
+     private static volatile Reading latest, displayed;
+ 
+     public static void observe(Object session, String camera, CameraCharacteristics c, CaptureResult result,
+@@ -52,7 +52,7 @@ public final class M10RHostPreview {
+         }
+         o = o.withPhotoSettings(contrast, saturation, limits);
+         M10RPreviewState1A.observe(o);
+-        latest = new Reading(o, allocate(o, Math.pow(2, userEv - appliedEv)));
++        latest = new Reading(o, allocate(o, Math.pow(2, userEv - appliedEv)), null);
+     }
+ 
+     private static Pair allocate(M10RPreviewState1A.Observation o, double scale) {
+@@ -89,7 +89,11 @@ public final class M10RHostPreview {
+     }
+ 
+     static void drawn(M10RPreviewState1A.Observation observation, double scale) {
+-        if (M10RPreviewState1A.current(observation)) displayed = new Reading(observation, allocate(observation, scale));
++        drawn(observation, scale, null);
++    }
++    static void drawn(M10RPreviewState1A.Observation observation, double scale, M10RExposureRecord483 record) {
++        if (M10RPreviewState1A.current(observation))
++            displayed = new Reading(observation, allocate(observation, scale), record);
+     }
+     private static boolean fresh(Reading r, Object owner, String camera, long now) {
+         return r != null && r.observation.owner == owner && r.observation.key.equals(camera)
+@@ -102,4 +106,14 @@ public final class M10RHostPreview {
+         if (fresh(draw, owner, camera, now)) return draw.pair;
+         return fresh(sensor, owner, camera, now) ? sensor.pair : null;
+     }
++    /** EXPOSURERECORD483: how {@code pair}, just returned by {@link #shutter}, was chosen. Never throws. */
++    public static org.json.JSONObject record483(Pair pair) {
++        Reading draw = displayed, sensor = latest;
++        boolean viewfinder = draw != null && draw.pair == pair;
++        Reading chosen = viewfinder ? draw : sensor != null && sensor.pair == pair ? sensor : null;
++        return M10RExposureRecord483.json(pair, chosen == null ? null : chosen.observation,
++                chosen == null ? null : chosen.record,
++                chosen == null ? "replaced_by_a_newer_frame" : viewfinder ? "viewfinder_frame" : "latest_camera_result",
++                System.nanoTime());
++    }
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162.java
+index 334a2ec571565f993e5f8e5a0199f01aa85622b3..bed581698068346371b0bb751e9ad0f149aa74f8 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162.java
+@@ -133,6 +133,10 @@ final class M10RLiveMeterTiming162 {
+     /** Selected green, the normalized scene's Multi-Field EV, metered clipping,
+      * and the mode correction to apply to a physical phone reference. */
+     static double[] sensorReading(int[] rgb,M10RPreviewState1A.Observation o) {
++        return sensorReading(rgb,o,null);
++    }
++    /** @param cells null, or 352 values that receive the decoded linear green of each cell */
++    static double[] sensorReading(int[] rgb,M10RPreviewState1A.Observation o,double[] cells) {
+         if (rgb==null || rgb.length!=22*16 || o.timingMeter==null) return null;
+         try {
+             M10RPreviewColour1A.InputTransform input=M10RPreviewColour1A.InputTransform.read(o);
+@@ -145,6 +149,7 @@ final class M10RLiveMeterTiming162 {
+                 if (red>=NEAR_CLIP_CODE || g>=NEAR_CLIP_CODE || blue>=NEAR_CLIP_CODE) clipped[i]=1;
+                 signal[i]=Math.max(0,Math.min(1,green[0][red]+green[1][g]+green[2][blue]));
+             }
++            if (cells!=null) System.arraycopy(signal,0,cells,0,signal.length);
+             double clippedShare=selectedMean(clipped,o.timingMeter);
+             double selected=relativeGreen(signal,o.timingMeter);
+             if (!Double.isFinite(selected) || !Double.isFinite(clippedShare)) return null;
+@@ -432,6 +437,9 @@ final class M10RLiveMeterTiming162 {
+         return Math.pow(2,filtered+offsetEv);
+     }
+     String followSource() { return followSource; }
++    /** EXPOSURERECORD483: the mode correction the last reading asked for, and the clipped share. */
++    double askedCorrectionEv() { return readings.isEmpty() ? Double.NaN : phoneCorrectionEv; }
++    double clippedShare() { return readings.isEmpty() ? Double.NaN : readings.peekLast().clipped; }
+ 
+     /** Interpolate the displayed shutter x ISO, then divide out the particular incoming
+      * frame's exposure. Smoothing the multiplier itself would show the phone's AE pumping. */
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewGl1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewGl1A.java
+index 7042a336434f36595f2dab6125ae910f33b24833..fbfafc603c3c5baae0e85ddef1e58c2b8ee467f8 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewGl1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewGl1A.java
+@@ -32,7 +32,9 @@ public final class M10RPreviewGl1A {
+     private double inputGain=1;
+     private String meterSource;
+     private final M10RLiveMeterTiming162 timing=new M10RLiveMeterTiming162();
++    private final M10RBacklight483 backlight=new M10RBacklight483();
+     private void resetTiming() {
++        backlight.restarted(M10RPreviewState1A.whiteFloor455());
+         timing.clear();queuedCells=null;lastGridNs=0;
+         level.clear();inputCells=null;inputTexture=0;meterVote=false;
+         pendingAuto=false;
+@@ -72,7 +74,9 @@ public final class M10RPreviewGl1A {
+         if (matched==null) return;
+         M10RPreviewWhite449.offer(matched,queuedCells,queuedSensorNs,meterEpoch);
+         if (queuedTiming && matched.meterEvidence && matched.timingMeter!=null) {
+-            double[] reading=M10RLiveMeterTiming162.sensorReading(queuedCells,matched);
++            double[] cells=new double[22*16];
++            double[] reading=M10RLiveMeterTiming162.sensorReading(queuedCells,matched,cells);
++            observeBacklight(reading==null ? null : cells,reading==null ? 0 : reading[2],matched,queuedAtNs);
+             Integer aeState=null;
+             try { if (matched.result!=null) aeState=matched.result.get(android.hardware.camera2.CaptureResult.CONTROL_AE_STATE); }
+             catch (RuntimeException unavailable) { aeState=null; }
+@@ -88,13 +92,20 @@ public final class M10RPreviewGl1A {
+         }
+         queuedCells=null;
+     }
++    /** BACKLIGHT483: read every Multi-Field grid for the photo record; act only with the switch on. */
++    private void observeBacklight(double[] cells,double clippedShare,M10RPreviewState1A.Observation o,long now) {
++        boolean eligible=o.timingMeter.mode==M10RMetering1U.Mode.MULTI_FIELD;
++        M10RBacklight483.Reading reading=cells==null || !eligible ? null
++                : new M10RBacklight483.Reading(cells,clippedShare,(double)o.exposureNs*o.iso,o.referenceEv);
++        backlight.observe(reading,now,M10RBacklight483.enabled(),eligible);
++    }
+     private final ByteBuffer centre = ByteBuffer.allocateDirect(48 * 48 * 4);
+     private final M10RPreviewExposure1D exposure=new M10RPreviewExposure1D();
+     private final M10RPreviewContinuity1C continuity=new M10RPreviewContinuity1C();
+     public void contextCreated(){
+         trace.reset();
+         textures[0]=textures[1]=0;uploaded=null;continuity.clear();exposure.clear();
+-        meterEpoch=-1;resetTiming();lastSampleNs=0;M10RLiveView161.clearSample();
++        meterEpoch=-1;resetTiming();backlight.clear();lastSampleNs=0;M10RLiveView161.clearSample();
+     }
+     public void bind(int program,long textureTimestamp) {
+         appliedUndo=null;retained=false;inputGain=1;meterSource=null;
+@@ -131,7 +142,9 @@ public final class M10RPreviewGl1A {
+         if(pendingObservation!=null&&valid) {
+             M10RPreviewState1A.displayed(pendingObservation,pendingPlan,now,pendingStatus);
+ 
+-            if (pendingExact && pendingColour != null) M10RHostPreview.drawn(pendingObservation, pendingScale);
++            if (pendingExact && pendingColour != null) M10RHostPreview.drawn(pendingObservation, pendingScale,
++                    new M10RExposureRecord483(meterSource, pendingTiming, timing.askedCorrectionEv(),
++                            timing.clippedShare(), backlight.note()));
+             if (pendingAuto && pendingColour != null)
+                 M10RAutoWhite449.live(pendingObservation.key, "DRAWN", pendingColour.logDetail);
+             if (pendingTiming && pendingColour != null) {
+@@ -260,6 +273,8 @@ public final class M10RPreviewGl1A {
+                 double delivered=(double)o.exposureNs*o.iso;
+                 scale=timing.followPlan(planMatches?p:null,delivered,scale,now)/delivered;
+                 kind=timing.followSource();
++                double lifted=backlight.follow(delivered*scale,o.userEv,now)/delivered;
++                if (backlight.shows(now)) { scale=lifted;kind=M10RBacklight483.KIND; }
+             } else if (stable) {
+                 scale=p.previewScale(o.exposureNs,o.iso);
+                 kind="guarded_RAW";
+@@ -272,6 +287,7 @@ public final class M10RPreviewGl1A {
+             else if (kind.equals("scene_pan")) pendingStatus="live_scene_pan";
+             else if (kind.equals("clipped_phone")) pendingStatus="live_clipped_phone";
+             else if (kind.equals("provisional_phone")) pendingStatus="live_provisional_phone";
++            else if (kind.equals(M10RBacklight483.KIND)) pendingStatus="live_backlight483";
+             else if (kind.equals("highlight_RAW")) pendingStatus="display_only_highlight_RAW_plan";
+             else pendingStatus="M10R_colour_user_EV_waiting_for_guarded_plan";
+         }
+@@ -296,7 +312,8 @@ public final class M10RPreviewGl1A {
+         if(!o.captureEvidence && !o.manual())pendingStatus="display_only_request_EV";
+         pendingSettled=settled;
+         pendingObservation=o;pendingColour=f;pendingScale=scale;pendingExact=exact;
+-        if (pendingAuto && pendingTiming && ("provisional_phone".equals(kind) || "clipped_phone".equals(kind))) {
++        if (pendingAuto && pendingTiming && ("provisional_phone".equals(kind) || "clipped_phone".equals(kind)
++                || M10RBacklight483.KIND.equals(kind))) {
+             inputGain=level.gain(textureTimestamp,o.timestamp,o.exposureNs,o.iso,
+                     inputTexture==textureTimestamp ? inputCells : null,appliedUndo);
+         } else level.clear();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
+index 7898e63c6fa0e1a30b26cf48f59172af54f8a229..6e7235a4bf7554b1e9942ec5af5834a49d372229 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
+@@ -106,6 +106,7 @@ public final class M10RPreviewState1A {
+         else if(status.equals("live_scene_pan"))status="following scene";
+         else if(status.equals("live_provisional_phone"))status="physical preview / provisional";
+         else if(status.equals("live_clipped_phone"))status="physical preview / highlights";
++        else if(status.equals("live_backlight483"))status="backlit subject";
+         else if(status.equals("display_only_highlight_RAW_plan"))status="highlights entering / RAW plan";
+         else if(status.equals("display_only_recent_metadata"))status="recent metadata / display only";
+         else if(status.equals("display_only_late_metadata"))status="late metadata / display only";
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java
+index 845054797760bf963b73b9695fe3b8377756b0d9..ef81bbf1c0f2c042ccd4d415448cd413aad5236b 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java
+@@ -23,7 +23,7 @@ public final class M10RCaptureTiming {
+     private M9SaveSelection outputs;
+     private Path sidecar;
+     private String captureFilename, jpegFilename, dngFilename, error;
+-    private JSONObject renderer, drive;
++    private JSONObject renderer, drive, exposure483;
+     JSONObject renderResources;
+     private boolean jpegSaved, dngSaved, lookSaved, queueRejected;
+ 
+@@ -47,6 +47,9 @@ public final class M10RCaptureTiming {
+         handler = handlerNs;
+     }
+ 
++    /** EXPOSURERECORD483: how the M10-R shutter exposure was chosen. */
++    public synchronized void exposure483(JSONObject record) { exposure483 = record; }
++
+     public synchronized void captureStarted(long frame, long sensor) {
+         callbackFrame = frame;
+         callbackSensor = sensor;
+@@ -225,6 +228,7 @@ public final class M10RCaptureTiming {
+                 .put("jpegSaved", jpegSaved).put("dngSaved", dngSaved).put("lookSaved", lookSaved)
+                 .put("queueRejected", queueRejected).put("error", value(error))
+                 .put("timingMs", times).put("drive", value(drive)).put("rendererDiagnostics", value(completedRenderer))
++                .put("exposure483", value(exposure483))
+                 .put("queueMemory479", queueMemory479)
+                 .put("keepAlive479", com.particlesdevs.photoncamera.capture.PhotoSaveService.toJson());
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+index 22560af19ea8a58e4327a38d287536b1ed6442ba..8287b141500d32e258ff4481d1ed31381e3935c3 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+@@ -83,6 +83,7 @@ public class PreferenceKeys {
+         COMMON_KEYS.add(com.particlesdevs.photoncamera.m9.M9Zoom1A.WHEEL_KEY);
+         COMMON_KEYS.add(com.particlesdevs.photoncamera.m9.M9Zoom1A.WHEEL_LABELS_KEY);
+         COMMON_KEYS.add(com.particlesdevs.photoncamera.m10r.M10RWhiteFix481.SWITCH);
++        COMMON_KEYS.add(com.particlesdevs.photoncamera.m10r.M10RBacklight483.SWITCH);
+         COMMON_KEYS.add(Key.KEY_AUTO_ZOOM_SWITCH.mValue);
+         // Video settings are global: per-lens copies would resurrect another
+         // lens's resolution/bitrate/codec when switching lenses.
+@@ -251,7 +252,8 @@ public class PreferenceKeys {
+             if (com.particlesdevs.photoncamera.m9.M9AutoIsoSettings.MAX_ISO_KEY.equals(key)
+                     || com.particlesdevs.photoncamera.m9.M9AutoIsoSettings.SLOWEST_KEY.equals(key)) continue;
+             if (Key.KEY_COUNTDOWN_TIMER.mValue.equals(key)) continue;
+-            if (com.particlesdevs.photoncamera.m10r.M10RWhiteFix481.SWITCH.equals(key)) continue;
++            if (com.particlesdevs.photoncamera.m10r.M10RWhiteFix481.SWITCH.equals(key)
++                    || com.particlesdevs.photoncamera.m10r.M10RBacklight483.SWITCH.equals(key)) continue;
+             // A camera change must not restore the previous lens's private zoom range or units.
+             if (Key.KEY_ZOOM_LOCK.mValue.equals(key) || Key.KEY_AUTO_ZOOM_SWITCH.mValue.equals(key)
+                     || com.particlesdevs.photoncamera.m9.M9Zoom1A.KEY.equals(key)
+diff --git a/app/src/main/res/values/m10r_backlight483.xml b/app/src/main/res/values/m10r_backlight483.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..c8cae3cd138f3e63af8c7b477dc51c17cd009822
+--- /dev/null
++++ b/app/src/main/res/values/m10r_backlight483.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <!-- BACKLIGHT483 -->
++    <string name="m10r_backlight483_title">M10-R backlit subject exposure (test)</string>
++    <string name="m10r_backlight483_summary">M10-R Auto with Multi-Field metering. When a bright window or sky is blown out behind a dark subject, the viewfinder and the photo get brighter so the subject can be seen, and the window goes white. Expect a little more grain. Other scenes do not change. This is a practical aid, not known Leica behaviour.</string>
++</resources>
+diff --git a/app/src/main/res/xml/preferences_m10r.xml b/app/src/main/res/xml/preferences_m10r.xml
+index 69752bc4e891698ce982dc2da47edeb9a0a24190..736bb17f715ad7fa949bd0a753e3f69f9669adb2 100644
+--- a/app/src/main/res/xml/preferences_m10r.xml
++++ b/app/src/main/res/xml/preferences_m10r.xml
+@@ -54,6 +54,7 @@
+     <PreferenceCategory android:key="pref_m9_diagnostics_category" android:title="@string/m9_menu_diagnostics" android:layout="@layout/preference_category_layout">
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_save_diagnostic_files" android:title="@string/m9_save_diagnostic_files_title" android:summary="@string/m9_save_diagnostic_files_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m10r_white_fix481" android:title="@string/m10r_white_fix481_title" android:summary="@string/m10r_white_fix481_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
++      <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m10r_backlight483" android:title="@string/m10r_backlight483_title" android:summary="@string/m10r_backlight483_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_m10r_save_benchmark" android:title="@string/m10r_save_benchmark" android:summary="@string/m10r_benchmark_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_m10r_jpeg_benchmark" android:title="@string/m10r_jpeg_benchmark" android:summary="@string/m10r_jpeg_benchmark_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_m10r_preview_benchmark" android:title="@string/m10r_preview_benchmark" android:summary="@string/m10r_preview_benchmark_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RBacklight483Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RBacklight483Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8cd6e862d7c58641a2a2b140ab0b1289e0937781
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RBacklight483Test.java
+@@ -0,0 +1,183 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import java.util.Arrays;
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++/** BACKLIGHT483: when the M10-R backlit exposure starts, how far it goes and when it lets go. */
++public class M10RBacklight483Test {
++    private static final long MS = 1_000_000L, STEP = 84 * MS;
++    private static final double PHONE = 38_000_000.0 * 100;
++    private final M10RBacklight483 rule = new M10RBacklight483();
++    private long now = 5_000 * MS;
++
++    /** 352 cells: a dark main area, a middle tone and a bright share, at the phone's exposure. */
++    private static double[] grid(double dark, double middle, double bright, double brightShare) {
++        double[] g = new double[22 * 16];
++        int edge = (int) Math.round(g.length * (1 - brightShare));
++        for (int i = 0; i < g.length; i++) g[i] = i >= edge ? bright : i < g.length * .48 ? dark : middle;
++        return g;
++    }
++    private static M10RBacklight483.Reading read(double[] g, double blown) {
++        return new M10RBacklight483.Reading(g, blown, PHONE, 0);
++    }
++    /** The proportions of the backlit photo of 22 Dec: 8% blown out, the darker area near 0.019. */
++    private static M10RBacklight483.Reading window() { return read(grid(.019, .03, 1, .082), .082); }
++    private static M10RBacklight483.Reading room() { return read(grid(.08, .125, .25, .1), 0); }
++
++    private void see(M10RBacklight483.Reading r, int times) {
++        for (int i = 0; i < times; i++) { now += STEP; rule.observe(r, now, true, true); }
++    }
++    private double lift() { return Math.log(rule.follow(PHONE, 0, now) / PHONE) / Math.log(2); }
++
++    @Test public void aBlownWindowBehindADarkSubjectRaisesTheExposureToTheTarget() {
++        see(window(), 2);
++        assertEquals("two readings are not enough", 0, lift(), 0);
++        see(window(), 1);
++        assertTrue(rule.note().active);
++        double expected = Math.log(.05 / .019) / Math.log(2) + .28 + 1.6 * .082;
++        assertEquals(expected, lift(), 1e-9);
++        assertEquals(1.81, expected, .01);
++    }
++
++    @Test public void anOrdinaryRoomIsLeftAlone() {
++        see(room(), 40);
++        assertFalse(rule.note().active);
++        assertFalse(rule.shows(now));
++        assertEquals("nothing_blown_out", rule.note().state);
++        assertEquals(PHONE, rule.follow(PHONE, 0, now), 0);
++    }
++
++    @Test public void aDarkRoomAroundOneLitSubjectStaysDark() {
++        // The oven photos: 5.4 stops from the dark kitchen to the lit paper, nothing blown out.
++        see(read(grid(.003, .008, .13, .12), .003), 40);
++        assertFalse(rule.note().active);
++        assertEquals(0, lift(), 0);
++    }
++
++    @Test public void aBrightEnoughSubjectInFrontOfAWindowIsLeftAlone() {
++        see(read(grid(.07, .12, 1, .15), .15), 40);
++        assertFalse(rule.note().active);
++        assertEquals("bright_enough", rule.note().state);
++    }
++
++    @Test public void aWindowJustUnderTheLimitDoesNothingUntilItIsBlownOut() {
++        see(read(grid(.019, .03, .9, .035), .035), 20);
++        assertFalse(rule.note().active);
++        see(read(grid(.019, .03, 1, .05), .05), 3);
++        assertTrue(rule.note().active);
++        // Once on, small changes around the limit cannot make the viewfinder flicker.
++        see(read(grid(.019, .03, .9, .035), .035), 20);
++        assertTrue(rule.note().active);
++    }
++
++    @Test public void theMaximumAndTheSubjectGuardLimitTheLift() {
++        see(read(grid(.001, .002, 1, .1), .1), 3);
++        assertEquals(M10RBacklight483.MAX_EV, lift(), 1e-9);
++        rule.clear();
++        // More than half the frame is already light: raising the rest would burn it.
++        see(read(grid(.004, .30, 1, .1), .1), 3);
++        double guard = Math.log(.35 / .30) / Math.log(2) + .28 + .16;
++        assertEquals(guard, lift(), 1e-9);
++    }
++
++    @Test public void thePhoneChangingItsOwnExposureDoesNotMoveThePicture() {
++        see(window(), 3);
++        double held = rule.follow(PHONE, 0, now);
++        for (double phone : new double[]{.8, 1.2, 1}) {
++            double[] g = grid(.019, .03, 1, .082);
++            for (int i = 0; i < g.length; i++) g[i] = Math.min(1, g[i] * phone);
++            see(new M10RBacklight483.Reading(g, .082, PHONE * phone, 0), 6);
++            assertEquals(held, rule.follow(PHONE * phone, 0, now), 0);
++        }
++    }
++
++    @Test public void compensationAddsOnTopAndDoesNotRestartTheRule() {
++        rule.restarted(7);
++        see(window(), 3);
++        double held = rule.follow(PHONE, 0, now);
++        rule.restarted(7);
++        assertEquals(held * 2, rule.follow(PHONE * 2, 1, now), held * 1e-9);
++        assertEquals(held / 2, rule.follow(PHONE / 2, -1, now), held * 1e-9);
++        // The phone applying the compensation itself gives the same picture, not a double step.
++        double[] g = grid(.0095, .015, 1, .06);
++        rule.clear();
++        see(new M10RBacklight483.Reading(g, .082, PHONE / 2, -1), 3);
++        assertEquals(held / 2, rule.follow(PHONE / 2, -1, now), held * 1e-9);
++        // Another camera, meter mode or look starts again.
++        rule.restarted(8);
++        assertFalse(rule.note().active);
++    }
++
++    @Test public void panningAwayReleasesQuicklyAndGlides() {
++        see(window(), 3);
++        // Pointing at a bright wall: the held level would be far too bright.
++        see(read(grid(.15, .2, .3, .1), 0), 1);
++        assertTrue(rule.note().active);
++        see(read(grid(.15, .2, .3, .1), 0), 1);
++        assertFalse(rule.note().active);
++        assertTrue("the viewfinder eases back", rule.shows(now));
++        assertEquals(PHONE, rule.follow(PHONE, 0, now), 0);
++        assertFalse(rule.shows(now + M10RBacklight483.GLIDE_NS));
++    }
++
++    @Test public void aBriefInterruptionDoesNotRelease() {
++        see(window(), 3);
++        see(read(grid(.019, .03, .6, .08), 0), 3);
++        assertTrue(rule.note().active);
++        see(window(), 1);
++        assertEquals("holding", rule.note().state);
++        see(read(grid(.019, .03, .6, .08), 0), 7);
++        assertFalse(rule.note().active);
++    }
++
++    @Test public void aLastingSceneChangeMovesTheLevelOnce() {
++        see(window(), 3);
++        double before = lift();
++        var darker = read(grid(.012, .02, 1, .082), .082);
++        see(darker, 1);
++        assertEquals(before, lift(), 0);
++        see(darker, 1);
++        assertEquals("retargeted", rule.note().state);
++        assertEquals(before + Math.log(.019 / .012) / Math.log(2), lift(), 1e-9);
++    }
++
++    @Test public void oldReadingsExpire() {
++        see(window(), 3);
++        now += M10RBacklight483.HOLD_NS;
++        assertTrue(lift() > 1);
++        now += 1;
++        assertEquals(0, lift(), 0);
++        assertEquals("readings_stopped", rule.note().state);
++    }
++
++    @Test public void offSpotCentreAndManualNeverChangeTheExposure() {
++        for (boolean[] c : new boolean[][]{{false, true}, {true, false}, {false, false}}) {
++            rule.clear();
++            for (int i = 0; i < 20; i++) { now += STEP; rule.observe(window(), now, c[0], c[1]); }
++            assertFalse(rule.note().active);
++            assertFalse(rule.shows(now));
++            assertEquals(PHONE, rule.follow(PHONE, 0, now), 0);
++        }
++        // Switching off while it is active stops it at once.
++        see(window(), 3);
++        rule.observe(window(), now + STEP, false, true);
++        assertEquals(PHONE, rule.follow(PHONE, 0, now + STEP), 0);
++    }
++
++    @Test public void unusableReadingsAreIgnored() throws Exception {
++        double[] bad = grid(.02, .03, 1, .1);
++        bad[17] = Double.NaN;
++        for (var r : Arrays.asList(null, read(null, .1), read(new double[3], .1), read(bad, .1), read(grid(.02, .03, 1, .1), Double.NaN))) {
++            if (r != null) assertFalse(r.valid);
++            see(r, 5);
++            assertFalse(rule.note().active);
++        }
++        assertFalse(rule.note().json().has("viewfinder"));
++        see(window(), 3);
++        var json = rule.note().json();
++        assertTrue(json.getBoolean("active"));
++        assertEquals(.082, json.getJSONObject("viewfinder").getDouble("blownShare"), 0);
++        assertEquals(.019, json.getJSONObject("viewfinder").getDouble("greenQ30"), 1e-12);
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RBacklightViewfinder483Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RBacklightViewfinder483Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f48a4c12684ffe8c2676db3170dcf80a45110f95
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RBacklightViewfinder483Test.java
+@@ -0,0 +1,231 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.app.Application;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureRequest;
++import android.hardware.camera2.CaptureResult;
++import android.hardware.camera2.params.ColorSpaceTransform;
++import android.hardware.camera2.params.RggbChannelVector;
++import android.hardware.camera2.params.TonemapCurve;
++import android.util.Range;
++import android.util.Rational;
++import android.util.SizeF;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.settings.PreferenceKeys;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import org.json.JSONObject;
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.mockito.MockedStatic;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++import static org.junit.Assert.*;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.Mockito.*;
++
++/** BACKLIGHT483 and EXPOSURERECORD483 through the real viewfinder meter to the shutter's exposure. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class M10RBacklightViewfinder483Test {
++    private static final long TIME = 20_000_000L, MS = 1_000_000L;
++    private static final int ISO = 100;
++    private final Object session = new Object();
++    private MockedStatic<PhotonCamera> photon;
++    private MockedStatic<PreferenceKeys> preferences;
++    private MockedStatic<M10RPreviewColour1A> colour;
++    private CameraCharacteristics camera;
++    private SettingsManager settings;
++    private M10RPreviewGl1A viewfinder;
++    private long sensorNs = 40_000 * MS, clock;
++
++    @Before public void setUp() {
++        Application context = org.robolectric.RuntimeEnvironment.getApplication();
++        settings = mock(SettingsManager.class);
++        photon = mockStatic(PhotonCamera.class);
++        photon.when(PhotonCamera::getResourcesStatic).thenReturn(context.getResources());
++        photon.when(PhotonCamera::getAppContext).thenReturn(context);
++        photon.when(PhotonCamera::getSettingsManagerStatic).thenReturn(settings);
++        photon.when(() -> PhotonCamera.getStringStatic(anyInt())).thenAnswer(i -> context.getString(i.getArgument(0)));
++        preferences = mockStatic(PreferenceKeys.class);
++        preferences.when(PreferenceKeys::getM10RContrastValue).thenReturn("standard");
++        preferences.when(PreferenceKeys::getM10RSaturationValue).thenReturn("standard");
++        preferences.when(PreferenceKeys::getM10RMaximumAutoIso).thenReturn("1600");
++        preferences.when(PreferenceKeys::getM10RMaximumExposureTime).thenReturn("1/f");
++        preferences.when(PreferenceKeys::getAeMeteringStd).thenReturn(1);
++        camera = mock(CameraCharacteristics.class);
++        when(camera.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)).thenReturn(new Range<>(20_000L, 8_000_000_000L));
++        when(camera.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)).thenReturn(new Range<>(50, 6400));
++        when(camera.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)).thenReturn(new SizeF(13.1f, 9.8f));
++        when(camera.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)).thenReturn(new Rational(1, 6));
++        when(camera.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS)).thenReturn(64);
++        colour = mockStatic(M10RPreviewColour1A.class, CALLS_REAL_METHODS);
++        colour.when(() -> M10RPreviewColour1A.request(any(), anyLong())).thenAnswer(i -> new M10RPreviewColour1A.Frame(
++                i.getArgument(0), true, "test", new byte[16], new byte[16], new float[]{1, 0, 0, 0, 1, 0, 0, 0, 1}));
++        M10RPreviewState1A.clear(null);
++        viewfinder = new M10RPreviewGl1A(() -> clock);
++        viewfinder.contextCreated();
++    }
++
++    @After public void tearDown() {
++        M10RPreviewState1A.clear(null);
++        colour.close();
++        preferences.close();
++        photon.close();
++    }
++
++    private void switchOn(boolean on) {
++        when(settings.getBoolean(SettingsManager.SCOPE_GLOBAL, M10RBacklight483.SWITCH, false)).thenReturn(on);
++    }
++
++    private void deliver(double userEv) {
++        CaptureRequest request = mock(CaptureRequest.class);
++        when(request.get(CaptureRequest.CONTROL_AWB_MODE)).thenReturn(CaptureRequest.CONTROL_AWB_MODE_AUTO);
++        CaptureResult frame = mock(CaptureResult.class);
++        when(frame.getRequest()).thenReturn(request);
++        when(frame.get(CaptureResult.SENSOR_TIMESTAMP)).thenReturn(sensorNs);
++        when(frame.get(CaptureResult.SENSOR_EXPOSURE_TIME)).thenReturn(TIME);
++        when(frame.get(CaptureResult.SENSOR_SENSITIVITY)).thenReturn(ISO);
++        when(frame.get(CaptureResult.LENS_FOCAL_LENGTH)).thenReturn(8.72f);
++        when(frame.get(CaptureResult.LENS_APERTURE)).thenReturn(1.63f);
++        when(frame.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION)).thenReturn(0);
++        when(frame.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)).thenReturn(100);
++        when(frame.get(CaptureResult.COLOR_CORRECTION_GAINS)).thenReturn(new RggbChannelVector(1, 1, 1, 1));
++        when(frame.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)).thenReturn(new ColorSpaceTransform(
++                new int[]{1, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0, 1, 0, 1, 1, 1}));
++        when(frame.get(CaptureResult.TONEMAP_MODE)).thenReturn(CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE);
++        float[] curve = M10RPreviewMath1A.srgbCurve(64);
++        when(frame.get(CaptureResult.TONEMAP_CURVE)).thenReturn(new TonemapCurve(curve, curve, curve));
++        M10RHostPreview.observe(session, "0", camera, frame, 0L, 0, userEv);
++    }
++
++    /** Preview frames, as the viewfinder draws them: result, meter grid, draw. */
++    private void show(int[] cells, int frames, double userEv) throws Exception {
++        for (int i = 0; i < frames; i++) {
++            sensorNs += 90 * MS;
++            Thread.sleep(90);
++            deliver(userEv);
++            // Each draw follows its own result, so a slow test machine cannot make a frame stale.
++            clock = M10RPreviewState1A.latestObservation().observedNs + MS;
++            if (viewfinder.meterGridDue(sensorNs)) viewfinder.meterGrid(cells, sensorNs);
++            viewfinder.bind(1, sensorNs);
++            viewfinder.drawn();
++        }
++    }
++
++    private static int code(double linear) {
++        double v = linear <= .0031308 ? linear * 12.92 : 1.055 * Math.pow(linear, 1 / 2.4) - .055;
++        int c = (int) Math.round(255 * v);
++        return 0xff000000 | c << 16 | c << 8 | c;
++    }
++    private static int[] scene(double dark, double middle, double bright, double share) {
++        int[] g = new int[22 * 16];
++        for (int i = 0; i < g.length; i++) g[i] = code(i >= g.length * (1 - share) ? bright : i < g.length * .48 ? dark : middle);
++        return g;
++    }
++    private static final int[] WINDOW = scene(.02, .03, 1, .1), ROOM = scene(.08, .125, .25, .1);
++
++    private double liftEv(M10RHostPreview.Pair pair) {
++        return Math.log((double) pair.time() * pair.iso() / ((double) TIME * ISO)) / Math.log(2);
++    }
++    private M10RHostPreview.Pair shutter() {
++        var pair = M10RHostPreview.shutter(session, "0");
++        assertNotNull(pair);
++        return pair;
++    }
++
++    @Test public void switchedOffTheWindowStillCostsTheSubjectItsLightAndTheRecordSaysSo() throws Exception {
++        show(WINDOW, 12, 0);
++        var pair = shutter();
++        assertEquals(0, liftEv(pair), .03);
++        JSONObject record = M10RHostPreview.record483(pair);
++        assertEquals("viewfinder_frame", record.getString("exposureFrom"));
++        assertEquals("MULTI_FIELD", record.getString("meteringMode"));
++        assertEquals("clipped_phone", record.getString("meterState"));
++        assertTrue(record.getDouble("meteringCorrectionAskedEv") > .1);
++        assertTrue(record.getBoolean("brighteningDroppedForBlownArea"));
++        assertEquals(0, record.getDouble("liftInPhotoEv"), .03);
++        JSONObject rule = record.getJSONObject("backlight483");
++        assertFalse(rule.getBoolean("switchOn"));
++        assertFalse(rule.getBoolean("active"));
++        // Even switched off, the photo keeps what the viewfinder read.
++        assertTrue(rule.getJSONObject("viewfinder").getBoolean("qualifies"));
++    }
++
++    @Test public void switchedOnTheViewfinderAndThePhotoRiseTogether() throws Exception {
++        switchOn(true);
++        show(WINDOW, 12, 0);
++        var pair = shutter();
++        JSONObject record = M10RHostPreview.record483(pair);
++        assertEquals("backlight483", record.getString("meterState"));
++        JSONObject rule = record.getJSONObject("backlight483");
++        assertTrue(rule.getBoolean("active"));
++        double planned = rule.getJSONObject("viewfinder").getDouble("plannedEv");
++        assertEquals(Math.log(.05 / .02) / Math.log(2) + .28 + .16, planned, .08);
++        // ISO steps round the photo by a fraction of a stop at most.
++        assertEquals(planned, liftEv(pair), .12);
++        assertEquals(liftEv(pair), record.getDouble("liftInPhotoEv"), 1e-9);
++        assertTrue(pair.iso() <= 1600);
++    }
++
++    @Test public void compensationMovesTheBacklitPhotoWithoutADropInBetween() throws Exception {
++        switchOn(true);
++        show(WINDOW, 12, 0);
++        double before = liftEv(shutter());
++        assertTrue(before > 1.5);
++        double lowest = Double.POSITIVE_INFINITY;
++        for (int i = 0; i < 8; i++) {
++            show(WINDOW, 1, 1.0 / 3);
++            lowest = Math.min(lowest, liftEv(shutter()));
++        }
++        assertTrue("dropped to " + lowest + " from " + before, lowest > before - .12);
++        assertEquals(before + 1.0 / 3, liftEv(shutter()), .15);
++    }
++
++    @Test public void anOrdinaryRoomIsTheSameWithTheSwitchOnOrOff() throws Exception {
++        show(ROOM, 12, 0);
++        var off = shutter();
++        M10RPreviewState1A.clear(null);
++        viewfinder.contextCreated();
++        switchOn(true);
++        show(ROOM, 12, 0);
++        assertEquals(off, shutter());
++        assertFalse(M10RHostPreview.record483(shutter()).getJSONObject("backlight483").getBoolean("active"));
++    }
++
++    @Test public void spotMeteringIsLeftAlone() throws Exception {
++        switchOn(true);
++        preferences.when(PreferenceKeys::getAeMeteringStd).thenReturn(2);
++        show(WINDOW, 12, 0);
++        JSONObject record = M10RHostPreview.record483(shutter());
++        assertEquals("SPOT", record.getString("meteringMode"));
++        assertNotEquals("backlight483", record.getString("meterState"));
++        assertFalse(record.getJSONObject("backlight483").getBoolean("active"));
++    }
++
++    @Test public void aPhotoWithNoDrawnFrameSaysWhereItsExposureCameFrom() throws Exception {
++        deliver(0);
++        var pair = shutter();
++        JSONObject record = M10RHostPreview.record483(pair);
++        assertEquals("latest_camera_result", record.getString("exposureFrom"));
++        assertEquals(pair.iso(), record.getInt("photoIso"));
++        assertFalse(record.has("backlight483"));
++        assertEquals("replaced_by_a_newer_frame",
++                M10RHostPreview.record483(new M10RHostPreview.Pair(1, 1)).getString("exposureFrom"));
++        assertNotNull(M10RHostPreview.record483(null));
++    }
++
++    @Test public void theSwitchSitsUnderTheWhiteFixOnTheM10RScreen() throws Exception {
++        var keys = new java.util.ArrayList<String>();
++        try (var p = org.robolectric.RuntimeEnvironment.getApplication().getResources()
++                .getXml(com.particlesdevs.photoncamera.R.xml.preferences_m10r)) {
++            for (int e = p.next(); e != android.content.res.XmlResourceParser.END_DOCUMENT; e = p.next()) {
++                String k = e == android.content.res.XmlResourceParser.START_TAG
++                        ? p.getAttributeValue("http://schemas.android.com/apk/res/android", "key") : null;
++                if (k != null) keys.add(k);
++            }
++        }
++        assertEquals(keys.indexOf(M10RWhiteFix481.SWITCH) + 1, keys.indexOf(M10RBacklight483.SWITCH));
++    }
++}

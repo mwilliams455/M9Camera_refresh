@@ -13,6 +13,12 @@
 No solution was coded after the first 4.80 photo. This note records what that photo showed, what is
 still unknown, and the investigation steps to run before any further build.
 
+## Exposure, separate from white balance (22 Dec)
+
+A very dark M10-R photo with a window behind the subject (11:23:39) was an exposure fault, not a white balance one.
+The live meter drops the Multi-Field brightening once 4 % of the preview is blown out. 4.83 adds an optional backlit
+exposure and records the metering decision in the JSON file (`patches/m10rbacklight483/README.md`).
+
 ## Where things stand
 
 | Version | What | Where |
