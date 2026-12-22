@@ -450,6 +450,8 @@ if __name__ == "__main__":
         SUITES.update(PhotoSaveService479Test=4)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWhiteTest480Test.java").is_file():
         SUITES.update(M10RWhiteTest480Test=13, M10RWhiteTestMenu480Test=2)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWhiteFix481Test.java").is_file():
+        SUITES.update(M10RWhiteFix481Test=13, M10RWhiteFixMenu481Test=2)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

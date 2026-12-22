@@ -1,5 +1,10 @@
 # M10-R white balance and colour: handoff, 21 December 2026
 
+> **Update, 22 December 2026:** the cause was found and 4.81 (`patches/m10rwhitefix481/README.md`) saves a
+> fixed version next to each photo. The phone-to-M10-R translation used one red number for every light; lamp
+> light needs a lower one than daylight. The selector's jumps in mixed light are averaged out. Still open: the
+> daylight number, waiting for white paper photographed in daylight. The rest of this note is the state before that.
+
 No solution was coded after the first 4.80 photo. This note records what that photo showed, what is
 still unknown, and the investigation steps to run before any further build.
 
