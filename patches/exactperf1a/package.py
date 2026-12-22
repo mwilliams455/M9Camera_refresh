@@ -610,6 +610,29 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'm10r/M10RLeica464;', b'M10R_LEICA464', b'selectAcrossIrAll464',
                        b'presetOnlyIrStates', b'replacedStatus', b'DAYLIGHT_GAP_CENTRE'):
             assert marker in dex, marker
+    if version == '4.84-m10r-fullres-meter':
+        # LATEPAIR484: the M10-R live meter at 50 MP and the delivery record. Everything 4.83 kept stays.
+        for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
+                       b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',
+                       b'm10r/M10RBacklight483;', b'M10R_BACKLIGHT483', b'pref_m10r_backlight483',
+                       b'm10r/M10RExposureRecord483;', b'M10R_EXPOSURERECORD483', b'exposure483',
+                       b'brighteningDroppedForBlownArea', b'live_backlight483',
+                       b'm10r/M10RWhiteFix481;', b'M10R_WHITEFIX482', b'middleTargetRedBlue', b'pref_m10r_white_fix481',
+                       b'B_WhiteFix', b'whiteFix481', b'sourceScaleDaylight481', b'pickKelvinRedBlue',
+                       b'capture/PhotoSaveService;', b'QUEUEKEEP479_FOREGROUND_SAVE', b'QUEUEMEM479_FREE_MEMORY_ADMISSION',
+                       b'queueMemory479', b'keepAlive479', b'M9Cam:photoSave',
+                       b'dngTagOnce478', b'DNGTAGONCE478_later_write_replaces',
+                       b'colourCores477', b'COLOURCORES477_rows16_claimed_tiled_rotated_writes',
+                       b'm9/render/M9GpuNoise476;', b'GPUNOISE476', b'pref_m9_gpu_noise_test476', b'gpuNoise476',
+                       b'm9/preview/M9LatePair475;', b'M9LATEPAIR475', b'M9YELLOWFIXED474', b'M9SETTINGSFIXED474',
+                       b'M9YELLOWLIFT472', b'M9BACKLIGHT470', b'CRASHCAPTURE473',
+                       b'm10r/M10RLeica464;', b'M10R_LEICA464', b'M10R_MIXEDLIGHT458'):
+            assert marker in dex, marker
+        for gone in (b'pref_m9_compare_yellow_468', b'pref_m9_backlight_469', b'pref_m9_plain_meter_471',
+                     b'pref_m9_compare_lamp_467', b'pref_m9_lamp_warmth_467', b'A_Current', b'B_YellowFix',
+                     b'pref_m10r_white_test480', b'M10R_WHITETEST480', b'B_PhoneTint', b'C_LampNeutral',
+                     b'M10R_WHITEFIX481', b'meanTargetRedBlue'):
+            assert gone not in dex, gone
     if version == '4.83-m10r-backlight':
         # BACKLIGHT483: the optional M10-R backlit exposure and the exposure record. Everything 4.82 kept stays.
         for marker in (b'm10r/M10RBacklight483;', b'M10R_BACKLIGHT483', b'pref_m10r_backlight483',
@@ -896,6 +919,8 @@ if version_number(version) >= 396:
         assert 'pref_m10r_white_fix481' in menu, 'M10-R white balance fix switch missing from the M10-R screen'
     if version_number(version) >= 483:
         assert 'pref_m10r_backlight483' in menu, 'M10-R backlit exposure switch missing from the M10-R screen'
+    if version_number(version) >= 484:
+        assert 'pref_m10r_fullres_meter484' in menu, 'M10-R 50 MP meter switch missing from the M10-R screen'
 
 with zipfile.ZipFile(final) as signed:
     assert signed.testzip() is None

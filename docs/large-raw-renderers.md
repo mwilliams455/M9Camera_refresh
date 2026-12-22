@@ -85,8 +85,9 @@ Memory scales with the frame. Each byte per pixel of working memory costs 12.6 M
     (`M9LatePair475`) such a reading waits up to 1 s for its frame's own result, looked up by
     exact sensor time, and is used only if that result has the exposure and white balance the
     reading was drawn with. The Monochrom meter already takes results up to 1 s old. The
-    M10-R live view still treats a late draw as display only, so at 50 MP its live meter does
-    not run.
+    M10-R live view treated a late draw as display only until 4.83, so at 50 MP its live meter
+    did not run. 4.84 (`M10RLatePair484`, off by default) lets its meter grids wait in the same way
+    and records how early the phone reports a frame's exposure (`delivery484`).
 
 ## Not yet checked on a device
 

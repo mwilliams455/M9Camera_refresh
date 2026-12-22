@@ -1,0 +1,986 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index e2c27a07c8baa884dea484a58c8ebb630abf167c..5955661d521a7e095c7e378f32b310e84771b73d 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27496
++        versionCode 27497
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.83-m10r-backlight'
++        versionName '4.84-m10r-fullres-meter'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.83_M10RBacklight-${variant.name}.apk"
++            outputFileName = "M9Cam_4.84_M10RFullResMeter-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index ec0bcaaf68cd71af85c6ef7f111106520bc9051d..a338f01c18a5de6363457bd06c14d62ea3e1870f 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -991,6 +991,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         @Override
+         public void onCaptureStarted(@NonNull CameraCaptureSession session, @NonNull CaptureRequest request,
+                                      long timestamp, long frameNumber) {
++            if (CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode) && session == mCaptureSession)
++                com.particlesdevs.photoncamera.m10r.M10RDelivery484.started(session, frameNumber, timestamp, System.nanoTime());
+             AdaptiveLensSwitch trace = lensTrace;
+             GLPreview view = mTextureView;
+             LensDraw448B frame = view == null ? null : view.lensDraw;
+@@ -1019,6 +1021,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                                         @NonNull CaptureResult partialResult) {
+ 
+             if (!acceptsPreviewResult(session)) return;
++            if (CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode))
++                com.particlesdevs.photoncamera.m10r.M10RDelivery484.result(session, partialResult, false, System.nanoTime());
+             process(partialResult);
+             if (mTouchFocus != null) {
+                 mTouchFocus.onCaptureResult(partialResult);
+@@ -1048,6 +1052,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             M10RBenchmarkPreview probe = m10rBenchmarkPreview;
+             if (probe != null && probe.owner == session) probe.frameCompleted();
+             if (CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode)) {
++                com.particlesdevs.photoncamera.m10r.M10RDelivery484.result(session, result, true, System.nanoTime());
+                 updatePerspectivePreview(session, result);
+                 var c = mCameraCharacteristicsMap.get(physicalID);
+                 var physical = com.particlesdevs.photoncamera.m9.render.M9PhysicalCaptureResult1A.resolve(result, PhotonCamera.getSettings().mCameraID);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDelivery484.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDelivery484.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..07f97898e8de1fcaa982fdaeeccd2c701d1a88a6
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDelivery484.java
+@@ -0,0 +1,111 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.hardware.camera2.CaptureResult;
++import java.util.Arrays;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/**
++ * DELIVERY484: when the camera reports a preview frame's exposure, compared with when the frame is
++ * drawn. A measurement for the photo's record; it changes nothing.
++ *
++ * <p>At 50 MP the complete result comes long after the frame. Android may deliver parts of a result
++ * earlier. If the exposure is in an early part, the live meter need not wait for the rest. Whether
++ * this phone does that can only be measured on it.
++ *
++ * <p>One frame in {@link #EVERY} is followed, so the cost is a few metadata reads per second.
++ */
++public final class M10RDelivery484 {
++    public static final String REVISION = "M10R_DELIVERY484";
++    static final int EVERY = 8, KEPT = 16;
++    private static final int EXPOSURE = 3, DECODE = 31;
++
++    private static final class Frame {
++        long number = -1, sensorNs, startedNs, drawnNs, exposureNs, decodeNs, resultNs;
++        int seen, parts;
++    }
++    private static final Frame[] frames = new Frame[KEPT];
++    private static int owner;
++
++    private M10RDelivery484() {}
++
++    private static Frame find(Object session, long number) {
++        if (session == null || number < 0 || number % EVERY != 0 || System.identityHashCode(session) != owner) return null;
++        Frame f = frames[(int) (number / EVERY % KEPT)];
++        return f != null && f.number == number ? f : null;
++    }
++
++    public static synchronized void started(Object session, long number, long sensorNs, long now) {
++        if (session == null || number < 0 || number % EVERY != 0) return;
++        if (System.identityHashCode(session) != owner) {
++            Arrays.fill(frames, null);
++            owner = System.identityHashCode(session);
++        }
++        Frame f = new Frame();
++        f.number = number; f.sensorNs = sensorNs; f.startedNs = now;
++        frames[(int) (number / EVERY % KEPT)] = f;
++    }
++
++    /** A partial result, or the complete one. Parts carry separate keys, so what was seen adds up. */
++    public static void result(Object session, CaptureResult r, boolean complete, long now) {
++        if (r == null) return;
++        long number = r.getFrameNumber();
++        synchronized (M10RDelivery484.class) {
++            Frame f = find(session, number);
++            if (f == null || f.resultNs != 0) return;
++            if (!complete) f.parts++;
++            if (r.get(CaptureResult.SENSOR_EXPOSURE_TIME) != null) f.seen |= 1;
++            if (r.get(CaptureResult.SENSOR_SENSITIVITY) != null) f.seen |= 2;
++            if (r.get(CaptureResult.COLOR_CORRECTION_GAINS) != null) f.seen |= 4;
++            if (r.get(CaptureResult.COLOR_CORRECTION_TRANSFORM) != null) f.seen |= 8;
++            if (r.get(CaptureResult.TONEMAP_CURVE) != null) f.seen |= 16;
++            if (f.exposureNs == 0 && (f.seen & EXPOSURE) == EXPOSURE) f.exposureNs = now;
++            if (f.decodeNs == 0 && (f.seen & DECODE) == DECODE) f.decodeNs = now;
++            if (complete) f.resultNs = now;
++        }
++    }
++
++    /** The viewfinder drew this frame. */
++    public static synchronized void drawn(long sensorNs, long now) {
++        for (Frame f : frames) if (f != null && f.sensorNs == sensorNs && f.drawnNs == 0) f.drawnNs = now;
++    }
++
++    static synchronized JSONObject json() throws JSONException {
++        JSONObject out = new JSONObject().put("revision", REVISION);
++        int complete = 0, early = 0, parts = 0;
++        double[] resultAfterStart = new double[KEPT], exposureAfterStart = new double[KEPT],
++                resultAfterDraw = new double[KEPT], exposureAfterDraw = new double[KEPT], decodeAfterDraw = new double[KEPT];
++        int s = 0, e = 0, d = 0, x = 0, c = 0;
++        for (Frame f : frames) {
++            if (f == null || f.resultNs == 0) continue;
++            complete++; parts += f.parts;
++            resultAfterStart[s++] = (f.resultNs - f.startedNs) / 1e6;
++            if (f.exposureNs != 0) {
++                exposureAfterStart[e++] = (f.exposureNs - f.startedNs) / 1e6;
++                if (f.exposureNs < f.resultNs) early++;
++            }
++            if (f.drawnNs == 0) continue;
++            resultAfterDraw[d++] = (f.resultNs - f.drawnNs) / 1e6;
++            if (f.exposureNs != 0) exposureAfterDraw[x++] = (f.exposureNs - f.drawnNs) / 1e6;
++            if (f.decodeNs != 0) decodeAfterDraw[c++] = (f.decodeNs - f.drawnNs) / 1e6;
++        }
++        out.put("framesMeasured", complete).put("framesWithEarlyExposure", early);
++        if (complete > 0) out.put("partsPerFrame", (double) parts / complete);
++        put(out, "resultAfterStartMs", resultAfterStart, s);
++        put(out, "exposureAfterStartMs", exposureAfterStart, e);
++        // Negative: it was there before the frame was drawn.
++        put(out, "resultAfterDrawMs", resultAfterDraw, d);
++        put(out, "exposureAfterDrawMs", exposureAfterDraw, x);
++        put(out, "everythingToDecodeAfterDrawMs", decodeAfterDraw, c);
++        return out;
++    }
++
++    private static void put(JSONObject out, String name, double[] v, int n) throws JSONException {
++        if (n == 0) return;
++        Arrays.sort(v, 0, n);
++        out.put(name, new JSONObject().put("median", v[n / 2]).put("min", v[0]).put("max", v[n - 1]));
++    }
++
++    /** Test hook. */
++    static synchronized void clear() { Arrays.fill(frames, null); owner = 0; }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDisplayTrace451.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDisplayTrace451.java
+index 8301c4d9a58c30abb10ec2058e338dbb5967bd6a..98a22f4a68535e8a3850d34f3dcb178bc663e645 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDisplayTrace451.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDisplayTrace451.java
+@@ -53,7 +53,7 @@ final class M10RDisplayTrace451 {
+         } else {
+             if (status != null && status.startsWith("display_only_metadata_grace")) retained++;
+             if ("display_only_recent_metadata".equals(status)) recent++;
+-            if ("display_only_late_metadata".equals(status)) late++;
++            if ("display_only_late_metadata".equals(status) || "live_late_pair484".equals(status)) late++;
+             if (lastReason != null && !lastReason.equals(reason)) corrections++;
+             lastReason=reason;
+             if (meter!=null) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureRecord483.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureRecord483.java
+index 579d5a7ce8e7f4dd009786af817ce30492c7d628..0a10f3070f287cba14a26e4fd82429e95d46221f 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureRecord483.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureRecord483.java
+@@ -14,16 +14,18 @@ import org.json.JSONObject;
+  * @param metered false for a frame drawn without the live meter (manual exposure, a lock)
+  * @param askedEv the metering mode's correction to the phone's exposure
+  * @param blownShare the metered share of the frame with a channel at white
++ * @param late set when the frame was metered from grids that waited for their result (50 MP)
+  */
+ record M10RExposureRecord483(String meterState, boolean metered, double askedEv, double blownShare,
+-        M10RBacklight483.Note backlight) {
++        M10RBacklight483.Note backlight, M10RLatePair484.Note late) {
+     static final String REVISION = "M10R_EXPOSURERECORD483";
+ 
+     static JSONObject json(M10RHostPreview.Pair pair, M10RPreviewState1A.Observation o,
+             M10RExposureRecord483 r, String from, long now) {
+         JSONObject out = new JSONObject();
+         try {
+-            out.put("revision", REVISION).put("exposureFrom", from);
++            out.put("revision", REVISION).put("exposureFrom", from)
++                    .put("lateMeterSwitch484", M10RLatePair484.enabled()).put("delivery484", M10RDelivery484.json());
+             if (pair != null) out.put("photoExposureNs", pair.time()).put("photoIso", pair.iso());
+             if (o == null || pair == null) return out;
+             out.put("meteringMode", o.timingMeter == null ? "NONE" : o.timingMeter.mode.name())
+@@ -43,6 +45,7 @@ record M10RExposureRecord483(String meterState, boolean metered, double askedEv,
+                 out.put("brighteningDroppedForBlownArea", dropped);
+             }
+             if (r.backlight != null) out.put("backlight483", r.backlight.json());
++            if (r.late != null) out.put("latePair484", r.late.json(now));
+         } catch (JSONException | RuntimeException unavailable) {
+             try { out.put("error", unavailable.toString()); } catch (JSONException ignored) { /* Keep what there is. */ }
+         }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLatePair484.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLatePair484.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f10ed00b4730aee6a1af689dda4f3895458b5657
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLatePair484.java
+@@ -0,0 +1,110 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import java.util.ArrayDeque;
++import java.util.function.LongFunction;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/**
++ * LATEPAIR484: the M10-R live meter with the 50 MP RAW stream. Off by default ({@link #SWITCH}).
++ *
++ * <p>There the 15 Ultra reports a preview frame's result 0.27 to 0.46 s after the frame
++ * (docs/large-raw-renderers.md rule 13). The viewfinder already reads its small meter grid about
++ * eight times a second, but dropped each one after {@link M10RPreviewState1A#DISPLAY_METADATA_LAG_NS}
++ * because the frame's own result had not arrived. So neither the Multi-Field correction nor the
++ * backlit rule nor the M10-R live white ever ran at 50 MP.
++ *
++ * <p>With the switch on such a grid waits up to {@link #MAX_WAIT_NS} for the result with its exact
++ * sensor time. The grid holds unprocessed camera pixels, so nothing else has to agree: the frame's
++ * own exposure, gains and curve decode it, however late they come. M9 mode does the same (4.75).
++ *
++ * <p>GL thread only. The published note is immutable.
++ */
++public final class M10RLatePair484 {
++    public static final String SWITCH = "pref_m10r_fullres_meter484";
++    public static final String REVISION = "M10R_LATEPAIR484";
++    static final long MAX_WAIT_NS = 1_000_000_000L;
++    /** At most one grid per 0.1 s starts waiting, so this holds more than the longest lag seen. */
++    static final int MAX_WAITING = 10;
++
++    /** A meter grid and when it was read. */
++    record Grid(int[] cells, long sensorNs, long readNs, boolean timing) {}
++    /** A grid with its frame's own result. */
++    record Match(Grid grid, M10RPreviewState1A.Observation own) {}
++    /** Counts for a photo's record. Waits are from reading the grid to its result's arrival. */
++    record Note(long waited, long confirmed, long unanswered, long expired, long lastWaitNs, long confirmedAtNs) {
++        JSONObject json(long nowNs) throws JSONException {
++            JSONObject o = new JSONObject().put("revision", REVISION).put("maxWaitMs", MAX_WAIT_NS / 1e6)
++                    .put("waited", waited).put("confirmed", confirmed)
++                    .put("unanswered", unanswered).put("expired", expired);
++            if (confirmed > 0) o.put("lastWaitMs", lastWaitNs / 1e6)
++                    .put("lastConfirmAgeMs", (nowNs - confirmedAtNs) / 1e6);
++            return o;
++        }
++    }
++
++    private final ArrayDeque<Grid> waiting = new ArrayDeque<>();
++    private long floor = -1;
++    private Note note = new Note(0, 0, 0, 0, 0, 0);
++
++    /** Never throws: without readable settings the late meter is off. */
++    static boolean enabled() {
++        try {
++            SettingsManager settings = PhotonCamera.getSettingsManagerStatic();
++            return settings != null && settings.getBoolean(SettingsManager.SCOPE_GLOBAL, SWITCH, false);
++        } catch (RuntimeException unavailable) {
++            return false;
++        }
++    }
++
++    int size() { return waiting.size(); }
++    Note note() { return note; }
++    void clear() { waiting.clear(); }
++
++    /**
++     * The live meter restarts on every exposure compensation step. A waiting grid is still good
++     * then, and without it the correction would vanish for half a second. Any other change drops it.
++     */
++    void restarted(long identityFloor) {
++        if (identityFloor != floor) clear();
++        floor = identityFloor;
++    }
++
++    void add(Grid g) {
++        if (g == null || g.cells == null || g.sensorNs <= 0
++                || !waiting.isEmpty() && g.sensorNs <= waiting.peekLast().sensorNs) return;
++        long expired = note.expired;
++        if (waiting.size() >= MAX_WAITING) { waiting.removeFirst(); expired++; }
++        waiting.addLast(g);
++        note = new Note(note.waited + 1, note.confirmed, note.unanswered, expired, note.lastWaitNs, note.confirmedAtNs);
++    }
++
++    /**
++     * The oldest waiting grid whose own result has arrived, or null. Results arrive in order, so an
++     * older grid still without one will not get it and is dropped. Never returns an older frame later.
++     */
++    Match take(LongFunction<M10RPreviewState1A.Observation> own, long now) {
++        long expired = note.expired;
++        while (!waiting.isEmpty() && (now < waiting.peekFirst().readNs || now - waiting.peekFirst().readNs > MAX_WAIT_NS)) {
++            waiting.removeFirst(); expired++;
++        }
++        Match match = null;
++        int before = 0;
++        for (Grid g : waiting) {
++            M10RPreviewState1A.Observation o = own.apply(g.sensorNs);
++            if (o != null && o.timestamp == g.sensorNs) { match = new Match(g, o); break; }
++            before++;
++        }
++        if (match == null) {
++            if (expired != note.expired) note = new Note(note.waited, note.confirmed, note.unanswered, expired,
++                    note.lastWaitNs, note.confirmedAtNs);
++            return null;
++        }
++        for (int i = 0; i <= before; i++) waiting.removeFirst();
++        note = new Note(note.waited, note.confirmed + 1, note.unanswered + before, expired,
++                Math.max(0, match.own.observedNs - match.grid.readNs), now);
++        return match;
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewGl1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewGl1A.java
+index fbfafc603c3c5baae0e85ddef1e58c2b8ee467f8..3b58626af8604d67659ae4ba753e0a881d43240c 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewGl1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewGl1A.java
+@@ -33,8 +33,13 @@ public final class M10RPreviewGl1A {
+     private String meterSource;
+     private final M10RLiveMeterTiming162 timing=new M10RLiveMeterTiming162();
+     private final M10RBacklight483 backlight=new M10RBacklight483();
++    // LATEPAIR484: at 50 MP a grid outlives the single slot above and waits here for its own result.
++    private final M10RLatePair484 late484=new M10RLatePair484();
++    private boolean lateOn484;
++    private long lateReadNs484;
+     private void resetTiming() {
+         backlight.restarted(M10RPreviewState1A.whiteFloor455());
++        late484.restarted(M10RPreviewState1A.whiteFloor455());
+         timing.clear();queuedCells=null;lastGridNs=0;
+         level.clear();inputCells=null;inputTexture=0;meterVote=false;
+         pendingAuto=false;
+@@ -66,22 +71,32 @@ public final class M10RPreviewGl1A {
+         acceptQueuedGrid(queuedAtNs);
+     }
+     private void acceptQueuedGrid(long now) {
++        if (lateOn484) for (M10RLatePair484.Match m; (m=late484.take(t->M10RPreviewState1A.forTexture(t,now),now))!=null;)
++            // It counts from now: the meter's freshness limits are about when it last heard anything.
++            accept(m.own(),m.grid().cells(),m.grid().sensorNs(),now,now,m.grid().timing());
+         if (queuedCells==null) return;
+         if (now<queuedAtNs || now-queuedAtNs>M10RPreviewState1A.DISPLAY_METADATA_LAG_NS) {
++            if (lateOn484 && now>=queuedAtNs)
++                late484.add(new M10RLatePair484.Grid(queuedCells,queuedSensorNs,queuedAtNs,queuedTiming));
+             queuedCells=null;return;
+         }
+         M10RPreviewState1A.Observation matched=M10RPreviewState1A.forTexture(queuedSensorNs,now);
+         if (matched==null) return;
+-        M10RPreviewWhite449.offer(matched,queuedCells,queuedSensorNs,meterEpoch);
+-        if (queuedTiming && matched.meterEvidence && matched.timingMeter!=null) {
++        accept(matched,queuedCells,queuedSensorNs,queuedAtNs,now,queuedTiming);
++        queuedCells=null;
++    }
++    /** One grid with its own frame's result. {@code at}: the reading's time for the meter. */
++    private void accept(M10RPreviewState1A.Observation matched,int[] rgb,long sensorNs,long at,long now,boolean timed) {
++        M10RPreviewWhite449.offer(matched,rgb,sensorNs,meterEpoch);
++        if (timed && matched.meterEvidence && matched.timingMeter!=null) {
+             double[] cells=new double[22*16];
+-            double[] reading=M10RLiveMeterTiming162.sensorReading(queuedCells,matched,cells);
+-            observeBacklight(reading==null ? null : cells,reading==null ? 0 : reading[2],matched,queuedAtNs);
++            double[] reading=M10RLiveMeterTiming162.sensorReading(rgb,matched,cells);
++            observeBacklight(reading==null ? null : cells,reading==null ? 0 : reading[2],matched,at);
+             Integer aeState=null;
+             try { if (matched.result!=null) aeState=matched.result.get(android.hardware.camera2.CaptureResult.CONTROL_AE_STATE); }
+             catch (RuntimeException unavailable) { aeState=null; }
+             if (reading!=null) trace.grid(reading[0],reading[2],reading[3]);
+-            if (reading!=null && timing.observe(queuedSensorNs,queuedAtNs,matched.exposureNs,matched.iso,
++            if (reading!=null && timing.observe(sensorNs,at,matched.exposureNs,matched.iso,
+                     reading[0],reading[1],aeState==null ? -1 : aeState,reading[2],reading[3])) {
+                 M10RPreviewPlan1A p=M10RPreviewState1A.plan();
+                 if (p!=null && p.matches(matched.owner,matched.key,matched.controls,now)) {
+@@ -90,7 +105,6 @@ public final class M10RPreviewGl1A {
+                 }
+             }
+         }
+-        queuedCells=null;
+     }
+     /** BACKLIGHT483: read every Multi-Field grid for the photo record; act only with the switch on. */
+     private void observeBacklight(double[] cells,double clippedShare,M10RPreviewState1A.Observation o,long now) {
+@@ -105,12 +119,17 @@ public final class M10RPreviewGl1A {
+     public void contextCreated(){
+         trace.reset();
+         textures[0]=textures[1]=0;uploaded=null;continuity.clear();exposure.clear();
+-        meterEpoch=-1;resetTiming();backlight.clear();lastSampleNs=0;M10RLiveView161.clearSample();
++        meterEpoch=-1;resetTiming();backlight.clear();late484.clear();lateReadNs484=0;lastSampleNs=0;M10RLiveView161.clearSample();
+     }
+     public void bind(int program,long textureTimestamp) {
+         appliedUndo=null;retained=false;inputGain=1;meterSource=null;
+         pendingObservation=null;pendingPlan=null;pendingColour=null;pendingStatus=null;pendingExact=false;drawnExposure=null;
+         pendingSettled=false;pendingTiming=false;pendingAuto=false;pendingLate=false;textureNs=textureTimestamp;
++        long settingNow=clock.getAsLong();
++        if (lateReadNs484==0 || settingNow<lateReadNs484 || settingNow-lateReadNs484>=M10RLiveMeterTiming162.PERIOD_NS) {
++            lateReadNs484=settingNow;lateOn484=M10RLatePair484.enabled();
++            if (!lateOn484) late484.clear();
++        }
+         long presentation=M10RLiveView161.presentationGeneration();
+         if (presentation!=boundPresentation) {
+             continuity.clear();exposure.clear();resetTiming();boundPresentation=presentation;
+@@ -142,12 +161,17 @@ public final class M10RPreviewGl1A {
+         if(pendingObservation!=null&&valid) {
+             M10RPreviewState1A.displayed(pendingObservation,pendingPlan,now,pendingStatus);
+ 
+-            if (pendingExact && pendingColour != null) M10RHostPreview.drawn(pendingObservation, pendingScale,
++            M10RDelivery484.drawn(textureNs, now);
++            // LATEPAIR484: a late draw carries the live meter only with the switch on. Its level is an
++            // absolute exposure from confirmed grids, so the photo takes what the viewfinder shows.
++            boolean lateMetered=pendingLate && pendingTiming && pendingObservation.captureEvidence;
++            if ((pendingExact || lateMetered) && pendingColour != null) M10RHostPreview.drawn(pendingObservation, pendingScale,
+                     new M10RExposureRecord483(meterSource, pendingTiming, timing.askedCorrectionEv(),
+-                            timing.clippedShare(), backlight.note()));
++                            timing.clippedShare(), backlight.note(),
++                            lateMetered ? late484.note() : null));
+             if (pendingAuto && pendingColour != null)
+                 M10RAutoWhite449.live(pendingObservation.key, "DRAWN", pendingColour.logDetail);
+-            if (pendingTiming && pendingColour != null) {
++            if (pendingTiming && !pendingLate && pendingColour != null) {
+                 try {
+                     drawnExposure = exposureFrame(now);
+                     exposureDrawnNs = now;
+@@ -237,8 +261,9 @@ public final class M10RPreviewGl1A {
+         if(o==null) {
+             // LATEMETA392: the result for this texture, and for every texture within 100 ms
+             // before it, has not arrived yet (50 MP). A short grace from an exact draw still
+-            // wins; otherwise the newest result supplies the look. It is never exact, sets no
+-            // plan, runs no live meter and acknowledges nothing, so the shutter is unchanged.
++            // wins; otherwise the newest result supplies the look. It is never exact and sets no
++            // plan. Without LATEPAIR484 it runs no live meter and acknowledges nothing, so the
++            // shutter is unchanged.
+             M10RPreviewState1A.Observation trailing=continuity.holding(textureTimestamp,now) ? null
+                     : M10RPreviewState1A.lateForDisplay(textureTimestamp,now);
+             if(trailing==null){hold(program,textureTimestamp,now,"texture_metadata_unmatched");return;}
+@@ -259,7 +284,7 @@ public final class M10RPreviewGl1A {
+         if (locked) p=held.plan;
+         boolean planMatches=p!=null && p.matches(o.owner,o.key,o.controls,now);
+         boolean stable=planMatches && p.stableReference(o.exposureNs,o.iso);
+-        pendingTiming=!late && o.timingMeter!=null && M10RLiveView161.timingEnabled() && !locked && !o.manual();
++        pendingTiming=(!late || lateOn484) && o.timingMeter!=null && M10RLiveView161.timingEnabled() && !locked && !o.manual();
+         String kind="camera_reference";
+         if (locked) {
+             scale=p.previewScale(o.exposureNs,o.iso);
+@@ -308,11 +333,12 @@ public final class M10RPreviewGl1A {
+         }
+         boolean settled=M10RPreviewExposure1D.settled(scale,target);
+         if(!settled){pendingPlan=null;pendingStatus="display_only_exposure_transition";}
+-        if(!exact){pendingPlan=null;pendingStatus=late ? "display_only_late_metadata" : "display_only_recent_metadata";}
++        if(!exact){pendingPlan=null;pendingStatus=!late ? "display_only_recent_metadata"
++                : pendingTiming ? "live_late_pair484" : "display_only_late_metadata";}
+         if(!o.captureEvidence && !o.manual())pendingStatus="display_only_request_EV";
+         pendingSettled=settled;
+         pendingObservation=o;pendingColour=f;pendingScale=scale;pendingExact=exact;
+-        if (pendingAuto && pendingTiming && ("provisional_phone".equals(kind) || "clipped_phone".equals(kind)
++        if (pendingAuto && pendingTiming && !late && ("provisional_phone".equals(kind) || "clipped_phone".equals(kind)
+                 || M10RBacklight483.KIND.equals(kind))) {
+             inputGain=level.gain(textureTimestamp,o.timestamp,o.exposureNs,o.iso,
+                     inputTexture==textureTimestamp ? inputCells : null,appliedUndo);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
+index 6e7235a4bf7554b1e9942ec5af5834a49d372229..94ad201646b5bd74dcc564d5c085cd398f367648 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
+@@ -109,6 +109,7 @@ public final class M10RPreviewState1A {
+         else if(status.equals("live_backlight483"))status="backlit subject";
+         else if(status.equals("display_only_highlight_RAW_plan"))status="highlights entering / RAW plan";
+         else if(status.equals("display_only_recent_metadata"))status="recent metadata / display only";
++        else if(status.equals("live_late_pair484"))status="late metadata / live meter";
+         else if(status.equals("display_only_late_metadata"))status="late metadata / display only";
+         else if(status.equals("display_only_exposure_transition"))status="exposure settling / display only";
+         else if(status.equals("display_only_request_EV"))status="request EV / display only";
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+index 8287b141500d32e258ff4481d1ed31381e3935c3..c494065d26f196de0ddffa0d8f98ac61d08e7202 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+@@ -84,6 +84,7 @@ public class PreferenceKeys {
+         COMMON_KEYS.add(com.particlesdevs.photoncamera.m9.M9Zoom1A.WHEEL_LABELS_KEY);
+         COMMON_KEYS.add(com.particlesdevs.photoncamera.m10r.M10RWhiteFix481.SWITCH);
+         COMMON_KEYS.add(com.particlesdevs.photoncamera.m10r.M10RBacklight483.SWITCH);
++        COMMON_KEYS.add(com.particlesdevs.photoncamera.m10r.M10RLatePair484.SWITCH);
+         COMMON_KEYS.add(Key.KEY_AUTO_ZOOM_SWITCH.mValue);
+         // Video settings are global: per-lens copies would resurrect another
+         // lens's resolution/bitrate/codec when switching lenses.
+@@ -253,7 +254,8 @@ public class PreferenceKeys {
+                     || com.particlesdevs.photoncamera.m9.M9AutoIsoSettings.SLOWEST_KEY.equals(key)) continue;
+             if (Key.KEY_COUNTDOWN_TIMER.mValue.equals(key)) continue;
+             if (com.particlesdevs.photoncamera.m10r.M10RWhiteFix481.SWITCH.equals(key)
+-                    || com.particlesdevs.photoncamera.m10r.M10RBacklight483.SWITCH.equals(key)) continue;
++                    || com.particlesdevs.photoncamera.m10r.M10RBacklight483.SWITCH.equals(key)
++                    || com.particlesdevs.photoncamera.m10r.M10RLatePair484.SWITCH.equals(key)) continue;
+             // A camera change must not restore the previous lens's private zoom range or units.
+             if (Key.KEY_ZOOM_LOCK.mValue.equals(key) || Key.KEY_AUTO_ZOOM_SWITCH.mValue.equals(key)
+                     || com.particlesdevs.photoncamera.m9.M9Zoom1A.KEY.equals(key)
+diff --git a/app/src/main/res/values/m10r_fullres_meter484.xml b/app/src/main/res/values/m10r_fullres_meter484.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..5e38b8ef9dcf6877ef3d9ed102a5e56271b86b65
+--- /dev/null
++++ b/app/src/main/res/values/m10r_fullres_meter484.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <!-- LATEPAIR484 -->
++    <string name="m10r_fullres_meter484_title">M10-R live meter at 50 MP (test)</string>
++    <string name="m10r_fullres_meter484_summary">At 50 MP the phone reports each viewfinder frame\'s exposure up to half a second late, and M10-R Auto then uses the phone\'s plain exposure. This waits for the report, so M10-R metering, the backlit subject exposure and the live white balance also work at 50 MP. They react about half a second later than at normal resolution.</string>
++</resources>
+diff --git a/app/src/main/res/xml/preferences_m10r.xml b/app/src/main/res/xml/preferences_m10r.xml
+index 736bb17f715ad7fa949bd0a753e3f69f9669adb2..f66c079693210204716bcd73f137566cce8267e7 100644
+--- a/app/src/main/res/xml/preferences_m10r.xml
++++ b/app/src/main/res/xml/preferences_m10r.xml
+@@ -55,6 +55,7 @@
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_save_diagnostic_files" android:title="@string/m9_save_diagnostic_files_title" android:summary="@string/m9_save_diagnostic_files_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m10r_white_fix481" android:title="@string/m10r_white_fix481_title" android:summary="@string/m10r_white_fix481_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m10r_backlight483" android:title="@string/m10r_backlight483_title" android:summary="@string/m10r_backlight483_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
++      <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m10r_fullres_meter484" android:title="@string/m10r_fullres_meter484_title" android:summary="@string/m10r_fullres_meter484_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_m10r_save_benchmark" android:title="@string/m10r_save_benchmark" android:summary="@string/m10r_benchmark_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_m10r_jpeg_benchmark" android:title="@string/m10r_jpeg_benchmark" android:summary="@string/m10r_jpeg_benchmark_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_m10r_preview_benchmark" android:title="@string/m10r_preview_benchmark" android:summary="@string/m10r_preview_benchmark_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RFullResMeter484Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RFullResMeter484Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..69df2b57c9a936f22536b04505066ca6dc47354d
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RFullResMeter484Test.java
+@@ -0,0 +1,297 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.app.Application;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureRequest;
++import android.hardware.camera2.CaptureResult;
++import android.hardware.camera2.params.ColorSpaceTransform;
++import android.hardware.camera2.params.RggbChannelVector;
++import android.hardware.camera2.params.TonemapCurve;
++import android.util.Range;
++import android.util.Rational;
++import android.util.SizeF;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.settings.PreferenceKeys;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import org.json.JSONObject;
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.mockito.MockedStatic;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++import static org.junit.Assert.*;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.Mockito.*;
++
++/**
++ * LATEPAIR484: 50 MP, where the 15 Ultra reports a preview frame's result 0.27 to 0.46 s after the
++ * frame. The real viewfinder meter to the shutter's exposure, with each result four frames late.
++ */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class M10RFullResMeter484Test {
++    private static final int LAG = 4;
++    private int frameMs = 90;
++    private static final long TIME = 20_000_000L, MS = 1_000_000L;
++    private static final int ISO = 100;
++    private final Object session = new Object();
++    private MockedStatic<PhotonCamera> photon;
++    private MockedStatic<PreferenceKeys> preferences;
++    private MockedStatic<M10RPreviewColour1A> colour;
++    private CameraCharacteristics camera;
++    private SettingsManager settings;
++    private M10RPreviewGl1A viewfinder;
++    private long sensorNs = 40_000 * MS, clock;
++
++    @Before public void setUp() {
++        Application context = org.robolectric.RuntimeEnvironment.getApplication();
++        settings = mock(SettingsManager.class);
++        photon = mockStatic(PhotonCamera.class);
++        photon.when(PhotonCamera::getResourcesStatic).thenReturn(context.getResources());
++        photon.when(PhotonCamera::getAppContext).thenReturn(context);
++        photon.when(PhotonCamera::getSettingsManagerStatic).thenReturn(settings);
++        photon.when(() -> PhotonCamera.getStringStatic(anyInt())).thenAnswer(i -> context.getString(i.getArgument(0)));
++        preferences = mockStatic(PreferenceKeys.class);
++        preferences.when(PreferenceKeys::getM10RContrastValue).thenReturn("standard");
++        preferences.when(PreferenceKeys::getM10RSaturationValue).thenReturn("standard");
++        preferences.when(PreferenceKeys::getM10RMaximumAutoIso).thenReturn("1600");
++        preferences.when(PreferenceKeys::getM10RMaximumExposureTime).thenReturn("1/f");
++        preferences.when(PreferenceKeys::getAeMeteringStd).thenReturn(1);
++        camera = mock(CameraCharacteristics.class);
++        when(camera.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)).thenReturn(new Range<>(20_000L, 8_000_000_000L));
++        when(camera.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)).thenReturn(new Range<>(50, 6400));
++        when(camera.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)).thenReturn(new SizeF(13.1f, 9.8f));
++        when(camera.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)).thenReturn(new Rational(1, 6));
++        when(camera.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS)).thenReturn(64);
++        colour = mockStatic(M10RPreviewColour1A.class, CALLS_REAL_METHODS);
++        colour.when(() -> M10RPreviewColour1A.request(any(), anyLong())).thenAnswer(i -> new M10RPreviewColour1A.Frame(
++                i.getArgument(0), true, "test", new byte[16], new byte[16], new float[]{1, 0, 0, 0, 1, 0, 0, 0, 1}));
++        M10RPreviewState1A.clear(null);
++        viewfinder = new M10RPreviewGl1A(() -> clock);
++        viewfinder.contextCreated();
++    }
++
++    @After public void tearDown() {
++        M10RPreviewState1A.clear(null);
++        colour.close();
++        preferences.close();
++        photon.close();
++    }
++
++    private void backlight(boolean on) {
++        when(settings.getBoolean(SettingsManager.SCOPE_GLOBAL, M10RBacklight483.SWITCH, false)).thenReturn(on);
++    }
++    private void lateMeter(boolean on) {
++        when(settings.getBoolean(SettingsManager.SCOPE_GLOBAL, M10RLatePair484.SWITCH, false)).thenReturn(on);
++    }
++
++    private void deliver(long sensorNs, long time, double userEv) {
++        CaptureRequest request = mock(CaptureRequest.class);
++        when(request.get(CaptureRequest.CONTROL_AWB_MODE)).thenReturn(CaptureRequest.CONTROL_AWB_MODE_AUTO);
++        CaptureResult frame = mock(CaptureResult.class);
++        when(frame.getRequest()).thenReturn(request);
++        when(frame.get(CaptureResult.SENSOR_TIMESTAMP)).thenReturn(sensorNs);
++        when(frame.get(CaptureResult.CONTROL_AWB_MODE)).thenReturn(CaptureResult.CONTROL_AWB_MODE_AUTO);
++        when(frame.get(CaptureResult.SENSOR_EXPOSURE_TIME)).thenReturn(time);
++        when(frame.get(CaptureResult.SENSOR_SENSITIVITY)).thenReturn(ISO);
++        when(frame.get(CaptureResult.LENS_FOCAL_LENGTH)).thenReturn(8.72f);
++        when(frame.get(CaptureResult.LENS_APERTURE)).thenReturn(1.63f);
++        when(frame.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION)).thenReturn(0);
++        when(frame.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)).thenReturn(100);
++        when(frame.get(CaptureResult.COLOR_CORRECTION_GAINS)).thenReturn(new RggbChannelVector(1, 1, 1, 1));
++        when(frame.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)).thenReturn(new ColorSpaceTransform(
++                new int[]{1, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0, 1, 0, 1, 1, 1}));
++        when(frame.get(CaptureResult.TONEMAP_MODE)).thenReturn(CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE);
++        float[] curve = M10RPreviewMath1A.srgbCurve(64);
++        when(frame.get(CaptureResult.TONEMAP_CURVE)).thenReturn(new TonemapCurve(curve, curve, curve));
++        M10RHostPreview.observe(session, "0", camera, frame, 0L, 0, userEv);
++    }
++
++    private final java.util.ArrayDeque<long[]> onTheWay = new java.util.ArrayDeque<>();
++
++    /** Preview frames drawn {@code lag} frames before their own result arrives. */
++    private void show(int[] cells, int frames, double userEv, int lag, long time) throws Exception {
++        for (int i = 0; i < frames; i++) {
++            sensorNs += frameMs * MS;
++            Thread.sleep(frameMs);
++            onTheWay.addLast(new long[]{sensorNs, time});
++            while (onTheWay.size() > lag) {
++                long[] f = onTheWay.removeFirst();
++                deliver(f[0], f[1], userEv);
++            }
++            var newest = M10RPreviewState1A.latestObservation();
++            if (newest == null) continue;
++            clock = newest.observedNs + MS;
++            if (viewfinder.meterGridDue(sensorNs)) viewfinder.meterGrid(cells, sensorNs);
++            viewfinder.bind(1, sensorNs);
++            viewfinder.drawn();
++        }
++    }
++    private void show(int[] cells, int frames, double userEv) throws Exception { show(cells, frames, userEv, LAG, TIME); }
++    private void fresh() {
++        M10RPreviewState1A.clear(null);
++        viewfinder.contextCreated();
++        onTheWay.clear();
++    }
++
++    private static int code(double linear) {
++        double v = linear <= .0031308 ? linear * 12.92 : 1.055 * Math.pow(linear, 1 / 2.4) - .055;
++        int c = (int) Math.round(255 * v);
++        return 0xff000000 | c << 16 | c << 8 | c;
++    }
++    private static int[] scene(double dark, double middle, double bright, double share) {
++        int[] g = new int[22 * 16];
++        for (int i = 0; i < g.length; i++) g[i] = code(i >= g.length * (1 - share) ? bright : i < g.length * .48 ? dark : middle);
++        return g;
++    }
++    private static final int[] WINDOW = scene(.02, .03, 1, .1), ROOM = scene(.08, .125, .25, .1),
++            DARK_FRONT = scene(.03, .06, .6, .3), BRIGHT_WALL = scene(.3, .35, .4, .1);
++
++    private double liftEv(M10RHostPreview.Pair pair) {
++        return Math.log((double) pair.time() * pair.iso() / ((double) TIME * ISO)) / Math.log(2);
++    }
++    private M10RHostPreview.Pair shutter() {
++        var pair = M10RHostPreview.shutter(session, "0");
++        assertNotNull(pair);
++        return pair;
++    }
++
++    @Test public void switchedOffTheFiftyMegapixelPhotoIsThePhonesOwnExposureAsBefore() throws Exception {
++        backlight(true);
++        show(WINDOW, 16, 0);
++        var pair = shutter();
++        assertEquals(0, liftEv(pair), .03);
++        JSONObject record = M10RHostPreview.record483(pair);
++        assertEquals("latest_camera_result", record.getString("exposureFrom"));
++        assertFalse(record.getBoolean("lateMeterSwitch484"));
++        assertFalse(record.has("latePair484"));
++        assertFalse(record.has("meterState"));
++    }
++
++    @Test public void theBacklitSubjectGetsTheSameLightAsAtNormalResolution() throws Exception {
++        backlight(true);
++        lateMeter(true);
++        show(WINDOW, 12, 0, 0, TIME);
++        double normal = liftEv(shutter());
++        assertFalse(M10RHostPreview.record483(shutter()).has("latePair484"));
++        fresh();
++        show(WINDOW, 22, 0);
++        JSONObject record = M10RHostPreview.record483(shutter());
++        assertTrue(normal > 1.5);
++        assertEquals(normal, liftEv(shutter()), .02);
++        assertEquals("viewfinder_frame", record.getString("exposureFrom"));
++        assertEquals("backlight483", record.getString("meterState"));
++        JSONObject late = record.getJSONObject("latePair484");
++        assertTrue(late.getInt("confirmed") >= 3);
++        assertEquals(0, late.getInt("expired"));
++        assertEquals(360, late.getDouble("lastWaitMs"), 80);
++    }
++
++    @Test public void theMultiFieldCorrectionReachesTheFiftyMegapixelPhoto() throws Exception {
++        lateMeter(true);
++        show(DARK_FRONT, 12, 0, 0, TIME);
++        double normal = liftEv(shutter());
++        assertTrue("normal resolution lift " + normal, normal > .2);
++        fresh();
++        show(DARK_FRONT, 14, 0);
++        assertEquals(normal, liftEv(shutter()), .02);
++        assertEquals("provisional_phone", M10RHostPreview.record483(shutter()).getString("meterState"));
++        fresh();
++        lateMeter(false);
++        show(DARK_FRONT, 14, 0);
++        assertEquals(0, liftEv(shutter()), .03);
++    }
++
++    @Test public void aGridIsReadWithItsOwnFramesExposureNotTheNewestOne() throws Exception {
++        backlight(true);
++        lateMeter(true);
++        frameMs = 33;
++        // 0.46 s, the longest lag seen on the phone.
++        show(WINDOW, 75, 0, 14, TIME);
++        double held = Math.log((double) shutter().time() * shutter().iso()) / Math.log(2);
++        // The phone doubles its exposure. The picture brightens at once, its results say so 0.46 s
++        // later. Read with the newest result, the same room would look a stop brighter than it is.
++        int[] doubled = scene(.04, .06, 1, .1);
++        for (int i = 0; i < 40; i++) {
++            show(doubled, 1, 0, 14, 2 * TIME);
++            assertEquals("frame " + i, held, Math.log((double) shutter().time() * shutter().iso()) / Math.log(2), .15);
++        }
++    }
++
++    @Test public void compensationDoesNotDropTheBacklitLevel() throws Exception {
++        backlight(true);
++        lateMeter(true);
++        show(WINDOW, 22, 0);
++        double before = liftEv(shutter()), lowest = Double.POSITIVE_INFINITY;
++        for (int i = 0; i < 12; i++) {
++            show(WINDOW, 1, 1.0 / 3);
++            lowest = Math.min(lowest, liftEv(shutter()));
++        }
++        assertTrue("dropped to " + lowest + " from " + before, lowest > before - .12);
++        assertEquals(before + 1.0 / 3, liftEv(shutter()), .15);
++    }
++
++    @Test public void turningAwayFromTheWindowLetsGoWithinASecondAndAHalf() throws Exception {
++        backlight(true);
++        lateMeter(true);
++        show(WINDOW, 22, 0);
++        assertTrue(liftEv(shutter()) > 1.5);
++        show(BRIGHT_WALL, 17, 0);
++        assertTrue("still lifted by " + liftEv(shutter()), liftEv(shutter()) < .3);
++    }
++
++    @Test public void itAnswersWithinTwoSecondsAtThirtyFramesASecond() throws Exception {
++        backlight(true);
++        lateMeter(true);
++        frameMs = 33;
++        int visible = -1, settled = -1;
++        for (int i = 0; i < 75 && settled < 0; i++) {
++            show(WINDOW, 1, 0, 11, TIME);
++            var pair = M10RHostPreview.shutter(session, "0");
++            double lift = pair == null ? 0 : liftEv(pair);
++            if (visible < 0 && lift > .1) visible = i * frameMs;
++            if (lift > 1.5) settled = i * frameMs;
++        }
++        System.out.println("TIMING484 visible " + visible + " ms, settled " + settled + " ms");
++        assertTrue("settled after " + settled + " ms", settled > 0 && settled < 2000);
++    }
++
++    @Test public void compensationInterruptsTheMultiFieldCorrectionOnlyBriefly() throws Exception {
++        lateMeter(true);
++        frameMs = 33;
++        show(DARK_FRONT, 60, 0, 11, TIME);
++        double before = liftEv(shutter());
++        assertTrue("lift " + before, before > .2);
++        int without = 0;
++        for (int i = 0; i < 30; i++) {
++            show(DARK_FRONT, 1, 1.0 / 3, 11, TIME);
++            if (liftEv(shutter()) < before + 1.0 / 3 - .12) without++;
++        }
++        System.out.println("TIMING484 correction missing for " + without * frameMs + " ms after a dial step");
++        assertTrue("missing for " + without * frameMs + " ms", without * frameMs <= 250);
++    }
++
++    @Test public void theLiveWhiteBalanceGetsItsReadingToo() throws Exception {
++        show(ROOM, 12, 0);
++        assertNull(M10RPreviewWhite449.recent(M10RPreviewState1A.latestObservation()));
++        fresh();
++        lateMeter(true);
++        show(ROOM, 12, 0);
++        assertNotNull(M10RPreviewWhite449.recent(M10RPreviewState1A.latestObservation()));
++    }
++
++    @Test public void theSwitchSitsUnderTheBacklitOneOnTheM10RScreen() throws Exception {
++        var keys = new java.util.ArrayList<String>();
++        try (var p = org.robolectric.RuntimeEnvironment.getApplication().getResources()
++                .getXml(com.particlesdevs.photoncamera.R.xml.preferences_m10r)) {
++            for (int e = p.next(); e != android.content.res.XmlResourceParser.END_DOCUMENT; e = p.next()) {
++                String k = e == android.content.res.XmlResourceParser.START_TAG
++                        ? p.getAttributeValue("http://schemas.android.com/apk/res/android", "key") : null;
++                if (k != null) keys.add(k);
++            }
++        }
++        assertEquals(keys.indexOf(M10RBacklight483.SWITCH) + 1, keys.indexOf(M10RLatePair484.SWITCH));
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLatePair484Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLatePair484Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9cd8aa9b5f7875d891bfb2e399db6a8bf76fb0dd
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLatePair484Test.java
+@@ -0,0 +1,139 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.app.Application;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureResult;
++import java.util.HashMap;
++import java.util.Map;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++/** LATEPAIR484: a meter grid waits for its own frame's result, and DELIVERY484 times that result. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class M10RLatePair484Test {
++    private static final long MS = 1_000_000L;
++    private final M10RLatePair484 late = new M10RLatePair484();
++    private final Map<Long, M10RPreviewState1A.Observation> arrived = new HashMap<>();
++
++    private M10RLatePair484.Grid grid(long sensorMs, long readMs) {
++        return new M10RLatePair484.Grid(new int[352], sensorMs * MS, readMs * MS, true);
++    }
++    private void arrive(long sensorMs, long atMs) {
++        CaptureResult r = mock(CaptureResult.class);
++        when(r.get(CaptureResult.SENSOR_TIMESTAMP)).thenReturn(sensorMs * MS);
++        when(r.get(CaptureResult.SENSOR_EXPOSURE_TIME)).thenReturn(10 * MS);
++        when(r.get(CaptureResult.SENSOR_SENSITIVITY)).thenReturn(100);
++        arrived.put(sensorMs * MS, new M10RPreviewState1A.Observation(this, "0", "c", mock(CameraCharacteristics.class),
++                r, atMs * MS, 0, 0, true, true));
++    }
++    private M10RLatePair484.Match take(long nowMs) { return late.take(arrived::get, nowMs * MS); }
++
++    @Test public void aGridWaitsForItsOwnResult() {
++        late.add(grid(1000, 5000));
++        late.add(grid(1130, 5130));
++        assertNull(take(5200));
++        arrive(1033, 5300);
++        assertNull("another frame's result does not count", take(5300));
++        arrive(1000, 5400);
++        var m = take(5410);
++        assertEquals(1000 * MS, m.grid().sensorNs());
++        assertSame(arrived.get(1000 * MS), m.own());
++        assertNull(take(5410));
++        assertEquals(1, late.size());
++        assertEquals(400 * MS, late.note().lastWaitNs());
++        assertEquals(1, late.note().confirmed());
++    }
++
++    @Test public void aFrameWithoutAResultIsSkippedAndNeverReturnsLater() {
++        late.add(grid(1000, 5000));
++        late.add(grid(1130, 5130));
++        arrive(1130, 5500);
++        assertEquals(1130 * MS, take(5510).grid().sensorNs());
++        arrive(1000, 5520);
++        assertNull(take(5530));
++        assertEquals(1, late.note().unanswered());
++        late.add(grid(1100, 5540));
++        late.add(grid(1200, 5550));
++        late.add(grid(1190, 5560));
++        assertEquals("time never runs backwards in the queue", 2, late.size());
++    }
++
++    @Test public void waitingEndsAfterASecondAndTheQueueIsBounded() {
++        late.add(grid(1000, 5000));
++        arrive(1000, 6001);
++        assertNull(take(6001));
++        assertEquals(1, late.note().expired());
++        assertEquals(0, late.size());
++        for (int i = 0; i < M10RLatePair484.MAX_WAITING + 3; i++) late.add(grid(2000 + 100 * i, 7000 + 10 * i));
++        assertEquals(M10RLatePair484.MAX_WAITING, late.size());
++        assertEquals(4, late.note().expired());
++        assertNull("a clock that went backwards drops them", take(10));
++        assertEquals(0, late.size());
++    }
++
++    @Test public void compensationKeepsWaitingGridsAndAnyOtherChangeDropsThem() {
++        late.restarted(7);
++        late.add(grid(1000, 5000));
++        late.restarted(7);
++        assertEquals(1, late.size());
++        late.restarted(8);
++        assertEquals(0, late.size());
++    }
++
++    private CaptureResult part(long frame, boolean exposure, boolean colour) {
++        CaptureResult r = mock(CaptureResult.class);
++        when(r.getFrameNumber()).thenReturn(frame);
++        if (exposure) {
++            when(r.get(CaptureResult.SENSOR_EXPOSURE_TIME)).thenReturn(10 * MS);
++            when(r.get(CaptureResult.SENSOR_SENSITIVITY)).thenReturn(100);
++        }
++        if (colour) {
++            when(r.get(CaptureResult.COLOR_CORRECTION_GAINS)).thenReturn(mock(android.hardware.camera2.params.RggbChannelVector.class));
++            when(r.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)).thenReturn(mock(android.hardware.camera2.params.ColorSpaceTransform.class));
++            when(r.get(CaptureResult.TONEMAP_CURVE)).thenReturn(mock(android.hardware.camera2.params.TonemapCurve.class));
++        }
++        return r;
++    }
++
++    @Test public void theRecordSaysWhetherTheExposureCameBeforeTheCompleteResult() throws Exception {
++        M10RDelivery484.clear();
++        Object session = new Object();
++        for (int f = 8; f <= 24; f++) {
++            M10RDelivery484.started(session, f, f * 1000L, 0);
++            M10RDelivery484.drawn(f * 1000L, 40 * MS);
++            M10RDelivery484.result(session, part(f, true, false), false, 60 * MS);
++            M10RDelivery484.result(session, part(f, false, true), false, 90 * MS);
++            M10RDelivery484.result(session, part(f, true, true), true, 400 * MS);
++        }
++        var o = M10RDelivery484.json();
++        assertEquals("one frame in eight is followed", 3, o.getInt("framesMeasured"));
++        assertEquals(3, o.getInt("framesWithEarlyExposure"));
++        assertEquals(2, o.getDouble("partsPerFrame"), 0);
++        assertEquals(360, o.getJSONObject("resultAfterDrawMs").getDouble("median"), 1e-9);
++        assertEquals(20, o.getJSONObject("exposureAfterDrawMs").getDouble("median"), 1e-9);
++        assertEquals(50, o.getJSONObject("everythingToDecodeAfterDrawMs").getDouble("median"), 1e-9);
++        assertEquals(400, o.getJSONObject("resultAfterStartMs").getDouble("max"), 1e-9);
++    }
++
++    @Test public void aCameraThatSendsOnlyCompleteResultsIsRecordedAsThat() throws Exception {
++        M10RDelivery484.clear();
++        Object session = new Object();
++        M10RDelivery484.result(session, part(8, true, true), true, 5 * MS);
++        assertEquals(0, M10RDelivery484.json().getInt("framesMeasured"));
++        M10RDelivery484.started(session, 8, 8000, 0);
++        M10RDelivery484.result(session, part(8, true, true), true, 300 * MS);
++        M10RDelivery484.result(new Object(), part(8, true, true), true, 900 * MS);
++        var o = M10RDelivery484.json();
++        assertEquals(1, o.getInt("framesMeasured"));
++        assertEquals(0, o.getInt("framesWithEarlyExposure"));
++        assertEquals(300, o.getJSONObject("resultAfterStartMs").getDouble("median"), 1e-9);
++        assertFalse("it was never drawn", o.has("resultAfterDrawMs"));
++        M10RDelivery484.started(new Object(), 16, 1, 0);
++        assertEquals("another camera session starts again", 0, M10RDelivery484.json().getInt("framesMeasured"));
++    }
++}

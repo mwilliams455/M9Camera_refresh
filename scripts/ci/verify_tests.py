@@ -455,6 +455,9 @@ if __name__ == "__main__":
     # BACKLIGHT483: optional M10-R backlit exposure, and the M10-R exposure record.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RBacklight483Test.java").is_file():
         SUITES.update(M10RBacklight483Test=14, M10RBacklightViewfinder483Test=7)
+    # LATEPAIR484: the M10-R live meter at 50 MP.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLatePair484Test.java").is_file():
+        SUITES.update(M10RLatePair484Test=6, M10RFullResMeter484Test=10)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
