@@ -4,7 +4,11 @@
 > fixed version next to each photo. The phone-to-M10-R translation used one red number for every light; lamp
 > light needs a lower one than daylight. The selector's jumps in mixed light are averaged out. 4.82
 > (`patches/m10rwhitedaylight482/README.md`) gives daylight its own number, 1.55, and takes the middle answer
-> instead of the average, because 4.81 turned low sun yellow. Still open: how firm 1.55 is, and trying it on the phone. The rest of this note is the state before that.
+> instead of the average, because 4.81 turned low sun yellow. First phone
+> run, three photos: the phone's 25 answers equal the computer replay's and take under 0.1 s; window light comes
+> out less green (white box a\* -4.3 to -2.7); with a lamp and a window together (about 4,400 to 4,700 K) the fix
+> changes little or nothing, because the two reds blend to about the old number there. Still open: how firm 1.55
+> is, and phone pairs under lamps only and outdoors. The rest of this note is the state before that.
 
 No solution was coded after the first 4.80 photo. This note records what that photo showed, what is
 still unknown, and the investigation steps to run before any further build.
