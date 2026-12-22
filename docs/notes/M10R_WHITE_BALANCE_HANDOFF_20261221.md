@@ -2,8 +2,9 @@
 
 > **Update, 22 December 2026:** the cause was found and 4.81 (`patches/m10rwhitefix481/README.md`) saves a
 > fixed version next to each photo. The phone-to-M10-R translation used one red number for every light; lamp
-> light needs a lower one than daylight. The selector's jumps in mixed light are averaged out. Still open: the
-> daylight number, waiting for white paper photographed in daylight. The rest of this note is the state before that.
+> light needs a lower one than daylight. The selector's jumps in mixed light are averaged out. 4.82
+> (`patches/m10rwhitedaylight482/README.md`) gives daylight its own number, 1.55, and takes the middle answer
+> instead of the average, because 4.81 turned low sun yellow. Still open: how firm 1.55 is, and trying it on the phone. The rest of this note is the state before that.
 
 No solution was coded after the first 4.80 photo. This note records what that photo showed, what is
 still unknown, and the investigation steps to run before any further build.

@@ -1,5 +1,8 @@
 # M9Cam 4.81 · M10-R white balance fix, saved as a second JPEG
 
+> **Replaced by 4.82** (`patches/m10rwhitedaylight482/README.md`). In low sun this version's second JPEG turns
+> yellow, and its daylight number leaves daylight whites green. Its results under lamps stand.
+
 Based on 4.80. Version code 27494. A switch, off by default, saves a second JPEG of each M10-R Auto
 photo from the same RAW with only the white balance changed. The photo itself, its DNG and the live
 view are the same as 4.80 with the switch off or on.

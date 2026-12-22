@@ -608,6 +608,25 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'm10r/M10RLeica464;', b'M10R_LEICA464', b'selectAcrossIrAll464',
                        b'presetOnlyIrStates', b'replacedStatus', b'DAYLIGHT_GAP_CENTRE'):
             assert marker in dex, marker
+    if version == '4.82-m10r-white-daylight':
+        # WHITEFIX482: 4.81's comparison with the middle answer instead of the mean; the daylight number is in
+        # the lens table. Everything 4.81 kept stays.
+        for marker in (b'm10r/M10RWhiteFix481;', b'M10R_WHITEFIX482', b'middleTargetRedBlue', b'pref_m10r_white_fix481',
+                       b'B_WhiteFix', b'whiteFix481', b'sourceScaleDaylight481', b'pickKelvinRedBlue',
+                       b'capture/PhotoSaveService;', b'QUEUEKEEP479_FOREGROUND_SAVE', b'QUEUEMEM479_FREE_MEMORY_ADMISSION',
+                       b'queueMemory479', b'keepAlive479', b'M9Cam:photoSave',
+                       b'dngTagOnce478', b'DNGTAGONCE478_later_write_replaces',
+                       b'colourCores477', b'COLOURCORES477_rows16_claimed_tiled_rotated_writes',
+                       b'm9/render/M9GpuNoise476;', b'GPUNOISE476', b'pref_m9_gpu_noise_test476', b'gpuNoise476',
+                       b'm9/preview/M9LatePair475;', b'M9LATEPAIR475', b'M9YELLOWFIXED474', b'M9SETTINGSFIXED474',
+                       b'M9YELLOWLIFT472', b'M9BACKLIGHT470', b'CRASHCAPTURE473',
+                       b'm10r/M10RLeica464;', b'M10R_LEICA464', b'M10R_MIXEDLIGHT458'):
+            assert marker in dex, marker
+        for gone in (b'pref_m9_compare_yellow_468', b'pref_m9_backlight_469', b'pref_m9_plain_meter_471',
+                     b'pref_m9_compare_lamp_467', b'pref_m9_lamp_warmth_467', b'A_Current', b'B_YellowFix',
+                     b'pref_m10r_white_test480', b'M10R_WHITETEST480', b'B_PhoneTint', b'C_LampNeutral',
+                     b'M10R_WHITEFIX481', b'meanTargetRedBlue'):
+            assert gone not in dex, gone
     if version == '4.81-m10r-white-fix':
         # WHITEFIX481: the M10-R white balance fix comparison (switch on the M10-R screen), its B JPEG name
         # and the plan record replace 4.80's test; 4.79's queue keep-alive and everything it kept stay.
