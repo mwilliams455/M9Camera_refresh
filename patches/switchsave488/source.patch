@@ -1,0 +1,906 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 4efd8c8dc88d8ed97db88d7cbca0838df532a54d..9792161368fa825e9724c7ed72dc6f52907b7fd6 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27500
++        versionCode 27501
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.87-quick-preview'
++        versionName '4.88-switch-while-saving'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.87_QuickPreview-${variant.name}.apk"
++            outputFileName = "M9Cam_4.88_SwitchWhileSaving-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/cpp/m9noisecancel1b.cpp b/app/src/main/cpp/m9noisecancel1b.cpp
+index c45a3aff2781a815c6bc5f927efa5a3498089cb3..c08f9f156cb2321a664f58764107d05b1a2b9820 100644
+--- a/app/src/main/cpp/m9noisecancel1b.cpp
++++ b/app/src/main/cpp/m9noisecancel1b.cpp
+@@ -3,8 +3,8 @@
+ // Pixel math, confidence gates, Camera2 noise authority and green-channel policy
+ // are frozen. Disjoint output row bands use preloaded boundary rows so no worker
+ // can observe a neighbour worker's already-filtered output.
+-// NOISESTEP486: the shading gain is prepared once per row and the median has no sort. Every
+-// output sample and statistic is unchanged.
++// NOISESTEP486: the shading gain is prepared once per row and the median has no sort. NOISEVECTOR488:
++// pixels are filtered in short runs without branches. Every output sample and statistic is unchanged.
+ #include <algorithm>
+ #include <atomic>
+ #include <chrono>
+@@ -13,17 +13,11 @@
+ #include <cstring>
+ #include <thread>
+ #include <vector>
+-
+-static inline double nc1b_unit(double x){return std::clamp(x,0.0,1.0);}
+-static inline double nc1b_smoothstep(double x){x=nc1b_unit(x);return x*x*(3.0-2.0*x);}
+-// NOISEMEDIAN486: the middle of five from minimums and maximums only, without a sort.
+-static inline int nc1b_median5(int a,int b,int c,int d,int e){
+-    const int low=std::max(std::min(a,b),std::min(c,d)),high=std::min(std::max(a,b),std::max(c,d));
+-    return std::max(std::min(low,high),std::min(std::max(low,high),e));
+-}
+-static inline double nc1b_level(double signal,double a,double b){
+-    return std::sqrt(std::max(0.0,a*nc1b_unit(signal)+b))*65535.0;
+-}
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#elif defined(__SSE2__)
++#include <emmintrin.h>
++#endif
+ 
+ // NOISEGAIN486: the shading gain's column terms depend on x only and its row terms on y only, so each
+ // is worked out once. The remaining arithmetic is the scalar reference's, in the same order.
+@@ -41,74 +35,183 @@ struct Nc1bAccum {
+     uint64_t changed=0,changedR=0,changedB=0,considered=0,censored=0;
+     double blendSum=0.0,maxCorrection=0.0,sigmaSum=0.0;
+ };
++// NOISEVECTOR488: the scalar reference's arithmetic over short runs of pixels, one operation at a time, so
++// the compiler can do several pixels at once and noise no longer costs mispredicted branches. A pixel the
++// reference leaves alone goes through the same steps with zero confidence and comes out unchanged.
++constexpr int kNc1bRun = 256;
++struct Nc1bRun {
++    alignas(64) int32_t green[3][kNc1bRun+2], red[3][kNc1bRun+2], blue[3][kNc1bRun+2]; // red, blue: minus green
++    alignas(64) int32_t grad[kNc1bRun], usable[kNc1bRun], median[kNc1bRun], spread[kNc1bRun], moved[2][kNc1bRun];
++    alignas(64) double sg[kNc1bRun], sr[kNc1bRun], sb[kNc1bRun], quiet[kNc1bRun];
++    alignas(64) double value[2][kNc1bRun], blend[2][kNc1bRun];
++};
++
+ struct Nc1bRows {
+     std::vector<uint16_t> prev, cur;
+     std::vector<double> gains;
+-    explicit Nc1bRows(size_t n, bool worker=false) : prev(n), cur(n), gains(worker ? n : 0) {}
++    std::vector<Nc1bRun> run;
++    explicit Nc1bRows(size_t n, bool worker=false) : prev(n), cur(n), gains(worker ? n : 0), run(worker ? 1 : 0) {}
+ };
+ 
+-static inline void nc1b_process_row(const uint16_t* prev,const uint16_t* cur,
+-        const uint16_t* next,uint16_t* out,int w,int h,int y,
+-        const double* gains,int mw,int mh,double scale,
+-        const double* profile,const Nc1bColumns& columns,double* rowGains,Nc1bAccum& a){
++/** IEEE square roots, so each lane equals std::sqrt. */
++static inline void nc1b_sqrt(double* v,int n){
++    int i=0;
++#if defined(__aarch64__)
++    for(;i+1<n;i+=2)vst1q_f64(v+i,vsqrtq_f64(vld1q_f64(v+i)));
++#elif defined(__SSE2__)
++    for(;i+1<n;i+=2)_mm_storeu_pd(v+i,_mm_sqrt_pd(_mm_loadu_pd(v+i)));
++#endif
++    for(;i<n;i++)v[i]=std::sqrt(v[i]);
++}
++static inline int32_t nc1b_distance(int32_t a,int32_t b){return a>b?a-b:b-a;}
++
++/** One colour difference: its new value where the reference would move it, its old value elsewhere. */
++static inline void nc1b_filter_run(const int32_t (*c)[kNc1bRun+2],const double* sigma,int n,Nc1bRun& t,
++        double* __restrict value,double* __restrict blend){
++    const int32_t *up=c[0]+1,*mid=c[1]+1,*down=c[2]+1,*left=c[1],*right=c[1]+2;
++    int32_t* __restrict median=t.median;int32_t* __restrict spread=t.spread;
++    // The middle of five from minimums and maximums only (NOISEMEDIAN486).
++    for(int i=0;i<n;i++){
++        const int32_t lo1=std::min(mid[i],up[i]),hi1=std::max(mid[i],up[i]);
++        const int32_t lo2=std::min(down[i],left[i]),hi2=std::max(down[i],left[i]);
++        const int32_t low=std::max(lo1,lo2),high=std::min(hi1,hi2);
++        median[i]=std::max(std::min(low,high),std::min(std::max(low,high),right[i]));
++    }
++    for(int i=0;i<n;i++){
++        const int32_t m=median[i];
++        spread[i]=std::max(std::max(nc1b_distance(up[i],m),nc1b_distance(down[i],m)),
++                std::max(nc1b_distance(left[i],m),nc1b_distance(right[i],m)));
++    }
++    const double* quiet=t.quiet;
++    for(int i=0;i<n;i++){
++        const double base=mid[i],delta=median[i]-mid[i];
++        const double confidence=quiet[i]*(1.0-std::fabs(delta)/(3.0*sigma[i]+24.0));
++        double x=(confidence-.65)/.25;
++        x=x<1.0?x:1.0;
++        const double part=.50*(x*x*(3.0-2.0*x));
++        const double kept=confidence>.65?part:0.0;
++        blend[i]=double(spread[i])>6.0*sigma[i]+64.0?0.0:kept;
++        value[i]=base+blend[i]*delta;
++    }
++}
++
++/** Rounds like std::llround, writes the channel and counts what changed. */
++static inline void nc1b_store_run(const double* value,const int32_t* green,const int32_t* chroma,int n,
++        uint16_t* out,int32_t* __restrict moved,uint64_t& changed,int32_t& largest){
++    for(int i=0;i<n;i++){
++        const int32_t whole=int32_t(value[i]);
++        const double part=value[i]-double(whole);
++        const int32_t rounded=whole+(part>=.5?1:0)-(part<=-.5?1:0);
++        moved[i]=std::min(std::max(green[i]+rounded,0),65535);
++    }
++    int32_t count=0,most=largest;
++    for(int i=0;i<n;i++){
++        const int32_t by=nc1b_distance(moved[i],green[i]+chroma[i]);
++        count+=by!=0?1:0;most=std::max(most,by);
++    }
++    changed+=uint64_t(count);largest=most;
++    if(count)for(int i=0;i<n;i++)out[3*i]=uint16_t(moved[i]);
++}
++
++/** One row of shading gains over the scale, as planes: red, the mean of the two greens, blue. */
++static inline void nc1b_row_gains(int w,int h,int y,const double* gains,int mw,int mh,double scale,
++        const Nc1bColumns& columns,double* rowGains){
+     const double gy=(h>1)?y*((mh-1.0)/(h-1.0)):0.0;
+     const int y0=int(std::floor(gy)),y1=std::min(mh-1,y0+1);
+     const double fy=gy-y0,divisor=std::max(scale,1e-12);
+     const double* top=gains+size_t(y0)*mw*4;const double* bottom=gains+size_t(y1)*mw*4;
+-    for(int x=1;x<w-1;x++){
+-        const int l=columns.x0[x]*4,u=columns.x1[x]*4;const double fx=columns.fx[x];double v[4];
+-        for(int p=0;p<4;p++){
+-            const double ga=top[l+p]+fx*(top[u+p]-top[l+p]);
+-            const double gb=bottom[l+p]+fx*(bottom[u+p]-bottom[l+p]);
+-            v[p]=ga+fy*(gb-ga);
++    const double* fx=columns.fx.data();
++    double* __restrict red=rowGains;double* __restrict green=rowGains+w;double* __restrict blue=rowGains+2*size_t(w);
++    // Between two columns of the shading map only the fraction changes.
++    for(int x=1;x<w-1;){
++        const int l=columns.x0[x]*4,u=columns.x1[x]*4;
++        int end=x+1;while(end<w-1&&columns.x0[end]*4==l)end++;
++        const double t0=top[l],t1=top[l+1],t2=top[l+2],t3=top[l+3];
++        const double b0=bottom[l],b1=bottom[l+1],b2=bottom[l+2],b3=bottom[l+3];
++        const double dt0=top[u]-t0,dt1=top[u+1]-t1,dt2=top[u+2]-t2,dt3=top[u+3]-t3;
++        const double db0=bottom[u]-b0,db1=bottom[u+1]-b1,db2=bottom[u+2]-b2,db3=bottom[u+3]-b3;
++        for(int i=x;i<end;i++){
++            const double f=fx[i];
++            const double p0=t0+f*dt0,q0=b0+f*db0,p3=t3+f*dt3,q3=b3+f*db3;
++            red[i]=(p0+fy*(q0-p0))/divisor;blue[i]=(p3+fy*(q3-p3))/divisor;
++        }
++        for(int i=x;i<end;i++){
++            const double f=fx[i];
++            const double p1=t1+f*dt1,q1=b1+f*db1,p2=t2+f*dt2,q2=b2+f*db2;
++            green[i]=.5*((p1+fy*(q1-p1))+(p2+fy*(q2-p2)))/divisor;
+         }
+-        rowGains[3*x]=v[0]/divisor;rowGains[3*x+1]=.5*(v[1]+v[2])/divisor;rowGains[3*x+2]=v[3]/divisor;
++        x=end;
+     }
+-    auto chroma=[&](const uint16_t* row,int x,int ch){return int(row[3*x+ch])-int(row[3*x+1]);};
+-    for(int x=1;x<w-1;x++){
+-        const int r=cur[3*x],g=cur[3*x+1],b=cur[3*x+2];
+-        if(r<=8||g<=8||b<=8||r>=65527||g>=65527||b>=65527){a.censored++;continue;}
+-        const int gu=prev[3*x+1],gd=next[3*x+1],gl=cur[3*(x-1)+1],gr=cur[3*(x+1)+1];
+-        const int grad=std::max({std::abs(g-gu),std::abs(g-gd),std::abs(g-gl),std::abs(g-gr)});
+-        const double sg=nc1b_level(g/65535.0,profile[2],profile[3])*rowGains[3*x+1];
+-        const double sr=nc1b_level(r/65535.0,profile[0],profile[1])*rowGains[3*x];
+-        const double sb=nc1b_level(b/65535.0,profile[4],profile[5])*rowGains[3*x+2];
+-        const double scr=std::sqrt(sr*sr+sg*sg),scb=std::sqrt(sb*sb+sg*sg);
+-        a.sigmaSum+=.5*(scr+scb);a.considered++;
+-        const double quiet=nc1b_unit(1.0-grad/std::max(3.0*sg+24.0,1.0));
+-        if(quiet<=.65)continue;
++}
+ 
+-        const int cr0=r-g, cb0=b-g;
+-        const int crMed=nc1b_median5(cr0,chroma(prev,x,0),chroma(next,x,0),
+-                chroma(cur,x-1,0),chroma(cur,x+1,0));
+-        const int cbMed=nc1b_median5(cb0,chroma(prev,x,2),chroma(next,x,2),
+-                chroma(cur,x-1,2),chroma(cur,x+1,2));
+-        const int crSpread=std::max({std::abs(chroma(prev,x,0)-crMed),std::abs(chroma(next,x,0)-crMed),
+-                std::abs(chroma(cur,x-1,0)-crMed),std::abs(chroma(cur,x+1,0)-crMed)});
+-        const int cbSpread=std::max({std::abs(chroma(prev,x,2)-cbMed),std::abs(chroma(next,x,2)-cbMed),
+-                std::abs(chroma(cur,x-1,2)-cbMed),std::abs(chroma(cur,x+1,2)-cbMed)});
++static inline void nc1b_process_row(const uint16_t* prev,const uint16_t* cur,const uint16_t* next,
++        uint16_t* out,int w,const double* profile,const double* rows,Nc1bRun& t,Nc1bAccum& a){
++    const uint16_t* source[3]={prev,cur,next};
++    int32_t largest=int32_t(a.maxCorrection);
++    for(int x=1;x<w-1;x+=kNc1bRun){
++        const int n=std::min(kNc1bRun,w-1-x);
++        for(int k=0;k<3;k++){
++            const uint16_t* p=source[k]+3*size_t(x-1);
++            int32_t* __restrict g=t.green[k];int32_t* __restrict r=t.red[k];int32_t* __restrict b=t.blue[k];
++            for(int i=0;i<n+2;i++){
++                const int32_t v=p[3*i+1];
++                g[i]=v;r[i]=int32_t(p[3*i])-v;b[i]=int32_t(p[3*i+2])-v;
++            }
++        }
++        const int32_t *g=t.green[1]+1,*cr=t.red[1]+1,*cb=t.blue[1]+1;
++        const int32_t *gu=t.green[0]+1,*gd=t.green[2]+1,*gl=t.green[1],*gn=t.green[1]+2;
++        int32_t censored=0;
++        for(int i=0;i<n;i++){
++            const int32_t r=g[i]+cr[i],b=g[i]+cb[i];
++            const int32_t low=std::min(std::min(r,g[i]),b),high=std::max(std::max(r,g[i]),b);
++            t.usable[i]=(low>8?1:0)&(high<65527?1:0);
++            censored+=1-t.usable[i];
++        }
++        a.censored+=uint64_t(censored);
++        if(censored==n)continue;
++        a.considered+=uint64_t(n-censored);
++        // An unusable pixel gets a step no noise explains, so its confidence is zero.
++        for(int i=0;i<n;i++){
++            const int32_t step=std::max(std::max(nc1b_distance(g[i],gu[i]),nc1b_distance(g[i],gd[i])),
++                    std::max(nc1b_distance(g[i],gl[i]),nc1b_distance(g[i],gn[i])));
++            t.grad[i]=t.usable[i]!=0?step:0x40000000;
++        }
++        // The profile is never negative and usable signals are inside 0 to 1, so the reference's limits do nothing.
++        for(int i=0;i<n;i++)t.sg[i]=profile[2]*(double(g[i])/65535.0)+profile[3];
++        for(int i=0;i<n;i++)t.sr[i]=profile[0]*(double(g[i]+cr[i])/65535.0)+profile[1];
++        for(int i=0;i<n;i++)t.sb[i]=profile[4]*(double(g[i]+cb[i])/65535.0)+profile[5];
++        nc1b_sqrt(t.sg,n);nc1b_sqrt(t.sr,n);nc1b_sqrt(t.sb,n);
++        const double *rr=rows+x,*rg=rows+w+x,*rb=rows+2*size_t(w)+x;
++        for(int i=0;i<n;i++)t.sg[i]=t.sg[i]*65535.0*rg[i];
++        for(int i=0;i<n;i++){
++            const double still=1.0-double(t.grad[i])/(3.0*t.sg[i]+24.0);
++            t.quiet[i]=still>.65?still:0.0;
++        }
++        for(int i=0;i<n;i++){
++            const double g2=t.sg[i]*t.sg[i],r0=t.sr[i]*65535.0*rr[i],b0=t.sb[i]*65535.0*rb[i];
++            t.sr[i]=r0*r0+g2;t.sb[i]=b0*b0+g2;
++        }
++        nc1b_sqrt(t.sr,n);nc1b_sqrt(t.sb,n);
++        double sigmas=a.sigmaSum;
++        for(int i=0;i<n;i++)sigmas+=t.usable[i]!=0?.5*(t.sr[i]+t.sb[i]):0.0;
++        a.sigmaSum=sigmas;
+ 
+-        auto filter=[&](int ch,int base,int med,int spread,double sigma,uint64_t& channelChanged){
+-            if(spread>6.0*sigma+64.0)return;
+-            const int delta=med-base;
+-            if(delta==0)return;
+-            const double residual=nc1b_unit(1.0-std::abs(delta)/std::max(3.0*sigma+24.0,1.0));
+-            const double confidence=quiet*residual;
+-            if(confidence<=.65)return;
+-            const double gate=nc1b_smoothstep((confidence-.65)/.25);
+-            const double blend=.50*gate;
+-            if(blend<=0)return;
+-            const int moved=int(std::llround(base+blend*delta));
+-            const int nv=std::clamp(g+moved,0,65535);
+-            const int old=cur[3*x+ch];
+-            if(nv!=old){
+-                out[3*x+ch]=uint16_t(nv);a.changed++;channelChanged++;
+-                a.maxCorrection=std::max(a.maxCorrection,double(std::abs(nv-old)));a.blendSum+=blend;
++        nc1b_filter_run(t.red,t.sr,n,t,t.value[0],t.blend[0]);
++        nc1b_filter_run(t.blue,t.sb,n,t,t.value[1],t.blend[1]);
++        uint64_t red=0,blue=0;
++        nc1b_store_run(t.value[0],g,cr,n,out+3*size_t(x),t.moved[0],red,largest);
++        nc1b_store_run(t.value[1],g,cb,n,out+3*size_t(x)+2,t.moved[1],blue,largest);
++        if(red+blue){
++            double blends=a.blendSum;
++            for(int i=0;i<n;i++){
++                blends+=t.moved[0][i]!=g[i]+cr[i]?t.blend[0][i]:0.0;
++                blends+=t.moved[1][i]!=g[i]+cb[i]?t.blend[1][i]:0.0;
+             }
+-        };
+-        filter(0,cr0,crMed,crSpread,scr,a.changedR);
+-        filter(2,cb0,cbMed,cbSpread,scb,a.changedB);
++            a.blendSum=blends;
++        }
++        a.changedR+=red;a.changedB+=blue;a.changed+=red+blue;
+     }
++    a.maxCorrection=largest;
+ }
+ 
+ static bool nc1b_validate(uint16_t* rgb,int w,int h,const double* profile,
+@@ -163,8 +266,9 @@ static int nc1b_run(uint16_t* rgb, int w, int h, const double* profile, const do
+                 std::memcpy(rows.cur.data(), out, rowBytes);
+                 const auto* next = y + 1 == end ? after : out + rowSamples;
+                 // out still holds the original row. The filter writes just the changed channels.
+-                nc1b_process_row(rows.prev.data(), rows.cur.data(), next, out, w, h, y,
+-                        gains, mw, mh, scale, profile, columns, rows.gains.data(), acc[band]);
++                nc1b_row_gains(w, h, y, gains, mw, mh, scale, columns, rows.gains.data());
++                nc1b_process_row(rows.prev.data(), rows.cur.data(), next, out, w, profile,
++                        rows.gains.data(), rows.run[0], acc[band]);
+                 rows.prev.swap(rows.cur);
+             }
+         }
+@@ -220,6 +324,8 @@ extern "C" int m9_noisecancel1b_apply(uint16_t* rgb, int w, int h, const double*
+ 
+ #ifdef M9NOISEPERF1A_HOST
+ // Frozen 1.86 scalar implementation for exact output parity testing only.
++static inline double nc1b_unit(double x){return std::clamp(x,0.0,1.0);}
++static inline double nc1b_smoothstep(double x){x=nc1b_unit(x);return x*x*(3.0-2.0*x);}
+ static inline int nc1b_median5_reference(int a,int b,int c,int d,int e){
+     int v[5]={a,b,c,d,e};
+     for(int i=1;i<5;i++){int x=v[i],j=i-1;while(j>=0&&v[j]>x){v[j+1]=v[j];j--;}v[j+1]=x;}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/app/PhotonCamera.java b/app/src/main/java/com/particlesdevs/photoncamera/app/PhotonCamera.java
+index 796e1be6f706cb7de07b28527891731f8b4950f1..34be0981e54d57b89db3271f0c11bf3c19a009de 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/app/PhotonCamera.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/app/PhotonCamera.java
+@@ -148,11 +148,27 @@ public class PhotonCamera extends Application {
+         return sPhotonCamera.mAssetLoader;
+     }
+ 
++    /** SWITCHSAVE488: settings can be changed while photos are saving. Ending the app then would lose them. */
++    static boolean restartMustWait() {
++        return com.particlesdevs.photoncamera.m9.M9SaveStatus.INSTANCE.snapshot().pending > 0
++                || com.particlesdevs.photoncamera.m9.QuickPreview487.INSTANCE.processing()
++                || (sPhotonCamera != null && sPhotonCamera.mCaptureController != null
++                        && sPhotonCamera.mCaptureController.isStillCaptureActive());
++    }
++
++    private static boolean restartWaiting;
++
+     public static void restartWithDelay(Context context, long delayMs) {
+         getMainHandler().postDelayed(() -> restartApp(context), delayMs);
+     }
+ 
+     public static void restartApp(Context context) {
++        if (restartMustWait()) {
++            if (!restartWaiting) showToast(context.getString(com.particlesdevs.photoncamera.R.string.m9_restart_after_saving));
++            restartWaiting = true;
++            restartWithDelay(context.getApplicationContext(), 500);
++            return;
++        }
+         Intent intent = new Intent(context, SplashActivity.class);
+         intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK);
+         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 1e2c3413d2f0a3f6e24bed4286f3829d7912c8ab..f832f9ab6f307b432aa4d1258d56b7977d31f675 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -5073,6 +5073,12 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     private volatile int configuredSessionGeneration = -1;
+     private volatile int configuredOpenToken = -1;
+     private volatile StillCaptureAttempt activeStillCapture;
++
++    /**
++     * SWITCHSAVE488: from the shutter until this photograph's RAW and settings are with the save queue.
++     * Closing the camera or changing the renderer before then would lose or change the photograph.
++     */
++    public boolean isStillCaptureActive() { return activeStillCapture != null || m10Drive != null; }
+     private volatile boolean captureRecoveryPending;
+     private final Object rawCaptureLock = new Object();
+ 
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/RenderTurn488.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/RenderTurn488.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..84ed5519826ad2c426270f5a474a2d7264c7f2cb
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/RenderTurn488.java
+@@ -0,0 +1,34 @@
++package com.particlesdevs.photoncamera.capture;
++
++import java.util.concurrent.BlockingQueue;
++import java.util.concurrent.ThreadFactory;
++import java.util.concurrent.ThreadPoolExecutor;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.locks.ReentrantLock;
++
++/**
++ * SWITCHSAVE488: a render queue whose photographs take turns with every other one's.
++ *
++ * <p>M9 and M10-R share a queue and Monochrom has its own. The camera can be changed while photographs
++ * are saving, so both can hold work. One 50 MP render needs about 1 GB and every core, so only one
++ * runs at a time, in the order they ask.
++ */
++public final class RenderTurn488 extends ThreadPoolExecutor {
++    public static final String REVISION = "SWITCHSAVE488";
++    private static final ReentrantLock TURN = new ReentrantLock(true);
++
++    public RenderTurn488(BlockingQueue<Runnable> waiting, ThreadFactory threads) {
++        super(1, 1, 0L, TimeUnit.MILLISECONDS, waiting, threads);
++    }
++
++    @Override protected void beforeExecute(Thread thread, Runnable photograph) {
++        super.beforeExecute(thread, photograph);
++        TURN.lock();
++    }
++
++    /** Runs on the same thread, also when the render failed. */
++    @Override protected void afterExecute(Runnable photograph, Throwable failure) {
++        TURN.unlock();
++        super.afterExecute(photograph, failure);
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/QuickPreview487.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/QuickPreview487.java
+index 825014112b1846b96bf2ddc20fe33c5eb3c65ab0..cf0e7eab5dc377070862c83886b626d74522a034 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/QuickPreview487.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/QuickPreview487.java
+@@ -1,6 +1,7 @@
+ package com.particlesdevs.photoncamera.m9;
+ 
+ import android.graphics.Bitmap;
++import android.net.Uri;
+ import android.os.SystemClock;
+ import java.nio.file.Path;
+ import java.util.ArrayDeque;
+@@ -31,6 +32,8 @@ public final class QuickPreview487 {
+         void started(long shot);
+         /** A shot with a picture ended without a saved photograph taking its place. */
+         void dropped();
++        /** This shot's photograph is in the gallery. Null when its location is unknown. */
++        void saved(long shot, Uri photograph);
+     }
+ 
+     public static final class Picture {
+@@ -122,6 +125,22 @@ public final class QuickPreview487 {
+         return shot.id;
+     }
+ 
++    /**
++     * SWITCHSAVE488: after a camera change the photograph finishes for a screen that is gone, so
++     * whichever screen is showing now is told.
++     */
++    public void tellSaved(long shot, Uri photograph) {
++        Listener current = listener;
++        if (shot != 0 && current != null) current.saved(shot, photograph);
++    }
++
++    /** Whether any photograph is between its exposure and its first saved file. */
++    public synchronized boolean processing() {
++        long now = SystemClock.elapsedRealtimeNanos();
++        for (Shot shot : shots) if (shot.stem != null || now - shot.startedNs <= UNNAMED_NS) return true;
++        return false;
++    }
++
+     /** Every output of this photograph has ended, saved or not. */
+     public void ended(Path path) {
+         boolean shown;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
+index c82a20e4048eb24b430a0421185c26da6120b632..99e981da86baeba628b9e8ba6d6910695f17c6f9 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
+@@ -86,8 +86,7 @@ public final class M9PrimaryRenderQueue {
+         return t;
+     };
+ 
+-    private static final ThreadPoolExecutor EXECUTOR = new ThreadPoolExecutor(
+-            1, 1, 0L, TimeUnit.MILLISECONDS,
++    private static final ThreadPoolExecutor EXECUTOR = new com.particlesdevs.photoncamera.capture.RenderTurn488(
+             new ArrayBlockingQueue<>(MAX_PENDING), THREAD_FACTORY);
+ 
+     private static final ThreadFactory DNG_THREAD_FACTORY = runnable -> {
+@@ -121,7 +120,9 @@ public final class M9PrimaryRenderQueue {
+         final long inFlight = IN_FLIGHT_COUNT.get();
+         // LARGERAW381 minimum (3 below 16.8 MP, 2 for a 50 MP stream), then QUEUEMEM479:
+         // more while Android reports the free memory for another RAW and a render's working set.
+-        final boolean accepted = com.particlesdevs.photoncamera.capture.RawCaptureBudget.mayAdmit(inFlight);
++        // SWITCHSAVE488: Monochrom photographs taken before a camera change still hold memory.
++        final boolean accepted = com.particlesdevs.photoncamera.capture.RawCaptureBudget.mayAdmit(inFlight
++                + com.particlesdevs.photoncamera.monochrom.render.MonoSaveQueue.inFlightCount());
+         if (!accepted) {
+             final long rejected = ADMISSION_REJECT_COUNT.incrementAndGet();
+             Log.d(TAG, "PRIMARY2.4 QUEUE1B shutter admission rejected before RAW capture; "
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoSaveQueue.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoSaveQueue.java
+index f16a7e28e27ddc0c235b6bebbe466bde01d3d3d0..712783af7f3abba42d147a988bfa32f7a4e9585a 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoSaveQueue.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoSaveQueue.java
+@@ -20,7 +20,7 @@ import org.json.JSONObject;
+ /** Bounded RAW rendering followed by bounded, pixel-free final-save completion. */
+ public final class MonoSaveQueue {
+     private static final AtomicInteger pending=new AtomicInteger();
+-    private static final ThreadPoolExecutor worker=new ThreadPoolExecutor(1,1,0,TimeUnit.SECONDS,
++    private static final ThreadPoolExecutor worker=new com.particlesdevs.photoncamera.capture.RenderTurn488(
+             new ArrayBlockingQueue<>(com.particlesdevs.photoncamera.capture.RawCaptureBudget.QUEUE_CAPACITY),
+             r->{Thread t=new Thread(r,"MonochromSave");t.setDaemon(true);return t;});
+     private static final ThreadPoolExecutor completionWorker=new ThreadPoolExecutor(1,1,0,TimeUnit.SECONDS,
+@@ -30,9 +30,13 @@ public final class MonoSaveQueue {
+     // LARGERAW381 minimum (3 below 16.8 MP, 2 for a 50 MP stream), then QUEUEMEM479:
+     // more while Android reports the free memory for another RAW and a render's working set.
+     public static boolean preflightCaptureAdmission(){
+-        return com.particlesdevs.photoncamera.capture.RawCaptureBudget.mayAdmit(pending.get())
++        // SWITCHSAVE488: M9 and M10-R photographs taken before a camera change still hold memory.
++        return com.particlesdevs.photoncamera.capture.RawCaptureBudget.mayAdmit(pending.get()
++                +com.particlesdevs.photoncamera.m9.render.M9PrimaryRenderQueue.inFlightCount())
+                 && MonoDngExport1A.canAdmitCapture1B();
+     }
++    /** Photographs admitted and not yet rendered. */
++    public static int inFlightCount(){return pending.get();}
+     public static boolean enqueue(Path path,ImageFrame frame,CameraCharacteristics chars,CaptureResult result,
+             CaptureRequest request,int rotation,long ownershipMs,long metadataMs,ProcessingEventsListener events) {
+         final long enqueued=System.nanoTime();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
+index 104e30e16a747c5fe32331f362eb76f20531e5f1..d29e655e3d978ca3fadfd1257b070b1b69079dea 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
+@@ -2285,8 +2285,7 @@ public class CameraFragment extends Fragment {
+ //                    showSnackBar("ImageSaved: " + savedFilePath.toString());
+                 }
+                 cameraFragmentViewModel.updateGalleryThumb(imageUri);
+-                QuickPreviewController487 quick = quickPreview487;
+-                if (quick != null) quick.finished(shot487, imageUri);
++                com.particlesdevs.photoncamera.m9.QuickPreview487.INSTANCE.tellSaved(shot487, imageUri);
+             } else {
+                 logE("ImageSavingError");
+                 showSnackBar("ImageSavingError");
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayController.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayController.java
+index aed23b911715557267c9cddd5233d22d8ff84dc2..d17221ce35c3395fbfeb7de40390d5f051a8b8cc 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayController.java
+@@ -29,7 +29,6 @@ import com.particlesdevs.photoncamera.api.CameraMode;
+ import com.particlesdevs.photoncamera.app.PhotonCamera;
+ import com.particlesdevs.photoncamera.capture.CaptureController;
+ import com.particlesdevs.photoncamera.capture.StillRawResolution;
+-import com.particlesdevs.photoncamera.m9.M9SaveStatus;
+ import com.particlesdevs.photoncamera.monochrom.MonoImageProfiles;
+ import com.particlesdevs.photoncamera.settings.PreferenceKeys;
+ import com.particlesdevs.photoncamera.ui.camera.views.M9LinearManualView;
+@@ -213,11 +212,10 @@ final class M9OverlayController implements AutoCloseable {
+         if (c != null && c.rawResolution() != null && c.rawResolution().phase() == StillRawResolution.Phase.OPENING)
+             return false;
+         return M9OverlayPolicy.controlsAvailable(c != null && source[0].hasOnClickListeners(),
+-                burstLocked, CaptureController.isProcessing,
++                burstLocked || (c != null && c.isStillCaptureActive()), CaptureController.isProcessing,
+                 fragment.cameraFragmentBinding.layoutBottombar.bottomButtons.shutterButton.isHovered(),
+                 c != null && c.isM9BracketActive(),
+-                c != null && (c.mIsRecordingVideo || c.onUnlimited),
+-                M9SaveStatus.INSTANCE.snapshot().pending);
++                c != null && (c.mIsRecordingVideo || c.onUnlimited));
+     }
+ 
+     private boolean allowAction() {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayPolicy.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayPolicy.java
+index 575242cac236a0e8af1335b9e78435b89c4277a3..5281668882fb2a944927ef2be57e7771292e875d 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayPolicy.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayPolicy.java
+@@ -10,11 +10,13 @@ final class M9OverlayPolicy {
+         return motion ? CameraMode.MOTION : CameraMode.PHOTO;
+     }
+ 
++    /**
++     * SWITCHSAVE488: photographs still being processed do not count. Their settings and camera were
++     * fixed at the shutter (ProfileCapture), so nothing chosen now can change them.
++     */
+     static boolean controlsAvailable(boolean ready, boolean burst, boolean processing,
+-                                     boolean countdown, boolean bracket, boolean recording,
+-                                     int pendingSaves) {
+-        return ready && !burst && !processing && !countdown && !bracket && !recording
+-                && pendingSaves == 0;
++                                     boolean countdown, boolean bracket, boolean recording) {
++        return ready && !burst && !processing && !countdown && !bracket && !recording;
+     }
+ 
+     static boolean rendererAvailable(int index) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/QuickPreviewController487.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/QuickPreviewController487.java
+index 8dda86cf9a144535e926b5ba6ce1b2797fc2b23f..af92bd5b575016550166475fcd5faee0dd329f3f 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/QuickPreviewController487.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/QuickPreviewController487.java
+@@ -156,8 +156,7 @@ final class QuickPreviewController487 implements QuickPreview487.Listener {
+     }
+ 
+     /** Any thread: the photograph of {@code shot} is saved. An open quick preview turns into it. */
+-    void finished(long shot, @Nullable Uri photograph) {
+-        if (shot == 0) return;
++    @Override public void saved(long shot, @Nullable Uri photograph) {
+         main.post(() -> {
+             if (dialog == null || dialogShot != shot) return;
+             if (photograph == null) { close(); return; }
+diff --git a/app/src/main/res/values/m9_overlay.xml b/app/src/main/res/values/m9_overlay.xml
+index 941cd9c083b303984c7746731a38fa2622a5152d..ef73f6a6edb9c7168ed920332070e651688aa225 100644
+--- a/app/src/main/res/values/m9_overlay.xml
++++ b/app/src/main/res/values/m9_overlay.xml
+@@ -7,7 +7,8 @@
+     <string name="m9_overlay_render_button">M9</string><string name="m9_overlay_active_render">M9 Colour</string>
+     <string name="m9_overlay_unavailable">Not installed</string>
+     <string name="m9_overlay_future_info">This UI test uses the accepted M9 renderer. Monochrom, M10-R and M11 will be added separately.</string>
+-    <string name="m9_overlay_busy">Finish the current capture or save first.</string>
++    <string name="m9_restart_after_saving">M9Cam will restart when your photos have finished saving.</string>
++    <string name="m9_overlay_busy">Finish the current capture first.</string>
+     <string name="m9_overlay_quick_controls">Shooting controls</string>
+     <string name="m9_overlay_all_settings">All settings</string>
+     <string name="m9_overlay_more_modes">Other capture modes</string>
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/app/RestartWait488Test.java b/app/src/test/java/com/particlesdevs/photoncamera/app/RestartWait488Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e550651b52b22e4195035c040f8411f116f21f0c
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/app/RestartWait488Test.java
+@@ -0,0 +1,33 @@
++package com.particlesdevs.photoncamera.app;
++
++import static org.junit.Assert.*;
++
++import android.app.Application;
++import com.particlesdevs.photoncamera.m9.M9SaveSelection;
++import com.particlesdevs.photoncamera.m9.M9SaveStatus;
++import com.particlesdevs.photoncamera.m9.QuickPreview487;
++import java.nio.file.Path;
++import java.nio.file.Paths;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++
++/** A settings change that restarts the app must not end it while a photo is saving. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class RestartWait488Test {
++    @Test public void waitsFromTheExposureUntilEveryFileIsSaved() {
++        QuickPreview487.INSTANCE.captureFailed();
++        assertFalse(PhotonCamera.restartMustWait());
++        QuickPreview487.INSTANCE.started(488);
++        assertTrue("exposed, not with the save queue yet", PhotonCamera.restartMustWait());
++        Path photo = Paths.get("/DCIM/M9Cam/restart488.jpg");
++        QuickPreview487.INSTANCE.named(488, photo);
++        M9SaveStatus.Ticket ticket = M9SaveStatus.INSTANCE.begin(M9SaveSelection.fromMode(1, false));
++        QuickPreview487.INSTANCE.saved(photo);
++        assertTrue("its DNG is still being written", PhotonCamera.restartMustWait());
++        ticket.fail(M9SaveStatus.PROCESSING);
++        assertFalse(PhotonCamera.restartMustWait());
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/RenderTurn488Test.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/RenderTurn488Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..454c3bfa88607bd4aefd8f88afa492d5390e4cb8
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/RenderTurn488Test.java
+@@ -0,0 +1,67 @@
++package com.particlesdevs.photoncamera.capture;
++
++import static org.junit.Assert.*;
++
++import com.particlesdevs.photoncamera.m9.render.M9PrimaryRenderQueue;
++import com.particlesdevs.photoncamera.monochrom.render.MonoSaveQueue;
++import java.lang.reflect.Field;
++import java.util.concurrent.ArrayBlockingQueue;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.ThreadPoolExecutor;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicInteger;
++import org.junit.After;
++import org.junit.Test;
++
++public class RenderTurn488Test {
++    private final RenderTurn488 first = queue(), second = queue();
++
++    private static RenderTurn488 queue() {
++        return new RenderTurn488(new ArrayBlockingQueue<>(RawCaptureBudget.QUEUE_CAPACITY), Thread::new);
++    }
++
++    @After public void stop() { first.shutdownNow(); second.shutdownNow(); }
++
++    @Test(timeout = 20000) public void photographsInDifferentQueuesNeverRenderTogether() throws Exception {
++        AtomicInteger running = new AtomicInteger(), most = new AtomicInteger();
++        CountDownLatch done = new CountDownLatch(10);
++        Runnable render = () -> {
++            most.accumulateAndGet(running.incrementAndGet(), Math::max);
++            try { Thread.sleep(5); } catch (InterruptedException stopped) { Thread.currentThread().interrupt(); }
++            running.decrementAndGet();
++            done.countDown();
++        };
++        for (int i = 0; i < 5; i++) { first.execute(render); second.execute(render); }
++        assertTrue(done.await(15, TimeUnit.SECONDS));
++        assertEquals(1, most.get());
++    }
++
++    @Test(timeout = 20000) public void aFailedRenderGivesUpItsTurn() throws Exception {
++        CountDownLatch done = new CountDownLatch(2);
++        RenderTurn488 quiet = new RenderTurn488(new ArrayBlockingQueue<>(2), work -> {
++            Thread thread = new Thread(work);
++            thread.setUncaughtExceptionHandler((t, failure) -> done.countDown());
++            return thread;
++        });
++        try {
++            quiet.execute(() -> { throw new IllegalStateException("render failed"); });
++            second.execute(done::countDown);
++            assertTrue(done.await(15, TimeUnit.SECONDS));
++        } finally { quiet.shutdownNow(); }
++    }
++
++    @Test public void everyRendererQueueTakesTurns() throws Exception {
++        assertTrue(field(M9PrimaryRenderQueue.class, "EXECUTOR") instanceof RenderTurn488);
++        assertTrue(field(MonoSaveQueue.class, "worker") instanceof RenderTurn488);
++        // An M10-R render waits for its DNG, so the DNG writer must never need a turn.
++        Object dng = field(M9PrimaryRenderQueue.class, "DNG_EXECUTOR");
++        assertTrue(dng instanceof ThreadPoolExecutor);
++        assertFalse(dng instanceof RenderTurn488);
++    }
++
++    private static Object field(Class<?> owner, String name) throws Exception {
++        Field field = owner.getDeclaredField(name);
++        field.setAccessible(true);
++        return field.get(null);
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/QuickPreview487Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/QuickPreview487Test.java
+index 00a225e54e384d05034cac958f3b5269e55e3262..a57c7153e8ac2c639142a1372c75cd350d58587b 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m9/QuickPreview487Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/QuickPreview487Test.java
+@@ -22,12 +22,14 @@ import java.time.Duration;
+ public class QuickPreview487Test {
+     private final QuickPreview487 shots = new QuickPreview487();
+     private final List<Long> started = new ArrayList<>();
++    private final List<Long> saved = new ArrayList<>();
+     private int dropped;
+ 
+     @Before public void listen() {
+         shots.setListener(new QuickPreview487.Listener() {
+             @Override public void started(long shot) { started.add(shot); }
+             @Override public void dropped() { dropped++; }
++            @Override public void saved(long shot, android.net.Uri photograph) { saved.add(shot); }
+         });
+     }
+ 
+@@ -54,6 +56,37 @@ public class QuickPreview487Test {
+         assertEquals("a saved photo is not a dropped one", 0, dropped);
+     }
+ 
++    // SWITCHSAVE488: the camera can be changed, and the screen with it, while a photo is processing.
++    @Test public void theScreenShowingNowIsToldAboutAPhotoTakenOnTheLastOne() {
++        long id = shot(100);
++        shots.named(100, file("IMG_1.dng"));
++        List<Long> next = new ArrayList<>();
++        shots.setListener(new QuickPreview487.Listener() {
++            @Override public void started(long shot) { }
++            @Override public void dropped() { }
++            @Override public void saved(long shot, android.net.Uri photograph) { next.add(shot); }
++        });
++        assertEquals("its preview is still there", id, shots.newest().shot);
++        shots.tellSaved(shots.saved(file("IMG_1.jpg")), null);
++        shots.tellSaved(0, null); // its DNG: no shot is waiting any more
++        assertEquals(java.util.Collections.singletonList(id), next);
++        assertTrue(saved.isEmpty());
++    }
++
++    @Test public void processingLastsFromTheExposureToTheFirstSavedFile() {
++        assertFalse(shots.processing());
++        shots.started(100);
++        assertTrue(shots.processing());
++        shots.named(100, file("IMG_1.dng"));
++        ShadowSystemClock.advanceBy(Duration.ofSeconds(300));
++        assertTrue("a queued photo may wait this long", shots.processing());
++        shots.saved(file("IMG_1.jpg"));
++        assertFalse(shots.processing());
++        shots.started(200);
++        ShadowSystemClock.advanceBy(Duration.ofSeconds(300));
++        assertFalse("a shot whose RAW never came", shots.processing());
++    }
++
+     @Test public void anOlderPhotoNeverReplacesANewerShot() {
+         shot(100);
+         shots.named(100, file("IMG_1.dng"));
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayPolicyTest.java b/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayPolicyTest.java
+index 3005e2cd2b21752c0f50f8db0809d2d12d418108..0c2bd42b21c945b88cddb1fe11e9cb945e74cad8 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayPolicyTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayPolicyTest.java
+@@ -20,20 +20,17 @@ public class M9OverlayPolicyTest {
+             assertFalse(M9OverlayPolicy.rendererAvailable(renderer));
+     }
+ 
+-    @Test public void controlsWaitThroughCountdownCaptureAndFinalPublication() {
+-        assertTrue(allowed(true, false, false, false, false, false, 0));
+-        assertFalse(allowed(false, false, false, false, false, false, 0)); // opening camera
+-        assertFalse(allowed(true, false, false, true, false, false, 0)); // timer before shot
+-        assertFalse(allowed(true, true, false, false, false, false, 0)); // burst gate
+-        assertFalse(allowed(true, false, true, false, false, false, 0)); // processing
+-        assertFalse(allowed(true, false, false, false, true, false, 0)); // between bracket shots
+-        assertFalse(allowed(true, false, false, false, false, false, 2)); // saving two outputs
+-        assertFalse(allowed(true, false, false, false, false, false, 1)); // final output pending
+-        assertTrue(allowed(true, false, false, false, false, false, 0)); // publication complete
++    @Test public void controlsWaitThroughCountdownAndCaptureButNotForSaving() {
++        assertTrue(allowed(true, false, false, false, false, false));
++        assertFalse(allowed(false, false, false, false, false, false)); // opening camera
++        assertFalse(allowed(true, false, false, true, false, false)); // timer before shot
++        assertFalse(allowed(true, true, false, false, false, false)); // burst gate
++        assertFalse(allowed(true, false, true, false, false, false)); // processing
++        assertFalse(allowed(true, false, false, false, true, false)); // between bracket shots
+     }
+ 
+     @Test public void recordingKeepsModeAndSettingsControlsLocked() {
+-        assertFalse(allowed(true, false, false, false, false, true, 0));
++        assertFalse(allowed(true, false, false, false, false, true));
+     }
+ 
+     @Test public void nightToggleReturnsToThePreviousPrimaryMode() {
+@@ -51,8 +48,8 @@ public class M9OverlayPolicyTest {
+     }
+ 
+     private boolean allowed(boolean ready, boolean burst, boolean processing, boolean timer,
+-                            boolean bracket, boolean recording, int pending) {
+-        return M9OverlayPolicy.controlsAvailable(ready, burst, processing, timer, bracket, recording, pending);
++                            boolean bracket, boolean recording) {
++        return M9OverlayPolicy.controlsAvailable(ready, burst, processing, timer, bracket, recording);
+     }
+     @Test public void aeLockFollowsTheActiveExposurePlanner() {
+         assertTrue(M9OverlayPolicy.aeLockAvailable(CameraMode.PHOTO,true));
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/QuickPreviewScreen487Test.java b/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/QuickPreviewScreen487Test.java
+index d17eae9818234e9c1794d9fecd54b624bc473ecf..1df9fc13b4aa069c9b970d9d0ea2467ef4e421d8 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/QuickPreviewScreen487Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/QuickPreviewScreen487Test.java
+@@ -90,6 +90,7 @@ public class QuickPreviewScreen487Test {
+         QuickPreview487.Listener previous = new QuickPreview487.Listener() {
+             @Override public void started(long shot) { ids.add(shot); }
+             @Override public void dropped() { }
++            @Override public void saved(long shot, Uri photograph) { }
+         };
+         SHOTS.setListener(previous);
+         long sensor = System.nanoTime();
+@@ -109,7 +110,7 @@ public class QuickPreviewScreen487Test {
+         long shot = SHOTS.saved(Paths.get(file));
+         Uri uri = Uri.parse("file://" + file);
+         model.updateGalleryThumb(uri);
+-        controller.finished(shot, uri);
++        SHOTS.tellSaved(shot, uri);
+         Shadows.shadowOf(Looper.getMainLooper()).idle();
+         return shot;
+     }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/RendererSwitchLifecycleTest.java b/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/RendererSwitchLifecycleTest.java
+index 8907b1318fe0cd9af569e6819bfff3156d59b7a4..65f3acabd057973a0db4828f6d9941562579a6dc 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/RendererSwitchLifecycleTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/RendererSwitchLifecycleTest.java
+@@ -76,6 +76,56 @@ public class RendererSwitchLifecycleTest {
+                     .replace(R.id.container,new CameraFragment()).commitNow();
+         }
+     }
++    /** SWITCHSAVE488: what each camera screen was given to report its photographs to. */
++    private final java.util.List<com.particlesdevs.photoncamera.api.CameraEventsListener> reports = new ArrayList<>();
++
++    private static boolean controlsOpen(CameraFragment screen) {
++        try {
++            java.lang.reflect.Method available = M9OverlayController.class.getDeclaredMethod("available");
++            available.setAccessible(true);
++            return (boolean) available.invoke(screen.m9OverlayController);
++        } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
++    }
++
++    @Test public void theCameraCanChangeWhileAPhotoIsSavingAndTheNewScreenGetsIt() throws Exception {
++        var shots = com.particlesdevs.photoncamera.m9.QuickPreview487.INSTANCE;
++        var ticket = com.particlesdevs.photoncamera.m9.M9SaveStatus.INSTANCE.begin(
++                com.particlesdevs.photoncamera.m9.M9SaveSelection.fromMode(1, false));
++        java.nio.file.Path photo = java.nio.file.Paths.get("/DCIM/M9Cam/switchsave488.jpg");
++        java.util.List<com.particlesdevs.photoncamera.ui.camera.viewmodel.CameraFragmentViewModel> models = new ArrayList<>();
++        try {
++            exercise(false, false, false, false, screen -> {
++                models.add(screen.getCameraFragmentViewModel());
++                CameraCharacteristics device = mock(CameraCharacteristics.class);
++                when(device.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)).thenReturn(new Range<>(50, 3200));
++                when(device.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE))
++                        .thenReturn(new Range<>(100000L, 1000000000L));
++                screen.getManualModeConsole().init(screen.requireActivity(), device);
++                assertTrue("a photo being saved holds no control", controlsOpen(screen));
++                if (models.size() == 1) {
++                    when(screen.captureController.isStillCaptureActive()).thenReturn(true);
++                    assertFalse("its RAW is not with the save queue yet", controlsOpen(screen));
++                    when(screen.captureController.isStillCaptureActive()).thenReturn(false);
++                    shots.started(488);
++                    shots.named(488, photo);
++                } else {
++                    assertEquals(2, reports.size());
++                    assertSame("one gallery button", models.get(0), models.get(1));
++                    assertTrue(shots.processing());
++                    reports.get(0).onProcessingStarted("M9");
++                    reports.get(0).notifyImageSavedStatus(true, photo, true);
++                    reports.get(0).onProcessingFinished("saved");
++                    org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
++                    assertFalse(shots.processing());
++                }
++            }, RenderProfile.M10R, RenderProfile.MONOCHROM);
++        } finally {
++            shots.ended(photo);
++            ticket.fail(com.particlesdevs.photoncamera.m9.M9SaveStatus.PROCESSING);
++        }
++        assertEquals(2, models.size());
++    }
++
+     @Test public void recreateInBothDirections() throws Exception { exercise(false, false, false, false); }
+     @Test public void m10rOpensAfterSelectionAndAgainOnRecreation() throws Exception {
+         exercise(false, false, false, false, null,
+@@ -418,6 +468,7 @@ public class RendererSwitchLifecycleTest {
+         try(MockedStatic<PhotonCamera> app=mockStatic(PhotonCamera.class);
+             MockedStatic<android.os.AsyncTask> background=mockStatic(android.os.AsyncTask.class);
+             MockedConstruction<CaptureController> cameras=mockConstruction(CaptureController.class,(camera,construction)->{
++                reports.add((com.particlesdevs.photoncamera.api.CameraEventsListener)construction.arguments().get(2));
+                 java.lang.reflect.Field tasks=CaptureController.class.getField("taskResults");tasks.set(camera,new ArrayList<>());
+                 when(camera.getParamController()).thenReturn(mock(com.particlesdevs.photoncamera.manual.ParamController.class));
+                 when(camera.getMaxZoom()).thenReturn(10f);

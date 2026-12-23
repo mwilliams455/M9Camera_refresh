@@ -465,6 +465,10 @@ if __name__ == "__main__":
     # QUICKPREVIEW487 and JPEGSTRIPS487.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/QuickPreview487Test.java").is_file():
         SUITES.update(QuickPreview487Test=13, QuickPreviewScreen487Test=10, StripJpeg487Test=6)
+    # SWITCHSAVE488: the camera can change while photos are saving.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/RenderTurn488Test.java").is_file():
+        SUITES.update(RenderTurn488Test=3, RestartWait488Test=1, QuickPreview487Test=15)
+        SUITES["RendererSwitchLifecycleTest"] += 1
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

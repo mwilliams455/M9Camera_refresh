@@ -162,5 +162,10 @@ Android's encoder gives. It holds the finished file in memory (about 20 MB at 50
 so that any problem can still leave the photo to Android's encoder. The M10-R demosaic also loads its input on
 all its workers and writes straight into the band's Java array, which saves a 12 MB copy of each band.
 
+In 4.88 the renderer and the other controls can be changed while photos are saving. The two renderer queues take
+turns (`capture/RenderTurn488`) and share one count of photos in memory, so there is still one render at a time.
+A new queue must be a `RenderTurn488` and be counted in both admission checks. The M9 quiet-colour noise step
+works on runs of pixels without branches (`NOISEVECTOR488`), for the same bits in under half the time.
+
 The M9 live RAW preview is switched off (`M9LivePreview1A.ENABLED`). Zero-shutter-lag RAW buffering
 is never used by an M9-pipeline camera (`CaptureController.isZslMode`).
