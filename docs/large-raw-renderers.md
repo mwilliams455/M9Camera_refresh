@@ -171,6 +171,8 @@ In 4.89 the rest of the M9 photo's per-pixel work does the same (`COLOURRUNS489`
 tone, the noise estimate, the GPU noise finish and the demosaic's rounding. A shorter formula is only used with a
 proven error bound, and samples near a rounding boundary go to the original code. RAW scaling writes straight into
 the Java array, so M9 no longer keeps a second normalised frame (100 MB at 50 MP) in native memory between photos.
+Since 4.90 only the pixel pairs that need the original code go there (`PAIRS490`); 4.89 sent their whole run, which
+undid the gain in warm scenes.
 
 In 4.90 the M10-R photo's per-pixel work does the same (`M10RRUNS490`): RAW scaling, colour and tone, the noise step
 and the write into the turned picture, which is now native. The noise step keeps a few rows per worker instead of

@@ -1,4 +1,4 @@
-# M9Cam 4.90 · Faster M10-R photos
+# M9Cam 4.90 · Faster M10-R photos, and the M9 colour step in warm light
 
 Based on 4.89. Version code 27503. No new switches, no change to any look, exposure or white balance.
 Every finished pixel and every recorded statistic is the same as in 4.89.
@@ -15,7 +15,7 @@ Rendering a 50 MP M10-R photo took 3.0 s in 4.87 (Xiaomi 15 Ultra main camera). 
 | Writing the turned rows into the picture | 277 ms | native, on all cores; was Java on one core |
 | RAW scaling (its native part) | 212 ms | one table per CFA colour, runs of 256 pixels, up to 8 workers instead of 4 |
 
-M9 and Monochrom photos do not use this code.
+Monochrom photos do not use this code. M9 photos do not either, but see `PAIRS490` below.
 
 Measured on a 4-core computer with the user's own 50 MP frame:
 
@@ -33,7 +33,28 @@ working memory for that frame fell from 324 MB to 15 MB.
 The saving on the phone has not been measured. The JSON has `nativeRuns490`, with the number of bands the native
 code wrote and the number that Java had to write.
 
-## Why the pixels are the same (`M10RRUNS490`)
+## The M9 colour step in warm light (`PAIRS490`)
+
+4.89 was meant to more than halve the M9 colour and tone step. In the user's first 4.89 photo, taken under a warm
+lamp, it went from 1,063 to 1,006 ms.
+
+4.89 renders 256 pixels at a time from a table. A pixel pair that the table cannot settle needs the original code,
+and 4.89 sent the whole run there. It also marked every golden brown as unsettled whenever the yellow lift is on,
+as it was in both of the user's M9 photos. In the lamp photo about 33% of the pairs are such browns, and about 88%
+of the runs have at least one (both estimated from the JPEG).
+
+Now only the pair goes to the original code, and a brown is marked only where the yellow lift can reach it.
+Measured with samples made from the user's own JPEGs, 4 cores:
+
+| Colours of | 4.88 | 4.89 | 4.90 |
+|---|---:|---:|---:|
+| the lamp photo | 689 ms | 765 ms | 205 ms |
+| the daylight photo | 639 ms | 502 ms | 274 ms |
+
+The pixels and statistics are the same in all three. `patches/m9colourruns489/host/exact489.cpp` covers it: every
+(cb, cr) with every luma sum, with the yellow lift off, weak and full.
+
+## Why the M10-R pixels are the same (`M10RRUNS490`)
 
 - **Same arithmetic, side by side.** Same operations in the same order, without branches. The native libraries are
   still built without fused multiply-adds.
