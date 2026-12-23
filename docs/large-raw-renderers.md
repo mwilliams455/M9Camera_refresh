@@ -167,5 +167,10 @@ turns (`capture/RenderTurn488`) and share one count of photos in memory, so ther
 A new queue must be a `RenderTurn488` and be counted in both admission checks. The M9 quiet-colour noise step
 works on runs of pixels without branches (`NOISEVECTOR488`), for the same bits in under half the time.
 
+In 4.89 the rest of the M9 photo's per-pixel work does the same (`COLOURRUNS489`): colour preparation, colour and
+tone, the noise estimate, the GPU noise finish and the demosaic's rounding. A shorter formula is only used with a
+proven error bound, and samples near a rounding boundary go to the original code. RAW scaling writes straight into
+the Java array, so M9 no longer keeps a second normalised frame (100 MB at 50 MP) in native memory between photos.
+
 The M9 live RAW preview is switched off (`M9LivePreview1A.ENABLED`). Zero-shutter-lag RAW buffering
 is never used by an M9-pipeline camera (`CaptureController.isZslMode`).

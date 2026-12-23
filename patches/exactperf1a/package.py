@@ -625,7 +625,12 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # SWITCHSAVE488: both renderer queues take turns, and a settings restart waits for the photos.
         for marker in (b'capture/RenderTurn488;', b'SWITCHSAVE488', b'isStillCaptureActive', b'restartMustWait'):
             assert marker in dex, marker
-    if version in ('4.85-m10r-white-balance', '4.86-faster-fullres', '4.87-quick-preview', '4.88-switch-while-saving'):
+    if version_number(version) >= 489:
+        # COLOURRUNS489: the M9 photo's JSON names the code that rendered it.
+        for marker in (b'nativeColourRuns', b'COLOURRUNS489'):
+            assert marker in dex, marker
+    if version in ('4.85-m10r-white-balance', '4.86-faster-fullres', '4.87-quick-preview', '4.88-switch-while-saving',
+                   '4.89-faster-m9-colour'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',

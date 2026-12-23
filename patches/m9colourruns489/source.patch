@@ -1,0 +1,1205 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 9792161368fa825e9724c7ed72dc6f52907b7fd6..431123be257b531ef75c487171765ff28f8d7650 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27501
++        versionCode 27502
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.88-switch-while-saving'
++        versionName '4.89-faster-m9-colour'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.88_SwitchWhileSaving-${variant.name}.apk"
++            outputFileName = "M9Cam_4.89_FasterM9Colour-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/cpp/colourtrial1c/native.inc b/app/src/main/cpp/colourtrial1c/native.inc
+index 0f462444e6e50055ff2d0de3b202c634f4a99e95..c10168879607f4e90f5f93a884604abbd23b6f46 100644
+--- a/app/src/main/cpp/colourtrial1c/native.inc
++++ b/app/src/main/cpp/colourtrial1c/native.inc
+@@ -1,4 +1,5 @@
+ #include <cstring>
++#include <memory>
+ #include <utility>
+ #include <thread>
+ #include <vector>
+@@ -46,16 +47,13 @@ static void prepParallelRows(int first,int last,int workers,const F& fn) {
+     for(auto& t:threads)t.join();
+ }
+ 
+-static inline int prepPerf1bMedian3(int a,int b,int c){
+-    return std::clamp(b, std::min(a, c), std::max(a, c));
+-}
+-
+ // One persistent worker team transforms each band before any output is written.
+ // The chroma pass reads the transformed band and writes disjoint output rows.
+ static int trialPrepareInPlace(const ColorContext& ctx,jshort* cam,int w,int h,double gain,int bandRows=128) {
+     if(!cam||w<1||h<1||w>8192||h>8192||!std::isfinite(gain)||gain<=0||bandRows<2)return -1;
+     constexpr int prepWorkers=8;
+     auto* out=reinterpret_cast<uint16_t*>(cam);
++    const bool runs489=prepareRunsApply489(ctx,gain);
+     try {
+         // Reuse bounded scratch across all bands. The +4 covers the two-row
+         // source halo on each side; production remains bandRows=128.
+@@ -78,6 +76,12 @@ static int trialPrepareInPlace(const ColorContext& ctx,jshort* cam,int w,int h,d
+                 // Exact PREPPERF1A camera->M9 per-pixel arithmetic.
+                 #pragma omp for schedule(dynamic,1)
+                 for(int y=top;y<end;y++) {
++                    // COLOURRUNS489: the same values, computed in runs of pixels.
++                    if(runs489){
++                        prepareRow489(ctx,reinterpret_cast<const uint16_t*>(cam)+size_t(y)*w*3u,w,gain,
++                                      q.data()+size_t(y-start)*w*3u);
++                        continue;
++                    }
+                     for(int x=0;x<w;x++) {
+                         double hsm[3],m[3];
+                         cameraToM9(cam,3*(y*w+x),ctx,hsm,m);
+@@ -99,39 +103,13 @@ static int trialPrepareInPlace(const ColorContext& ctx,jshort* cam,int w,int h,d
+                 for (int row = top; row < bottom; ++row) {
+                     const int y = row - start;
+                     auto* result = out + size_t(row) * w * 3u;
+-                    std::memcpy(result, q.data() + size_t(y) * w * 3u, size_t(w) * 6u);
+-                    if (row == 0 || row == h - 1) continue;
+-                    const int delta[4]={1,w,w+1,w-1};
+-                    for(int x=1;x<w-1;x++) {
+-                        int i=y*w+x;
+-                        int r=int(q[3*i])-q[3*i+1];
+-                        int b=int(q[3*i+2])-q[3*i+1];
+-                        int rr=r,bb=b;
+-                        int32_t distance = INT32_MAX;
+-                        for(int d:delta) {
+-                            int j=i-d,k=i+d;
+-                            int mr=prepPerf1bMedian3(int(q[3*j])-q[3*j+1],r,
+-                                                     int(q[3*k])-q[3*k+1]);
+-                            int mb=prepPerf1bMedian3(int(q[3*j+2])-q[3*j+1],b,
+-                                                     int(q[3*k+2])-q[3*k+1]);
+-                            // Two squared Q14 differences fit in signed 32 bits.
+-                            const int32_t dr = mr - r, db = mb - b;
+-                            const int32_t dd = dr * dr + db * db;
+-                            if (dd == 0) {
+-                                distance = 0;
+-                                break;
+-                            }
+-                            if(dd<distance){distance=dd;rr=mr;bb=mb;}
+-                        }
+-                        if(distance==0)continue;
+-                        double nr=r+.25*(rr-r),nb=b+.25*(bb-b);
+-                        double lum=.2126*q[3*i]+.7152*q[3*i+1]+.0722*q[3*i+2];
+-                        double g=lum-.2126*nr-.0722*nb;
+-                        double v[3]={g+nr,g,g+nb};
+-                        for(int c=0;c<3;c++)
+-                            result[3*x+c]=uint16_t(std::clamp<long>(
+-                                std::lround(v[c]),0,16383));
++                    const auto* source = q.data() + size_t(y) * w * 3u;
++                    if (row == 0 || row == h - 1) {
++                        std::memcpy(result, source, size_t(w) * 6u);
++                        continue;
+                     }
++                    // COLOURRUNS489: the directional median and its quarter blend in whole numbers.
++                    softenRow489(source - size_t(w) * 3u, source, source + size_t(w) * 3u, w, result);
+                 }
+             }
+         }
+@@ -145,9 +123,12 @@ extern "C" int m9_prepperf1b_workers(){return 8;}
+ extern "C" int m9_prepperf1b_band_rows(){return 128;}
+ 
+ 
+-static void trialBorder(const jshort* raw,int w,int h,int cfa,double nr,double nb,uint16_t* out) {
++static void trialBorder(const jshort* raw,int w,int h,int cfa,double nr,double nb,uint16_t* out,int workers=1) {
++    // COLOURRUNS489: rows shared between the workers (each pixel depends on the RAW alone), and the
++    // middle of a row stepped over instead of testing every pixel of the frame.
++    #pragma omp parallel for num_threads(workers) schedule(dynamic,1)
+     for(int y=0;y<h;y++)for(int x=0;x<w;x++) {
+-        if(x>=16&&x<w-16&&y>=16&&y<h-16)continue;
++        if(y>=16&&y<h-16&&x==16&&w>32)x=w-16;
+         uint16_t* pixel=out+3*(size_t(y)*w+x);
+         if(cfa==0){
+             uint16_t g=mhcNeutralGreenRggb(raw,w,h,y,x,1./nr,1./nb);
+@@ -182,7 +163,9 @@ Java_com_particlesdevs_photoncamera_m9_render_M9ColourTrial1C_reconstruct(JNIEnv
+         const uint16_t* raw=reinterpret_cast<const uint16_t*>(elements.data);
+         const double rawCopyMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-rawCopyStart).count();
+         double varianceMs=0.;
+-        std::vector<float> variance;std::vector<uint8_t> censored;bool noise=false;
++        // COLOURRUNS489: 5 bytes a pixel, left unset: trial_variance_parallel writes every entry, or
++        // refuses and neither plane is used. Filling them with zeros first took one core about 0.1 s.
++        std::unique_ptr<float[]> variance;std::unique_ptr<uint8_t[]> censored;bool noise=false;
+         if(profileArray&&gainsArray&&blackArray&&sensorBuffer&&mw>0&&mh>0&&mw<=256&&mh<=256&&
+            env->GetArrayLength(profileArray)==6&&env->GetArrayLength(blackArray)==4&&env->GetArrayLength(gainsArray)==mw*mh*4) {
+             const auto* sensor=static_cast<const uint16_t*>(env->GetDirectBufferAddress(sensorBuffer));
+@@ -190,21 +173,21 @@ Java_com_particlesdevs_photoncamera_m9_render_M9ColourTrial1C_reconstruct(JNIEnv
+                 float black[4];double profile[6];std::vector<double> gains(mw*mh*4);
+                 env->GetFloatArrayRegion(blackArray,0,4,black);env->GetDoubleArrayRegion(profileArray,0,6,profile);
+                 env->GetDoubleArrayRegion(gainsArray,0,mw*mh*4,gains.data());if(env->ExceptionCheck())return -3;
+-                variance.resize(count);censored.resize(count);
++                variance.reset(new float[count]);censored.reset(new uint8_t[count]);
+                 const auto varianceStart=std::chrono::steady_clock::now();
+                 noise=trial_variance_parallel(sensor,w,h,cfa,originY,black,white,profile,gains.data(),mw,mh,scale,
+-                        variance.data(),censored.data(),workers)==0;
++                        variance.get(),censored.get(),workers)==0;
+                 varianceMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-varianceStart).count();
+             }
+         }
+         double stats[14]={},perf[5]={},gpuStats[20]={};
+         std::pair<int,double*> engine476{int(noiseEngine),gpuStats};
+         // LARGERAW381: the noise planes (5 bytes/pixel) are freed as soon as the blend has used them.
+-        struct NoisePlanes {std::vector<float>* variance;std::vector<uint8_t>* censored;} planes{&variance,&censored};
+-        int rc=trial_reconstruct_perf_release476(raw,noise?variance.data():nullptr,noise?censored.data():nullptr,
++        struct NoisePlanes {std::unique_ptr<float[]>* variance;std::unique_ptr<uint8_t[]>* censored;} planes{&variance,&censored};
++        int rc=trial_reconstruct_perf_release476(raw,noise?variance.get():nullptr,noise?censored.get():nullptr,
+                 w,h,cfa,nr,nb,scale,out,workers,stats,perf,[](void* context){
+                     auto* p=static_cast<NoisePlanes*>(context);
+-                    std::vector<float>().swap(*p->variance);std::vector<uint8_t>().swap(*p->censored);
++                    p->variance->reset();p->censored->reset();
+                 },&planes,noiseEngine==1||noiseEngine==2?
+                 [](const uint16_t* r,const float* v,const uint8_t* c,int fw,int fh,uint16_t* o,int n,void* e)->int{
+                     const auto* engine=static_cast<const std::pair<int,double*>*>(e);
+@@ -212,7 +195,7 @@ Java_com_particlesdevs_photoncamera_m9_render_M9ColourTrial1C_reconstruct(JNIEnv
+                 }:static_cast<int(*)(const uint16_t*,const float*,const uint8_t*,int,int,uint16_t*,int,void*)>(nullptr),
+                 &engine476);if(rc)return rc;
+         const auto borderStart=std::chrono::steady_clock::now();
+-        trialBorder(reinterpret_cast<const jshort*>(raw),w,h,cfa,nr,nb,out);
++        trialBorder(reinterpret_cast<const jshort*>(raw),w,h,cfa,nr,nb,out,workers);
+         const double borderMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-borderStart).count();
+         stats[4]=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+         stats[5]=rawCopyMs;stats[6]=varianceMs;stats[7]=perf[0];stats[8]=perf[1];stats[9]=perf[2];
+@@ -252,6 +235,7 @@ Java_com_particlesdevs_photoncamera_m9_render_M9ColourTrial1C_renderDirect(JNIEn
+     if(!src||!context){env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"),"Invalid COLOURTRIAL1C colour buffer");return;}
+     try {
+         ColorContext copy=*reinterpret_cast<ColorContext*>(context);copy.colourTrialPrepared=true;
++        copy.chromaTable489=chromaTableFor489(copy,cb,cr);
+         Java_com_particlesdevs_photoncamera_m9_render_M9NativeColorCore_renderBlockParallelDirect(env,cls,
+             reinterpret_cast<jlong>(&copy),reinterpret_cast<jlong>(src),pixels,w,argb,1.,cb,cr,rotation,workers,stats);
+     }catch(...){env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),"COLOURTRIAL1C colour rendering failed");}
+@@ -263,6 +247,7 @@ Java_com_particlesdevs_photoncamera_m9_render_M9ColourTrial1C_renderBitmap(JNIEn
+     const auto* src=trialBlock(env,buffer,w,h,y0,pixels);if(!src||!context)return JNI_FALSE;
+     try {
+         ColorContext copy=*reinterpret_cast<ColorContext*>(context);copy.colourTrialPrepared=true;
++        copy.chromaTable489=chromaTableFor489(copy,cb,cr);
+         return Java_com_particlesdevs_photoncamera_m9_render_M9NativeColorCore_renderBlockParallelDirectBitmap(env,cls,
+             reinterpret_cast<jlong>(&copy),reinterpret_cast<jlong>(src),pixels,w,bitmap,y0,h,1.,cb,cr,rotation,workers,stats);
+     }catch(...){env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),"COLOURTRIAL1C bitmap rendering failed");return JNI_FALSE;}
+diff --git a/app/src/main/cpp/colourtrial1c/phase_noise_gpu.cpp b/app/src/main/cpp/colourtrial1c/phase_noise_gpu.cpp
+index 6cbcb63a4300c2f2eb14b1a8aea91e577f6e838e..a99c3b4d0c1ab3c9c722e70e8838e2e523c10060 100644
+--- a/app/src/main/cpp/colourtrial1c/phase_noise_gpu.cpp
++++ b/app/src/main/cpp/colourtrial1c/phase_noise_gpu.cpp
+@@ -48,22 +48,34 @@ constexpr double kBoundK1=9e-6,kBoundK2=3e-6,kBoundK3=3.5e-5;
+ constexpr double kSampleRatioLimit=.5;
+ constexpr int kSampleX=37,kSampleY=41;
+ 
+-// The per-pixel arithmetic of phase_noise(), unchanged (same order, double precision).
+-inline double exactMean(const uint16_t* raw,const float* variance,const uint8_t* clipped,int w,int i){
+- double sum=raw[i],ws=1.;
+- for(int dy=-4;dy<=4;dy+=2)for(int dx=-4;dx<=4;dx+=2){
+-  if(!dx&&!dy)continue;
+-  const int j=i+dy*w+dx;if(clipped[j])continue;
+-  double distance=0.;int count=0;
+-  for(int py=-2;py<=2;py+=2)for(int px=-2;px<=2;px+=2){
+-   const int a=i+py*w+px,b=j+py*w+px;
+-   if(clipped[a]||clipped[b])continue;
+-   const double v=double(variance[a])+variance[b];if(v<=0)continue;
+-   const double d=double(raw[a])-raw[b];distance+=d*d/v;count++;
++// phase_noise()'s mean for one pixel, in double precision. COLOURRUNS489: the 24 neighbours side by
++// side. Each neighbour's distance still adds the same nine terms in the same order, and the mean the
++// same neighbours in the same order; a term phase_noise() leaves out adds +0.0 here, which changes
++// nothing. The 7x7 same-phase samples it needs sit in a padded 7x8 grid so that a row of neighbours
++// is six wide (the sixth is ignored).
++inline double exactMean489(const uint16_t* raw,const float* variance,const uint8_t* clipped,int w,int i){
++ double value[7][8],spread[7][8],open[7][8];
++ for(int r=0;r<7;r++){
++  const int row=i+(2*r-6)*w-6;
++  for(int c=0;c<7;c++){value[r][c]=raw[row+2*c];spread[r][c]=variance[row+2*c];open[r][c]=clipped[row+2*c]?0.:1.;}
++  value[r][7]=spread[r][7]=open[r][7]=0.;
++ }
++ double distance[5][6]={},count[5][6]={};
++ for(int py=0;py<3;py++)for(int px=0;px<3;px++){
++  if(open[2+py][2+px]==0.)continue;
++  const double a=value[2+py][2+px],va=spread[2+py][2+px];
++  for(int dy=0;dy<5;dy++)for(int dx=0;dx<6;dx++){
++   const double v=va+spread[dy+py][dx+px],d=a-value[dy+py][dx+px];
++   const bool use=(open[dy+py][dx+px]!=0.)&(v>0.);
++   const double safe=use?v:1.,term=d*d/safe;
++   distance[dy][dx]+=use?term:0.;count[dy][dx]+=use?1.:0.;
+   }
+-  if(count<7)continue;
+-  const double weight=std::exp(-2.*std::max(0.,distance/count-1.));
+-  sum+=weight*raw[j];ws+=weight;
++ }
++ double sum=raw[i],ws=1.;
++ for(int dy=0;dy<5;dy++)for(int dx=0;dx<5;dx++){
++  if((dy==2&&dx==2)||open[1+dy][1+dx]==0.||count[dy][dx]<7.)continue;
++  const double weight=std::exp(-2.*std::max(0.,distance[dy][dx]/count[dy][dx]-1.));
++  sum+=weight*value[1+dy][1+dx];ws+=weight;
+  }
+  return sum/ws;
+ }
+@@ -82,30 +94,59 @@ extern "C" int phase_noise_gpu476_finalize(const uint16_t* raw,const float* vari
+  #pragma omp parallel for num_threads(workers) schedule(dynamic,2) reduction(+:rechecked,sampled,eligible) reduction(max:maxErr,maxRatio) reduction(|:invalid)
+  for(int y=y0;y<y0+rows;y++){
+   const float* g=deltaBound+size_t(y-y0)*size_t(w)*2;
+-  for(int x=0;x<w;x++){
++  // One pixel, every case; the only code that decides anything but a plain rounding.
++  const auto pixel=[&](int x){
+    const int i=y*w+x;
+-   if(x<6||x>=w-6||y<6||y>=h-6||clipped[i]||!(variance[i]>0)){out[i]=raw[i];continue;}
++   if(x<6||x>=w-6||y<6||y>=h-6||clipped[i]||!(variance[i]>0)){out[i]=raw[i];return;}
+    eligible++;
+    const double delta=g[2*x],bound=g[2*x+1];
+    if(!std::isfinite(delta)||!std::isfinite(bound)||bound<0||std::fabs(delta)>65536.){
+-    invalid=1;out[i]=uint16_t(std::llround(exactMean(raw,variance,clipped,w,i)));continue;
++    invalid=1;out[i]=uint16_t(std::llround(exactMean489(raw,variance,clipped,w,i)));return;
+    }
+    const double value=double(raw[i])+delta,band=kBandFloor+bound,frac=value-std::floor(value);
+    double exact=0.;bool haveExact=false;
+    if(std::fabs(frac-.5)<band){
+-    exact=exactMean(raw,variance,clipped,w,i);haveExact=true;rechecked++;
++    exact=exactMean489(raw,variance,clipped,w,i);haveExact=true;rechecked++;
+     out[i]=uint16_t(std::llround(exact));
+    }else{
+     const double r=std::floor(value+.5);
+-    if(r<0||r>65535){invalid=1;out[i]=uint16_t(std::llround(exactMean(raw,variance,clipped,w,i)));continue;}
++    if(r<0||r>65535){invalid=1;out[i]=uint16_t(std::llround(exactMean489(raw,variance,clipped,w,i)));return;}
+     out[i]=uint16_t(r);
+    }
+    if((x%kSampleX)==0&&(y%kSampleY)==0){
+-    if(!haveExact)exact=exactMean(raw,variance,clipped,w,i);
++    if(!haveExact)exact=exactMean489(raw,variance,clipped,w,i);
+     sampled++;const double err=std::fabs(value-exact);
+     maxErr=std::max(maxErr,err);maxRatio=std::max(maxRatio,err/band);
+    }
++  };
++  if(y<6||y>=h-6||w<32){for(int x=0;x<w;x++)pixel(x);continue;}
++  for(int x=0;x<6;x++)pixel(x);
++  // COLOURRUNS489: runs settle the pixels whose rounding is plainly safe (a slightly wider band
++  // than pixel()'s); every other pixel, and the sampled grid, goes through pixel().
++  constexpr int run=256;
++  for(int from=6;from<w-6;from+=run){
++   const int n=std::min(run,w-6-from);
++   const uint16_t* centre=raw+size_t(y)*w+from;const float* spread=variance+size_t(y)*w+from;
++   const uint8_t* cut=clipped+size_t(y)*w+from;uint16_t* target=out+size_t(y)*w+from;const float* source=g+2*size_t(from);
++   int32_t rounded[run],safe[run];
++   for(int k=0;k<n;k++){
++    const double moved=double(centre[k])+double(source[2*k])+.5,band=kBandFloor+1e-9+double(source[2*k+1]);
++    const double low=moved>0.?moved:0.,held=low<65535.75?low:65535.75;
++    const int32_t whole=int32_t(held);const double part=held-double(whole);
++    rounded[k]=whole;
++    safe[k]=(moved>=0.)&(moved<65535.75)&(double(source[2*k+1])>=0.)&(part>band)&(part<1.-band);
++   }
++   if(y%kSampleY==0)for(int k=(kSampleX-from%kSampleX)%kSampleX;k<n;k+=kSampleX)safe[k]=0;
++   int plain=0;
++   for(int k=0;k<n;k++){
++    const int32_t keep=safe[k]&(cut[k]==0)&(spread[k]>0.f);
++    safe[k]=keep;plain+=keep;
++    target[k]=uint16_t(rounded[k]);
++   }
++   eligible+=uint64_t(plain);
++   if(plain!=n)for(int k=0;k<n;k++)if(!safe[k])pixel(from+k);
+   }
++  for(int x=w-6;x<w;x++)pixel(x);
+  }
+  acc[0]+=double(rechecked);acc[1]+=double(sampled);acc[2]+=double(eligible);
+  acc[3]=std::max(acc[3],maxErr);acc[4]=std::max(acc[4],maxRatio);if(invalid)acc[5]=1;
+diff --git a/app/src/main/cpp/colourtrial1c/reconstruct.cpp b/app/src/main/cpp/colourtrial1c/reconstruct.cpp
+index 08bf88bd78c2a77d5baff2943e12cf3cab8dea15..90d50328ab4b7950963ab51bca9c5a7fc0e63311 100644
+--- a/app/src/main/cpp/colourtrial1c/reconstruct.cpp
++++ b/app/src/main/cpp/colourtrial1c/reconstruct.cpp
+@@ -4,6 +4,7 @@
+ #include <cstdint>
+ #include <chrono>
+ #include <cstring>
++#include <memory>
+ #include <vector>
+ #include <omp.h>
+ #include "librtprocess.h"
+@@ -97,6 +98,89 @@ extern "C" int trial_reconstruct(const uint16_t* raw,const float* variance,const
+ }
+ 
+ 
++// COLOURRUNS489: one row of trial_variance, in runs. Both columns of a CFA pair keep one Bayer
++// channel, black level and profile entry along the row, and the shading map's cell only changes
++// every few hundred columns, so each stretch is the same double arithmetic on contiguous values.
++namespace {
++struct VarianceColumns489 {
++ int stretches=0;std::vector<int> cell,from[2],to[2]; // k range per stretch, column = 2k + phase
++ std::vector<double> fraction[2];                     // gx - x0, per phase
++ VarianceColumns489(int w,int mw){
++  int last=-1;const double step=(mw-1.)/(w-1.);
++  for(int e=0;e<2;e++)fraction[e].resize(size_t(w)/2+1);
++  for(int x=0;x<w;x++){
++   const double gx=x*step;const int x0=int(gx);
++   if(x0!=last){
++    if(stretches)for(int e=0;e<2;e++)to[e].push_back((x+1-e)/2);
++    cell.push_back(x0);for(int e=0;e<2;e++)from[e].push_back((x+1-e)/2);
++    last=x0;stretches++;
++   }
++   fraction[x&1][size_t(x>>1)]=gx-x0;
++  }
++  for(int e=0;e<2;e++)to[e].push_back((w+1-e)/2);
++ }
++};
++
++void varianceRow489(const uint16_t* row,int w,int y,int h,int cfa,int originY,const float* black,int white,
++ const double* profile,const double* gains,int mw,int mh,double scale,const VarianceColumns489& columns,
++ double* scratch,float* variance,uint8_t* censored){
++ const double gy=y*((mh-1.)/(h-1.));
++ const int y0=int(gy),y1=std::min(mh-1,y0+1);const double fy=gy-y0;
++ for(int e=0;e<2;e++){
++  const int p=(y&1)*2+e;
++  const bool red=e==(cfa&1)&&(y&1)==(cfa>>1),blue=e!=(cfa&1)&&(y&1)!=(cfa>>1);
++  const int ch=red?0:blue?2:1,mp=red?0:blue?3:((y+originY)&1)?2:1;
++  const double level=double(black[p]),den=white-level,slope=profile[2*ch],offset=profile[2*ch+1],step=1./(12.*den*den);
++  const double* fraction=columns.fraction[e].data();
++  const int count=(w+1-e)/2;
++  for(int c=0;c<columns.stretches;c++){
++   const int x0=columns.cell[c],x1=std::min(mw-1,x0+1),from=columns.from[e][c],to=columns.to[e][c];
++   const double a0=gains[(y0*mw+x0)*4+mp],a1=gains[(y1*mw+x0)*4+mp];
++   const double d0=gains[(y0*mw+x1)*4+mp]-a0,d1=gains[(y1*mw+x1)*4+mp]-a1;
++   for(int k=from;k<to;k++){
++    const double t=(row[2*k+e]-level)/den,low=t<0.?0.:t,signal=1.<low?1.:low;
++    const double g0=a0+fraction[k]*d0,g1=a1+fraction[k]*d1;
++    const double transport=(g0+fy*(g1-g0))/scale*65535.;
++    scratch[k]=(slope*signal+offset+step)*transport*transport;
++   }
++  }
++  for(int k=0;k<count;k++)variance[2*k+e]=float(scratch[k]);
++  const float dark=black[p];
++  for(int k=0;k<count;k++){
++   const int sample=row[2*k+e];
++   censored[2*k+e]=uint8_t((float(sample)<=dark)|(sample>=white));
++  }
++ }
++}
++
++// One row of the demosaic's float planes as rounded 16-bit samples. Truncating a value in
++// [0, 65535] and adding one from a remainder of .5 up is llround. Returns whether all were finite.
++bool quantiseRow489(const float* const* plane,int w,double headroom,const double* n,uint16_t* out){
++ constexpr int run=256;
++ int bad=0;
++ for(int x=0;x<w;x+=run){
++  const int count=std::min(run,w-x);
++  int32_t q[3][run];
++  for(int ch=0;ch<3;ch++){
++   const float* source=plane[ch]+x;const double gain=n[ch];int32_t* target=q[ch];
++   for(int i=0;i<count;i++){
++    const double value=double(source[i])*headroom*gain;
++    const double low=value>0.?value:0.,held=low<65535.?low:65535.;
++    const int32_t whole=int32_t(held);
++    target[i]=whole+(held-double(whole)>=.5?1:0);
++   }
++   // headroom and gain are at most 16 each, so the product is finite exactly when the float is.
++   uint32_t bits[run];std::memcpy(bits,source,size_t(count)*sizeof(float));
++   for(int i=0;i<count;i++)bad|=int((bits[i]&0x7f800000u)==0x7f800000u);
++  }
++  for(int i=0;i<count;i++){
++   out[3*(x+i)]=uint16_t(q[0][i]);out[3*(x+i)+1]=uint16_t(q[1][i]);out[3*(x+i)+2]=uint16_t(q[2][i]);
++  }
++ }
++ return !bad;
++}
++} // namespace
++
+ // AMAZEPERF1A: performance-only parallel wrappers. The exact COLOURTRIAL1D
+ // scalar/peripheral entry points above remain untouched as parity oracles.
+ 
+@@ -109,21 +193,13 @@ extern "C" int trial_variance_parallel(const uint16_t* sensor,int w,int h,int cf
+  for(int p=0;p<4;p++)if(!std::isfinite(black[p])||black[p]<0||black[p]>=white)return -1;
+  for(int p=0;p<6;p++)if(!std::isfinite(profile[p])||profile[p]<0||profile[p]>1)return -1;
+  for(int p=0;p<mw*mh*4;p++)if(!std::isfinite(gains[p])||gains[p]<=0||gains[p]>scale*(1.+1e-12))return -1;
+- #pragma omp parallel for num_threads(workers) schedule(dynamic,8)
+- for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+-  const int i=y*w+x,p=(y&1)*2+(x&1);
+-  const bool red=(x&1)==(cfa&1)&&(y&1)==(cfa>>1),blue=(x&1)!=(cfa&1)&&(y&1)!=(cfa>>1);
+-  const int ch=red?0:blue?2:1,mp=red?0:blue?3:((y+originY)&1)?2:1;
+-  const double den=white-double(black[p]),signal=std::clamp((sensor[i]-double(black[p]))/den,0.,1.);
+-  const double gx=x*((mw-1.)/(w-1.)),gy=y*((mh-1.)/(h-1.));
+-  const int x0=int(gx),y0=int(gy),x1=std::min(mw-1,x0+1),y1=std::min(mh-1,y0+1);
+-  auto at=[&](int yy,int xx){return gains[(yy*mw+xx)*4+mp];};
+-  const double g0=at(y0,x0)+(gx-x0)*(at(y0,x1)-at(y0,x0));
+-  const double g1=at(y1,x0)+(gx-x0)*(at(y1,x1)-at(y1,x0));
+-  const double transport=(g0+(gy-y0)*(g1-g0))/scale*65535.;
+-  variance[i]=float((profile[2*ch]*signal+profile[2*ch+1]+1./(12.*den*den))*transport*transport);
+-  censored[i]=sensor[i]<=black[p]||sensor[i]>=white;
+- }
++ try{
++  const VarianceColumns489 columns(w,mw);
++  std::vector<double> scratch(size_t(workers)*(size_t(w)/2+1));
++  #pragma omp parallel for num_threads(workers) schedule(dynamic,8)
++  for(int y=0;y<h;y++)varianceRow489(sensor+size_t(y)*w,w,y,h,cfa,originY,black,white,profile,gains,mw,mh,scale,
++    columns,scratch.data()+size_t(omp_get_thread_num())*(size_t(w)/2+1),variance+size_t(y)*w,censored+size_t(y)*w);
++ }catch(...){return -30;}
+  return 0;
+ }
+ 
+@@ -147,13 +223,14 @@ extern "C" int trial_reconstruct_perf_release476(const uint16_t* raw,const float
+  auto elapsed=[](Clock::time_point a,Clock::time_point b){return std::chrono::duration<double,std::milli>(b-a).count();};
+  try {
+   const size_t count=size_t(w)*h;
+-  std::vector<uint16_t> corrected;
++  // COLOURRUNS489: left unset; the noise filter writes every sample before any is read.
++  std::unique_ptr<uint16_t[]> corrected;
+   const uint16_t* inputRaw=raw;
+   if(variance){
+-   corrected.resize(count);
++   corrected.reset(new uint16_t[count]);
+    auto t0=Clock::now();
+-   int rc=noiseFilter?noiseFilter(raw,variance,censored,w,h,corrected.data(),workers,noiseContext)
+-                     :phase_noise_symtile_adaptive_exact(raw,variance,censored,w,h,corrected.data(),workers);
++   int rc=noiseFilter?noiseFilter(raw,variance,censored,w,h,corrected.get(),workers,noiseContext)
++                     :phase_noise_symtile_adaptive_exact(raw,variance,censored,w,h,corrected.get(),workers);
+    if(rc)return rc;
+    perf[0]=elapsed(t0,Clock::now());
+    uint64_t changed=0,censoredCount=0;int maxCorrection=0;
+@@ -168,7 +245,7 @@ extern "C" int trial_reconstruct_perf_release476(const uint16_t* raw,const float
+    }
+    perf[1]=elapsed(t0,Clock::now());
+    stats[1]=double(changed);stats[2]=double(maxCorrection);stats[3]=double(censoredCount);
+-   inputRaw=corrected.data();stats[0]=1.;
++   inputRaw=corrected.get();stats[0]=1.;
+   }
+   variance=nullptr;censored=nullptr;
+   if(release)release(context);
+@@ -221,13 +298,9 @@ extern "C" int trial_reconstruct_perf_release476(const uint16_t* raw,const float
+    int invalid=0;
+    t0=Clock::now();
+    #pragma omp parallel for num_threads(workers) schedule(dynamic,4) reduction(|:invalid)
+-   for(int y=top;y<bottom;y++)for(int x=0;x<w;x++){
+-    const double v[3]={r[y][x],g[y][x],b[y][x]};
+-    for(int ch=0;ch<3;ch++){
+-     double value=v[ch]*headroom*n[ch];
+-     if(!std::isfinite(value)){invalid=1;value=0.;}
+-     out[3*(size_t(y)*w+x)+ch]=uint16_t(std::llround(std::clamp(value,0.,65535.)));
+-    }
++   for(int y=top;y<bottom;y++){
++    const float* const plane[3]={r[y],g[y],b[y]};
++    if(!quantiseRow489(plane,w,headroom,n,out+3*size_t(y)*w))invalid=1;
+    }
+    quantizeMs+=elapsed(t0,Clock::now());
+    if(invalid)return -20;
+diff --git a/app/src/main/cpp/m9color_jni.cpp b/app/src/main/cpp/m9color_jni.cpp
+index 9cc5ab31218ceeda211947b67d8e13f5f7e77586..00ce8e5e11ee54f1ae7481203c19d5893ee6d246 100644
+--- a/app/src/main/cpp/m9color_jni.cpp
++++ b/app/src/main/cpp/m9color_jni.cpp
+@@ -6,10 +6,12 @@
+ #include <cmath>
+ #include <cstdint>
+ #include <cstdlib>
++#include <cstring>
+ #include <chrono>
+ #include <thread>
+ #include <mutex>
+ #include <condition_variable>
++#include <memory>
+ #include <new>
+ #include <vector>
+ #include <sstream>
+@@ -62,6 +64,8 @@ constexpr std::array<int64_t, 9> Q4O = {
+         -117, -13940, 22262
+ };
+ 
++struct ChromaTable489;
++
+ struct ColorContext {
+     std::array<double, 3> cw{};
+     std::array<double, 9> camToPp{};
+@@ -88,6 +92,8 @@ struct ColorContext {
+     bool oranges423 = false;
+     // M9_YELLOW_TEST468: yellow lift strength 0..1, 0 (off) unless set for the frame.
+     double yellowLift468 = 0.0;
++    // COLOURRUNS489: this photo's chroma table; null means the original kernel.
++    std::shared_ptr<const ChromaTable489> chromaTable489;
+ };
+ 
+ inline double clampd(double v, double lo, double hi) {
+@@ -863,6 +869,8 @@ void renderStripScalar(const ColorContext& ctx,
+     statsOut[2] = nearWhite;
+ }
+ 
++#include "m9colourruns489.inc"
++
+ // NORMNATIVE1A: PRIMARY2's exact Java normalization formula, moved into native C++.
+ // Input is explicitly decoded as little-endian RAW16 bytes so direct-buffer alignment and
+ // host endianness cannot silently change the source values.  CFA plane selection, clipping
+@@ -910,6 +918,55 @@ inline void normalizeRangeNative(const uint8_t* rawBytes,
+     *clippedOut = clipped;
+ }
+ 
++// COLOURRUNS489: normalizeRangeNative depends only on the CFA plane and the RAW value, so its
++// results are tabulated once per photo and looked up. Rows are claimed 32 at a time.
++void normalizeTable489(const std::array<float, 4>& black, int whiteLevel, std::vector<uint16_t>& table) {
++    table.resize(4u * 65536u);
++    for (size_t plane = 0; plane < 4u; ++plane) {
++        const float bl = black[plane];
++        const float denomRaw = static_cast<float>(whiteLevel) - bl;
++        const float denom = 1.0f > denomRaw ? 1.0f : denomRaw;
++        uint16_t* const out = table.data() + plane * 65536u;
++        for (int rv = 0; rv < 65536; ++rv) {
++            float v = (static_cast<float>(rv) - bl) / denom;
++            if (v < 0.0f) v = 0.0f;
++            if (v > 1.0f) v = 1.0f;
++            const float scaled = v * 65535.0f + 0.5f;
++            out[rv] = static_cast<uint16_t>(static_cast<int>(std::floor(static_cast<double>(scaled))));
++        }
++    }
++}
++
++void normalizeClaimedRows489(const uint8_t* rawBytes, jshort* normalized, int width, int height,
++                             const uint16_t* table, int whiteLevel, std::atomic<int>& nextRow,
++                             uint64_t* histogram, uint64_t* clippedOut) {
++    constexpr int kRows = 32;
++    const uint16_t white = static_cast<uint16_t>(whiteLevel);
++    uint64_t clipped = 0;
++    for (int from; (from = nextRow.fetch_add(kRows)) < height;) {
++        const int to = std::min(height, from + kRows);
++        for (int y = from; y < to; ++y) {
++            const size_t row = static_cast<size_t>(y) * static_cast<size_t>(width);
++            const uint8_t* const source = rawBytes + row * 2u;
++            jshort* const target = normalized + row;
++            for (int phase = 0; phase < 2; ++phase) {
++                const size_t plane = static_cast<size_t>((y & 1) * 2 + phase);
++                const uint16_t* const lookup = table + plane * 65536u;
++                uint64_t* const bins = histogram + plane * static_cast<size_t>(whiteLevel);
++                for (int x = phase; x < width; x += 2) {
++                    const size_t at = static_cast<size_t>(x) * 2u;
++                    const uint16_t rv = static_cast<uint16_t>(source[at]
++                            | static_cast<uint16_t>(static_cast<uint16_t>(source[at + 1]) << 8u));
++                    if (rv >= white) ++clipped;
++                    else ++bins[rv];
++                    target[x] = static_cast<jshort>(lookup[rv]);
++                }
++            }
++        }
++    }
++    *clippedOut = clipped;
++}
++
+ // ORIENT1A: rearrange completed RGB pixels only after the exact source-horizontal
+ // BT.601 4:2:2 pair kernel has finished.  The output remains a strip-sized array, but
+ // for 90/270 degrees it is row-major for a destination rectangle of rows x sourceWidth.
+@@ -1066,6 +1123,50 @@ void writeCompletedSubrangeToBitmap(const jint* sourceArgb,
+ // fixed equal slice per worker, so a slower or busier core no longer sets each block's pace.
+ constexpr int kColourChunkRows477 = 16;
+ 
++// COLOURRUNS489: the whole 4x4 tiles of a 90 or 270 degree write; returns how many columns it did
++// (0 unless the chunk is a multiple of four rows). A tile's four source rows become four
++// destination rows: reversed left to right at 90 degrees, and taken bottom up at 270.
++typedef uint32_t Pixels489 __attribute__((vector_size(16)));
++
++inline Pixels489 bitmapPixels489(const jint* argb) {
++    Pixels489 v;
++    std::memcpy(&v, argb, sizeof(v));
++    // 0xAARRGGBB to the bytes R, G, B, A (storeArgbAsRgba8888) on the little-endian ABIs we ship.
++    return (v & 0xff00ff00u) | ((v >> 16) & 0xffu) | ((v & 0xffu) << 16);
++}
++
++inline int writeRotatedTiles489(const jint* sourceArgb, uint8_t* bitmapPixels, uint32_t bitmapStride,
++                                int width, int blockY0, int sourceHeight, int y0, int y1, int rotation) {
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
++    if (((y1 - y0) & 3) != 0 || (rotation != 90 && rotation != 270)) return 0;
++    const bool quarter = rotation == 90;
++    const int columns = width & ~3;
++    for (int x = 0; x < columns; x += 4) {
++        uint8_t* row[4];
++        for (int k = 0; k < 4; ++k)
++            row[k] = bitmapPixels + static_cast<size_t>(quarter ? x + k : width - 1 - x - k) * bitmapStride;
++        for (int t = 0; t < y1 - y0; t += 4) {
++            // Destination columns rise with t: from the last source row at 90 degrees, the first at 270.
++            const int first = quarter ? y1 - 1 - t : y0 + t, step = quarter ? -1 : 1;
++            const int dx = quarter ? sourceHeight - 1 - (blockY0 + first) : blockY0 + first;
++            Pixels489 s[4];
++            for (int k = 0; k < 4; ++k)
++                s[k] = bitmapPixels489(sourceArgb + static_cast<size_t>(first + step * k) * width + x);
++            const Pixels489 a = __builtin_shufflevector(s[0], s[1], 0, 4, 1, 5);
++            const Pixels489 b = __builtin_shufflevector(s[2], s[3], 0, 4, 1, 5);
++            const Pixels489 c = __builtin_shufflevector(s[0], s[1], 2, 6, 3, 7);
++            const Pixels489 d = __builtin_shufflevector(s[2], s[3], 2, 6, 3, 7);
++            const Pixels489 out[4] = {__builtin_shufflevector(a, b, 0, 1, 4, 5), __builtin_shufflevector(a, b, 2, 3, 6, 7),
++                                      __builtin_shufflevector(c, d, 0, 1, 4, 5), __builtin_shufflevector(c, d, 2, 3, 6, 7)};
++            for (int k = 0; k < 4; ++k) std::memcpy(row[k] + static_cast<size_t>(dx) * 4u, &out[k], sizeof(Pixels489));
++        }
++    }
++    return columns;
++#else
++    return 0;
++#endif
++}
++
+ // Same destinations and values as writeCompletedSubrangeToBitmap. At 90 and 270 degrees each
+ // source row is a destination column, so writing row by row puts consecutive pixels a whole
+ // bitmap row apart; here each destination row receives the chunk's rows as one contiguous run.
+@@ -1087,7 +1188,10 @@ void writeCompletedRowsTiled477(const jint* sourceArgb,
+                                        blockY0, sourceHeight, y0, y1, cameraRotation);
+         return;
+     }
+-    for (int x = 0; x < width; ++x) {
++    // COLOURRUNS489: whole groups of four columns and rows as 4x4 tiles, the rest pixel by pixel.
++    const int tiledColumns = writeRotatedTiles489(sourceArgb, bitmapPixels, bitmapStride, width, blockY0,
++                                                  sourceHeight, y0, y1, rotation);
++    for (int x = tiledColumns; x < width; ++x) {
+         const int dy = rotation == 90 ? x : width - 1 - x;
+         uint8_t* const destinationRow = bitmapPixels
+                 + static_cast<size_t>(dy) * static_cast<size_t>(bitmapStride);
+@@ -1134,8 +1238,8 @@ void colourRenderClaimedRows477(const ColorContext& ctx,
+         const size_t pixelOffset = static_cast<size_t>(y0) * static_cast<size_t>(width);
+         int64_t chunk[3] = {0, 0, 0};
+         const auto started = std::chrono::steady_clock::now();
+-        renderStripScalar(ctx, camBase + pixelOffset * 3u, (y1 - y0) * width, width,
+-                          argbBase + pixelOffset, gain, tgCbGain, tgCrGain, chunk);
++        renderStrip489(ctx, camBase + pixelOffset * 3u, (y1 - y0) * width, width,
++                       argbBase + pixelOffset, gain, tgCbGain, tgCrGain, chunk);
+         const auto rendered = std::chrono::steady_clock::now();
+         writeCompletedRowsTiled477(argbBase, bitmapBase, bitmapStride, rows, width, blockY0,
+                                    sourceHeight, y0, y1, cameraRotation);
+@@ -2311,28 +2415,33 @@ Java_com_particlesdevs_photoncamera_m9_render_M9NativeColorCore_normalizeRawDire
+     const int workerCount = std::max(1, std::min(static_cast<int>(workers), static_cast<int>(height)));
+     const size_t histogramBins = static_cast<size_t>(4) * static_cast<size_t>(whiteLevel);
+ 
+-    // The outer M9 render queue is single-worker. Reuse the 25 MB normalized scratch there
+-    // rather than allocating/freeing a native frame buffer on every shutter press.
+-    thread_local std::vector<jshort> normalizedScratch;
++    // COLOURRUNS489: written straight into the Java array. ART hands out large arrays without a
++    // copy, which also saves keeping a frame of native scratch (100 MB at 50 MP) between photos.
++    // A VM that does copy writes the same values back on release.
+     thread_local std::vector<uint64_t> workerHistograms;
+     thread_local std::vector<uint64_t> workerClipped;
+-    normalizedScratch.resize(static_cast<size_t>(pixelCount));
++    thread_local std::vector<uint16_t> normalizeTable;
++    normalizeTable489(black, whiteLevel, normalizeTable);
+     workerHistograms.assign(histogramBins * static_cast<size_t>(workerCount), 0u);
+     workerClipped.assign(static_cast<size_t>(workerCount), 0u);
+ 
+-    jshort* normalizedOut = normalizedScratch.data();
++    jshort* const normalizedOut = env->GetShortArrayElements(normArray, nullptr);
++    if (!normalizedOut) {
++        if (!env->ExceptionCheck()) throwIllegalArgument(env, "M9 NORMNATIVE1A output array unavailable");
++        return 0;
++    }
++    const uint16_t* const tableBase = normalizeTable.data();
++    std::atomic<int> nextRow{0};
+     uint64_t* histogramBase = workerHistograms.data();
+     uint64_t* clippedBase = workerClipped.data();
+     const auto computeStart = std::chrono::steady_clock::now();
+     std::vector<std::thread> threads;
+     threads.reserve(static_cast<size_t>(workerCount));
+     for (int worker = 0; worker < workerCount; ++worker) {
+-        const int y0 = (height * worker) / workerCount;
+-        const int y1 = (height * (worker + 1)) / workerCount;
+-        threads.emplace_back([=, &black]() {
+-            normalizeRangeNative(rawBytes, normalizedOut, width, y0, y1, black, whiteLevel,
+-                                 histogramBase + static_cast<size_t>(worker) * histogramBins,
+-                                 &clippedBase[static_cast<size_t>(worker)]);
++        threads.emplace_back([=, &nextRow]() {
++            normalizeClaimedRows489(rawBytes, normalizedOut, width, height, tableBase, whiteLevel, nextRow,
++                                    histogramBase + static_cast<size_t>(worker) * histogramBins,
++                                    &clippedBase[static_cast<size_t>(worker)]);
+         });
+     }
+     for (auto& thread : threads) thread.join();
+@@ -2349,7 +2458,7 @@ Java_com_particlesdevs_photoncamera_m9_render_M9NativeColorCore_normalizeRawDire
+     const auto computeEnd = std::chrono::steady_clock::now();
+ 
+     const auto outputStart = std::chrono::steady_clock::now();
+-    env->SetShortArrayRegion(normArray, 0, pixelCount, normalizedScratch.data());
++    env->ReleaseShortArrayElements(normArray, normalizedOut, 0);
+     if (env->ExceptionCheck()) return 0;
+     const auto outputEnd = std::chrono::steady_clock::now();
+     env->SetLongArrayRegion(histogramArray, 0, static_cast<jsize>(histogramBins), flatHistogram.data());
+diff --git a/app/src/main/cpp/m9colourruns489.inc b/app/src/main/cpp/m9colourruns489.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..16ba397663a72c731297667864271d65c4e0e6af
+--- /dev/null
++++ b/app/src/main/cpp/m9colourruns489.inc
+@@ -0,0 +1,457 @@
++// COLOURRUNS489 (4.89): the photo's colour preparation and colour block render in runs of pixels.
++// Included by m9color_jni.cpp after the scalar kernels, which stay as the reference, the fallback
++// for every probe mode and the code used for any pixel the shortcuts below cannot prove.
++// Nothing here may change a pixel: patches/m9colourruns489/host compares both, byte for byte.
++
++constexpr int kRun489 = 256;
++
++inline uint16_t clipQ14_489(int32_t v) {
++    return static_cast<uint16_t>(v < 0 ? 0 : (v > RAW_MAX ? RAW_MAX : v));
++}
++
++// ---------------------------------------------------------------- colour preparation, camera -> M9
++
++// cameraToM9 plus the Q14 rounding, for the photo's own settings: an identity hue/sat table and the
++// ordinary clip. The original turns each colour into hue, saturation and value and back; with an
++// identity table that returns its input to within 1e-12 (it treats a smaller spread as grey, and
++// its rounding errors are far below that). Without the round trip the rounded sample can differ
++// only when the unrounded one lies within the resulting band of a rounding boundary (x.5). Such
++// samples, about one in a few million, are recomputed with the original arithmetic.
++inline bool prepareRunsApply489(const ColorContext& ctx, double gain) {
++    if (!ctx.identityHsm486 || ctx.colourTrialPrepared || ctx.skyChromaMode1A == 1
++            || ctx.skyChromaMode1A == 2 || ctx.skyChromaMode1A == 4 || !(gain > 0.0) || !(gain <= 4096.0))
++        return false;
++    for (const double k : ctx.cw) if (!(k >= 0.0) || !(k <= 16.0)) return false;
++    for (const double k : ctx.camToPp) if (!(std::fabs(k) <= 64.0)) return false;
++    for (const double k : ctx.ppToM9) if (!(std::fabs(k) <= 64.0)) return false;
++    return true;
++}
++
++// The original arithmetic, for one pixel.
++inline void preparePixel489(const ColorContext& ctx, const uint16_t* cam, double gain, uint16_t* out) {
++    double hsm[3], m[3];
++    cameraToM9(reinterpret_cast<const jshort*>(cam), 0, ctx, hsm, m);
++    for (int c = 0; c < 3; ++c)
++        out[c] = static_cast<uint16_t>(clipl(static_cast<int64_t>(std::rint(m[c] * gain * RAW_MAX)), 0, RAW_MAX));
++}
++
++inline void prepareRun489(const ColorContext& ctx, const uint16_t* cam, int n, double gain, uint16_t* out) {
++    double x0[kRun489], x1[kRun489], x2[kRun489];
++    int32_t q0[kRun489], q1[kRun489], q2[kRun489];
++    const double cw0 = ctx.cw[0], cw1 = ctx.cw[1], cw2 = ctx.cw[2];
++    const double a0 = ctx.camToPp[0], a1 = ctx.camToPp[1], a2 = ctx.camToPp[2];
++    const double a3 = ctx.camToPp[3], a4 = ctx.camToPp[4], a5 = ctx.camToPp[5];
++    const double a6 = ctx.camToPp[6], a7 = ctx.camToPp[7], a8 = ctx.camToPp[8];
++    const double b0 = ctx.ppToM9[0], b1 = ctx.ppToM9[1], b2 = ctx.ppToM9[2];
++    const double b3 = ctx.ppToM9[3], b4 = ctx.ppToM9[4], b5 = ctx.ppToM9[5];
++    const double b6 = ctx.ppToM9[6], b7 = ctx.ppToM9[7], b8 = ctx.ppToM9[8];
++    const double scale = gain * RAW_MAX;
++    // Four times the largest row sum times 1.1e-12, carried through the scale. The 1e-9 covers the
++    // rounding of these sums themselves (inputs, coefficients and gain are bounded above).
++    double rowSum = 0.0;
++    for (int k = 0; k < 9; k += 3)
++        rowSum = std::max(rowSum, std::fabs(ctx.ppToM9[static_cast<size_t>(k)])
++                + std::fabs(ctx.ppToM9[static_cast<size_t>(k + 1)]) + std::fabs(ctx.ppToM9[static_cast<size_t>(k + 2)]));
++    const double band = 1e-9 + 4.4e-12 * rowSum * scale;
++    const double limit = 0.5 - band;
++
++    for (int i = 0; i < n; ++i) {
++        q0[i] = cam[3 * i];
++        q1[i] = cam[3 * i + 1];
++        q2[i] = cam[3 * i + 2];
++    }
++    for (int i = 0; i < n; ++i) {
++        const double cr = static_cast<double>(q0[i]) * (1.0 / 65535.0);
++        const double cg = static_cast<double>(q1[i]) * (1.0 / 65535.0);
++        const double cb = static_cast<double>(q2[i]) * (1.0 / 65535.0);
++        const double r = cr > cw0 ? cw0 : cr, g = cg > cw1 ? cw1 : cg, b = cb > cw2 ? cw2 : cb;
++        const double pr = a0 * r + a1 * g + a2 * b;
++        const double pg = a3 * r + a4 * g + a5 * b;
++        const double pb = a6 * r + a7 * g + a8 * b;
++        const double tr = pr < 1.0 ? pr : 1.0, tg = pg < 1.0 ? pg : 1.0, tb = pb < 1.0 ? pb : 1.0;
++        const double hr = tr > 0.0 ? tr : 0.0, hg = tg > 0.0 ? tg : 0.0, hb = tb > 0.0 ? tb : 0.0;
++        const double r1 = (b0 * hr + b1 * hg + b2 * hb) * scale;
++        const double g1 = (b3 * hr + b4 * hg + b5 * hb) * scale;
++        const double b1v = (b6 * hr + b7 * hg + b8 * hb) * scale;
++        x0[i] = r1 > 0.0 ? r1 : 0.0;
++        x1[i] = g1 > 0.0 ? g1 : 0.0;
++        x2[i] = b1v > 0.0 ? b1v : 0.0;
++    }
++    // rint for values in [0, 2^51]: adding 2^52 leaves no fraction bits, so the addition itself
++    // rounds to nearest. Clipping to the integer RAW_MAX first gives the same clipped sample.
++    constexpr double two52 = 4503599627370496.0;
++    constexpr double top = static_cast<double>(RAW_MAX);
++    double miss[kRun489];
++    for (int i = 0; i < n; ++i) {
++        const double c0 = x0[i] < top ? x0[i] : top, c1 = x1[i] < top ? x1[i] : top, c2 = x2[i] < top ? x2[i] : top;
++        const double k0 = (c0 + two52) - two52, k1 = (c1 + two52) - two52, k2 = (c2 + two52) - two52;
++        const double d0 = std::fabs(c0 - k0), d1 = std::fabs(c1 - k1), d2 = std::fabs(c2 - k2);
++        const double d01 = d0 > d1 ? d0 : d1;
++        miss[i] = d01 > d2 ? d01 : d2;
++        q0[i] = static_cast<int32_t>(k0);
++        q1[i] = static_cast<int32_t>(k1);
++        q2[i] = static_cast<int32_t>(k2);
++    }
++    int32_t near = 0;
++    for (int i = 0; i < n; ++i) near += miss[i] >= limit ? 1 : 0;
++    for (int i = 0; i < n; ++i) {
++        out[3 * i] = static_cast<uint16_t>(q0[i]);
++        out[3 * i + 1] = static_cast<uint16_t>(q1[i]);
++        out[3 * i + 2] = static_cast<uint16_t>(q2[i]);
++    }
++    if (near)
++        for (int i = 0; i < n; ++i)
++            if (miss[i] >= limit) preparePixel489(ctx, cam + 3 * i, gain, out + 3 * i);
++}
++
++inline void prepareRow489(const ColorContext& ctx, const uint16_t* cam, int w, double gain, uint16_t* out) {
++    for (int x = 0; x < w; x += kRun489)
++        prepareRun489(ctx, cam + 3 * static_cast<size_t>(x), std::min(kRun489, w - x), gain,
++                      out + 3 * static_cast<size_t>(x));
++}
++
++// ---------------------------------------------------------------- colour preparation, chroma step
++
++// The original arithmetic of the quarter-strength directional median, for one pixel.
++inline void softenPixel489(const uint16_t* pixel, int dr, int db, uint16_t* result) {
++    const int r = int(pixel[0]) - pixel[1], b = int(pixel[2]) - pixel[1];
++    const int rr = r + dr, bb = b + db;
++    const double nr = r + .25 * (rr - r), nb = b + .25 * (bb - b);
++    const double lum = .2126 * pixel[0] + .7152 * pixel[1] + .0722 * pixel[2];
++    const double g = lum - .2126 * nr - .0722 * nb;
++    const double v[3] = {g + nr, g, g + nb};
++    for (int c = 0; c < 3; ++c)
++        result[c] = static_cast<uint16_t>(std::clamp<long>(std::lround(v[c]), 0, 16383));
++}
++
++// Pixels [x, x + n) of one row (1 <= x, x + n <= w - 1). With dr and db the change the median
++// wants in red-minus-green and blue-minus-green, the original's three results are exactly
++//   R + (7874 dr - 722 db) / 40000,  G - (2126 dr + 722 db) / 40000,  B + (9278 db - 2126 dr) / 40000
++// because .2126 + .7152 + .0722 = 1. Doubles carry them to within 1e-10 and the nearest non-tie
++// is 1/40000 away, so rounding the integers gives the same sample; an exact tie, where the
++// double's own error decides, is recomputed with the original arithmetic.
++inline void softenRun489(const uint16_t* above, const uint16_t* row, const uint16_t* below, int x, int n,
++                         uint16_t* result) {
++    int16_t red[3][kRun489 + 2], blue[3][kRun489 + 2];
++    int16_t dr[kRun489], db[kRun489];
++    const uint16_t* const source[3] = {above + 3 * (static_cast<size_t>(x) - 1),
++                                       row + 3 * (static_cast<size_t>(x) - 1),
++                                       below + 3 * (static_cast<size_t>(x) - 1)};
++    for (int k = 0; k < 3; ++k) {
++        const uint16_t* p = source[k];
++        for (int i = 0; i < n + 2; ++i) {
++            red[k][i] = static_cast<int16_t>(int(p[3 * i]) - int(p[3 * i + 1]));
++            blue[k][i] = static_cast<int16_t>(int(p[3 * i + 2]) - int(p[3 * i + 1]));
++        }
++    }
++    int32_t best[kRun489];
++    for (int i = 0; i < n; ++i) best[i] = INT32_MAX;
++    for (int i = 0; i < n; ++i) dr[i] = db[i] = 0;
++    // Neighbour pairs in the original order; a later direction wins only when strictly nearer.
++    const int upper[4][2] = {{1, 0}, {0, 1}, {0, 0}, {0, 2}}, lower[4][2] = {{1, 2}, {2, 1}, {2, 2}, {2, 0}};
++    for (int d = 0; d < 4; ++d) {
++        const int16_t* const ra = red[upper[d][0]] + upper[d][1];
++        const int16_t* const rc = red[lower[d][0]] + lower[d][1];
++        const int16_t* const ba = blue[upper[d][0]] + upper[d][1];
++        const int16_t* const bc = blue[lower[d][0]] + lower[d][1];
++        const int16_t* const rm = red[1] + 1;
++        const int16_t* const bm = blue[1] + 1;
++        int16_t mr[kRun489], mb[kRun489];
++        for (int i = 0; i < n; ++i) {
++            const int16_t lo = ra[i] < rc[i] ? ra[i] : rc[i], hi = ra[i] < rc[i] ? rc[i] : ra[i];
++            const int16_t up = rm[i] < lo ? lo : rm[i];
++            mr[i] = static_cast<int16_t>((up > hi ? hi : up) - rm[i]);
++        }
++        for (int i = 0; i < n; ++i) {
++            const int16_t lo = ba[i] < bc[i] ? ba[i] : bc[i], hi = ba[i] < bc[i] ? bc[i] : ba[i];
++            const int16_t up = bm[i] < lo ? lo : bm[i];
++            mb[i] = static_cast<int16_t>((up > hi ? hi : up) - bm[i]);
++        }
++        for (int i = 0; i < n; ++i) {
++            const int16_t r = mr[i], b = mb[i], r0 = dr[i], b0 = db[i];
++            const int32_t dd = int32_t(r) * r + int32_t(b) * b, held = best[i];
++            const bool nearer = dd < held;
++            best[i] = nearer ? dd : held;
++            dr[i] = nearer ? r : r0;
++            db[i] = nearer ? b : b0;
++        }
++    }
++    const uint16_t* const centre = row + 3 * static_cast<size_t>(x);
++    uint16_t* const target = result + 3 * static_cast<size_t>(x);
++    // 10000 * 40000 keeps the dividend positive, so the division floors.
++    constexpr int32_t unit = 40000, shift = 10000, bias = shift * unit + unit / 2;
++    int32_t ties = 0;
++    uint8_t tie[kRun489];
++    for (int i = 0; i < n; ++i) {
++        const int32_t r = dr[i], b = db[i];
++        const uint32_t zr = static_cast<uint32_t>(bias + 7874 * r - 722 * b);
++        const uint32_t zg = static_cast<uint32_t>(bias - 2126 * r - 722 * b);
++        const uint32_t zb = static_cast<uint32_t>(bias + 9278 * b - 2126 * r);
++        const uint32_t kr = zr / 40000u, kg = zg / 40000u, kb = zb / 40000u;
++        const int32_t t = (zr == kr * 40000u) | (zg == kg * 40000u) | (zb == kb * 40000u);
++        tie[i] = static_cast<uint8_t>(t);
++        ties += t;
++        target[3 * i] = clipQ14_489(int32_t(centre[3 * i]) + int32_t(kr) - shift);
++        target[3 * i + 1] = clipQ14_489(int32_t(centre[3 * i + 1]) + int32_t(kg) - shift);
++        target[3 * i + 2] = clipQ14_489(int32_t(centre[3 * i + 2]) + int32_t(kb) - shift);
++    }
++    if (ties)
++        for (int i = 0; i < n; ++i)
++            if (tie[i]) softenPixel489(centre + 3 * i, dr[i], db[i], target + 3 * i);
++}
++
++inline void softenRow489(const uint16_t* above, const uint16_t* row, const uint16_t* below, int w,
++                         uint16_t* result) {
++    if (w < 1) return;
++    std::copy(row, row + 3, result);
++    if (w > 1) std::copy(row + 3 * (static_cast<size_t>(w) - 1), row + 3 * static_cast<size_t>(w),
++                         result + 3 * (static_cast<size_t>(w) - 1));
++    for (int x = 1; x < w - 1; x += kRun489)
++        softenRun489(above, row, below, x, std::min(kRun489, w - 1 - x), result);
++}
++
++// ---------------------------------------------------------------- colour block render
++
++// After the tone curve a pixel pair keeps its two luma values and shares one integer (cb, cr).
++// The tint guard, golden browns and oranges depend on (cb, cr) alone, golden browns also on the
++// pair's luma sum (constant up to 180, off from 250), so one table per photo holds what each
++// (cb, cr) adds to R, G and B. roundU8(luma + a) equals clamp(luma + floor(a + .5)) for every
++// integer luma unless a + .5 sits within rounding error of an integer; such entries, and those the
++// yellow test may touch, are marked and rendered with the original arithmetic.
++struct ChromaTable489 {
++    struct Entry { int16_t r, g, b, original; };
++    static constexpr uint32_t kByLuma = 0x80000000u;
++    static constexpr int kLumaFrom = 180, kLumaSteps = 71;
++    double cbGain = 1.0, crGain = 1.0, yellow = 0.0;
++    bool browns = false, oranges = false;
++    std::vector<uint32_t> start;   // [(cr + 128) * 256 + cb + 128]
++    std::vector<Entry> entries;
++
++    bool fits(const ColorContext& ctx, double cb, double cr) const {
++        return cbGain == cb && crGain == cr && yellow == ctx.yellowLift468
++                && browns == ctx.goldenBrowns418 && oranges == ctx.oranges423;
++    }
++};
++
++inline bool settled489(double a, int16_t& k) {
++    const double x = a + 0.5, f = std::floor(x), part = x - f;
++    k = static_cast<int16_t>(f);
++    return part > 1e-9 && part < 1.0 - 1e-9;
++}
++
++inline ChromaTable489::Entry chromaEntry489(double cb, double cr) {
++    ChromaTable489::Entry e{};
++    const bool r = settled489(1.402 * cr, e.r);
++    const bool g = settled489(0.0 - .344136 * cb - .714136 * cr, e.g);
++    const bool b = settled489(1.772 * cb, e.b);
++    e.original = r && g && b ? 0 : 1;
++    return e;
++}
++
++inline std::shared_ptr<const ChromaTable489> buildChromaTable489(const ColorContext& ctx, double cbGain, double crGain) {
++    auto t = std::make_shared<ChromaTable489>();
++    t->cbGain = cbGain;
++    t->crGain = crGain;
++    t->yellow = ctx.yellowLift468;
++    t->browns = ctx.goldenBrowns418;
++    t->oranges = ctx.oranges423;
++    t->start.resize(65536);
++    t->entries.reserve(65536 + 128 * 1024);
++    for (int crI = -128; crI < 128; ++crI) for (int cbI = -128; cbI < 128; ++cbI) {
++        double cb = cbI < 0 ? cbI * cbGain : static_cast<double>(cbI);
++        double cr = crI < 0 ? crI * crGain : static_cast<double>(crI);
++        uint32_t& start = t->start[static_cast<size_t>((crI + 128) * 256 + cbI + 128)];
++        start = static_cast<uint32_t>(t->entries.size());
++        // goldenBrowns418 split at its luma factor: wh * wc here, wy per luma step.
++        double weight = 0.0, rho = 0.0;
++        if (ctx.goldenBrowns418 && cb < 0.0 && cr > 0.0) {
++            rho = std::hypot(cb, cr);
++            if (rho > 16.0 && rho < 55.0) {
++                const double angle = std::atan2(cr, cb) * (180.0 / GB418_PI);
++                const double wh = gb418Smooth((angle - 90.0) / 15.0) * gb418Smooth((155.0 - angle) / 20.0);
++                const double wc = gb418Smooth((rho - 16.0) / 8.0) * gb418Smooth((55.0 - rho) / 17.0);
++                weight = wh * wc;
++            }
++        }
++        if (weight > 0.0) {
++            // Rotation keeps rho, so below 54.999 the oranges step (rho > 55) cannot follow.
++            if (rho > 54.999 || ctx.yellowLift468 > 0.0) {
++                t->entries.push_back({0, 0, 0, 1});
++                continue;
++            }
++            start |= ChromaTable489::kByLuma;
++            for (int i = 0; i < ChromaTable489::kLumaSteps; ++i) {
++                const double y = 0.5 * static_cast<double>(ChromaTable489::kLumaFrom + i);
++                double cbOut = cb, crOut = cr;
++                const double w = y >= 125.0 ? 0.0 : weight * gb418Smooth((125.0 - y) / 35.0);
++                if (w > 0.0) {
++                    const double turn = 7.0 * w * (GB418_PI / 180.0);
++                    const double c = std::cos(turn), s = std::sin(turn);
++                    cbOut = cb * c - cr * s;
++                    crOut = cb * s + cr * c;
++                }
++                t->entries.push_back(chromaEntry489(cbOut, crOut));
++            }
++            continue;
++        }
++        if (ctx.oranges423) oranges423(cb, cr, cb, cr);
++        ChromaTable489::Entry e = chromaEntry489(cb, cr);
++        // yellowLift468 needs rho > 35 and an angle between 135 and 185 degrees.
++        if (ctx.yellowLift468 > 0.0 && cb < 0.0 && std::hypot(cb, cr) > 34.99 && cr < -1.0001 * cb && cr > 0.09 * cb)
++            e.original = 1;
++        t->entries.push_back(e);
++    }
++    return t;
++}
++
++// The table for this photo's settings, reused while they stay the same (a photo is 16 blocks at
++// 50 MP). Null when it cannot be made; the original kernel then renders the photo.
++inline std::shared_ptr<const ChromaTable489> chromaTableFor489(const ColorContext& ctx, double cbGain, double crGain) noexcept {
++    static std::mutex lock;
++    static std::shared_ptr<const ChromaTable489> last;
++    try {
++        if (!(std::fabs(cbGain) <= 1.0) || !(std::fabs(crGain) <= 1.0)) return nullptr;
++        std::lock_guard<std::mutex> held(lock);
++        if (!last || !last->fits(ctx, cbGain, crGain)) last = buildChromaTable489(ctx, cbGain, crGain);
++        return last;
++    } catch (...) {
++        return nullptr;
++    }
++}
++
++inline bool colourRunsApply489(const ColorContext& ctx, double gain, double tgCbGain, double tgCrGain) {
++    return ctx.colourTrialPrepared && ctx.chromaTable489 && gain == 1.0
++            && ctx.chromaTable489->fits(ctx, tgCbGain, tgCrGain)
++            && (ctx.skyChromaMode1A == 0 || (ctx.skyChromaMode1A >= 9 && ctx.skyChromaMode1A <= 12));
++}
++
++// n pixels, n even. A prepared sample is an integer, and value / 16383 * 1.0 * 16383 rounds back to
++// it, so the kernel starts from the clipped sample. All sums fit 32 bits: the largest matrix row is
++// below 37000 * 16383, luma below 2^22 and chroma below 2^23.
++inline void colourRun489(const ColorContext& ctx, const ChromaTable489& table,
++                         const std::array<int64_t, 9>& even9, const std::array<int64_t, 9>& odd9,
++                         const uint16_t* cam, int n, jint* argb, int64_t* stats) {
++    constexpr int half = kRun489 / 2;
++    int32_t r[kRun489], g[kRun489], b[kRun489];
++    uint16_t i0[kRun489], i1[kRun489], i2[kRun489];
++    uint8_t rgb[6][half];
++    int32_t y0[half], y1[half];
++    uint16_t key[half];
++    int16_t kr[half], kg[half], kb[half];
++    int32_t e[9], o[9];
++    for (int k = 0; k < 9; ++k) {
++        e[k] = static_cast<int32_t>(even9[static_cast<size_t>(k)]);
++        o[k] = static_cast<int32_t>(odd9[static_cast<size_t>(k)]);
++    }
++    for (int i = 0; i < n; ++i) {
++        r[i] = std::min<int32_t>(cam[3 * i], RAW_MAX);
++        g[i] = std::min<int32_t>(cam[3 * i + 1], RAW_MAX);
++        b[i] = std::min<int32_t>(cam[3 * i + 2], RAW_MAX);
++    }
++    int32_t evens = 0;
++    for (int i = 0; i < n; ++i) {
++        const bool even = r[i] >= g[i];
++        evens += even;
++        const int32_t m0 = (even ? e[0] : o[0]) * r[i] + (even ? e[1] : o[1]) * g[i] + (even ? e[2] : o[2]) * b[i];
++        const int32_t m1 = (even ? e[3] : o[3]) * r[i] + (even ? e[4] : o[4]) * g[i] + (even ? e[5] : o[5]) * b[i];
++        const int32_t m2 = (even ? e[6] : o[6]) * r[i] + (even ? e[7] : o[7]) * g[i] + (even ? e[8] : o[8]) * b[i];
++        const int32_t s0 = m0 >> 16, s1 = m1 >> 16, s2 = m2 >> 16;
++        i0[i] = static_cast<uint16_t>(s0 < 0 ? 0 : (s0 > LUT_MAX ? LUT_MAX : s0));
++        i1[i] = static_cast<uint16_t>(s1 < 0 ? 0 : (s1 > LUT_MAX ? LUT_MAX : s1));
++        i2[i] = static_cast<uint16_t>(s2 < 0 ? 0 : (s2 > LUT_MAX ? LUT_MAX : s2));
++    }
++    const int pairs = n / 2;
++    const uint8_t* const curve = ctx.curve.data();
++    for (int k = 0; k < pairs; ++k) {
++        rgb[0][k] = curve[i0[2 * k]];
++        rgb[1][k] = curve[i1[2 * k]];
++        rgb[2][k] = curve[i2[2 * k]];
++        rgb[3][k] = curve[i0[2 * k + 1]];
++        rgb[4][k] = curve[i1[2 * k + 1]];
++        rgb[5][k] = curve[i2[2 * k + 1]];
++    }
++    int32_t edges = 0;
++    for (const auto& plane : rgb)
++        for (int k = 0; k < pairs; ++k) edges += (plane[k] == 0) | (plane[k] == 255);
++    for (int k = 0; k < pairs; ++k) {
++        const int32_t r0 = rgb[0][k], g0 = rgb[1][k], b0 = rgb[2][k];
++        const int32_t r1 = rgb[3][k], g1 = rgb[4][k], b1 = rgb[5][k];
++        y0[k] = (4899 * r0 + 9617 * g0 + 1868 * b0) >> 14;
++        y1[k] = (4899 * r1 + 9617 * g1 + 1868 * b1) >> 14;
++        const int32_t rs = r0 + r1, gs = g0 + g1, bs = b0 + b1;
++        const int32_t cb = (((-2765 * rs + 1) >> 1) - ((5427 * gs) >> 1) + ((8192 * bs) >> 1)) >> 14;
++        const int32_t cr = (((8192 * rs) >> 1) - ((6860 * gs) >> 1) - ((1332 * bs) >> 1)) >> 14;
++        key[k] = static_cast<uint16_t>((((cr + 128) & 0xff) << 8) | ((cb + 128) & 0xff));
++    }
++    const uint32_t* const starts = table.start.data();
++    const ChromaTable489::Entry* const entries = table.entries.data();
++    int original = 0;
++    for (int k = 0; k < pairs; ++k) {
++        const uint32_t start = starts[key[k]];
++        const int sum = y0[k] + y1[k] - ChromaTable489::kLumaFrom;
++        const int step = sum < 0 ? 0 : std::min(sum, ChromaTable489::kLumaSteps - 1);
++        const ChromaTable489::Entry& entry = entries[(start & ~ChromaTable489::kByLuma)
++                + ((0u - (start >> 31)) & static_cast<uint32_t>(step))];
++        kr[k] = entry.r;
++        kg[k] = entry.g;
++        kb[k] = entry.b;
++        original |= entry.original;
++    }
++    if (original) {
++        // Rare: at least one pair of this run needs the original arithmetic. Render the run with it.
++        int64_t local[3] = {0, 0, 0};
++        renderStripScalar(ctx, reinterpret_cast<const jshort*>(cam), n, n, argb, 1.0, table.cbGain, table.crGain, local);
++        for (int k = 0; k < 3; ++k) stats[k] += local[k];
++        return;
++    }
++    int32_t white = 0;
++    for (int k = 0; k < pairs; ++k) {
++        const int32_t a = y0[k], c = y1[k];
++        const int32_t r0 = std::clamp(a + kr[k], 0, 255), g0 = std::clamp(a + kg[k], 0, 255), b0 = std::clamp(a + kb[k], 0, 255);
++        const int32_t r1 = std::clamp(c + kr[k], 0, 255), g1 = std::clamp(c + kg[k], 0, 255), b1 = std::clamp(c + kb[k], 0, 255);
++        argb[2 * k] = static_cast<jint>(0xff000000u | uint32_t(r0) << 16 | uint32_t(g0) << 8 | uint32_t(b0));
++        argb[2 * k + 1] = static_cast<jint>(0xff000000u | uint32_t(r1) << 16 | uint32_t(g1) << 8 | uint32_t(b1));
++        white += ((r0 >= 250) | (g0 >= 250) | (b0 >= 250)) + ((r1 >= 250) | (g1 >= 250) | (b1 >= 250));
++    }
++    stats[0] += evens;
++    stats[1] += edges;
++    stats[2] += white;
++}
++
++inline void renderStripRuns489(const ColorContext& ctx, const jshort* cam, int pixelCount, int width, jint* argb,
++                               int64_t* statsOut) {
++    const std::array<int64_t, 9>* even9 = &QE;
++    const std::array<int64_t, 9>* odd9 = &QO;
++    if (ctx.skyChromaMode1A == 9) { even9 = &Q2E; odd9 = &Q2O; }
++    else if (ctx.skyChromaMode1A == 10) { even9 = &Q4E; odd9 = &Q4O; }
++    else if (ctx.skyChromaMode1A == 11) { even9 = &Q0E; odd9 = &Q0O; }
++    else if (ctx.skyChromaMode1A == 12) { even9 = &Q1E; odd9 = &Q1O; }
++    const ChromaTable489& table = *ctx.chromaTable489;
++    const int rows = pixelCount / width, w2 = width - (width & 1);
++    int64_t stats[3] = {0, 0, 0};
++    for (int y = 0; y < rows; ++y) {
++        const size_t row = static_cast<size_t>(y) * static_cast<size_t>(width);
++        for (int x = 0; x < w2; x += kRun489) {
++            const size_t p = row + static_cast<size_t>(x);
++            colourRun489(ctx, table, *even9, *odd9, reinterpret_cast<const uint16_t*>(cam) + 3 * p,
++                         std::min(kRun489, w2 - x), argb + p, stats);
++        }
++        if (w2 != width) {
++            // The odd last pixel of a row has no partner: the original code, one pixel wide.
++            const size_t p = row + static_cast<size_t>(w2);
++            int64_t local[3] = {0, 0, 0};
++            renderStripScalar(ctx, cam + 3 * p, 1, 1, argb + p, 1.0, table.cbGain, table.crGain, local);
++            for (int k = 0; k < 3; ++k) stats[k] += local[k];
++        }
++    }
++    for (int k = 0; k < 3; ++k) statsOut[k] = stats[k];
++}
++
++// The block render's kernel: runs of pixels when the photo's settings allow it, else the original.
++inline void renderStrip489(const ColorContext& ctx, const jshort* cam, int pixelCount, int width, jint* argb,
++                           double gain, double tgCbGain, double tgCrGain, int64_t* statsOut) {
++    if (colourRunsApply489(ctx, gain, tgCbGain, tgCrGain))
++        renderStripRuns489(ctx, cam, pixelCount, width, argb, statsOut);
++    else
++        renderStripScalar(ctx, cam, pixelCount, width, argb, gain, tgCbGain, tgCrGain, statsOut);
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java
+index a43fbc735124fe2e2c52b9f07ce6f17a36f7eea1..cd6333d7b2649abf90849d2c9755fec3c5b0cf79 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java
+@@ -97,7 +97,7 @@ public final class M9R35Renderer {
+     // PRIMARY2.2 parallelizes only the RAW normalization/histogram pass in addition
+     // to PRIMARY2's already-validated colour stage. Each worker reads through its
+     // own ShortBuffer duplicate and writes a disjoint row range into norm16.
+-    private static final int PARALLEL_NORMALIZE_WORKERS = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors()));
++    private static final int PARALLEL_NORMALIZE_WORKERS = Math.max(2, Math.min(8, Runtime.getRuntime().availableProcessors()));
+     // M9SATURATIONMENU1A: render-owned selection, isolated from later menu changes.
+     private static final class SaturationState {
+         final int bank;
+@@ -5051,6 +5051,8 @@ public final class M9R35Renderer {
+             d.put("bridgeParityReference", "9frame_1600_precurve14bit_zero_diff");
+             d.put("parallelNormalizeWorkers", PARALLEL_NORMALIZE_WORKERS);
+             d.put("parallelNormalizeMode", "native_directbuffer_disjoint_row_ranges_histogram_reduce");
++            // COLOURRUNS489: RAW scaling, demosaic side steps and colour work on runs of pixels; same bits.
++            d.put("nativeColourRuns", "COLOURRUNS489");
+             d.put("nativeNormalizeCore", true);
+             d.put("nativeNormalizeMode", "directbuffer_scalar4_histogram_parity1a");
+             d.put("nativeNormalizeLibrary", "m9color");
