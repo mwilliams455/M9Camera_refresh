@@ -1,0 +1,768 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index b825cca187784c0e545648eeade022d2406bcbe8..845a53162731958274b5eb2d924c1867453de7af 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27498
++        versionCode 27499
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.85-m10r-white-balance'
++        versionName '4.86-faster-fullres'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.85_M10RWhiteBalance-${variant.name}.apk"
++            outputFileName = "M9Cam_4.86_FasterFullRes-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/cpp/colourtrial1c/upstream/include/m9simd_portable.h b/app/src/main/cpp/colourtrial1c/upstream/include/m9simd_portable.h
+index 0ed3bc59f6f637c9a2d00ceed6b89c3ad9c168b8..bb4503bd656c292fcba64b32b29dd4db42246302 100644
+--- a/app/src/main/cpp/colourtrial1c/upstream/include/m9simd_portable.h
++++ b/app/src/main/cpp/colourtrial1c/upstream/include/m9simd_portable.h
+@@ -48,7 +48,8 @@ static INLINE vfloat _mm_set_ps(float e3, float e2, float e1, float e0) { return
+ static INLINE vint _mm_set_epi32(int e3, int e2, int e1, int e0) { return (vint){e0, e1, e2, e3}; }
+ 
+ static INLINE vint _mm_load_si128(const vint* p) { vint v; memcpy(&v, p, sizeof v); return v; }
+-static INLINE vint _mm_loadu_si128(const vint* p) { vint v; memcpy(&v, p, sizeof v); return v; }
++// The address may be unaligned. A vint* parameter would let the compiler assume 16 bytes.
++static INLINE vint _mm_loadu_si128(const void* p) { vint v; memcpy(&v, p, sizeof v); return v; }
+ static INLINE void _mm_store_si128(vint* p, vint v) { memcpy(p, &v, sizeof v); }
+ 
+ static INLINE vint _mm_set1_epi8(char value) {
+diff --git a/app/src/main/cpp/m10r/amaze1a/jni.cpp b/app/src/main/cpp/m10r/amaze1a/jni.cpp
+index 7350806d460d743cb504145edc2577e099163de6..573afd99df22f8d79701337ab18a04987c7b0de1 100644
+--- a/app/src/main/cpp/m10r/amaze1a/jni.cpp
++++ b/app/src/main/cpp/m10r/amaze1a/jni.cpp
+@@ -119,6 +119,11 @@ Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeReadSampledBand(
+  catch(const std::exception& e) {report(env,"java/lang/IllegalStateException",e.what());}
+  catch(...) {report(env,"java/lang/IllegalStateException","AMAZE1A unknown native sampling failure");}
+ }
++extern "C" const char* m10r_amaze_path486();
++extern "C" JNIEXPORT jstring JNICALL
++Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativePath486(JNIEnv* env,jclass) {
++    return env->NewStringUTF(m10r_amaze_path486());
++}
+ extern "C" JNIEXPORT void JNICALL
+ Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeClose(JNIEnv* env,jclass,jlong handle) {
+  Native* n=ptr(handle);
+diff --git a/app/src/main/cpp/m10r/amaze1a/upstream/amaze_m10r_fix1.cc b/app/src/main/cpp/m10r/amaze1a/upstream/amaze_m10r_fix1.cc
+index 9bac55f0de39b1e010b2466aef3aecc128c324db..fd74734bf7a95d5066ed1dcae068e1f593163810 100644
+--- a/app/src/main/cpp/m10r/amaze1a/upstream/amaze_m10r_fix1.cc
++++ b/app/src/main/cpp/m10r/amaze1a/upstream/amaze_m10r_fix1.cc
+@@ -26,6 +26,13 @@
+ //
+ ////////////////////////////////////////////////////////////////
+ 
++// M10RVECTOR486: arm64 builds use AMaZE's vector path through m9simd_portable.h, which
++// reproduces the SSE2 helpers lane for lane, as M9 has since 3.50. Define
++// M9_AMAZE_FORCE_SCALAR to keep the scalar path (host parity checks). 32-bit ARM keeps it.
++#if !defined(__SSE2__) && !defined(M9_PORTABLE_SIMD) && !defined(M9_AMAZE_FORCE_SCALAR) && defined(__aarch64__)
++#define M9_PORTABLE_SIMD 1
++#endif
++
+ #include <algorithm>
+ #include <atomic>
+ #include <mutex>
+@@ -47,7 +54,7 @@
+ 
+ using namespace librtprocess;
+ 
+-// On arm64 the scalar AMaZE formulas use four independent columns per
++// Compiled for arm64, the scalar AMaZE formulas use four independent columns per
+ // vector. The kernel reuses its scratch allocation between passes. The
+ // disjoint ranges and row dependencies within each pass are noted below.
+ #if defined(__clang__) && (defined(__aarch64__) || defined(M10R_TEST_VECTOR_LOOPS))
+@@ -245,7 +252,7 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+                     // a 16 pixel border is added to each side of the image
+ 
+                     // begin of tile initialization
+-#ifdef __SSE2__
++#ifdef M9_SIMD
+                     vfloat cinScalev = F2V( inputScale );
+ 
+                     //fill upper border
+@@ -378,7 +385,7 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+                     // end of tile initialization
+ 
+                     // horizontal and vertical gradients
+-#ifdef __SSE2__
++#ifdef M9_SIMD
+                     vfloat epsv = F2V( eps );
+ 
+                     for (int rr = 2; rr < rr1 - 2; rr++) {
+@@ -405,7 +412,7 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+ #endif
+ 
+                     //interpolate vertical and horizontal colour differences
+-#ifdef __SSE2__
++#ifdef M9_SIMD
+                     vfloat sgnv;
+ 
+                     if( !(fc(cfarray, 4, 4) & 1) ) {
+@@ -563,7 +570,7 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+ 
+ 
+ 
+-#ifdef __SSE2__
++#ifdef M9_SIMD
+                     vfloat  clip_ptv = F2V( clip_pt );
+                     vfloat  sgn3v;
+ 
+@@ -717,7 +724,7 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+ 
+ 
+ 
+-#ifdef __SSE2__
++#ifdef M9_SIMD
+                     vfloat  epssqv = F2V( epssq );
+ 
+                     for (int rr = 6; rr < rr1 - 6; rr++) {
+@@ -815,7 +822,7 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+ 
+ #endif
+ 
+-#ifdef __SSE2__
++#ifdef M9_SIMD
+                     vfloat gaussg0 = F2V(gaussgrad[0]);
+                     vfloat gaussg1 = F2V(gaussgrad[1]);
+                     vfloat gaussg2 = F2V(gaussgrad[2]);
+@@ -834,7 +841,7 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+                         int cc = 6 + (fc(cfarray, rr, 2) & 1);
+                         int indx = rr * ts + cc;
+ 
+-#ifdef __SSE2__
++#ifdef M9_SIMD
+ 
+                         for (; cc < cc1 - 7; cc += 8, indx += 8) {
+                             vfloat valv = (gausso0 * LC2VFU(cddiffsq[indx]) +
+@@ -922,14 +929,14 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+                         nyendcol = std::min(cc1 - 8, nyendcol);
+                         memset(&nyquist2[4 * tsh], 0, sizeof(char) * (ts - 8) * tsh);
+ 
+-#ifdef __SSE2__
++#ifdef M9_SIMD
+                         vint fourvb = _mm_set1_epi8(4);
+                         vint onevb = _mm_set1_epi8(1);
+ 
+ #endif
+ 
+                         for (int rr = nystartrow; rr < nyendrow; rr++) {
+-#ifdef __SSE2__
++#ifdef M9_SIMD
+ 
+                             for (int indx = rr * ts; indx < rr * ts + cc1; indx += 32) {
+                                 vint nyquisttemp1v = _mm_adds_epi8(_mm_load_si128((vint*)&nyquist[(indx - v2) >> 1]), _mm_loadu_si128((vint*)&nyquist[(indx - m1) >> 1]));
+@@ -1047,7 +1054,7 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+                     }
+ 
+ 
+-#ifdef __SSE2__
++#ifdef M9_SIMD
+ 
+                     for (int rr = 6; rr < rr1 - 6; rr++) {
+                         if((fc(cfarray, rr, 2) & 1) == 0) {
+@@ -1100,13 +1107,13 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+ 
+                     // diagonal interpolation correction
+ 
+-#ifdef __SSE2__
++#ifdef M9_SIMD
+                     vfloat gausseven0v = F2V(gausseven[0]);
+                     vfloat gausseven1v = F2V(gausseven[1]);
+ #endif
+ 
+                     for (int rr = 8; rr < rr1 - 8; rr++) {
+-#ifdef __SSE2__
++#ifdef M9_SIMD
+ 
+                         for (int indx = rr * ts + 8 + (fc(cfarray, rr, 2) & 1), indx1 = indx >> 1; indx < rr * ts + cc1 - 8; indx += 8, indx1 += 4) {
+ 
+@@ -1259,12 +1266,12 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+ #endif
+                     }
+ 
+-#ifdef __SSE2__
++#ifdef M9_SIMD
+                     vfloat zd25v = F2V(0.25f);
+ #endif
+ 
+                     for (int rr = 10; rr < rr1 - 10; rr++)
+-#ifdef __SSE2__
++#ifdef M9_SIMD
+                         for (int indx = rr * ts + 10 + (fc(cfarray, rr, 2) & 1), indx1 = indx >> 1; indx < rr * ts + cc1 - 10; indx += 8, indx1 += 4) {
+ 
+                             //first ask if one gets more directional discrimination from nearby B/R sites
+@@ -1294,7 +1301,7 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+ #endif
+ 
+                     for (int rr = 12; rr < rr1 - 12; rr++)
+-#ifdef __SSE2__
++#ifdef M9_SIMD
+                         for (int indx = rr * ts + 12 + (fc(cfarray, rr, 2) & 1), indx1 = indx >> 1; indx < rr * ts + cc1 - 12; indx += 8, indx1 += 4) {
+                             vmask copymask = vmaskf_ge(vabsf(zd5v - LVFU(pmwt[indx1])), vabsf(zd5v - LVFU(hvwt[indx1])));
+ 
+@@ -1442,14 +1449,14 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+                             Dgrb[0][indx1] = 0;
+                         }
+ 
+-#ifdef __SSE2__
++#ifdef M9_SIMD
+                     vfloat oned325v = F2V( 1.325f );
+                     vfloat zd175v = F2V( 0.175f );
+                     vfloat zd075v = F2V( 0.075f );
+ #endif
+ 
+                     for (int rr = 14; rr < rr1 - 14; rr++)
+-#ifdef __SSE2__
++#ifdef M9_SIMD
+                         for (int cc = 14 + (fc(cfarray, rr, 2) & 1), indx = rr * ts + cc, c = 1 - fc(cfarray, rr, cc) / 2; cc < cc1 - 14; cc += 8, indx += 8) {
+                             vfloat tempv = epsv + vabsf(LVFU(Dgrb[c][(indx - m1) >> 1]) - LVFU(Dgrb[c][(indx + m1) >> 1]));
+                             vfloat temp2v = epsv + vabsf(LVFU(Dgrb[c][(indx + p1) >> 1]) - LVFU(Dgrb[c][(indx - p1) >> 1]));
+@@ -1482,7 +1489,7 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+ 
+ #endif
+ 
+-#ifdef __SSE2__
++#ifdef M9_SIMD
+                     int offset;
+                     vfloat twov = F2V(2.f);
+                     vfloat coutscalev = F2V(outputScale);
+@@ -1502,7 +1509,7 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+                         int row = rr + top;
+                         int col = left + 16;
+                         int indx = rr * ts + 16;
+-#ifdef __SSE2__
++#ifdef M9_SIMD
+                         offset = 1 - offset;
+                         selmask = vnotm(selmask);
+ 
+@@ -1611,7 +1618,7 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+                     for (int rr = 16; rr < rr1 - 16; rr++) {
+                         int row = rr + top;
+                         int cc = 16;
+-#ifdef __SSE2__
++#ifdef M9_SIMD
+ 
+                         for (; cc < cc1 - 19; cc += 4) {
+                             STVFU(green[row][cc + left], LVF(rgbgreen[rr * ts + cc]) * coutscalev);
+@@ -1646,3 +1653,14 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+ 
+     return rc;
+ }
++
++// M10RVECTOR486: the path this library was compiled with, for the photo record.
++extern "C" __attribute__((visibility("default"), used)) const char* m10r_amaze_path486() {
++#if defined(__SSE2__)
++    return "SSE2";
++#elif defined(M9_PORTABLE_SIMD)
++    return "M10RVECTOR486_PORTABLE_VECTOR";
++#else
++    return "SCALAR";
++#endif
++}
+diff --git a/app/src/main/cpp/m10r/amaze1a/upstream/include/m9simd_portable.h b/app/src/main/cpp/m10r/amaze1a/upstream/include/m9simd_portable.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..bb4503bd656c292fcba64b32b29dd4db42246302
+--- /dev/null
++++ b/app/src/main/cpp/m10r/amaze1a/upstream/include/m9simd_portable.h
+@@ -0,0 +1,118 @@
++////////////////////////////////////////////////////////////////
++//
++//  AMAZESIMD350: portable 4-lane float implementation of exactly the SSE2 helpers
++//  that AMaZE's vector path uses, written with GCC/clang vector extensions so the
++//  same source compiles to NEON on arm64 and to SSE on x86.
++//
++//  Every helper reproduces the SSE2 semantics it replaces bit for bit:
++//  IEEE add/sub/mul/div per lane (no fused multiply-add: build with
++//  -ffp-contract=off), _mm_min_ps/_mm_max_ps operand order on NaN and equality,
++//  ordered compares producing all-ones/zero lane masks, bitwise selects, and the
++//  _mm_set_* argument order. It is only used when __SSE2__ is not defined.
++//
++////////////////////////////////////////////////////////////////
++#ifndef M9SIMD_PORTABLE_H
++#define M9SIMD_PORTABLE_H
++
++#if defined(__SSE2__)
++#error "m9simd_portable.h replaces SSE2; use helpersse2.h on x86"
++#endif
++
++#include <stdint.h>
++#include <string.h>
++
++#ifndef INLINE
++#define INLINE __inline
++#endif
++
++typedef float vfloat __attribute__((vector_size(16)));
++typedef int32_t vint __attribute__((vector_size(16)));
++typedef vint vmask;
++typedef int8_t m9vi8 __attribute__((vector_size(16)));
++typedef uint8_t m9vu8 __attribute__((vector_size(16)));
++
++static INLINE vfloat m9_loadu_ps(const float* p) { vfloat v; memcpy(&v, p, sizeof v); return v; }
++static INLINE void m9_storeu_ps(float* p, vfloat v) { memcpy(p, &v, sizeof v); }
++
++#define LVF(x) m9_loadu_ps((const float*)&(x))
++#define LVFU(x) m9_loadu_ps(&(x))
++#define STVF(x,y) m9_storeu_ps(&(x),(y))
++#define STVFU(x,y) m9_storeu_ps(&(x),(y))
++
++static INLINE vfloat m9_set1_ps(float a) { return (vfloat){a, a, a, a}; }
++#define F2V(a) m9_set1_ps((a))
++#define ZEROV m9_set1_ps(0.f)
++
++// _mm_set_ps / _mm_set_epi32 take the highest lane first.
++static INLINE vfloat _mm_set_ps(float e3, float e2, float e1, float e0) { return (vfloat){e0, e1, e2, e3}; }
++static INLINE vint _mm_set_epi32(int e3, int e2, int e1, int e0) { return (vint){e0, e1, e2, e3}; }
++
++static INLINE vint _mm_load_si128(const vint* p) { vint v; memcpy(&v, p, sizeof v); return v; }
++// The address may be unaligned. A vint* parameter would let the compiler assume 16 bytes.
++static INLINE vint _mm_loadu_si128(const void* p) { vint v; memcpy(&v, p, sizeof v); return v; }
++static INLINE void _mm_store_si128(vint* p, vint v) { memcpy(p, &v, sizeof v); }
++
++static INLINE vint _mm_set1_epi8(char value) {
++    const int8_t c = (int8_t)value;  // same bit pattern whether char is signed (x86) or unsigned (arm64)
++    m9vi8 v = {c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c};
++    return (vint)v;
++}
++// Signed saturating byte add: wrap in unsigned arithmetic, then clamp the lanes that overflowed.
++static INLINE vint _mm_adds_epi8(vint a, vint b) {
++    const m9vu8 ua = (m9vu8)a, ub = (m9vu8)b, sum = ua + ub;
++    const m9vu8 overflow = (m9vu8)(((m9vi8)(~(ua ^ ub) & (ua ^ sum))) >> 7);
++    const m9vu8 saturated = (ua >> 7) + (m9vu8){0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f,
++                                                0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f};
++    return (vint)((saturated & overflow) | (sum & ~overflow));
++}
++static INLINE vint _mm_cmpgt_epi8(vint a, vint b) { return (vint)((m9vi8)a > (m9vi8)b); }
++static INLINE vint _mm_cmplt_epi8(vint a, vint b) { return (vint)((m9vi8)a < (m9vi8)b); }
++static INLINE int _mm_movemask_ps(vfloat v) {
++    const vint negative = (vint)v < (vint){0, 0, 0, 0};
++    return (negative[0] & 1) | (negative[1] & 2) | (negative[2] & 4) | (negative[3] & 8);
++}
++
++static INLINE vmask vandm(vmask x, vmask y) { return x & y; }
++static INLINE vmask vandnotm(vmask x, vmask y) { return ~x & y; }
++static INLINE vmask vorm(vmask x, vmask y) { return x | y; }
++static INLINE vmask vnotm(vmask x) { return ~x; }
++
++static INLINE vmask vmaskf_lt(vfloat x, vfloat y) { return (vmask)(x < y); }
++static INLINE vmask vmaskf_le(vfloat x, vfloat y) { return (vmask)(x <= y); }
++static INLINE vmask vmaskf_gt(vfloat x, vfloat y) { return (vmask)(x > y); }
++static INLINE vmask vmaskf_ge(vfloat x, vfloat y) { return (vmask)(x >= y); }
++static INLINE vmask vmaskf_eq(vfloat x, vfloat y) { return (vmask)(x == y); }
++
++static INLINE vfloat vself(vmask mask, vfloat x, vfloat y) { return (vfloat)((mask & (vmask)x) | (~mask & (vmask)y)); }
++static INLINE vint vselc(vmask mask, vint x, vint y) { return (mask & x) | (~mask & y); }
++static INLINE vint vselinotzero(vmask mask, vint x) { return ~mask & x; }
++static INLINE vfloat vselfzero(vmask mask, vfloat x) { return (vfloat)(mask & (vmask)x); }
++static INLINE vfloat vselfnotzero(vmask mask, vfloat x) { return (vfloat)(~mask & (vmask)x); }
++
++// _mm_min_ps(x, y) is x < y ? x : y and _mm_max_ps(x, y) is x > y ? x : y, lane by lane.
++static INLINE vfloat vminf(vfloat x, vfloat y) { return vself(vmaskf_lt(x, y), x, y); }
++static INLINE vfloat vmaxf(vfloat x, vfloat y) { return vself(vmaskf_gt(x, y), x, y); }
++static INLINE vfloat vabsf(vfloat f) { return (vfloat)((vmask)f & (vmask){0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff}); }
++static INLINE vfloat LIMV(vfloat a, vfloat b, vfloat c) { return vmaxf(b, vminf(a, c)); }
++static INLINE vfloat SQRV(vfloat a) { return a * a; }
++static INLINE vfloat vmul2f(vfloat a) { return a + a; }
++static INLINE vfloat vintpf(vfloat a, vfloat b, vfloat c) { return a * (b - c) + c; }
++static INLINE vfloat vadivapb(vfloat a, vfloat b) { return a / (a + b); }
++// _mm_unpacklo_ps(a, a)
++static INLINE vfloat vdup(vfloat a) { return (vfloat){a[0], a[0], a[1], a[1]}; }
++
++// _mm_shuffle_ps(a1, a2, _MM_SHUFFLE(2,0,2,0)) over a[0..7]
++static INLINE vfloat LC2VFU(float& a) {
++    const vfloat a1 = m9_loadu_ps(&a), a2 = m9_loadu_ps((&a) + 4);
++    return (vfloat){a1[0], a1[2], a2[0], a2[2]};
++}
++// Stores v into a[0], a[2], a[4], a[6]; a[1], a[3], a[5], a[7] are left unchanged.
++#define STC2VFU(a,v) { const vfloat M9STC2V = (v); (&(a))[0] = M9STC2V[0]; (&(a))[2] = M9STC2V[1];\
++                       (&(a))[4] = M9STC2V[2]; (&(a))[6] = M9STC2V[3]; }
++// { a[0]+a[1], a[2]+a[3], a[4]+a[5], a[6]+a[7] }, summed in the same lane order as SSE2.
++static INLINE vfloat vaddc2vfu(float& a) {
++    const vfloat a1 = m9_loadu_ps(&a), a2 = m9_loadu_ps((&a) + 4);
++    return (vfloat){a1[0], a1[2], a2[0], a2[2]} + (vfloat){a1[1], a1[3], a2[1], a2[3]};
++}
++
++#endif
+diff --git a/app/src/main/cpp/m10r/amaze1a/upstream/include/median.h b/app/src/main/cpp/m10r/amaze1a/upstream/include/median.h
+index 30adbacb384e20775769f11c1ac9a7e4f7b66f30..c175d279cb962f4d32d4f76d908202e33b3d4423 100644
+--- a/app/src/main/cpp/m10r/amaze1a/upstream/include/median.h
++++ b/app/src/main/cpp/m10r/amaze1a/upstream/include/median.h
+@@ -56,7 +56,7 @@ inline T median(std::array<T, 3> array)
+     return std::max(std::min(array[0], array[1]), std::min(array[2], std::max(array[0], array[1])));
+ }
+ 
+-#ifdef __SSE2__
++#if defined(__SSE2__) || defined(M9_PORTABLE_SIMD)
+ template<>
+ inline vfloat median(std::array<vfloat, 3> array)
+ {
+@@ -90,7 +90,7 @@ inline T median(std::array<T, 5> array)
+     return std::max(array[1], tmp);
+ }
+ 
+-#ifdef __SSE2__
++#if defined(__SSE2__) || defined(M9_PORTABLE_SIMD)
+ template<>
+ inline vfloat median(std::array<vfloat, 5> array)
+ {
+@@ -139,7 +139,7 @@ inline T median(std::array<T, 7> array)
+     return std::min(array[3], array[4]);
+ }
+ 
+-#ifdef __SSE2__
++#if defined(__SSE2__) || defined(M9_PORTABLE_SIMD)
+ template<>
+ inline vfloat median(std::array<vfloat, 7> array)
+ {
+@@ -214,7 +214,7 @@ inline T median(std::array<T, 9> array)
+     return std::min(array[4], array[2]);
+ }
+ 
+-#ifdef __SSE2__
++#if defined(__SSE2__) || defined(M9_PORTABLE_SIMD)
+ template<>
+ inline vfloat median(std::array<vfloat, 9> array)
+ {
+@@ -355,7 +355,7 @@ inline T median(std::array<T, 13> array)
+     return std::max(array[5], array[6]);
+ }
+ 
+-#ifdef __SSE2__
++#if defined(__SSE2__) || defined(M9_PORTABLE_SIMD)
+ template<>
+ inline vfloat median(std::array<vfloat, 13> array)
+ {
+@@ -666,7 +666,7 @@ inline T median(std::array<T, 25> array)
+     return std::max(tmp, array[12]);
+ }
+ 
+-#ifdef __SSE2__
++#if defined(__SSE2__) || defined(M9_PORTABLE_SIMD)
+ template<>
+ inline vfloat median(std::array<vfloat, 25> array)
+ {
+@@ -1729,7 +1729,7 @@ inline T median(std::array<T, 49> array)
+     return std::max(array[23], array[24]);
+ }
+ 
+-#ifdef __SSE2__
++#if defined(__SSE2__) || defined(M9_PORTABLE_SIMD)
+ template<>
+ inline vfloat median(std::array<vfloat, 49> array)
+ {
+@@ -4407,7 +4407,7 @@ inline T median(std::array<T, 81> array)
+     return std::max(array[39], array[40]);
+ }
+ 
+-#ifdef __SSE2__
++#if defined(__SSE2__) || defined(M9_PORTABLE_SIMD)
+ template<>
+ inline vfloat median(std::array<vfloat, 81> array)
+ {
+@@ -6267,7 +6267,7 @@ inline std::array<T, 4> middle4of6(const std::array<T, 6>& array)
+     return res;
+ }
+ 
+-#ifdef __SSE2__
++#if defined(__SSE2__) || defined(M9_PORTABLE_SIMD)
+ template<>
+ inline std::array<vfloat, 4> middle4of6(const std::array<vfloat, 6>& array)
+ {
+diff --git a/app/src/main/cpp/m10r/amaze1a/upstream/include/opthelper.h b/app/src/main/cpp/m10r/amaze1a/upstream/include/opthelper.h
+index 073045a111771196a1da1ca39fa2e0fe38a5883b..9204f3a6deb9fb9dc37a9121d59d8ad6eb925944 100644
+--- a/app/src/main/cpp/m10r/amaze1a/upstream/include/opthelper.h
++++ b/app/src/main/cpp/m10r/amaze1a/upstream/include/opthelper.h
+@@ -26,6 +26,12 @@
+ 
+     #ifdef __SSE2__
+         #include "sleefsseavx.h"
++    #elif defined(M9_PORTABLE_SIMD)
++        // M10RVECTOR486: the same vector path on arm64, via portable vector extensions.
++        #include "m9simd_portable.h"
++    #endif
++    #if defined(__SSE2__) || defined(M9_PORTABLE_SIMD)
++        #define M9_SIMD 1
+     #endif
+ 
+     #ifdef __GNUC__
+diff --git a/app/src/main/cpp/m9color_jni.cpp b/app/src/main/cpp/m9color_jni.cpp
+index 3da9373807f693686fa16c654306b3e621215c7a..9cc5ab31218ceeda211947b67d8e13f5f7e77586 100644
+--- a/app/src/main/cpp/m9color_jni.cpp
++++ b/app/src/main/cpp/m9color_jni.cpp
+@@ -73,6 +73,13 @@ struct ColorContext {
+     std::array<uint8_t, 2048> curve{};
+     int hueDivisions = 0;
+     int satDivisions = 0;
++    // IDENTITYHSM486: every table entry is (0, 1, 1), so the lookup cannot change a pixel.
++    bool identityHsm486 = false;
++    void settleHsm486() {
++        identityHsm486 = !hsm.empty() && hsm.size() % 3 == 0;
++        for (size_t i = 0; identityHsm486 && i < hsm.size(); i += 3)
++            identityHsm486 = hsm[i] == 0.0 && hsm[i + 1] == 1.0 && hsm[i + 2] == 1.0;
++    }
+     int skyChromaMode1A = 0;
+     bool colourTrialPrepared = false;
+     // M9GOLDENBROWNS418: optional test adjustment, off unless set for the frame.
+@@ -272,6 +279,12 @@ inline void applyHsm(double r, double g, double b, const ColorContext& ctx, doub
+         s = gap / v;
+     }
+ 
++    if (ctx.identityHsm486) {
++        // (1 - f) + f is exactly 1 for every double f in [0, 1], so the interpolated entry is
++        // exactly (0, 1, 1) and the arithmetic below reduces to this, bit for bit.
++        hsv6ToRgbWrapped(h >= 6.0 ? h - 6.0 : h, s < 1.0 ? s : 1.0, clampd(v, 0.0, 1.0), out);
++        return;
++    }
+     const int hd = ctx.hueDivisions;
+     const int sd = ctx.satDivisions;
+     const double hp = h * (static_cast<double>(hd) / 6.0);
+@@ -1845,6 +1858,7 @@ Java_com_particlesdevs_photoncamera_m9_render_M9NativeColorCore_createContext(
+     env->GetDoubleArrayRegion(cwArray, 0, 3, ctx->cw.data());
+     env->GetDoubleArrayRegion(camToPpArray, 0, 9, ctx->camToPp.data());
+     env->GetDoubleArrayRegion(hsmArray, 0, hsmLen, ctx->hsm.data());
++    ctx->settleHsm486();
+     env->GetDoubleArrayRegion(ppToM9Array, 0, 9, ctx->ppToM9.data());
+     env->GetDoubleArrayRegion(adapt50To65Array, 0, 9, ctx->adapt50To65.data());
+     env->GetDoubleArrayRegion(ppToXyzArray, 0, 9, ctx->ppToXyz.data());
+diff --git a/app/src/main/cpp/m9noisecancel1b.cpp b/app/src/main/cpp/m9noisecancel1b.cpp
+index 62bfb833c6987fd010e75b64d02268994e144e8d..c45a3aff2781a815c6bc5f927efa5a3498089cb3 100644
+--- a/app/src/main/cpp/m9noisecancel1b.cpp
++++ b/app/src/main/cpp/m9noisecancel1b.cpp
+@@ -3,6 +3,8 @@
+ // Pixel math, confidence gates, Camera2 noise authority and green-channel policy
+ // are frozen. Disjoint output row bands use preloaded boundary rows so no worker
+ // can observe a neighbour worker's already-filtered output.
++// NOISESTEP486: the shading gain is prepared once per row and the median has no sort. Every
++// output sample and statistic is unchanged.
+ #include <algorithm>
+ #include <atomic>
+ #include <chrono>
+@@ -14,49 +16,63 @@
+ 
+ static inline double nc1b_unit(double x){return std::clamp(x,0.0,1.0);}
+ static inline double nc1b_smoothstep(double x){x=nc1b_unit(x);return x*x*(3.0-2.0*x);}
++// NOISEMEDIAN486: the middle of five from minimums and maximums only, without a sort.
+ static inline int nc1b_median5(int a,int b,int c,int d,int e){
+-    int v[5]={a,b,c,d,e};
+-    for(int i=1;i<5;i++){int x=v[i],j=i-1;while(j>=0&&v[j]>x){v[j+1]=v[j];j--;}v[j+1]=x;}
+-    return v[2];
++    const int low=std::max(std::min(a,b),std::min(c,d)),high=std::min(std::max(a,b),std::max(c,d));
++    return std::max(std::min(low,high),std::min(std::max(low,high),e));
+ }
+-static inline double nc1b_gain(const double* gains,int mw,int mh,int w,int h,int x,int y,int p){
+-    const double gx=(w>1)?x*((mw-1.0)/(w-1.0)):0.0;
+-    const double gy=(h>1)?y*((mh-1.0)/(h-1.0)):0.0;
+-    const int x0=int(std::floor(gx)),y0=int(std::floor(gy));
+-    const int x1=std::min(mw-1,x0+1),y1=std::min(mh-1,y0+1);
+-    const double fx=gx-x0,fy=gy-y0;
+-    auto at=[&](int yy,int xx){return gains[(yy*mw+xx)*4+p];};
+-    const double a=at(y0,x0)+fx*(at(y0,x1)-at(y0,x0));
+-    const double b=at(y1,x0)+fx*(at(y1,x1)-at(y1,x0));
+-    return a+fy*(b-a);
+-}
+-static inline double nc1b_sigma(double signal,double a,double b,double gain,double scale){
+-    const double v=std::max(0.0,a*nc1b_unit(signal)+b);
+-    return std::sqrt(v)*65535.0*(gain/std::max(scale,1e-12));
++static inline double nc1b_level(double signal,double a,double b){
++    return std::sqrt(std::max(0.0,a*nc1b_unit(signal)+b))*65535.0;
+ }
+ 
++// NOISEGAIN486: the shading gain's column terms depend on x only and its row terms on y only, so each
++// is worked out once. The remaining arithmetic is the scalar reference's, in the same order.
++struct Nc1bColumns {
++    std::vector<int> x0,x1; std::vector<double> fx;
++    Nc1bColumns(int w,int mw):x0(w),x1(w),fx(w){
++        for(int x=0;x<w;x++){
++            const double gx=(w>1)?x*((mw-1.0)/(w-1.0)):0.0;
++            x0[x]=int(std::floor(gx));x1[x]=std::min(mw-1,x0[x]+1);fx[x]=gx-x0[x];
++        }
++    }
++};
++
+ struct Nc1bAccum {
+     uint64_t changed=0,changedR=0,changedB=0,considered=0,censored=0;
+     double blendSum=0.0,maxCorrection=0.0,sigmaSum=0.0;
+ };
+ struct Nc1bRows {
+     std::vector<uint16_t> prev, cur;
+-    explicit Nc1bRows(size_t n) : prev(n), cur(n) {}
++    std::vector<double> gains;
++    explicit Nc1bRows(size_t n, bool worker=false) : prev(n), cur(n), gains(worker ? n : 0) {}
+ };
+ 
+ static inline void nc1b_process_row(const uint16_t* prev,const uint16_t* cur,
+         const uint16_t* next,uint16_t* out,int w,int h,int y,
+-        const double* profile,const double* gains,int mw,int mh,double scale,Nc1bAccum& a){
++        const double* gains,int mw,int mh,double scale,
++        const double* profile,const Nc1bColumns& columns,double* rowGains,Nc1bAccum& a){
++    const double gy=(h>1)?y*((mh-1.0)/(h-1.0)):0.0;
++    const int y0=int(std::floor(gy)),y1=std::min(mh-1,y0+1);
++    const double fy=gy-y0,divisor=std::max(scale,1e-12);
++    const double* top=gains+size_t(y0)*mw*4;const double* bottom=gains+size_t(y1)*mw*4;
++    for(int x=1;x<w-1;x++){
++        const int l=columns.x0[x]*4,u=columns.x1[x]*4;const double fx=columns.fx[x];double v[4];
++        for(int p=0;p<4;p++){
++            const double ga=top[l+p]+fx*(top[u+p]-top[l+p]);
++            const double gb=bottom[l+p]+fx*(bottom[u+p]-bottom[l+p]);
++            v[p]=ga+fy*(gb-ga);
++        }
++        rowGains[3*x]=v[0]/divisor;rowGains[3*x+1]=.5*(v[1]+v[2])/divisor;rowGains[3*x+2]=v[3]/divisor;
++    }
+     auto chroma=[&](const uint16_t* row,int x,int ch){return int(row[3*x+ch])-int(row[3*x+1]);};
+     for(int x=1;x<w-1;x++){
+         const int r=cur[3*x],g=cur[3*x+1],b=cur[3*x+2];
+         if(r<=8||g<=8||b<=8||r>=65527||g>=65527||b>=65527){a.censored++;continue;}
+         const int gu=prev[3*x+1],gd=next[3*x+1],gl=cur[3*(x-1)+1],gr=cur[3*(x+1)+1];
+         const int grad=std::max({std::abs(g-gu),std::abs(g-gd),std::abs(g-gl),std::abs(g-gr)});
+-        const double sg=nc1b_sigma(g/65535.0,profile[2],profile[3],
+-                .5*(nc1b_gain(gains,mw,mh,w,h,x,y,1)+nc1b_gain(gains,mw,mh,w,h,x,y,2)),scale);
+-        const double sr=nc1b_sigma(r/65535.0,profile[0],profile[1],nc1b_gain(gains,mw,mh,w,h,x,y,0),scale);
+-        const double sb=nc1b_sigma(b/65535.0,profile[4],profile[5],nc1b_gain(gains,mw,mh,w,h,x,y,3),scale);
++        const double sg=nc1b_level(g/65535.0,profile[2],profile[3])*rowGains[3*x+1];
++        const double sr=nc1b_level(r/65535.0,profile[0],profile[1])*rowGains[3*x];
++        const double sb=nc1b_level(b/65535.0,profile[4],profile[5])*rowGains[3*x+2];
+         const double scr=std::sqrt(sr*sr+sg*sg),scb=std::sqrt(sb*sb+sg*sg);
+         a.sigmaSum+=.5*(scr+scb);a.considered++;
+         const double quiet=nc1b_unit(1.0-grad/std::max(3.0*sg+24.0,1.0));
+@@ -123,7 +139,8 @@ static int nc1b_run(uint16_t* rgb, int w, int h, const double* profile, const do
+ 
+     std::vector<Nc1bRows> scratch;
+     scratch.reserve(workers);
+-    for (int i = 0; i < workers; ++i) scratch.emplace_back(rowSamples);
++    for (int i = 0; i < workers; ++i) scratch.emplace_back(rowSamples, true);
++    const Nc1bColumns columns(w, mw);
+     std::vector<Nc1bRows> boundary;
+     boundary.reserve(bands - 1);
+     for (int band = 1; band < bands; ++band) {
+@@ -147,7 +164,7 @@ static int nc1b_run(uint16_t* rgb, int w, int h, const double* profile, const do
+                 const auto* next = y + 1 == end ? after : out + rowSamples;
+                 // out still holds the original row. The filter writes just the changed channels.
+                 nc1b_process_row(rows.prev.data(), rows.cur.data(), next, out, w, h, y,
+-                        profile, gains, mw, mh, scale, acc[band]);
++                        gains, mw, mh, scale, profile, columns, rows.gains.data(), acc[band]);
+                 rows.prev.swap(rows.cur);
+             }
+         }
+@@ -203,6 +220,77 @@ extern "C" int m9_noisecancel1b_apply(uint16_t* rgb, int w, int h, const double*
+ 
+ #ifdef M9NOISEPERF1A_HOST
+ // Frozen 1.86 scalar implementation for exact output parity testing only.
++static inline int nc1b_median5_reference(int a,int b,int c,int d,int e){
++    int v[5]={a,b,c,d,e};
++    for(int i=1;i<5;i++){int x=v[i],j=i-1;while(j>=0&&v[j]>x){v[j+1]=v[j];j--;}v[j+1]=x;}
++    return v[2];
++}
++static inline double nc1b_gain(const double* gains,int mw,int mh,int w,int h,int x,int y,int p){
++    const double gx=(w>1)?x*((mw-1.0)/(w-1.0)):0.0;
++    const double gy=(h>1)?y*((mh-1.0)/(h-1.0)):0.0;
++    const int x0=int(std::floor(gx)),y0=int(std::floor(gy));
++    const int x1=std::min(mw-1,x0+1),y1=std::min(mh-1,y0+1);
++    const double fx=gx-x0,fy=gy-y0;
++    auto at=[&](int yy,int xx){return gains[(yy*mw+xx)*4+p];};
++    const double a=at(y0,x0)+fx*(at(y0,x1)-at(y0,x0));
++    const double b=at(y1,x0)+fx*(at(y1,x1)-at(y1,x0));
++    return a+fy*(b-a);
++}
++static inline double nc1b_sigma(double signal,double a,double b,double gain,double scale){
++    const double v=std::max(0.0,a*nc1b_unit(signal)+b);
++    return std::sqrt(v)*65535.0*(gain/std::max(scale,1e-12));
++}
++static inline void nc1b_process_row_reference(const uint16_t* prev,const uint16_t* cur,
++        const uint16_t* next,uint16_t* out,int w,int h,int y,
++        const double* profile,const double* gains,int mw,int mh,double scale,Nc1bAccum& a){
++    auto chroma=[&](const uint16_t* row,int x,int ch){return int(row[3*x+ch])-int(row[3*x+1]);};
++    for(int x=1;x<w-1;x++){
++        const int r=cur[3*x],g=cur[3*x+1],b=cur[3*x+2];
++        if(r<=8||g<=8||b<=8||r>=65527||g>=65527||b>=65527){a.censored++;continue;}
++        const int gu=prev[3*x+1],gd=next[3*x+1],gl=cur[3*(x-1)+1],gr=cur[3*(x+1)+1];
++        const int grad=std::max({std::abs(g-gu),std::abs(g-gd),std::abs(g-gl),std::abs(g-gr)});
++        const double sg=nc1b_sigma(g/65535.0,profile[2],profile[3],
++                .5*(nc1b_gain(gains,mw,mh,w,h,x,y,1)+nc1b_gain(gains,mw,mh,w,h,x,y,2)),scale);
++        const double sr=nc1b_sigma(r/65535.0,profile[0],profile[1],nc1b_gain(gains,mw,mh,w,h,x,y,0),scale);
++        const double sb=nc1b_sigma(b/65535.0,profile[4],profile[5],nc1b_gain(gains,mw,mh,w,h,x,y,3),scale);
++        const double scr=std::sqrt(sr*sr+sg*sg),scb=std::sqrt(sb*sb+sg*sg);
++        a.sigmaSum+=.5*(scr+scb);a.considered++;
++        const double quiet=nc1b_unit(1.0-grad/std::max(3.0*sg+24.0,1.0));
++        if(quiet<=.65)continue;
++
++        const int cr0=r-g, cb0=b-g;
++        const int crMed=nc1b_median5_reference(cr0,chroma(prev,x,0),chroma(next,x,0),
++                chroma(cur,x-1,0),chroma(cur,x+1,0));
++        const int cbMed=nc1b_median5_reference(cb0,chroma(prev,x,2),chroma(next,x,2),
++                chroma(cur,x-1,2),chroma(cur,x+1,2));
++        const int crSpread=std::max({std::abs(chroma(prev,x,0)-crMed),std::abs(chroma(next,x,0)-crMed),
++                std::abs(chroma(cur,x-1,0)-crMed),std::abs(chroma(cur,x+1,0)-crMed)});
++        const int cbSpread=std::max({std::abs(chroma(prev,x,2)-cbMed),std::abs(chroma(next,x,2)-cbMed),
++                std::abs(chroma(cur,x-1,2)-cbMed),std::abs(chroma(cur,x+1,2)-cbMed)});
++
++        auto filter=[&](int ch,int base,int med,int spread,double sigma,uint64_t& channelChanged){
++            if(spread>6.0*sigma+64.0)return;
++            const int delta=med-base;
++            if(delta==0)return;
++            const double residual=nc1b_unit(1.0-std::abs(delta)/std::max(3.0*sigma+24.0,1.0));
++            const double confidence=quiet*residual;
++            if(confidence<=.65)return;
++            const double gate=nc1b_smoothstep((confidence-.65)/.25);
++            const double blend=.50*gate;
++            if(blend<=0)return;
++            const int moved=int(std::llround(base+blend*delta));
++            const int nv=std::clamp(g+moved,0,65535);
++            const int old=cur[3*x+ch];
++            if(nv!=old){
++                out[3*x+ch]=uint16_t(nv);a.changed++;channelChanged++;
++                a.maxCorrection=std::max(a.maxCorrection,double(std::abs(nv-old)));a.blendSum+=blend;
++            }
++        };
++        filter(0,cr0,crMed,crSpread,scr,a.changedR);
++        filter(2,cb0,cbMed,cbSpread,scb,a.changedB);
++    }
++}
++
+ extern "C" int m9_noisecancel1b_apply_scalar_reference(uint16_t* rgb,int w,int h,
+         const double* profile,const double* gains,int mw,int mh,double scale,double* stats){
+     if(!nc1b_validate(rgb,w,h,profile,gains,mw,mh,scale,stats))return -1;
+@@ -216,7 +304,7 @@ extern "C" int m9_noisecancel1b_apply_scalar_reference(uint16_t* rgb,int w,int h
+     for(int y=1;y<h-1;y++){
+         if(y+1<h)std::memcpy(next.data(),rgb+size_t(y+1)*rowSamples,rowBytes);
+         std::memcpy(out.data(),cur.data(),rowBytes);
+-        nc1b_process_row(prev.data(),cur.data(),next.data(),out.data(),w,h,y,
++        nc1b_process_row_reference(prev.data(),cur.data(),next.data(),out.data(),w,h,y,
+                 profile,gains,mw,mh,scale,a);
+         std::memcpy(rgb+size_t(y)*rowSamples,out.data(),rowBytes);
+         prev.swap(cur);cur.swap(next);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmaze1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmaze1A.java
+index d815e2392ebd45ee5c7f3c029323b65cb01face3..4339b93a5a4036dbdc6c9aa37add65f4e9cacaa3 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmaze1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmaze1A.java
+@@ -13,6 +13,8 @@ public final class M10RAmaze1A implements AutoCloseable {
+     private static native void nativeReadBand(long handle,int top,int rows,short[] rgb);
+     private static native void nativeReadSampledBand(long handle,int top,int rows,int gridWidth,int gridHeight,short[] samples);
+     private static native void nativeClose(long handle);
++    /** M10RVECTOR486: which AMaZE path the library was compiled with. */
++    private static native String nativePath486();
+     private M10RAmaze1A(long handle) { this.handle=handle; }
+ 
+     /** {@code raw} is read band by band until {@link #close()}: callers must not change it. */
+@@ -58,6 +60,7 @@ public final class M10RAmaze1A implements AutoCloseable {
+         d.put("amazeInitGain",headroom/scale);
+         d.put("amazeClipReference","source_corrected_neutral_unit_one_not_sensor_clip_mask");
+         d.put("amazeWorkers",workers); d.put("amazeOutputBandRows",256);
++        d.put("amazePath486",nativePath486());
+         d.put("amazeFullFrameRgbAllocated",false);
+         d.put("amazeRawNoiseCorrectionEnabled",false);
+         d.put("amazeDirectionalChromaEnabled",false);

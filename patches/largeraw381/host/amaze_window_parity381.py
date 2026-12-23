@@ -14,6 +14,10 @@ Gates, for every case (sizes with every band tail, all four CFAs, 12.5 MP and
 50 MP frames): photographic bands and meter samples identical byte for byte,
 each source row converted once, out-of-order bands refused, no leaked refs,
 and the 3.81 build no slower and smaller in peak memory.
+
+From 4.86 (M10RVECTOR486) the arm64 library uses AMaZE's vector path. With --arm64 the scalar
+path is then built with M9_AMAZE_FORCE_SCALAR for the comparison above, and the library as the
+phone gets it must equal the candidate's own x86 SSE2 output, byte for byte.
 """
 from pathlib import Path
 import hashlib
@@ -49,12 +53,12 @@ def jni_include():
     return ['-I' + str(inc), '-I' + str(inc / 'linux')]
 
 
-def build(tree, out, kind):
+def build(tree, out, kind, extra=()):
     amaze = tree / 'app/src/main/cpp/m10r/amaze1a'
     sources = [HERE / 'amaze_window_harness.cpp', amaze / 'jni.cpp',
                amaze / 'upstream/amaze_m10r_fix1.cc', amaze / 'upstream/border.cc']
     common = ['-std=c++17', '-O2', '-ffp-contract=off', '-fno-fast-math', '-pthread', '-w',
-              '-I' + str(amaze / 'upstream/include'), *jni_include()]
+              '-I' + str(amaze / 'upstream/include'), *jni_include(), *extra]
     if kind == 'x86-sse2':
         cmd = ['g++', *common]
     elif kind == 'x86-scalar':
@@ -68,6 +72,8 @@ def main():
     args = [a for a in sys.argv[1:] if not a.startswith('--')]
     parent, cand, out = (Path(a).resolve() for a in args[:3])
     kinds = ['x86-sse2', 'x86-scalar'] + (['arm64'] if '--arm64' in sys.argv else [])
+    vector = (cand / 'app/src/main/cpp/m10r/amaze1a/upstream/include/m9simd_portable.h').is_file()
+    reference = {}
     out.mkdir(parents=True, exist_ok=True)
     report = {'cases': [], 'builds': kinds}
     ok = True
@@ -75,13 +81,16 @@ def main():
         bins = {}
         for name, tree in (('parent', parent), ('candidate', cand)):
             bins[name] = out / f'{kind}-{name}'
-            build(tree, bins[name], kind)
+            build(tree, bins[name], kind, ['-DM9_AMAZE_FORCE_SCALAR'] if kind == 'arm64' and vector else [])
+        if kind == 'arm64' and vector:
+            bins['phone'] = out / 'arm64-phone'
+            build(cand, bins['phone'], kind)
         for case in CASES:
             w, h, cfa, scale, nr, nb = case
             if kind == 'arm64' and (w, h) in LARGE and (w, h) != (4096, 3072):
                 continue  # qemu: 12.5 MP covers the large-frame path on arm64
             results = {}
-            for name in ('parent', 'candidate'):
+            for name in bins:
                 prefix = out / f'{kind}-{name}-{w}x{h}-{cfa}'
                 cmd = ([] if kind != 'arm64' else ['qemu-aarch64']) + [
                     str(bins[name]), str(w), str(h), str(cfa), repr(scale), repr(nr), repr(nb), '4', '381', str(prefix)]
@@ -100,9 +109,14 @@ def main():
             same = p['bands'] == c['bands'] and p['samples'] == c['samples']
             # Photographic peak includes the RAW source and output; only AMaZE's input changed.
             window = 4 * w * min(h, 256 + 48)
+            if kind == 'x86-sse2':
+                reference[case] = (c['bands'], c['samples'])
             checks = dict(identical=same, sourceRowsConvertedOnce=c['maxSourceRowReads'] == 1,
                           smallerPeak=(h <= 256 + 48 or c['peakKb'] < p['peakKb']),
                           outOfOrderRefused=c['outOfOrderRefused'], noLeakedRefs=c['leakedGlobalRefs'] == 0)
+            if 'phone' in results:
+                f = results['phone']
+                checks['phoneVectorPathEqualsSse2'] = (f['bands'], f['samples']) == reference[case]
             ok &= all(checks.values())
             savedKb = p['peakKb'] - c['peakKb']
             row = dict(build=kind, width=w, height=h, cfa=cfa, storageScale=scale, neutralR=nr, neutralB=nb,
