@@ -636,6 +636,10 @@ public class M10RGoldenRenderTest {
 
         M10RNativeRenderer.Result r = M10RNativeRenderer.render(frame, chars, result, request, c.rotation);
         assertTrue(c.name + ": no picture", r.bitmap != null);
+        // M10RRUNS490: Java can write the rows too, so a native write that never runs would go unnoticed.
+        JSONObject writes = r.diagnostics.getJSONObject("nativeRuns490");
+        assertTrue(c.name + ": rows not written natively " + writes,
+                writes.getInt("bandsWrittenNatively") > 0 && writes.getInt("bandsWrittenByJava") == 0);
         if (c.auto449 && !manual && c.width == W && c.reportedNeutral == null)
             com.particlesdevs.photoncamera.m10r.M10RAutoWhite449Test.checkPreview(chars,result,v,r.diagnostics);
         JSONObject decision = r.diagnostics.optJSONObject("m10rPhotoWhiteBalance");
