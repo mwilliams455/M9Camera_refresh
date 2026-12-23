@@ -172,5 +172,10 @@ tone, the noise estimate, the GPU noise finish and the demosaic's rounding. A sh
 proven error bound, and samples near a rounding boundary go to the original code. RAW scaling writes straight into
 the Java array, so M9 no longer keeps a second normalised frame (100 MB at 50 MP) in native memory between photos.
 
+In 4.90 the M10-R photo's per-pixel work does the same (`M10RRUNS490`): RAW scaling, colour and tone, the noise step
+and the write into the turned picture, which is now native. The noise step keeps a few rows per worker instead of
+planes for a whole band, so `BAND_SCRATCH_BYTES` no longer decides how many workers a 50 MP photo gets. The demosaic
+reads the RAW array in place and holds the band's array while it runs, so no JNI call may be made in between.
+
 The M9 live RAW preview is switched off (`M9LivePreview1A.ENABLED`). Zero-shutter-lag RAW buffering
 is never used by an M9-pipeline camera (`CaptureController.isZslMode`).

@@ -73,6 +73,7 @@ def main():
     parent, cand, out = (Path(a).resolve() for a in args[:3])
     kinds = ['x86-sse2', 'x86-scalar'] + (['arm64'] if '--arm64' in sys.argv else [])
     vector = (cand / 'app/src/main/cpp/m10r/amaze1a/upstream/include/m9simd_portable.h').is_file()
+    inPlace = 'loadWindowFrom' in (cand / 'app/src/main/cpp/m10r/amaze1a/jni.cpp').read_text()
     reference = {}
     out.mkdir(parents=True, exist_ok=True)
     report = {'cases': [], 'builds': kinds}
@@ -111,7 +112,9 @@ def main():
             window = 4 * w * min(h, 256 + 48)
             if kind == 'x86-sse2':
                 reference[case] = (c['bands'], c['samples'])
-            checks = dict(identical=same, sourceRowsConvertedOnce=c['maxSourceRowReads'] == 1,
+            # M10RRUNS490 reads the RAW array in place, so no row is copied out of it. That each row
+            # is still read once is checked by patches/m10rruns490/host/exact490.cpp.
+            checks = dict(identical=same, sourceRowsConvertedOnce=c['maxSourceRowReads'] == (0 if inPlace else 1),
                           smallerPeak=(h <= 256 + 48 or c['peakKb'] < p['peakKb']),
                           outOfOrderRefused=c['outOfOrderRefused'], noLeakedRefs=c['leakedGlobalRefs'] == 0)
             if 'phone' in results:

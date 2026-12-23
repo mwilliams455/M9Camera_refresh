@@ -629,8 +629,12 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # COLOURRUNS489: the M9 photo's JSON names the code that rendered it.
         for marker in (b'nativeColourRuns', b'COLOURRUNS489'):
             assert marker in dex, marker
+    if version_number(version) >= 490:
+        # M10RRUNS490: the M10-R photo's JSON says how its rows were written.
+        for marker in (b'nativeRuns490', b'M10RRUNS490', b'writeBand490'):
+            assert marker in dex, marker
     if version in ('4.85-m10r-white-balance', '4.86-faster-fullres', '4.87-quick-preview', '4.88-switch-while-saving',
-                   '4.89-faster-m9-colour'):
+                   '4.89-faster-m9-colour', '4.90-faster-m10r'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',
