@@ -1,0 +1,1331 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 3b3abda7b03fc8420b163cc7e27f84e47cb52da9..72ac14fc2a8b16836a1660ded129993985d421e0 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27503
++        versionCode 27504
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.90-faster-m10r'
++        versionName '4.91-faster-monochrom'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.90_FasterM10R-${variant.name}.apk"
++            outputFileName = "M9Cam_4.91_FasterMonochrom-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/cpp/monochrom/monocolor_jni.cpp b/app/src/main/cpp/monochrom/monocolor_jni.cpp
+index ae266e506e981f8210a1bea89cb54e4ec30503f9..ad82e5556b10eff18c5ed5945e741b2deaecc33a 100644
+--- a/app/src/main/cpp/monochrom/monocolor_jni.cpp
++++ b/app/src/main/cpp/monochrom/monocolor_jni.cpp
+@@ -3219,3 +3219,5 @@ Java_com_particlesdevs_photoncamera_monochrom_render_M9NativeColorCore_renderMon
+     return unlock==ANDROID_BITMAP_RESULT_SUCCESS&&!env->ExceptionCheck()?JNI_TRUE:JNI_FALSE;
+ }
+ 
++// MONORUNS491: the whole Monochrom photo in one pass (M9R35Renderer calls it first).
++#include "monoruns491.inc"
+diff --git a/app/src/main/cpp/monochrom/monoruns491.inc b/app/src/main/cpp/monochrom/monoruns491.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..eeedadc8bcab3aaa1f26efab2c88f319869fe8ef
+--- /dev/null
++++ b/app/src/main/cpp/monochrom/monoruns491.inc
+@@ -0,0 +1,576 @@
++// MONORUNS491 (4.91): the Monochrom photo in one pass, from the sensor's RAW to the finished picture.
++//
++// Gives the same picture, the same grey plane for the linear DNG and the same counts as the steps
++// it replaces, which M9R35Renderer still uses when this pass declines (it returns a negative
++// number):
++//   normalizeRawDirect(OriginAware)              RAW -> 16 bit, histogram, clipped count
++//   applyNativeProspectiveGainMap(Bayer)         lens shading, double, in Java on one core
++//   demosaicMhcRggb / demosaicMhcBayer           neutral-aware Malvar-He-Cutler, double
++//   MonoLinearPlane1A.create                     grey plane for the DNG, in Java on one core
++//   Mat.convertTo(cam16, -1, scale)              undo the shading scale: float, ties to even
++//   renderMonochrome1AWeightedDirectBitmap       grey, sharpening, contrast curve, toning, turning
++//
++// Those steps passed whole pictures to each other (up to 300 MB of RGB). Here each worker claims a
++// band of rows and keeps only the rows the next step still needs. Every sample goes through the
++// same operations, in the same order and precision, as before. Even and odd columns are kept
++// apart, so that one loop does one kind of sample and the compiler can use vector instructions.
++#include <atomic>
++#include <cstring>
++#include <memory>
++#include <new>
++#include <system_error>
++
++namespace monoruns491 {
++constexpr int PAD = 8;            // samples kept free on both sides of a row
++constexpr int RUN = 256;          // samples of one kind worked on at a time
++constexpr int DEEP = 48;          // finished rows turned and written together
++constexpr int BAND = 96;          // rows claimed by a worker at a time
++constexpr int APART = 40;         // samples between finished rows, so that they do not share cache sets
++constexpr int RING = 8;           // rows kept, a power of two above the five a demosaic row needs
++
++struct Job {
++    const uint8_t* raw; int width, height;
++    int phaseX, phaseY;           // where the red sample of the 2x2 pattern sits
++    int originX, originY;         // parity of the crop on the sensor, for the black levels
++    float black[4]; int white;
++    const float* gains; int cols, rows; double scale;
++    double nr, nb, ir, ib;        // camera neutral, relative to green, and its inverse
++    double wr, wg, wb;            // grey weights
++    int border;                   // 0: no sharpening
++    const int16_t* correction;    // sharpening by detail + 1025, both ends already limited
++    const uint32_t* tone;         // finished RGBA by 11-bit grey
++    uint8_t* picture; size_t stride; int rotation;
++    int16_t* plane; double divisor;   // grey plane for the DNG, or null
++};
++
++struct Counts {
++    std::vector<uint32_t> histogram;   // four sensor planes of 65536
++    int64_t above = 0, post = 0, changed = 0, negative = 0, aboveWhite = 0, channelClip = 0, bound = 0;
++    double most = 0;
++};
++
++/** Half-row of doubles with room on both sides. */
++struct Line {
++    std::unique_ptr<double[]> held;
++    void size(int n) { held.reset(new double[static_cast<size_t>(n) + 2 * PAD]); }
++    double* at() const { return held.get() + PAD; }
++};
++
++inline int clampRow(int y, int height) { return y < 0 ? 0 : (y >= height ? height - 1 : y); }
++
++/** mhcND: 0..65535, halves away from zero. The fraction is exact, so no value is rounded twice. */
++inline double whole(double v) {
++    v = v > 0.0 ? v : 0.0;
++    v = v < 65535.0 ? v : 65535.0;
++    const double t = static_cast<double>(static_cast<int32_t>(v));
++    return t + (v - t >= 0.5 ? 1.0 : 0.0);
++}
++
++/** OpenCV's 16-bit convertTo with a factor: float product, ties to even, limited to 65535. */
++inline double rescaled(double sample, float factor) {
++    float v = static_cast<float>(sample) * factor;
++    v = v < 65536.0f ? v : 65536.0f;
++    v = (v + 8388608.0f) - 8388608.0f;
++    return static_cast<double>(v < 65535.0f ? v : 65535.0f);
++}
++
++/**
++ * Rows of one kind (uint16 or RGBA), turned into their place in the finished picture. Sensor columns
++ * become picture rows on a quarter turn. Those are far apart, so each gets its whole part in one go.
++ */
++template <class T>
++void put(const T* rows, size_t apart, int width, int height, int top, int count, int rotation, uint8_t* base, size_t stride) {
++    if (rotation == 0 || rotation == 180) {
++        for (int y = 0; y < count; ++y) {
++            const T* const in = rows + static_cast<size_t>(y) * apart;
++            const int row = rotation == 0 ? top + y : height - 1 - top - y;
++            T* const out = reinterpret_cast<T*>(base + static_cast<size_t>(row) * stride);
++            if (rotation == 0) std::memcpy(out, in, static_cast<size_t>(width) * sizeof(T));
++            else for (int x = 0; x < width; ++x) out[width - 1 - x] = in[x];
++        }
++        return;
++    }
++    constexpr int COLUMNS = 16;
++    const bool clockwise = rotation == 90;
++    const int column = clockwise ? height - top - count : top;
++    T turned[COLUMNS][DEEP];
++    for (int from = 0; from < width; from += COLUMNS) {
++        const int n = std::min(COLUMNS, width - from);
++        for (int y = 0; y < count; ++y) {
++            const T* const in = rows + static_cast<size_t>(y) * apart + from;
++            const int c = clockwise ? count - 1 - y : y;
++            for (int x = 0; x < n; ++x) turned[x][c] = in[x];
++        }
++        for (int x = 0; x < n; ++x)
++            std::memcpy(base + static_cast<size_t>(clockwise ? from + x : width - 1 - from - x) * stride
++                                + static_cast<size_t>(column) * sizeof(T),
++                        turned[x], static_cast<size_t>(count) * sizeof(T));
++    }
++}
++
++class Worker {
++public:
++    Counts counts;
++    explicit Worker(const Job& job) : j(job), half((job.width + 1) / 2), apart(static_cast<size_t>(job.width) + APART) {
++        counts.histogram.assign(size_t(4) * 65536, 0);
++        for (auto& row : samples) for (Line& line : row) line.size(half + 1);
++        for (auto& parity : gainAt) for (Line& line : parity) line.size(half);
++        for (auto& parity : gainStep) for (Line& line : parity) line.size(half);
++        const size_t n = static_cast<size_t>(j.width) + 2 * PAD;
++        for (auto& row : grey) row.reset(new uint16_t[n]);
++        for (auto& row : blurred) row.reset(new uint16_t[n]);
++        done.reset(new uint32_t[apart * DEEP]);
++        if (j.plane) planeRows.reset(new uint16_t[apart * DEEP]);
++        ignored.assign(size_t(4) * 65536, 0);
++        for (int parity = 0; parity < 2; ++parity) cell[parity] = -1;
++    }
++
++    /** Rows [from, to) of the photo. Rows outside are read again for their neighbours, not counted. */
++    void band(int from, int to) {
++        const int near = j.border > 0 ? 1 : 0;
++        nextSample = std::max(0, from - near - 2);
++        nextGrey = std::max(0, from - near);
++        owned[0] = from; owned[1] = to;
++        for (int y = from; y < to; y += DEEP) {
++            const int count = std::min(DEEP, to - y);
++            for (int k = 0; k < count; ++k) {
++                greyUpTo(std::min(j.height - 1, y + k + near));
++                finish(y + k, done.get() + static_cast<size_t>(k) * apart);
++                if (j.plane) std::memcpy(planeRows.get() + static_cast<size_t>(k) * apart,
++                                         planeOf[(y + k) & 3], static_cast<size_t>(j.width) * 2);
++            }
++            put(done.get(), apart, j.width, j.height, y, count, j.rotation, j.picture, j.stride);
++            if (j.plane) put(planeRows.get(), apart, j.width, j.height, y, count, j.rotation,
++                    reinterpret_cast<uint8_t*>(j.plane),
++                    static_cast<size_t>(j.rotation == 90 || j.rotation == 270 ? j.height : j.width) * 2);
++        }
++    }
++
++private:
++    const Job& j;
++    const int half;
++    const size_t apart;
++    Line samples[RING][2];                        // scaled samples: [row][even or odd column]
++    Line gainAt[2][2], gainStep[2][2];            // shading along a row: [row parity][column parity]
++    int cell[2];
++    std::unique_ptr<uint16_t[]> grey[4], blurred[4], planeRows;
++    std::unique_ptr<uint32_t[]> done;
++    std::vector<uint32_t> ignored;
++    std::unique_ptr<uint16_t[]> planeHeld[4];
++    uint16_t* planeOf[4] = {};
++    int nextSample = 0, nextGrey = 0, owned[2] = {};
++
++    bool redRow(int y) const { return ((y + j.phaseY) & 1) == 0; }
++    /** Column parity of the red (on a red row) or blue (on a blue row) samples. */
++    int siteParity(int y) const { return redRow(y) ? (j.phaseX & 1) : 1 - (j.phaseX & 1); }
++    int count(int parity) const { return parity ? j.width / 2 : (j.width + 1) / 2; }
++
++    /** Lens shading between two rows of the gain map, along this kind of row. */
++    void shadingFor(int y, int y0) {
++        const int parity = y & 1;
++        if (cell[parity] == y0) return;
++        cell[parity] = y0;
++        const int y1 = std::min(j.rows - 1, y0 + 1), site = siteParity(y);
++        const double step = j.width > 1 ? (j.cols - 1.0) / (j.width - 1.0) : 0.0;
++        for (int p = 0; p < 2; ++p) {
++            // Camera2's channels: red, green on red rows, green on blue rows, blue. The two greens
++            // go by the sensor row's parity, as M9CfaResolver.lensShadingChannelAt has them.
++            const int channel = p == site ? (redRow(y) ? 0 : 3) : (((y + j.originY) & 1) == 0 ? 1 : 2);
++            double* const at = gainAt[parity][p].at();
++            double* const by = gainStep[parity][p].at();
++            for (int i = 0, n = count(p); i < n; ++i) {
++                const double gx = (2 * i + p) * step;
++                const int x0 = static_cast<int>(std::floor(gx)), x1 = std::min(j.cols - 1, x0 + 1);
++                const double fx = gx - x0;
++                const float a = j.gains[(static_cast<size_t>(y0) * j.cols + x0) * 4 + channel];
++                const float b = j.gains[(static_cast<size_t>(y0) * j.cols + x1) * 4 + channel];
++                const float c = j.gains[(static_cast<size_t>(y1) * j.cols + x0) * 4 + channel];
++                const float d = j.gains[(static_cast<size_t>(y1) * j.cols + x1) * 4 + channel];
++                const double g0 = a + fx * (b - a), g1 = c + fx * (d - c);
++                at[i] = g0; by[i] = g1 - g0;
++            }
++        }
++    }
++
++    /** RAW row -> 16 bit -> shaded -> divided by the neutral: one row of the ring. */
++    void sampleRow(int y) {
++        const double gy = y * (j.height > 1 ? (j.rows - 1.0) / (j.height - 1.0) : 0.0);
++        const int y0 = static_cast<int>(std::floor(gy));
++        const double fy = gy - y0;
++        shadingFor(y, y0);
++        const bool counted = y >= owned[0] && y < owned[1];
++        const uint8_t* const row = j.raw + static_cast<size_t>(y) * j.width * 2;
++        const int site = siteParity(y);
++        int32_t above = 0, post = 0;
++        for (int p = 0; p < 2; ++p) {
++            const int plane = ((y + j.originY) & 1) * 2 + ((p + j.originX) & 1);
++            uint32_t* const histogram = (counted ? counts.histogram.data() : ignored.data()) + static_cast<size_t>(plane) * 65536;
++            const float black = j.black[plane], range = std::max(1.0f, static_cast<float>(j.white) - black);
++            const double unshade = p != site ? 1.0 : (redRow(y) ? j.ir : j.ib), scale = j.scale;
++            const double* const at = gainAt[y & 1][p].at();
++            const double* const by = gainStep[y & 1][p].at();
++            double* const out = samples[y & (RING - 1)][p].at();
++            const int n = count(p);
++            for (int from = 0; from < n; from += RUN) {
++                const int m = std::min(RUN, n - from);
++                uint16_t code[RUN]; int32_t level[RUN];
++                const uint8_t* const in = row + (static_cast<size_t>(from) * 2 + p) * 2;
++                for (int i = 0; i < m; ++i) { uint16_t v; std::memcpy(&v, in + static_cast<size_t>(i) * 4, 2); code[i] = v; }
++                for (int i = 0; i < m; ++i) ++histogram[code[i]];
++                for (int i = 0; i < m; ++i) {
++                    float v = (static_cast<float>(code[i]) - black) / range;
++                    v = v < 0.0f ? 0.0f : v;
++                    v = v > 1.0f ? 1.0f : v;
++                    level[i] = static_cast<int32_t>(v * 65535.0f + 0.5f);
++                }
++                int32_t over = 0, lost = 0;
++                for (int i = 0; i < m; ++i) {
++                    const double gain = at[from + i] + fy * by[from + i];
++                    const double linear = (static_cast<double>(level[i]) / 65535.0) * gain;
++                    over += linear > 1.0 ? 1 : 0;
++                    double v = linear / scale;
++                    lost += v > 1.0 + 1.0e-12 ? 1 : 0;
++                    v = v < 1.0 ? v : 1.0;
++                    out[from + i] = static_cast<double>(static_cast<int32_t>(v * 65535.0 + 0.5));
++                }
++                above += over; post += lost;
++            }
++            // The row's own samples are needed as they are, too: kept behind the scaled ones.
++            if (p == site) {
++                double* const own = ownRow(y);
++                for (int i = 0; i < n; ++i) { own[i] = out[i]; out[i] *= unshade; }
++            }
++        }
++        // Columns outside the photo repeat the first and last one, whatever its colour.
++        double* const even = samples[y & (RING - 1)][0].at();
++        double* const odd = samples[y & (RING - 1)][1].at();
++        const double first = even[0], last = (j.width & 1) ? even[j.width / 2] : odd[j.width / 2 - 1];
++        even[-1] = odd[-1] = first;
++        if (j.width & 1) { odd[j.width / 2] = last; even[j.width / 2 + 1] = last; }
++        else { even[j.width / 2] = last; odd[j.width / 2] = last; }
++        if (counted) { counts.above += above; counts.post += post; }
++    }
++
++    Line ownHeld[RING];
++    double* ownRow(int y) {
++        Line& line = ownHeld[y & (RING - 1)];
++        return line.at();
++    }
++
++    void greyUpTo(int y) {
++        for (; nextGrey <= y; ++nextGrey) {
++            const int need = std::min(j.height - 1, nextGrey + 2);
++            for (; nextSample <= need; ++nextSample) sampleRow(nextSample);
++            greyRow(nextGrey);
++        }
++    }
++
++    /** Demosaic one row and turn it into 14-bit grey (and the DNG's grey). */
++    void greyRow(int y) {
++        const auto at = [&](int row, int parity) { return samples[clampRow(row, j.height) & (RING - 1)][parity].at(); };
++        const bool counted = y >= owned[0] && y < owned[1];
++        const bool red = redRow(y);
++        const int site = siteParity(y);
++        const bool scaled = std::abs(j.scale - 1.0) > 1.0e-12;
++        const float factor = static_cast<float>(j.scale);
++        uint16_t* const out = grey[y & 3].get() + PAD;
++        uint16_t* const plane = j.plane ? planeOf[y & 3] : nullptr;
++        for (int p = 0; p < 2; ++p) {
++            const int other = 1 - p, n = count(p), left = p ? 0 : -1;
++            const double* const c = at(y, p);         const double* const side = at(y, other) + left;
++            const double* const up = at(y - 1, p);    const double* const upSide = at(y - 1, other) + left;
++            const double* const down = at(y + 1, p);  const double* const downSide = at(y + 1, other) + left;
++            const double* const up2 = at(y - 2, p);   const double* const down2 = at(y + 2, p);
++            const double* const own = p == site ? ownRow(y) : c;
++            for (int from = 0; from < n; from += RUN) {
++                const int m = std::min(RUN, n - from);
++                double first[RUN], second[RUN], third[RUN];
++                double* r = first; double* g = second; double* b = third;
++                if (p == site) {
++                    // Red or blue sample: green, and the opposite colour, from around it.
++                    double* const same = red ? r : b;
++                    double* const opposite = red ? b : r;
++                    const double back = red ? j.nb : j.nr;
++                    for (int i = 0, x = from; i < m; ++i, ++x) {
++                        const double cross = ((up[x] + down[x]) + side[x]) + side[x + 1];
++                        const double far = ((up2[x] + down2[x]) + c[x - 1]) + c[x + 1];
++                        const double corners = ((upSide[x] + upSide[x + 1]) + downSide[x]) + downSide[x + 1];
++                        same[i] = own[x];
++                        g[i] = whole(((4 * c[x] + 2 * cross) - far) / 8.0);
++                        opposite[i] = whole((((12 * c[x] + 4 * corners) - 3 * far) / 16.0) * back);
++                    }
++                } else {
++                    // Green sample: one colour lies beside it, the other above and below.
++                    double* const across = red ? r : b;
++                    double* const along = red ? b : r;
++                    const double backAcross = red ? j.nr : j.nb, backAlong = red ? j.nb : j.nr;
++                    for (int i = 0, x = from; i < m; ++i, ++x) {
++                        const double beside = side[x] + side[x + 1], above = up[x] + down[x];
++                        const double rows2 = up2[x] + down2[x], columns2 = c[x - 1] + c[x + 1];
++                        const double corners = ((upSide[x] + upSide[x + 1]) + downSide[x]) + downSide[x + 1];
++                        g[i] = own[x];
++                        across[i] = whole(((((10 * c[x] + 8 * beside) + rows2) - 2 * corners) - 2 * columns2) / 16.0 * backAcross);
++                        along[i] = whole(((((10 * c[x] + 8 * above) + columns2) - 2 * corners) - 2 * rows2) / 16.0 * backAlong);
++                    }
++                }
++                if (plane) planeRun(r, g, b, m, plane + from * 2 + p, counted);
++                if (scaled) for (double* channel : {r, g, b}) for (int i = 0; i < m; ++i) channel[i] = rescaled(channel[i], factor);
++                uint16_t value[RUN];
++                const double wr = j.wr, wg = j.wg, wb = j.wb;
++                for (int i = 0; i < m; ++i) {
++                    double v = (wr * r[i] + wg * g[i]) + wb * b[i];
++                    v = v < 65535.0 ? v : 65535.0;
++                    v = v > 0.0 ? v : 0.0;
++                    const int32_t t = static_cast<int32_t>(v);
++                    value[i] = static_cast<uint16_t>((t + (v - static_cast<double>(t) >= 0.5 ? 1 : 0)) >> 2);
++                }
++                uint16_t* const to = out + from * 2 + p;
++                for (int i = 0; i < m; ++i) to[i * 2] = value[i];
++            }
++        }
++        if (j.border > 0 && y >= j.border - 1 && y <= j.height - j.border) {
++            uint16_t* const soft = blurred[y & 3].get() + PAD;
++            for (int x = j.border; x < j.width - j.border; ++x)
++                soft[x] = static_cast<uint16_t>(static_cast<uint16_t>(out[x - 1] + 2 * out[x] + out[x + 1]) >> 2);
++        }
++    }
++
++    /** MonoLinearPlane1A's sample and counts. */
++    void planeRun(const double* r, const double* g, const double* b, int m, uint16_t* to, bool counted) {
++        const double wr = j.wr, wg = j.wg, wb = j.wb, scale = j.scale, divisor = j.divisor;
++        int32_t clip = 0, negative = 0, above = 0, bound = 0;
++        uint16_t value[RUN]; double source[RUN];
++        for (int i = 0; i < m; ++i) clip += (r[i] == 65535.0) | (g[i] == 65535.0) | (b[i] == 65535.0) ? 1 : 0;
++        for (int i = 0; i < m; ++i) {
++            double v = (wr * r[i] + wg * g[i]) + wb * b[i];
++            negative += v < 0.0 ? 1 : 0;
++            v = v > 0.0 ? v : 0.0;
++            source[i] = v * scale / 65535.0;
++            above += source[i] > 1.0 ? 1 : 0;
++            const double q = v / divisor;
++            int32_t t = static_cast<int32_t>(q);
++            t += q - static_cast<double>(t) >= 0.5 ? 1 : 0;
++            bound += t > 65535 ? 1 : 0;
++            value[i] = static_cast<uint16_t>(t);
++        }
++        for (int i = 0; i < m; ++i) to[i * 2] = value[i];
++        if (!counted) return;
++        counts.channelClip += clip; counts.negative += negative; counts.aboveWhite += above; counts.bound += bound;
++        double most = counts.most;
++        for (int i = 0; i < m; ++i) most = source[i] > most ? source[i] : most;
++        counts.most = most;
++    }
++
++    /** Sharpening, contrast curve and toning of one row. */
++    void finish(int y, uint32_t* to) {
++        const uint16_t* const in = grey[y & 3].get() + PAD;
++        const uint32_t* const tone = j.tone;
++        const int b = j.border;
++        if (b <= 0 || y < b || y >= j.height - b) {
++            for (int x = 0; x < j.width; ++x) to[x] = tone[in[x] >> 3];
++            return;
++        }
++        for (int x = 0; x < b; ++x) { to[x] = tone[in[x] >> 3]; to[j.width - 1 - x] = tone[in[j.width - 1 - x] >> 3]; }
++        const uint16_t* const above = blurred[(y - 1) & 3].get() + PAD;
++        const uint16_t* const at = blurred[y & 3].get() + PAD;
++        const uint16_t* const below = blurred[(y + 1) & 3].get() + PAD;
++        const int16_t* const correction = j.correction;
++        int64_t changed = 0;
++        for (int from = b; from < j.width - b; from += RUN) {
++            const int m = std::min(RUN, j.width - b - from);
++            int16_t index[RUN], add[RUN], value[RUN];
++            const uint16_t* const i0 = in + from; const uint16_t* const a = above + from;
++            const uint16_t* const c = at + from; const uint16_t* const d = below + from;
++            for (int i = 0; i < m; ++i) {
++                const uint16_t soft = static_cast<uint16_t>(static_cast<uint16_t>(a[i] + 2 * c[i] + d[i]) >> 2);
++                int16_t detail = static_cast<int16_t>(i0[i] - soft);
++                detail = detail < -1025 ? int16_t(-1025) : detail;
++                detail = detail > 1025 ? int16_t(1025) : detail;
++                index[i] = static_cast<int16_t>(detail + 1025);
++            }
++            for (int i = 0; i < m; ++i) add[i] = correction[index[i]];
++            uint16_t moved = 0;
++            for (int i = 0; i < m; ++i) {
++                int16_t v = static_cast<int16_t>(static_cast<int16_t>(i0[i]) + add[i]);
++                v = v < 0 ? int16_t(0) : v;
++                v = v > 16383 ? int16_t(16383) : v;
++                moved = static_cast<uint16_t>(moved + (v != static_cast<int16_t>(i0[i]) ? 1 : 0));
++                value[i] = static_cast<int16_t>(v >> 3);
++            }
++            for (int i = 0; i < m; ++i) to[from + i] = tone[value[i]];
++            changed += moved;
++        }
++        counts.changed += changed;
++    }
++
++public:
++    void prepare() {
++        for (Line& line : ownHeld) line.size(half);
++        if (j.plane) for (int k = 0; k < 4; ++k) { planeHeld[k].reset(new uint16_t[static_cast<size_t>(j.width) + 2]); planeOf[k] = planeHeld[k].get(); }
++    }
++};
++
++/** Runs the whole photo; workers is an upper limit. */
++inline void run(const Job& job, int workers, Counts& total, int* used) {
++    const int bands = (job.height + BAND - 1) / BAND;
++    const int n = std::max(1, std::min(workers, bands));
++    std::vector<std::unique_ptr<Worker>> crew;
++    for (int i = 0; i < n; ++i) { crew.emplace_back(new Worker(job)); crew.back()->prepare(); }
++    std::atomic<int> next{0};
++    const auto work = [&](Worker& w) {
++        for (int k; (k = next.fetch_add(1, std::memory_order_relaxed)) < bands;)
++            w.band(k * BAND, std::min(job.height, (k + 1) * BAND));
++    };
++    std::vector<std::thread> threads; threads.reserve(static_cast<size_t>(n));
++    try {
++        for (int i = 1; i < n; ++i) threads.emplace_back([&, i] { work(*crew[static_cast<size_t>(i)]); });
++    } catch (const std::system_error&) {
++        // The bands are claimed, not assigned: the threads that did start do them all.
++    }
++    work(*crew[0]);
++    for (auto& t : threads) t.join();
++    total.histogram.assign(size_t(4) * 65536, 0);
++    for (const auto& w : crew) {
++        const Counts& c = w->counts;
++        for (size_t i = 0; i < total.histogram.size(); ++i) total.histogram[i] += c.histogram[i];
++        total.above += c.above; total.post += c.post; total.changed += c.changed; total.negative += c.negative;
++        total.aboveWhite += c.aboveWhite; total.channelClip += c.channelClip; total.bound += c.bound;
++        total.most = std::max(total.most, c.most);
++    }
++    *used = n;
++}
++}  // namespace monoruns491
++
++/**
++ * MONORUNS491 entry. counts = {clipped, above nominal, workers, elapsed ns, plane: negative, above white,
++ * channel clipped}; sharpStats as renderMonochrome1AWeightedDirectBitmap gives them.
++ * Returns 0, or a negative number when this pass declines and the separate steps must run.
++ */
++extern "C" JNIEXPORT jint JNICALL
++Java_com_particlesdevs_photoncamera_monochrom_render_M9NativeColorCore_renderMonochromeRuns491(
++        JNIEnv* env, jclass, jobject rawBuffer, jint width, jint height, jint cfaPattern, jint originX, jint originY,
++        jfloatArray blackArray, jint whiteLevel, jfloatArray gainArray, jint gainColumns, jint gainRows,
++        jdouble representationScale, jfloat neutralR, jfloat neutralG, jfloat neutralB,
++        jfloat weightR, jfloat weightG, jfloat weightB, jint sharpSelector, jint physicalCaptureIso,
++        jbyteArray contrastCurveArray, jint toningCr, jint toningCb, jobject bitmap, jint cameraRotation, jint workers,
++        jshortArray planeArray, jdouble planeDivisor, jlongArray histogramArray, jlongArray countArray,
++        jdoubleArray planeMaximum, jlongArray sharpStatsArray) {
++    using namespace monoruns491;
++    const auto started = std::chrono::steady_clock::now();
++    if (!rawBuffer || !blackArray || !gainArray || !bitmap || !histogramArray || !countArray || !sharpStatsArray
++            || width < 1 || height < 1 || workers < 1 || cfaPattern < 0 || cfaPattern > 3
++            || originX < 0 || originY < 0 || whiteLevel < 2 || whiteLevel > 65535
++            || static_cast<int64_t>(width) * height > 0x7fffffffLL / 4) return -1;
++    const int64_t pixels = static_cast<int64_t>(width) * height;
++    const auto* const raw = static_cast<const uint8_t*>(env->GetDirectBufferAddress(rawBuffer));
++    if (!raw || env->GetDirectBufferCapacity(rawBuffer) < pixels * 2) return -2;
++    if (gainColumns < 1 || gainRows < 1 || env->GetArrayLength(blackArray) < 4
++            || env->GetArrayLength(gainArray) != static_cast<int64_t>(gainColumns) * gainRows * 4
++            || env->GetArrayLength(histogramArray) != 4 * whiteLevel || env->GetArrayLength(countArray) < 7
++            || env->GetArrayLength(sharpStatsArray) < 9
++            || (planeArray && (env->GetArrayLength(planeArray) != pixels || !planeMaximum
++                    || env->GetArrayLength(planeMaximum) < 1 || !(planeDivisor >= 1.0) || !std::isfinite(planeDivisor)))) return -3;
++    Job job{};
++    job.raw = raw; job.width = width; job.height = height;
++    job.phaseX = ((cfaPattern == 1 || cfaPattern == 3) ? 1 : 0) + (originX & 1);
++    job.phaseY = ((cfaPattern == 2 || cfaPattern == 3) ? 1 : 0) + (originY & 1);
++    job.originX = originX & 1; job.originY = originY & 1; job.white = whiteLevel;
++    env->GetFloatArrayRegion(blackArray, 0, 4, job.black);
++    for (float v : job.black) if (!std::isfinite(v)) return -4;
++    for (float v : {neutralR, neutralG, neutralB}) if (!std::isfinite(v) || v <= 0.0f) return -4;
++    for (float v : {weightR, weightG, weightB}) if (!std::isfinite(v)) return -4;
++    job.nr = static_cast<double>(neutralR) / static_cast<double>(neutralG);
++    job.nb = static_cast<double>(neutralB) / static_cast<double>(neutralG);
++    if (!std::isfinite(job.nr) || !std::isfinite(job.nb) || job.nr <= 0.0 || job.nb <= 0.0) return -4;
++    job.ir = 1.0 / job.nr; job.ib = 1.0 / job.nb;
++    if (!std::isfinite(job.ir) || !std::isfinite(job.ib)) return -4;
++    job.wr = weightR; job.wg = weightG; job.wb = weightB;
++    if (!std::isfinite(representationScale) || representationScale <= 0.0) return -5;
++    job.cols = gainColumns; job.rows = gainRows; job.scale = representationScale;
++
++    // Sharpening strength and tone, as renderMonochrome1AWeightedDirectBitmap builds them.
++    const int selector = std::max(0, std::min(4, static_cast<int>(sharpSelector)));
++    const int isoInput = physicalCaptureIso > 0 ? static_cast<int>(physicalCaptureIso) : 320;
++    const int isoSlot = mmMonoSharpNearestIsoSlot1C(isoInput);
++    const int code = MM_MONO_SHARP_CODES[selector][isoSlot];
++    const int border = selector > 0 && code > 0 ? MM_MONO_SHARP_BORDER : 0;
++    const bool sharpen = border > 0 && width - 2 * border > 0 && height - 2 * border > 0;
++    int16_t correction[2051];
++    if (sharpen) {
++        static constexpr int MUL[13] = {0, 1, 1, 3, 1, 5, 3, 7, 2, 5, 3, 13, 5};
++        static constexpr int SHIFT[13] = {0, 2, 1, 2, 0, 2, 1, 2, 0, 1, 0, 2, 0};
++        const auto strength = [&](int16_t x) -> int16_t {
++            if (code < 1 || code > 12) return 0;
++            const int v = static_cast<int>(x) * MUL[code], s = SHIFT[code], add = (1 << s) - 1;
++            const int y = s <= 0 ? v : (v >= 0 ? (v >> s) : -(((-v) + add) >> s));
++            return static_cast<int16_t>(std::max(-2048, std::min(2048, y)));
++        };
++        for (int i = 0; i < 2049; ++i) correction[i + 1] = strength(MM_MONO_SHARP_BASE[isoSlot][i]);
++        const int limit = -static_cast<int>(correction[1]);
++        correction[0] = static_cast<int16_t>(-limit); correction[2050] = static_cast<int16_t>(limit);
++    }
++    job.border = sharpen ? border : 0; job.correction = correction;
++    std::array<jbyte, 2048> bytes{};
++    const bool selected = contrastCurveArray && env->GetArrayLength(contrastCurveArray) == 2048;
++    if (selected) env->GetByteArrayRegion(contrastCurveArray, 0, 2048, bytes.data());
++    if (env->ExceptionCheck()) return -6;
++    const int dCr = std::max(0, std::min(255, static_cast<int>(toningCr))) - 128;
++    const int dCb = std::max(0, std::min(255, static_cast<int>(toningCb))) - 128;
++    const auto rounded = [](int x) { return x >= 0 ? ((x + 32768) >> 16) : -(((-x) + 32768) >> 16); };
++    const auto limited = [](int x) { return static_cast<uint32_t>(x < 0 ? 0 : (x > 255 ? 255 : x)); };
++    std::vector<uint32_t> tone(2048);
++    for (size_t i = 0; i < tone.size(); ++i) {
++        const int yy = selected ? static_cast<uint8_t>(bytes[i]) : MM_MONO1A_CURVE02[i];
++        tone[i] = 0xff000000u | (limited(yy + rounded(116130 * dCb)) << 16)
++                | (limited(yy - rounded(22554 * dCb + 46802 * dCr)) << 8) | limited(yy + rounded(91881 * dCr));
++    }
++    job.tone = tone.data();
++
++    job.rotation = cameraRotation % 360;
++    if (job.rotation < 0) job.rotation += 360;
++    if (job.rotation % 90 != 0) return -7;
++    const bool quarter = job.rotation == 90 || job.rotation == 270;
++    AndroidBitmapInfo info{};
++    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS
++            || info.format != ANDROID_BITMAP_FORMAT_RGBA_8888
++            || info.width != static_cast<uint32_t>(quarter ? height : width)
++            || info.height != static_cast<uint32_t>(quarter ? width : height)
++            || info.stride < info.width * 4u) return -8;
++    std::vector<float> gains(static_cast<size_t>(gainColumns) * gainRows * 4);
++    env->GetFloatArrayRegion(gainArray, 0, static_cast<jsize>(gains.size()), gains.data());
++    if (env->ExceptionCheck()) return -6;
++    for (float g : gains) if (!std::isfinite(g) || g <= 0.0f) return -5;
++    job.gains = gains.data();
++
++    void* locked = nullptr;
++    if (AndroidBitmap_lockPixels(env, bitmap, &locked) != ANDROID_BITMAP_RESULT_SUCCESS) return -8;
++    if (!locked) { AndroidBitmap_unlockPixels(env, bitmap); return -8; }
++    job.picture = static_cast<uint8_t*>(locked); job.stride = info.stride; job.divisor = planeDivisor;
++    void* const plane = planeArray ? env->GetPrimitiveArrayCritical(planeArray, nullptr) : nullptr;
++    Counts total;
++    int used = 0, status = planeArray && !plane ? -9 : 0;
++    if (status == 0) {
++        job.plane = static_cast<int16_t*>(plane);
++        try { run(job, workers, total, &used); } catch (const std::bad_alloc&) { status = -9; }
++    }
++    if (plane) env->ReleasePrimitiveArrayCritical(planeArray, plane, 0);
++    if (AndroidBitmap_unlockPixels(env, bitmap) != ANDROID_BITMAP_RESULT_SUCCESS && status == 0) status = -8;
++    if (status == 0 && (total.post != 0 || total.bound != 0)) status = -10;
++    if (status != 0) return status;
++
++    std::vector<jlong> histogram(static_cast<size_t>(4) * whiteLevel);
++    jlong clipped = 0;
++    for (size_t p = 0; p < 4; ++p) for (size_t v = 0; v < 65536; ++v) {
++        const uint32_t n = total.histogram[p * 65536 + v];
++        if (v < static_cast<size_t>(whiteLevel)) histogram[p * whiteLevel + v] = n; else clipped += n;
++    }
++    env->SetLongArrayRegion(histogramArray, 0, 4 * whiteLevel, histogram.data());
++    const jlong ns = static_cast<jlong>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++            std::chrono::steady_clock::now() - started).count());
++    const jlong counts[7] = {clipped, total.above, used, ns, total.negative, total.aboveWhite, total.channelClip};
++    env->SetLongArrayRegion(countArray, 0, 7, counts);
++    const jlong sharp[9] = {pixels, total.changed, selector, isoSlot, MM_MONO_SHARP_ISOS[isoSlot], code, border, isoInput, ns};
++    env->SetLongArrayRegion(sharpStatsArray, 0, 9, sharp);
++    if (planeArray) env->SetDoubleArrayRegion(planeMaximum, 0, 1, &total.most);
++    return env->ExceptionCheck() ? -6 : 0;
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/export/MonoDngExport1A.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/export/MonoDngExport1A.java
+index b4a8bed941255969ae7bfd7590145ee121b5137b..687990da627b0da06f1f68f080416ae8ffcc18a3 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/export/MonoDngExport1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/export/MonoDngExport1A.java
+@@ -79,11 +79,21 @@ public final class MonoDngExport1A {
+     public static final class Pending {
+         final MonoLinearPlane1A plane;
+         final JSONObject diagnostic;
++        /** MONORUNS491: the placement probe only reports, so it runs beside the JPEG; submit() waits for it. */
++        private final java.util.concurrent.FutureTask<JSONObject> probe491;
+         byte[] thumbnail;
+         int thumbWidth,thumbHeight;
+         /** M9ZOOM361: digital zoom of the JPEG; the DNG keeps all pixels and marks it with DefaultCrop. */
+         public double digitalZoom361=1.0;
+-        Pending(MonoLinearPlane1A p,JSONObject d){plane=p;diagnostic=d;}
++        Pending(MonoLinearPlane1A p,JSONObject d,java.util.concurrent.Callable<JSONObject> probe){
++            plane=p;diagnostic=d;probe491=new java.util.concurrent.FutureTask<>(probe);
++            try{Thread t=new Thread(probe491,"MonoPlacementProbe");t.setDaemon(true);t.start();}
++            catch(OutOfMemoryError noThread){probe491.run();}
++        }
++        private void finishProbe491() throws InterruptedException {
++            try{diagnostic.put("monoPlacementProbe1A",probe491.get());}
++            catch(java.util.concurrent.ExecutionException|org.json.JSONException e){note(diagnostic,"monoPlacementProbeError",e.toString());}
++        }
+     }
+     public static Pending capture(Mat cameraRgb,int width,int height,int rotation,
+             float[] weights,double representationScale,
+@@ -94,6 +104,16 @@ public final class MonoDngExport1A {
+             throw new IllegalArgumentException("pre_restore_camera_RGB_shape");
+         MonoLinearPlane1A p=MonoLinearPlane1A.create(width,height,rotation,weights,representationScale,
+                 (row,data)->{int bytes=cameraRgb.get(row,0,data);return bytes==data.length*2?data.length:-1;});
++        return pending491(p,start,rawUq99,rawUq995,rawUq998,rawHardClipFraction);
++    }
++    /** MONORUNS491: the plane came with the photo from the native pass. */
++    public static Pending capture(MonoLinearPlane1A plane,double rawUq99,double rawUq995,double rawUq998,
++            double rawHardClipFraction) throws Exception {
++        if(plane==null||!com.particlesdevs.photoncamera.settings.PreferenceKeys.isMonoLinearDngRequested())return null;
++        return pending491(plane,System.nanoTime(),rawUq99,rawUq995,rawUq998,rawHardClipFraction);
++    }
++    private static Pending pending491(MonoLinearPlane1A p,long start,double rawUq99,double rawUq995,
++            double rawUq998,double rawHardClipFraction) throws Exception {
+         JSONObject d=new JSONObject();
+         d.put("revision",REVISION).put("status","linear_plane_copied").put("derivedFromPhoneRaw",true);
+         d.put("sourceStage","post_MHC_before_uint16_representation_restore_clip_and_before_JPEG_curve");
+@@ -110,10 +130,10 @@ public final class MonoDngExport1A {
+         d.put("cobaltApplied",false).put("hdrApplied",false).put("originalRawRetained",true);
+         d.put("limitations","Bayer_interpolation_and_source_luminance_mix_committed;_earlier_clipping_not_recovered");
+         d.put("placementProbeRevision",MonoPlacementProbe1A.REVISION);
+-        d.put("monoPlacementProbe1A",MonoPlacementProbe1A.evaluate(
+-                p,rawUq99,rawUq995,rawUq998,rawHardClipFraction));
++        d.put("monoPlacementProbe1A",JSONObject.NULL); // keeps its place; submit() fills it in
+         d.put("copyElapsedMs",(System.nanoTime()-start)/1e6);
+-        return new Pending(p,d);
++        return new Pending(p,d,()->MonoPlacementProbe1A.evaluate(
++                p,rawUq99,rawUq995,rawUq998,rawHardClipFraction));
+     }
+     public static void thumbnail(Pending pending,Bitmap primary) {
+         if(pending==null||primary==null)return;
+@@ -145,6 +165,7 @@ public final class MonoDngExport1A {
+         if(pending==null){note(reply,"status","no_linear_plane_original_RAW_retained");return reply;}
+         Path output = MonoDngSpool1B.linearOutputPath(originalDng);
+         try {
++            pending.finishProbe491();
+             JSONObject immutable=new JSONObject(pending.diagnostic.toString());
+             immutable.put("outputPath",output.toString()).put("originalDngPath",originalDng.toString());
+             // Preserve the original DNG's image/EXIF description. Transport fields are sidecar-only.
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/export/MonoDngWriter1A.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/export/MonoDngWriter1A.java
+index 8e6e2ab9a18b36e53b4883a980ae41486f3a2d64..397dcba730e5f6ef23c46cc27456cf663058a877 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/export/MonoDngWriter1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/export/MonoDngWriter1A.java
+@@ -105,10 +105,13 @@ public final class MonoDngWriter1A {
+         main.write(header);raw.write(header);exif.write(header);
+         output.write(header.array());output.write(thumbnailRgb);
+         for(int i=thumbStart+thumbnailRgb.length;i<pixelStart;i++)output.write(0);
+-        byte[] bytes=new byte[65536];int at=0;
+-        for(short pixel:plane.pixels){bytes[at++]=(byte)pixel;bytes[at++]=(byte)(pixel>>>8);
+-            if(at==bytes.length){output.write(bytes);at=0;}}
+-        if(at>0)output.write(bytes,0,at);
++        // MONORUNS491: the same little-endian samples, copied a megabyte at a time.
++        byte[] bytes=new byte[(int)Math.min(1L<<20,Math.max(2,2L*plane.pixels.length))];
++        java.nio.ShortBuffer samples=ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer();
++        for(int from=0;from<plane.pixels.length;){
++            int n=Math.min(samples.capacity(),plane.pixels.length-from);
++            samples.clear();samples.put(plane.pixels,from,n);output.write(bytes,0,2*n);from+=n;
++        }
+         return length;
+     }
+     private static long gcd(long a,long b){while(b!=0){long t=a%b;a=b;b=t;}return a;}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/export/MonoLinearPlane1A.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/export/MonoLinearPlane1A.java
+index 21082faca61a40bdcca8d4af444a60d05ffd91b6..90224e80cbdd86c4bb1c490a63122d85254a2800 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/export/MonoLinearPlane1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/export/MonoLinearPlane1A.java
+@@ -15,6 +15,33 @@ public final class MonoLinearPlane1A {
+         quantizationStep=range/65535.0;this.weights=weights.clone();negativeCount=negative;
+         aboveJpegWhiteCount=above;sensorChannelClipCount=clipped;maxSource=max;
+     }
++    /** MONORUNS491: an empty plane that the native render fills; checked as {@link #create} checks. */
++    public static final class Target {
++        public final short[] pixels;public final double divisor;
++        private final int width,height;private final double range,scale;private final float[] weights;
++        private Target(int w,int h,int count,double divisor,double range,double scale,float[] weights) {
++            width=w;height=h;pixels=new short[count];this.divisor=divisor;this.range=range;this.scale=scale;
++            this.weights=weights;
++        }
++        public MonoLinearPlane1A finished(long negative,long above,long clipped,double max) {
++            return new MonoLinearPlane1A(width,height,pixels,range,scale,weights,negative,above,clipped,max);
++        }
++    }
++    public static Target target(int width,int height,int rotation,float[] weights,double scale) {
++        if(width<=0||height<=0||weights==null||weights.length!=3||
++                !Double.isFinite(scale)||scale<=0)throw new IllegalArgumentException("source_contract");
++        int count=Math.multiplyExact(width,height);
++        if(count>80000000)throw new IllegalArgumentException("export_memory_limit");
++        int rot=((rotation%360)+360)%360;
++        if(rot%90!=0)throw new IllegalArgumentException("rotation");
++        double positive=0;
++        for(float weight:weights){if(!Float.isFinite(weight))throw new IllegalArgumentException("weight");positive+=Math.max(0,weight);}
++        if(!(positive>0))throw new IllegalArgumentException("nonpositive_luminance");
++        double divisor=Math.max(1,positive),range=scale*divisor;
++        if(!Double.isFinite(range)||range>256)throw new IllegalArgumentException("headroom_range");
++        boolean quarter=rot==90||rot==270;
++        return new Target(quarter?height:width,quarter?width:height,count,divisor,range,scale,weights);
++    }
+     public static MonoLinearPlane1A create(int width,int height,int rotation,float[] weights,
+             double scale,Rows rows) {
+         if(width<=0||height<=0||weights==null||weights.length!=3||rows==null||
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9NativeColorCore.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9NativeColorCore.java
+index a7a923f2d07dd8c7730ab3cffbe2984e97cd9d6b..d3f55e58ebec7fea534ad0fdac97da23d101695d 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9NativeColorCore.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9NativeColorCore.java
+@@ -231,6 +231,20 @@ final class M9NativeColorCore {
+ 
+ 
+     /** SOURCE1E RAWSCALAR1A diagnostic formed directly from normalized shaded Bayer CFA. */
++    /**
++     * MONORUNS491: RAW to finished Bitmap in one pass, the same result as the separate steps.
++     * counts = {clipped, aboveNominal, workers, elapsedNs, plane negative, above white, channel clipped}.
++     * Returns 0, or a negative number when the separate steps must run instead.
++     */
++    static native int renderMonochromeRuns491(java.nio.ByteBuffer raw, int width, int height, int cfaPattern,
++            int originX, int originY, float[] blackLevels, int whiteLevel,
++            float[] gains, int gainColumns, int gainRows, double representationScale,
++            float neutralR, float neutralG, float neutralB, float weightR, float weightG, float weightB,
++            int sharpSelector, int physicalCaptureIso, byte[] contrastCurve, int toningCr, int toningCb,
++            android.graphics.Bitmap bitmap, int cameraRotation, int workers,
++            short[] plane, double planeDivisor, long[] histogram, long[] counts, double[] planeMaximum,
++            long[] sharpStats);
++
+     static native boolean renderMonochrome1ARawScalarDirectBitmap(short[] raw,
+                                                                   int width, int sourceHeight,
+                                                                   android.graphics.Bitmap bitmap,
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9PrimaryRenderQueue.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9PrimaryRenderQueue.java
+index fa86cd901424c7dcb5763a08ad0a8a671080f1b2..0e487f7f9ed108d40fa8c58080d5ed5376b0ecfc 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9PrimaryRenderQueue.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9PrimaryRenderQueue.java
+@@ -260,6 +260,7 @@ public final class M9PrimaryRenderQueue {
+                 } else {
+                     Log.d(TAG,"LEICAOUTPUTMODE1A Save=DNG; JPEG encoding/publication intentionally skipped");
+                 }
++                if(renderResult!=null)renderResult.stageDng491(); // MONORUNS491: after the JPEG
+ 
+                 // Freeze renderer diagnostics to text before ownership leaves M9PrimaryRenderer.
+                 // No mutable renderer Result/JSONObject is retained by the DNG worker.
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java
+index 97e2c4fe1f2ab1fd022c56dd4402b6a70132ee00..5f64640bfb306519a3fc702e922457d3a0dc0025 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java
+@@ -183,6 +183,18 @@ public final class M9R35Renderer {
+         public final String error;
+         public final JSONObject diagnostics;
+         public final ParseExif.ExifData jpegExifData;
++        /** MONORUNS491: writes the linear DNG to private storage; null when there is none, or it is done. */
++        private java.util.concurrent.Callable<JSONObject> dngStage491;
++
++        /** Call once, on the render worker, after the JPEG has been passed on: it holds the DNG's samples. */
++        public void stageDng491() throws Exception {
++            final java.util.concurrent.Callable<JSONObject> stage = dngStage491;
++            dngStage491 = null;
++            if (stage == null) return;
++            final long started = System.nanoTime();
++            diagnostics.put("monoDngExport", stage.call());
++            diagnostics.put("monoDngStageElapsedMs", (System.nanoTime() - started) / 1_000_000L);
++        }
+ 
+         Result(boolean success, Path jpegPath, Path parityPngPath, String error, JSONObject diagnostics,
+                ParseExif.ExifData jpegExifData) {
+@@ -666,10 +678,15 @@ public final class M9R35Renderer {
+                 bitmap=null;
+                 jpgPath=null;
+             }
++            java.util.concurrent.Callable<JSONObject> dngStage491=null;
+             if(monoDngRequested1L) {
+-                out.diagnostics.put("monoDngExport",MonoDngExport1A.submit(
+-                        out.monoDngPending1A,dngPath,diagnosticCaptureResult1A,params.cameraID,
+-                        sensitivityPush390()));
++                // MONORUNS491: Result.stageDng491() writes it, once the caller has passed the JPEG on.
++                final MonoDngExport1A.Pending pending491=out.monoDngPending1A;
++                final CaptureResult result491=diagnosticCaptureResult1A;
++                final String camera491=params.cameraID;
++                final com.particlesdevs.photoncamera.processing.RawSensitivityPush push491=sensitivityPush390();
++                dngStage491=()->MonoDngExport1A.submit(pending491,dngPath,result491,camera491,push491);
++                out.diagnostics.put("monoDngExport",JSONObject.NULL);
+             } else {
+                 out.diagnostics.put("monoDngExportStatus","disabled_by_Save_JPEG");
+             }
+@@ -1169,7 +1186,9 @@ public final class M9R35Renderer {
+             // have frozen its own _M9.json queued record while this background job was running.
+             Log.d(TAG, "R3.8-H25/TG1 PRIMARY2.4 COLORNATIVE2A render complete in " + elapsedMs
+                     + " ms; JPEG=" + (jpgPath!=null?jpgPath:"disabled") + "; monoDNG=" + monoDngRequested1L);
+-            return new Result(true,jpgPath,SAVE_PARITY_PNG?pngPath:null,null,diag,exif);
++            Result finished491=new Result(true,jpgPath,SAVE_PARITY_PNG?pngPath:null,null,diag,exif);
++            finished491.dngStage491=dngStage491;
++            return finished491;
+         } catch (Throwable t) {
+             if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
+             Log.e(TAG, "R3.8-H25/TG1 render failed", t);
+@@ -2608,18 +2627,68 @@ public final class M9R35Renderer {
+         }
+         nativeLibraryLoadElapsedMs = (System.nanoTime() - nativeLoadStartedNs) / 1_000_000L;
+ 
+-        long normalizeRawStartedNs = System.nanoTime();
+         // ISOPUSH390: a still that received less sensitivity than it asked for is normalised
+         // with a lower white level, so it reads as if the requested ISO had been delivered.
+         final com.particlesdevs.photoncamera.processing.RawSensitivityPush isoPush390 = sensitivityPush390();
+         final int wl = Math.max(2, isoPush390.whiteLevel(whiteLevel, black));
+-        short[] norm16 = new short[pixels];
+-        long[] rawCountsFlat = new long[Math.multiplyExact(4, wl)];
++
++        // MONORUNS491: what the photo needs is worked out first, so that one native pass can take the
++        // RAW all the way to the finished Bitmap. The separate steps below remain for the comparison
++        // build, the OpenCV demosaic control, photos with hot pixels to repair, and refusals.
++        NativeProspectiveSource source1dNative = buildNativeProspectiveSource(
++                nativeCharacteristics, nativeCaptureResult);
++        // MONOGREY433: real M Monochrom grey weights in daylight, fading to the Y row
++        // (eye brightness, as up to 4.32) between 5000 K and 3500 K.
++        final MonoGrey433.Weights source1dGrey433 = MonoGrey433.forScene(
++                source1dNative.sensorToXyzD50, source1dNative.ctx.cct);
++        final float source1dWeightR = source1dGrey433.rgb[0];
++        final float source1dWeightG = source1dGrey433.rgb[1];
++        final float source1dWeightB = source1dGrey433.rgb[2];
++        final double source1dNeutralY = source1dWeightR * source1dNative.neutral[0]
++                + source1dWeightG * source1dNative.neutral[1]
++                + source1dWeightB * source1dNative.neutral[2];
++        if (!Float.isFinite(source1dWeightR) || !Float.isFinite(source1dWeightG)
++                || !Float.isFinite(source1dWeightB) || !Double.isFinite(source1dNeutralY)
++                || source1dNeutralY <= 0.0)
++            throw new IllegalStateException("MONO1A SOURCE1D invalid native DNG XYZ-Y transform");
++        final int source1dSharpSelector1C = MonoSharpness1C.clampSelector(
++                com.particlesdevs.photoncamera.settings.PreferenceKeys.getMonoSharpnessValue());
++        // ISOPUSH390: a pushed RAW is sharpened for the sensitivity it stands for.
++        Integer source1dSharpPhysicalIsoObj1C = isoPush390.effectiveIso(nativeCaptureResult != null
++                ? nativeCaptureResult.get(CaptureResult.SENSOR_SENSITIVITY) : null);
++        final int source1dSharpPhysicalIso1C = source1dSharpPhysicalIsoObj1C != null
++                && source1dSharpPhysicalIsoObj1C > 0 ? source1dSharpPhysicalIsoObj1C : 320;
++        final int source1dContrast1A = MonoContrastCurves1A.clamp(
++                com.particlesdevs.photoncamera.settings.PreferenceKeys.getMonoContrastValue());
++        final byte[] source1dContrastCurve1A = MonoContrastCurves1A.loadCurveOrNull(source1dContrast1A);
++        final boolean source1dContrastFallback1A = source1dContrastCurve1A == null;
++        final int source1dToningHue1A =
++                com.particlesdevs.photoncamera.settings.PreferenceKeys.getMonoToningHueValue();
++        final int source1dToningStrength1A =
++                com.particlesdevs.photoncamera.settings.PreferenceKeys.getMonoToningStrengthValue();
++        final int source1dToningState1A =
++                MonoToning1A.state(source1dToningHue1A, source1dToningStrength1A);
++        final int source1dToningCr1A = MonoToning1A.CR[source1dToningState1A];
++        final int source1dToningCb1A = MonoToning1A.CB[source1dToningState1A];
++        final boolean linearDng491 = com.particlesdevs.photoncamera.settings.PreferenceKeys.isMonoLinearDngRequested();
++        final MonoDarkFrame1A.CorrectionStats noRepair491 = MonoDarkFrame1A.withoutRepair(
++                width, height, sourceRawOriginX, sourceRawOriginY, nativeCaptureResult);
++        final MonoRuns491 runs491 = !MONO1A_ENABLED || MonoDngExport1A.comparisons() || !applyNativeShading
++                || demosaicNeutralEa1A || demosaicPlainMhc1A || noRepair491 == null ? null
++                : MonoRuns491.render(dup, width, height, sourceCfaPattern, sourceRawOriginX, sourceRawOriginY,
++                        black, wl, nativeCaptureResult.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP),
++                        neutralF, source1dGrey433.rgb, source1dSharpSelector1C, source1dSharpPhysicalIso1C,
++                        source1dContrastCurve1A, source1dToningCr1A, source1dToningCb1A,
++                        cameraRotation, NATIVE_COLOR_WORKERS, linearDng491);
++
++        long normalizeRawStartedNs = System.nanoTime();
++        short[] norm16 = runs491 != null ? null : new short[pixels];
++        long[] rawCountsFlat = runs491 != null ? runs491.histogram : new long[Math.multiplyExact(4, wl)];
+         long[] normalizeStats = new long[3];
+         final int normalizeWorkers = Math.min(PARALLEL_NORMALIZE_WORKERS, Math.max(1, height));
+         long nativeNormalizeStartedNs = System.nanoTime();
+         final boolean blackPlaneOrigin0 = sourceRawOriginX == 0 && sourceRawOriginY == 0;
+-        long clipped = blackPlaneOrigin0
++        long clipped = runs491 != null ? runs491.clipped : blackPlaneOrigin0
+                 ? M9NativeColorCore.normalizeRawDirect(dup, pixels, width, height,
+                         black, wl, normalizeWorkers, norm16, rawCountsFlat, normalizeStats)
+                 : M9NativeColorCore.normalizeRawDirectOriginAware(dup, pixels, width, height,
+@@ -2628,9 +2697,9 @@ public final class M9R35Renderer {
+         nativeNormalizeRawElapsedMs = (System.nanoTime() - nativeNormalizeStartedNs) / 1_000_000L;
+         nativeNormalizeComputeElapsedMs = normalizeStats[0] / 1_000_000L;
+         nativeNormalizeOutputCopyElapsedMs = normalizeStats[1] / 1_000_000L;
+-        nativeNormalizeWorkersUsed = normalizeStats[2];
++        nativeNormalizeWorkersUsed = runs491 != null ? runs491.workers : normalizeStats[2];
+ 
+-        MonoDarkFrame1A.CorrectionStats monoDarkCorrection1A =
++        MonoDarkFrame1A.CorrectionStats monoDarkCorrection1A = runs491 != null ? noRepair491 :
+                 MonoDarkFrame1A.correctNormalizedHotPixels(
+                         norm16, width, height, sourceRawOriginX, sourceRawOriginY,
+                         wl, rawCountsFlat, nativeCaptureResult);
+@@ -2707,7 +2776,10 @@ public final class M9R35Renderer {
+                                 ? "decomposed_variant_uses_final_spatial_audits"
+                                 : "shared_same_raw_audit_emitted_on_shading_on_unguarded_control"));
+         final long physicalShadingStartedNs = System.nanoTime();
+-        NativeProspectiveShadingStats nativeShading = applyNativeShading
++        NativeProspectiveShadingStats nativeShading = runs491 != null
++                ? new NativeProspectiveShadingStats(true, runs491.mapWidth, runs491.mapHeight,
++                        runs491.minGain, runs491.maxGain, pixels, runs491.maxGain, runs491.aboveNominal, 0L)
++                : applyNativeShading
+                 ? (applyShadingLumaDecomp1A
+                         ? (sourceCfaPattern == 0 && sourceRawOriginX == 0 && sourceRawOriginY == 0
+                                 ? applyNativeProspectiveGainMapLumaDecomp1A(
+@@ -2824,7 +2896,7 @@ public final class M9R35Renderer {
+         final int mhcBytes = Math.multiplyExact(Math.multiplyExact(width, height), 6);
+         // LARGERAW382: the RGB16 plane lives in native memory, not the Java heap, and is freed
+         // in the finally below once every Mat that wraps it has been released.
+-        final com.particlesdevs.photoncamera.m9.render.M9NativeFrameBuffer mhcRgbNative = demosaicNeutralEa1A
++        final com.particlesdevs.photoncamera.m9.render.M9NativeFrameBuffer mhcRgbNative = demosaicNeutralEa1A || runs491 != null
+                 ? null
+                 : com.particlesdevs.photoncamera.m9.render.M9NativeFrameBuffer.allocate(mhcBytes);
+         ByteBuffer mhcRgbBuffer = mhcRgbNative == null ? null : mhcRgbNative.buffer();
+@@ -2835,7 +2907,7 @@ public final class M9R35Renderer {
+             rawMat = demosaicNeutralEa1A
+                     ? new Mat(height, width, CvType.CV_16UC1)
+                     : new Mat();
+-            cam16 = demosaicNeutralEa1A
++            cam16 = demosaicNeutralEa1A || runs491 != null
+                     ? new Mat()
+                     : new Mat(height, width, CvType.CV_16UC3, mhcRgbBuffer);
+             meterCam16 = new Mat();
+@@ -2848,7 +2920,9 @@ public final class M9R35Renderer {
+         try {
+             long demosaicStartedNs = System.nanoTime();
+             long[] mhcStats = new long[2];
+-            if (demosaicNeutralEa1A) {
++            if (runs491 != null) {
++                // Already demosaiced, inside the one pass.
++            } else if (demosaicNeutralEa1A) {
+                 if (sourceCfaPattern != 0 || sourceRawOriginX != 0 || sourceRawOriginY != 0) {
+                     throw new IllegalStateException(
+                             "CFAABSTRACT1B OpenCV diagnostic control remains RGGB/origin0 only");
+@@ -2876,7 +2950,15 @@ public final class M9R35Renderer {
+ 
+             // MONOOUTPUT1A: tap the already-demosaiced transport BEFORE its uint16
+             // range is restored/clipped for JPEG. The exporter only reads this Mat.
+-            if (MONO1A_ENABLED && com.particlesdevs.photoncamera.settings.PreferenceKeys.isMonoLinearDngRequested()) {
++            if (runs491 != null) {
++                try {
++                    if (runs491.planeError != null) throw new IllegalArgumentException(runs491.planeError);
++                    monoDngPending1A = MonoDngExport1A.capture(runs491.plane,
++                            tail.uq99,tail.uq995,tail.uq998,tail.clipFraction);
++                } catch (Throwable exportCopyError) {
++                    monoDngCopyError1A = exportCopyError.toString(); // Original RAW + JPEG remain authoritative.
++                }
++            } else if (MONO1A_ENABLED && linearDng491) {
+                 try {
+                     NativeProspectiveSource monoDngSource1A = buildNativeProspectiveSource(
+                             nativeCharacteristics, nativeCaptureResult);
+@@ -2894,7 +2976,7 @@ public final class M9R35Renderer {
+             final boolean shadingDomainRestoreApplied = applyNativeShading
+                     && nativeShading.applied
+                     && Math.abs(nativeShading.representationScale - 1.0) > 1.0e-12;
+-            if (shadingDomainRestoreApplied) {
++            if (shadingDomainRestoreApplied && runs491 == null) {
+                 cam16.convertTo(cam16, -1, nativeShading.representationScale, 0.0);
+             }
+ 
+@@ -2913,46 +2995,12 @@ public final class M9R35Renderer {
+                     if (!monoBitmap.isRecycled()) monoBitmap.recycle();
+                     throw new IllegalStateException("MONO1A native direct Bitmap render failed");
+                 }
+-                Bitmap equalRgbBitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
++                Bitmap equalRgbBitmap = runs491 != null ? runs491.bitmap
++                        : Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
++                final long[] source1dSharpStats1C = runs491 != null ? runs491.sharpStats : new long[9];
+                 Bitmap greenOnlyBitmap = MonoDngExport1A.comparisons()
+                         ? Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888) : null;
+-                NativeProspectiveSource source1dNative = buildNativeProspectiveSource(
+-                        nativeCharacteristics, nativeCaptureResult);
+-                // MONOGREY433: real M Monochrom grey weights in daylight, fading to the Y row
+-                // (eye brightness, as up to 4.32) between 5000 K and 3500 K.
+-                final MonoGrey433.Weights source1dGrey433 = MonoGrey433.forScene(
+-                        source1dNative.sensorToXyzD50, source1dNative.ctx.cct);
+-                final float source1dWeightR = source1dGrey433.rgb[0];
+-                final float source1dWeightG = source1dGrey433.rgb[1];
+-                final float source1dWeightB = source1dGrey433.rgb[2];
+-                final double source1dNeutralY = source1dWeightR * source1dNative.neutral[0]
+-                        + source1dWeightG * source1dNative.neutral[1]
+-                        + source1dWeightB * source1dNative.neutral[2];
+-                if (!Float.isFinite(source1dWeightR) || !Float.isFinite(source1dWeightG)
+-                        || !Float.isFinite(source1dWeightB) || !Double.isFinite(source1dNeutralY)
+-                        || source1dNeutralY <= 0.0)
+-                    throw new IllegalStateException("MONO1A SOURCE1D invalid native DNG XYZ-Y transform");
+-                final int source1dSharpSelector1C = MonoSharpness1C.clampSelector(
+-                        com.particlesdevs.photoncamera.settings.PreferenceKeys.getMonoSharpnessValue());
+-                // ISOPUSH390: a pushed RAW is sharpened for the sensitivity it stands for.
+-                Integer source1dSharpPhysicalIsoObj1C = isoPush390.effectiveIso(nativeCaptureResult != null
+-                        ? nativeCaptureResult.get(CaptureResult.SENSOR_SENSITIVITY) : null);
+-                final int source1dSharpPhysicalIso1C = source1dSharpPhysicalIsoObj1C != null
+-                        && source1dSharpPhysicalIsoObj1C > 0 ? source1dSharpPhysicalIsoObj1C : 320;
+-                final long[] source1dSharpStats1C = new long[9];
+-                final int source1dContrast1A = MonoContrastCurves1A.clamp(
+-                        com.particlesdevs.photoncamera.settings.PreferenceKeys.getMonoContrastValue());
+-                final byte[] source1dContrastCurve1A = MonoContrastCurves1A.loadCurveOrNull(source1dContrast1A);
+-                final boolean source1dContrastFallback1A = source1dContrastCurve1A == null;
+-                final int source1dToningHue1A =
+-                        com.particlesdevs.photoncamera.settings.PreferenceKeys.getMonoToningHueValue();
+-                final int source1dToningStrength1A =
+-                        com.particlesdevs.photoncamera.settings.PreferenceKeys.getMonoToningStrengthValue();
+-                final int source1dToningState1A =
+-                        MonoToning1A.state(source1dToningHue1A, source1dToningStrength1A);
+-                final int source1dToningCr1A = MonoToning1A.CR[source1dToningState1A];
+-                final int source1dToningCb1A = MonoToning1A.CB[source1dToningState1A];
+-                boolean equalRgbOk = M9NativeColorCore.renderMonochrome1AWeightedDirectBitmap(
++                boolean equalRgbOk = runs491 != null || M9NativeColorCore.renderMonochrome1AWeightedDirectBitmap(
+                         cam16.dataAddr(), pixels, width, height, equalRgbBitmap,
+                         cameraRotation, NATIVE_COLOR_WORKERS, MONO1A_SYNTHETIC_PEDESTAL14,
+                         source1dWeightR, source1dWeightG, source1dWeightB,
+@@ -2971,7 +3019,14 @@ public final class M9R35Renderer {
+                 JSONObject d = new JSONObject();
+                 d.put("schema", "mmonochrome.mono1a.native.v1");
+                 d.put("renderer", "MONO1A");
+-                d.put("renderPerformanceRevision", "MONOPERF1A");
++                d.put("renderPerformanceRevision", runs491 != null ? MonoRuns491.REVISION : "MONOPERF1A");
++                // MONORUNS491: with the one pass, the separate steps report no time of their own, and
++                // nativeWeightedRenderElapsedMs is the time of the whole pass, as onePassRenderElapsedMs.
++                d.put("onePassRender491", runs491 != null);
++                if (runs491 != null) {
++                    d.put("onePassRenderElapsedMs", runs491.elapsedNs / 1_000_000.0);
++                    d.put("onePassRenderWorkers", runs491.workers);
++                }
+                 d.put("discardedLegacyShadingAuditsExecuted", false);
+                 d.put("normalizeRawElapsedMs", normalizeRawElapsedMs);
+                 d.put("physicalShadingElapsedMs", physicalShadingElapsedMs);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoDarkFrame1A.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoDarkFrame1A.java
+index c70138fb90c4e0b8a9b72a676696d19166fd7a87..1442cc5762a7d93929a83350929d1e1ca960c9b7 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoDarkFrame1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoDarkFrame1A.java
+@@ -218,29 +218,22 @@ public final class MonoDarkFrame1A {
+     }
+ 
+     /**
+-     * Repairs only the private normalized Bayer copy, using same-CFA (two-pixel)
+-     * neighbours. The original camera RAW buffer is never written.
++     * MONORUNS491: what {@link #correctNormalizedHotPixels} reports when it has nothing to repair,
++     * or null when this photo has reported hot pixels inside the frame that it must repair.
+      */
+-    public static CorrectionStats correctNormalizedHotPixels(short[] norm16,
+-                                                              int width, int height,
+-                                                              int sourceOriginX, int sourceOriginY,
+-                                                              int whiteLevel,
+-                                                              long[] rawCountsFlat,
+-                                                              CaptureResult result) {
++    public static CorrectionStats withoutRepair(int width,int height,int sourceOriginX,int sourceOriginY,
++                                                CaptureResult result) {
+         final int iso=resultIso(result);
+         final long exposure=resultExposure(result);
+         final long threshold=thresholdNsForPhysicalIso(iso);
+-        final boolean candidate=needsCorrection(iso,exposure);
+-        if(!candidate || result==null || norm16==null) {
+-            return new CorrectionStats(candidate,iso,exposure,threshold,null,null,0,0,0,
+-                    candidate?"missing_result_or_normalized_plane":"below_Leica_threshold");
++        if(!needsCorrection(iso,exposure) || result==null) {
++            return new CorrectionStats(needsCorrection(iso,exposure),iso,exposure,threshold,null,null,0,0,0,
++                    needsCorrection(iso,exposure)?"missing_result_or_normalized_plane":"below_Leica_threshold");
+         }
+-
+         Integer mode=null; Boolean mapMode=null; Point[] map=null;
+         try { mode=result.get(CaptureResult.HOT_PIXEL_MODE); } catch(Throwable ignored){}
+         try { mapMode=result.get(CaptureResult.STATISTICS_HOT_PIXEL_MAP_MODE); } catch(Throwable ignored){}
+         try { map=result.get(CaptureResult.STATISTICS_HOT_PIXEL_MAP); } catch(Throwable ignored){}
+-
+         final int reported=map!=null?map.length:0;
+         if(mode==null) {
+             return new CorrectionStats(true,iso,exposure,threshold,null,mapMode,reported,0,0,
+@@ -254,6 +247,41 @@ public final class MonoDarkFrame1A {
+             return new CorrectionStats(true,iso,exposure,threshold,mode,mapMode,reported,0,0,
+                     "no_reported_hot_pixel_map");
+         }
++        for(Point p:map) {
++            if(p==null)continue;
++            int x=p.x-sourceOriginX, y=p.y-sourceOriginY;
++            if(x>=0&&x<width&&y>=0&&y<height) return null;
++        }
++        return new CorrectionStats(true,iso,exposure,threshold,mode,mapMode,reported,0,0,
++                "reported_hot_pixels_outside_RAW_crop");
++    }
++
++    /**
++     * Repairs only the private normalized Bayer copy, using same-CFA (two-pixel)
++     * neighbours. The original camera RAW buffer is never written.
++     */
++    public static CorrectionStats correctNormalizedHotPixels(short[] norm16,
++                                                              int width, int height,
++                                                              int sourceOriginX, int sourceOriginY,
++                                                              int whiteLevel,
++                                                              long[] rawCountsFlat,
++                                                              CaptureResult result) {
++        final int iso=resultIso(result);
++        final long exposure=resultExposure(result);
++        final long threshold=thresholdNsForPhysicalIso(iso);
++        final boolean candidate=needsCorrection(iso,exposure);
++        if(candidate && norm16==null) {
++            return new CorrectionStats(true,iso,exposure,threshold,null,null,0,0,0,
++                    "missing_result_or_normalized_plane");
++        }
++        final CorrectionStats nothing=withoutRepair(width,height,sourceOriginX,sourceOriginY,result);
++        if(nothing!=null)return nothing;
++
++        final Integer mode=result.get(CaptureResult.HOT_PIXEL_MODE);
++        Boolean mapMode=null;
++        try { mapMode=result.get(CaptureResult.STATISTICS_HOT_PIXEL_MAP_MODE); } catch(Throwable ignored){}
++        final Point[] map=result.get(CaptureResult.STATISTICS_HOT_PIXEL_MAP);
++        final int reported=map.length;
+ 
+         final Set<Long> hot=new HashSet<>();
+         int inFrame=0;
+@@ -264,10 +292,6 @@ public final class MonoDarkFrame1A {
+                 hot.add((((long)y)<<32)|(x&0xffffffffL)); inFrame++;
+             }
+         }
+-        if(hot.isEmpty()) {
+-            return new CorrectionStats(true,iso,exposure,threshold,mode,mapMode,reported,0,0,
+-                    "reported_hot_pixels_outside_RAW_crop");
+-        }
+ 
+         final int[] dx={-2,2,0,0,-2,2,-2,2};
+         final int[] dy={0,0,-2,2,-2,-2,2,2};
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoRuns491.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoRuns491.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..047071a55a3bdc0fb574c55268f98f371d04ea23
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoRuns491.java
+@@ -0,0 +1,93 @@
++package com.particlesdevs.photoncamera.monochrom.render;
++
++import android.graphics.Bitmap;
++import android.hardware.camera2.params.LensShadingMap;
++
++import com.particlesdevs.photoncamera.monochrom.export.MonoLinearPlane1A;
++import com.particlesdevs.photoncamera.util.Log;
++
++import java.nio.ByteBuffer;
++
++/**
++ * MONORUNS491: the Monochrom photo in one native pass, from the RAW to the finished Bitmap.
++ *
++ * Same pixels, same linear DNG samples and same counts as the separate steps in M9R35Renderer
++ * (RAW scaling, lens shading, demosaic, grey copy, rescale, grey with sharpening and tone), without
++ * the full-size pictures those pass to each other. {@link #render} returns null when the pass does
++ * not apply or declines; the separate steps then run as before.
++ */
++final class MonoRuns491 {
++    static final String REVISION = "MONORUNS491";
++    private static final String TAG = "MonoRuns491";
++
++    final Bitmap bitmap;
++    /** Upright linear plane for the DNG, or null when none was asked for. */
++    final MonoLinearPlane1A plane;
++    /** Why there is no plane although one was asked for. */
++    final String planeError;
++    /** Flattened [4][whiteLevel], as normalizeRawDirect gives it. */
++    final long[] histogram;
++    final long[] sharpStats;
++    final long clipped, aboveNominal, workers, elapsedNs;
++    final int mapWidth, mapHeight;
++    final double minGain, maxGain;
++
++    private MonoRuns491(Bitmap bitmap, MonoLinearPlane1A plane, String planeError, long[] histogram,
++            long[] sharpStats, long[] counts, int mapWidth, int mapHeight, double minGain, double maxGain) {
++        this.bitmap = bitmap; this.plane = plane; this.planeError = planeError; this.histogram = histogram;
++        this.sharpStats = sharpStats; clipped = counts[0]; aboveNominal = counts[1]; workers = counts[2];
++        elapsedNs = counts[3]; this.mapWidth = mapWidth; this.mapHeight = mapHeight;
++        this.minGain = minGain; this.maxGain = maxGain;
++    }
++
++    static MonoRuns491 render(ByteBuffer raw, int width, int height, int cfa, int originX, int originY,
++            float[] black, int white, LensShadingMap map, float[] neutral, float[] weights,
++            int sharpSelector, int physicalIso, byte[] curve, int toningCr, int toningCb,
++            int cameraRotation, int workers, boolean linearPlane) {
++        if (map == null || raw == null || !raw.isDirect() || !M9CfaResolver.isSupported(cfa)
++                || originX < 0 || originY < 0 || black == null || black.length < 4) return null;
++        Bitmap bitmap = null;
++        try {
++            final int columns = map.getColumnCount(), rows = map.getRowCount();
++            final float[] gains = new float[map.getGainFactorCount()];
++            map.copyGainFactors(gains, 0);
++            if (columns < 1 || rows < 1 || gains.length != columns * rows * 4) return null;
++            double min = Double.POSITIVE_INFINITY, max = Double.NEGATIVE_INFINITY;
++            for (float g : gains) {
++                if (!Float.isFinite(g) || g <= 0.0f) return null;
++                min = Math.min(min, g); max = Math.max(max, g);
++            }
++            MonoLinearPlane1A.Target target = null;
++            String planeError = null;
++            if (linearPlane) {
++                // As before, a plane that cannot be made costs the DNG, not the photograph.
++                try { target = MonoLinearPlane1A.target(width, height, cameraRotation, weights, max); }
++                catch (IllegalArgumentException | ArithmeticException refused) { planeError = refused.toString(); }
++            }
++            final int rotation = ((cameraRotation % 360) + 360) % 360;
++            final boolean quarter = rotation == 90 || rotation == 270;
++            bitmap = Bitmap.createBitmap(quarter ? height : width, quarter ? width : height, Bitmap.Config.ARGB_8888);
++            final long[] histogram = new long[Math.multiplyExact(4, white)], counts = new long[7], sharp = new long[9];
++            final double[] most = new double[1];
++            final int status = M9NativeColorCore.renderMonochromeRuns491(raw, width, height, cfa, originX, originY,
++                    black, white, gains, columns, rows, max, neutral[0], neutral[1], neutral[2],
++                    weights[0], weights[1], weights[2], sharpSelector, physicalIso, curve, toningCr, toningCb,
++                    bitmap, cameraRotation, workers, target == null ? null : target.pixels,
++                    target == null ? 1.0 : target.divisor, histogram, counts, most, sharp);
++            if (status != 0) {
++                Log.w(TAG, REVISION + " declined with " + status + "; the separate steps render this photo");
++                bitmap.recycle();
++                return null;
++            }
++            final MonoRuns491 done = new MonoRuns491(bitmap,
++                    target == null ? null : target.finished(counts[4], counts[5], counts[6], most[0]),
++                    planeError, histogram, sharp, counts, columns, rows, min, max);
++            bitmap = null;
++            return done;
++        } catch (RuntimeException | OutOfMemoryError | UnsatisfiedLinkError refused) {
++            Log.w(TAG, REVISION + " could not run; the separate steps render this photo", refused);
++            if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
++            return null;
++        }
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoSaveQueue.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoSaveQueue.java
+index 712783af7f3abba42d147a988bfa32f7a4e9585a..ab33259b89515b0f34e891171a26d7459ae0f576 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoSaveQueue.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoSaveQueue.java
+@@ -83,6 +83,8 @@ public final class MonoSaveQueue {
+             if(rendered==null||!rendered.success)throw new IllegalStateException(rendered==null?"Missing rendered image":rendered.error);
+             M9JpegFinalizeQueue.Ticket exif=output.jpeg
+                     ?M9JpegFinalizeQueue.submit(rendered.jpegPath,rendered.jpegExifData,events):null;
++            // MONORUNS491: the JPEG is on its way to the gallery; the 100 MB of a 50 MP DNG follow.
++            rendered.stageDng491();
+             boolean original=!output.unfilteredDng;
+             long rawStarted=System.nanoTime();
+             if(output.unfilteredDng) {
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/monochrom/export/MonoRuns491Test.java b/app/src/test/java/com/particlesdevs/photoncamera/monochrom/export/MonoRuns491Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3f0eae8fce94ec2efc30f680b7c6add1eea88a32
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/monochrom/export/MonoRuns491Test.java
+@@ -0,0 +1,61 @@
++package com.particlesdevs.photoncamera.monochrom.export;
++
++import static org.junit.Assert.assertArrayEquals;
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertTrue;
++
++import org.junit.Test;
++
++import java.io.ByteArrayOutputStream;
++import java.util.Random;
++
++/** MONORUNS491: the Java pieces around the native pass (host/exact491.cpp checks the pass itself). */
++public class MonoRuns491Test {
++    private static final float[] WEIGHTS = {0.31f, 0.62f, 0.11f};
++
++    /** An empty target takes and refuses exactly what create() does, with the same words. */
++    @Test public void targetFollowsCreate() {
++        float[][] weights = {WEIGHTS, {1.4f, 0.9f, 0.2f}, {-1f, -1f, 0f}, {Float.NaN, 1f, 0f}, {1f, 1f}, null};
++        for (int[] size : new int[][]{{6, 4}, {1, 1}, {0, 4}, {5, -1}, {70000, 70000}, {20000, 5000}})
++            for (int rotation : new int[]{0, 90, 180, 270, -90, 450, 45})
++                for (float[] w : weights)
++                    for (double scale : new double[]{1.0, 3.7, 0.0, 300.0, Double.NaN}) {
++                        String was, is;
++                        MonoLinearPlane1A a = null, b = null;
++                        if ((long) size[0] * size[1] > 1000 && (long) size[0] * size[1] <= 80000000L) continue;
++                        try { a = MonoLinearPlane1A.create(size[0], size[1], rotation, w, scale, (y, row) -> row.length); was = "made"; }
++                        catch (RuntimeException e) { was = e.getClass() + String.valueOf(e.getMessage()); }
++                        try { b = MonoLinearPlane1A.target(size[0], size[1], rotation, w, scale).finished(1, 2, 3, 0.5); is = "made"; }
++                        catch (RuntimeException e) { is = e.getClass() + String.valueOf(e.getMessage()); }
++                        assertEquals(was, is);
++                        if (a == null) continue;
++                        assertEquals(a.width, b.width); assertEquals(a.height, b.height);
++                        assertEquals(a.pixels.length, b.pixels.length);
++                        assertEquals(a.sourceUnitsPerWhite, b.sourceUnitsPerWhite, 0.0);
++                        assertEquals(a.quantizationStep, b.quantizationStep, 0.0);
++                        assertEquals(a.representationScale, b.representationScale, 0.0);
++                        assertArrayEquals(a.weights, b.weights, 0f);
++                        assertEquals(1, b.negativeCount); assertEquals(2, b.aboveJpegWhiteCount);
++                        assertEquals(3, b.sensorChannelClipCount); assertEquals(0.5, b.maxSource, 0.0);
++                    }
++    }
++
++    /** The samples leave the DNG writer low byte first, whatever the size of its last block. */
++    @Test public void dngSamplesKeepTheirBytes() throws Exception {
++        Random random = new Random(491);
++        for (int[] size : new int[][]{{1, 1}, {3, 5}, {1024, 511}, {1024, 512}, {1024, 513}, {1031, 1021}}) {
++            MonoLinearPlane1A plane = MonoLinearPlane1A.target(size[0], size[1], 0, WEIGHTS, 2.0).finished(0, 0, 0, 1);
++            for (int i = 0; i < plane.pixels.length; i++) plane.pixels[i] = (short) random.nextInt();
++            ByteArrayOutputStream out = new ByteArrayOutputStream();
++            long length = MonoDngWriter1A.write(out, plane, new MonoDngWriter1A.Metadata(), 1, 1, new byte[3]);
++            byte[] file = out.toByteArray();
++            assertEquals(length, file.length);
++            int at = file.length - 2 * plane.pixels.length;
++            assertTrue(at > 0);
++            for (short sample : plane.pixels) {
++                assertEquals((byte) sample, file[at++]);
++                assertEquals((byte) (sample >>> 8), file[at++]);
++            }
++        }
++    }
++}

@@ -18,9 +18,10 @@ Memory scales with the frame. Each byte per pixel of working memory costs 12.6 M
    512 MB in all (`largeHeap`). On Android, `ByteBuffer.allocateDirect` is backed by that heap, so
    a 50 MP RGB16 plane from it uses 300 MB of it. Allocate whole-frame buffers with
    `M9NativeFrameBuffer` instead.
-3. **Do not add another whole-frame Java array.** M9 colour and Monochrom keep one: the
-   normalised RAW `short[]` (2 bytes per pixel), because Java lens shading and the pinned
-   `libmonocolor` read it.
+3. **Do not add another whole-frame Java array.** M9 colour keeps one: the normalised RAW
+   `short[]` (2 bytes per pixel), because Java lens shading reads it. Monochrom keeps one too, the
+   samples of its linear DNG, and none when that DNG is off (4.91). Its separate steps, used when
+   the one-pass render declines, still need the normalised RAW as well.
 4. **Read Java arrays in place from native code.** Use `Get<Type>ArrayElements` released with
    `JNI_ABORT`, or a direct buffer. A `Get<Type>ArrayRegion` copy of a whole frame doubles that
    frame's memory. Android's runtime hands out large arrays without copying.
@@ -178,6 +179,11 @@ In 4.90 the M10-R photo's per-pixel work does the same (`M10RRUNS490`): RAW scal
 and the write into the turned picture, which is now native. The noise step keeps a few rows per worker instead of
 planes for a whole band, so `BAND_SCRATCH_BYTES` no longer decides how many workers a 50 MP photo gets. The demosaic
 reads the RAW array in place and holds the band's array while it runs, so no JNI call may be made in between.
+
+In 4.91 one native pass renders the Monochrom photo, from the RAW to the turned picture and the samples of its linear
+DNG (`MONORUNS491`). Each worker keeps a few rows, so a 50 MP photo no longer needs the 300 MB RGB16 plane or the 100 MB
+normalised RAW. The JPEG goes on to the gallery before that DNG is written. `libmonocolor.so` is built from source from
+this version on; up to 4.90 the installer carried the accepted 3.13 binary, which the same source rebuilds exactly.
 
 The M9 live RAW preview is switched off (`M9LivePreview1A.ENABLED`). Zero-shutter-lag RAW buffering
 is never used by an M9-pipeline camera (`CaptureController.isZslMode`).

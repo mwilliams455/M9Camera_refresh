@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """EXACTPERF1A native provenance gate.
 
-Usage: native_provenance.py PINNED_BASELINE_DIR PARENT_LIB_DIR CANDIDATE_APK OUTPUT_DIR
+Usage: native_provenance.py PINNED_BASELINE_DIR PARENT_LIB_DIR CANDIDATE_APK OUTPUT_DIR [LIBRARY...]
 
 PINNED_BASELINE_DIR  patches/trackingrecovery1a/baseline (accepted signed 3.13 libraries)
 PARENT_LIB_DIR       <abi>/*.so rebuilt from the unchanged 3.42 parent at the same path
 CANDIDATE_APK        Gradle APK built from 3.43 at that same path
+LIBRARY              further libraries whose sources a later stage changed (libmonocolor.so from 4.91);
+                     they must pass the same gates as the three of 3.43
 
 Hard gates (status BLOCKED otherwise):
   1. The unchanged parent rebuild reproduces the accepted libm9color, libm9dngnoise and
@@ -77,6 +79,7 @@ def exact(result):
 
 def main():
     pinned_dir, parent_dir, candidate_apk, out = (Path(a).resolve() for a in sys.argv[1:5])
+    changed_libs = CHANGED + tuple(sys.argv[5:])
     out.mkdir(parents=True, exist_ok=True)
     manifest = json.loads((pinned_dir / "sha256.json").read_text())
     pinned = {}
@@ -97,7 +100,7 @@ def main():
         result = compare(parent[name], pinned[name])
         parent_vs_pinned[name] = {"exact": exact(result), "sections": result}
     for abi in ABIS:
-        for lib in CHANGED:
+        for lib in changed_libs:
             name = f"lib/{abi}/{lib}"
             if name not in parent_vs_pinned:
                 problems.append(f"parent rebuild missing {name}")
@@ -107,27 +110,27 @@ def main():
     candidate_vs_parent = {}
     for name in sorted(set(candidate) & set(parent)):
         result = compare(parent[name], candidate[name])
-        changed = Path(name).name in CHANGED
+        changed = Path(name).name in changed_libs
         candidate_vs_parent[name] = {"expectedChange": changed, "exact": exact(result), "sections": result}
         if changed and result.get(".text", {}).get("exact", True):
             problems.append(f"{name} .text did not change")
         if not changed and not exact(result):
             problems.append(f"unchanged library differs between parent and candidate: {name}")
     for abi in ABIS:
-        for lib in CHANGED:
+        for lib in changed_libs:
             if f"lib/{abi}/{lib}" not in candidate:
                 problems.append(f"candidate APK missing lib/{abi}/{lib}")
 
     report = {
         "status": "BLOCKED" if problems else "PASS",
         "revision": "M9EXACTPERF1A_NATIVE_PROVENANCE",
-        "changedLibraries": list(CHANGED),
+        "changedLibraries": list(changed_libs),
         "comparedSections": list(SECTIONS),
         "problems": problems,
         "parentRebuildVsAccepted313": parent_vs_pinned,
         "candidateVsParentSamePath": candidate_vs_parent,
         "rebuiltCandidateSha256": {n: sha(candidate[n]) for n in sorted(candidate)
-                                   if Path(n).name in CHANGED},
+                                   if Path(n).name in changed_libs},
     }
     (out / "NATIVE_PROVENANCE.json").write_text(json.dumps(report, indent=2) + "\n")
     summary = {k: report[k] for k in ("status", "problems", "rebuiltCandidateSha256")}

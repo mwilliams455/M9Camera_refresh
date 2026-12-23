@@ -103,7 +103,7 @@ read.
 
 The hashes are the same with Java 17 and Java 21, with OpenCV built in a different
 directory, and on Ubuntu 24.04 (GCC 13.3) and Ubuntu 26.04 (GCC 15.2) runners. They are not the phone's pixels: the phone uses ARM code paths, and it uses the
-accepted 3.13 binaries of `monocolor` and `m9sharpness`, while this check builds them from
+accepted 3.13 binary of `m9sharpness` (and of `monocolor` up to 4.90), while this check builds them from
 source. What the check proves is that the same code gives the same pixels from one version
 to the next.
 

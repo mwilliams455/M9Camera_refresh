@@ -385,10 +385,28 @@ public class M9GoldenRenderTest {
             Method m = method(renderer, "renderNativeSourceProduction1P", 12);
             core = m.invoke(null, raw, c.width, c.height, black, WHITE, NEUTRAL.clone(), c.rotation, 0.0,
                     chars, result, RGGB, c.zoom);
+            // MONORUNS491: the separate steps can render the photo too, so a one-pass render that
+            // always declines would go unnoticed.
+            if (onePass491()) {
+                Field notes = core.getClass().getDeclaredField("diagnostics");
+                notes.setAccessible(true);
+                assertTrue(c.name + ": not rendered in one pass",
+                        ((JSONObject) notes.get(core)).getBoolean("onePassRender491"));
+            }
         }
         Field f = core.getClass().getDeclaredField("bitmap");
         f.setAccessible(true);
         return (Bitmap) f.get(core);
+    }
+
+    /** 4.91 and later: one native pass renders the Monochrom photo (patches/monoruns491). */
+    private static boolean onePass491() {
+        try {
+            Class.forName("com.particlesdevs.photoncamera.monochrom.render.MonoRuns491");
+            return true;
+        } catch (ClassNotFoundException absent) {
+            return false;
+        }
     }
 
     /** 4.12 and later: the photo no longer applies TC20 (patches/toneplacement412). */

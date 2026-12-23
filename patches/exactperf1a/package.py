@@ -165,6 +165,9 @@ else:
     version, code, filename = '3.43-exactperf1a', 27343, 'M9Cam_3.43_EXACTPERF1A.apk'
     stage, parent = here, '3.42-facehighlight1b'
 rebuilt_libs = ('libm9color.so', 'libm9dngnoise.so', 'libdngCreator.so')
+if version_number(version) >= 491:
+    # MONORUNS491 is the first change to the Monochrom library since 3.13: ship the one just built.
+    rebuilt_libs += ('libmonocolor.so',)
 
 provenance = json.loads((out / 'NATIVE_PROVENANCE.json').read_text())
 assert provenance['status'] == 'PASS', 'Native provenance gate has not passed'
@@ -633,8 +636,13 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # M10RRUNS490: the M10-R photo's JSON says how its rows were written.
         for marker in (b'nativeRuns490', b'M10RRUNS490', b'writeBand490'):
             assert marker in dex, marker
+    if version_number(version) >= 491:
+        # MONORUNS491: the Monochrom photo's JSON says that one pass rendered it.
+        for marker in (b'monochrom/render/MonoRuns491;', b'renderMonochromeRuns491', b'MONORUNS491', b'onePassRender491',
+                       b'monoDngStageElapsedMs'):
+            assert marker in dex, marker
     if version in ('4.85-m10r-white-balance', '4.86-faster-fullres', '4.87-quick-preview', '4.88-switch-while-saving',
-                   '4.89-faster-m9-colour', '4.90-faster-m10r'):
+                   '4.89-faster-m9-colour', '4.90-faster-m10r', '4.91-faster-monochrom'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',
@@ -986,7 +994,9 @@ with zipfile.ZipFile(final) as signed:
         symbols = subprocess.check_output(['readelf', '--dyn-syms', '--wide', str(lib)], text=True)
         marker = {'libm9color.so': 'phase_noise_symtile_adaptive_exact',
                   'libm9dngnoise.so': 'phone_noise_shaded_parallel',
-                  'libdngCreator.so': 'Java_com_particlesdevs_photoncamera_processing_DngCreator_createDNG'}[Path(name).name]
+                  'libdngCreator.so': 'Java_com_particlesdevs_photoncamera_processing_DngCreator_createDNG',
+                  'libmonocolor.so': 'Java_com_particlesdevs_photoncamera_monochrom_render_M9NativeColorCore_renderMonochromeRuns491',
+                  }[Path(name).name]
         assert marker in symbols, (name, marker)
         if amaze350 and Path(name).name == 'libm9color.so':
             # The phone's arm64 library carries the vector AMaZE; 32-bit ARM keeps the scalar path.
