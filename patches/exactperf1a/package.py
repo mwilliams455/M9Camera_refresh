@@ -641,8 +641,13 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'monochrom/render/MonoRuns491;', b'renderMonochromeRuns491', b'MONORUNS491', b'onePassRender491',
                        b'monoDngStageElapsedMs'):
             assert marker in dex, marker
+    if version_number(version) >= 492:
+        # M9OVERLAP492 / M9STEPS492: the M9 photo's JSON says which route each step took.
+        for marker in (b'm9/render/M9Steps492;', b'M9STEPS492', b'M9OVERLAP492', b'nativeSteps492', b'overlap492',
+                       b'KMP_BLOCKTIME'):
+            assert marker in dex, marker
     if version in ('4.85-m10r-white-balance', '4.86-faster-fullres', '4.87-quick-preview', '4.88-switch-while-saving',
-                   '4.89-faster-m9-colour', '4.90-faster-m10r', '4.91-faster-monochrom'):
+                   '4.89-faster-m9-colour', '4.90-faster-m10r', '4.91-faster-monochrom', '4.92-faster-m9'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',

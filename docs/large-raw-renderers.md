@@ -19,7 +19,7 @@ Memory scales with the frame. Each byte per pixel of working memory costs 12.6 M
    a 50 MP RGB16 plane from it uses 300 MB of it. Allocate whole-frame buffers with
    `M9NativeFrameBuffer` instead.
 3. **Do not add another whole-frame Java array.** M9 colour keeps one: the normalised RAW
-   `short[]` (2 bytes per pixel), because Java lens shading reads it. Monochrom keeps one too, the
+   `short[]` (2 bytes per pixel), which lens shading, now native, corrects in place. Monochrom keeps one too, the
    samples of its linear DNG, and none when that DNG is off (4.91). Its separate steps, used when
    the one-pass render declines, still need the normalised RAW as well.
 4. **Read Java arrays in place from native code.** Use `Get<Type>ArrayElements` released with
@@ -184,6 +184,13 @@ In 4.91 one native pass renders the Monochrom photo, from the RAW to the turned 
 DNG (`MONORUNS491`). Each worker keeps a few rows, so a 50 MP photo no longer needs the 300 MB RGB16 plane or the 100 MB
 normalised RAW. The JPEG goes on to the gallery before that DNG is written. `libmonocolor.so` is built from source from
 this version on; up to 4.90 the installer carried the accepted 3.13 binary, which the same source rebuilds exactly.
+
+In 4.92 the M9 photo is demosaiced while the GPU is still filtering its RAW noise (`M9OVERLAP492`). One thread feeds the
+GPU strip by strip, and up to 8 plain threads (not OpenMP) take 512 x 128 windows whose filtered rows are back. The noise
+planes are kept for two strips instead of the whole frame, about 230 MB less at 50 MP. Lens shading, the return from the
+shading scale and the meter's reduction are native too (`M9STEPS492`); the last two check themselves against the phone's
+OpenCV before they are used. OpenMP's threads now rest after 1 ms instead of 200 (`KMP_BLOCKTIME`): while they spin they
+hold the cores that the next step's own threads need.
 
 The M9 live RAW preview is switched off (`M9LivePreview1A.ENABLED`). Zero-shutter-lag RAW buffering
 is never used by an M9-pipeline camera (`CaptureController.isZslMode`).

@@ -381,6 +381,16 @@ public class M9GoldenRenderTest {
             Method m = method(renderer, "renderNativeSourceProduction1P", 13);
             core = m.invoke(null, raw, c.width, c.height, black, WHITE, NEUTRAL.clone(), c.rotation, 0.0,
                     chars, result, RGGB, c.plan ? exposurePlan() : null, c.zoom);
+            // M9STEPS492: the code they stand in for gives the same photo, so a native step that
+            // always declines would go unnoticed.
+            if (nativeSteps492()) {
+                Field notes = core.getClass().getDeclaredField("diagnostics");
+                notes.setAccessible(true);
+                JSONObject steps = ((JSONObject) notes.get(core)).getJSONObject("nativeSteps492");
+                for (String step : new String[] {"lensShading", "scaleRestore", "meterShrink"}) {
+                    assertEquals(c.name + " " + step, "native", steps.getString(step));
+                }
+            }
         } else {
             Method m = method(renderer, "renderNativeSourceProduction1P", 12);
             core = m.invoke(null, raw, c.width, c.height, black, WHITE, NEUTRAL.clone(), c.rotation, 0.0,
@@ -397,6 +407,16 @@ public class M9GoldenRenderTest {
         Field f = core.getClass().getDeclaredField("bitmap");
         f.setAccessible(true);
         return (Bitmap) f.get(core);
+    }
+
+    /** 4.92 and later: lens shading, the scale restore and the meter's reduction are native (patches/m9overlap492). */
+    private static boolean nativeSteps492() {
+        try {
+            Class.forName("com.particlesdevs.photoncamera.m9.render.M9Steps492");
+            return true;
+        } catch (ClassNotFoundException before492) {
+            return false;
+        }
     }
 
     /** 4.91 and later: one native pass renders the Monochrom photo (patches/monoruns491). */

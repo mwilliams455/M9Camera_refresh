@@ -472,6 +472,9 @@ if __name__ == "__main__":
     # MONORUNS491: the Java pieces around the one-pass Monochrom render.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/monochrom/export/MonoRuns491Test.java").is_file():
         SUITES.update(MonoRuns491Test=2)
+    # M9STEPS492: the native M9 steps' fallbacks, and OpenMP's idle time.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9Steps492Test.java").is_file():
+        SUITES.update(M9Steps492Test=4, OpenMpIdle492Test=2)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
