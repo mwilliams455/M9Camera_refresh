@@ -10,7 +10,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 m10r="$src/app/src/main/cpp/m10r"
 jinc="${JAVA_HOME:?JAVA_HOME must point at a JDK}/include"
 mkdir -p "$out"
-base=(-ffp-contract=off -fno-fast-math -fPIC -std=c++17 -pthread -I"$here/host-include" -I"$jinc" -I"$jinc/linux")
+base=(-march=x86-64 -ffp-contract=off -fno-fast-math -fPIC -std=c++17 -pthread -I"$here/host-include" -I"$jinc" -I"$jinc/linux")
 g++ -O3 "${base[@]}" -c "$here/bitmap_host.cpp" -o "$out/bitmap_host.o"
 lib() { local name=$1 opt=$2; shift 2; g++ "$opt" "${base[@]}" -shared -o "$out/lib$name.so" "$@" "$out/bitmap_host.o"; }
 lib m10rjpeg170 -O3 "$m10r/m10rRender.cpp" "$m10r/m10rExposure1B.cpp"

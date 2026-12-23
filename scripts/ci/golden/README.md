@@ -83,8 +83,9 @@ The test also checks the harness itself:
 ## How it runs on a desktop machine
 
 - `build_opencv.sh` builds OpenCV 4.13.0 (the version the app bundles) for Linux: core,
-  imgproc and the Java bindings. SIMD is fixed at the SSE2 baseline with no runtime dispatch,
-  and IPP and OpenCL are off. CI caches the result.
+  imgproc and the Java bindings. SIMD is fixed at the SSE2 baseline (`-march=x86-64`, whatever the
+  system's GCC targets by default) with no runtime dispatch, and IPP and OpenCL are off. CI caches
+  the result.
 - `build_natives.sh` builds `m9color`, `monocolor` and `m9sharpness` from the version's own
   source, with the app's photographic compiler flags at the x86-64 baseline.
 - `bitmap_host.cpp` and `host-include/android/bitmap.h` provide Android's bitmap API over the
