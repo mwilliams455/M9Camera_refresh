@@ -65,6 +65,7 @@ DIRECT_BUFFERS = {
                                            'up to 32 MP (rule 1), so never for the 50 MP readout'),
     'processing/processor/RawVideoProcessor.java': (2, 'RAW video only; the M9 app does not record video'),
     'processing/ml/FlowNetNcnnProcessor.java': (2, 'Photon ML model tensors'),
+    'processing/StripJpeg487.java': (1, '64 rows of the finished picture per JPEG thread: 2 MB each, up to 6 threads'),
     'm9/preview/M9LivePreview1A.java': (1, 'M9 live RAW preview, switched off (M9LivePreview1A.ENABLED)'),
 }
 

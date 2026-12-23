@@ -462,6 +462,9 @@ if __name__ == "__main__":
     # LATEPAIR484: the M10-R live meter at 50 MP.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLatePair484Test.java").is_file():
         SUITES.update(M10RLatePair484Test=6, M10RFullResMeter484Test=10)
+    # QUICKPREVIEW487 and JPEGSTRIPS487.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/QuickPreview487Test.java").is_file():
+        SUITES.update(QuickPreview487Test=13, QuickPreviewScreen487Test=10, StripJpeg487Test=6)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

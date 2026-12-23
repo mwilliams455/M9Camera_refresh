@@ -45,6 +45,9 @@ void SetShortArrayRegion(JNIEnv*, jshortArray a, jsize start, jsize len, const j
     if (start < 0 || len < 0 || size_t(start) + size_t(len) > s->v.size()) { pending = true; pendingText = "AIOOBE set"; return; }
     std::memcpy(s->v.data() + start, buf, size_t(len) * sizeof(jshort));
 }
+// SHAREDLOAD487 writes a finished band straight into the Java array.
+void* GetPrimitiveArrayCritical(JNIEnv*, jarray a, jboolean* copy) { if (copy) *copy = JNI_FALSE; return as(a)->v.data(); }
+void ReleasePrimitiveArrayCritical(JNIEnv*, jarray, void*, jint) {}
 jboolean ExceptionCheck(JNIEnv*) { return pending ? JNI_TRUE : JNI_FALSE; }
 jclass FindClass(JNIEnv*, const char* name) { pendingText = name; return reinterpret_cast<jclass>(1); }
 jint ThrowNew(JNIEnv*, jclass, const char* msg) { pending = true; pendingText += std::string(": ") + msg; return 0; }
@@ -103,6 +106,8 @@ int main(int argc, char** argv) {
     table.GetArrayLength = GetArrayLength;
     table.GetShortArrayRegion = GetShortArrayRegion;
     table.SetShortArrayRegion = SetShortArrayRegion;
+    table.GetPrimitiveArrayCritical = GetPrimitiveArrayCritical;
+    table.ReleasePrimitiveArrayCritical = ReleasePrimitiveArrayCritical;
     table.ExceptionCheck = ExceptionCheck;
     table.FindClass = FindClass;
     table.ThrowNew = ThrowNew;

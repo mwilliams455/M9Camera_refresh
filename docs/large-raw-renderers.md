@@ -157,5 +157,10 @@ In 4.86 the M10-R demosaic uses AMaZE's vector path on arm64, as M9 has since 3.
 colour-preparation steps do less work for the same bits. `patches/fasterfullres486/README.md` has the time
 each step takes at 50 MP on the phone.
 
+In 4.87 all three modes write their JPEG in 64-row strips on up to 6 cores (`StripJpeg487`), with the pixels
+Android's encoder gives. It holds the finished file in memory (about 20 MB at 50 MP) until every strip is ready,
+so that any problem can still leave the photo to Android's encoder. The M10-R demosaic also loads its input on
+all its workers and writes straight into the band's Java array, which saves a 12 MB copy of each band.
+
 The M9 live RAW preview is switched off (`M9LivePreview1A.ENABLED`). Zero-shutter-lag RAW buffering
 is never used by an M9-pipeline camera (`CaptureController.isZslMode`).
