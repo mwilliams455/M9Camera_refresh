@@ -391,6 +391,13 @@ public class M9GoldenRenderTest {
                     assertEquals(c.name + " " + step, "native", steps.getString(step));
                 }
             }
+            // M9ONEPASS497: likewise the three steps that its single pass replaces.
+            if (onePass497()) {
+                Field notes = core.getClass().getDeclaredField("diagnostics");
+                notes.setAccessible(true);
+                assertEquals(c.name + ": not coloured in one pass", "used", ((JSONObject) notes.get(core))
+                        .getJSONObject("colourTrial1C").getJSONObject("onePass497").getString("status"));
+            }
         } else {
             Method m = method(renderer, "renderNativeSourceProduction1P", 12);
             core = m.invoke(null, raw, c.width, c.height, black, WHITE, NEUTRAL.clone(), c.rotation, 0.0,
@@ -415,6 +422,16 @@ public class M9GoldenRenderTest {
             Class.forName("com.particlesdevs.photoncamera.m9.render.M9Steps492");
             return true;
         } catch (ClassNotFoundException before492) {
+            return false;
+        }
+    }
+
+    /** 4.97 and later: one native pass sharpens, prepares and colours the M9 photo (patches/m9onepass497). */
+    private static boolean onePass497() {
+        try {
+            Class.forName("com.particlesdevs.photoncamera.m9.render.M9SharpnessStage$Plan");
+            return true;
+        } catch (ClassNotFoundException before497) {
             return false;
         }
     }

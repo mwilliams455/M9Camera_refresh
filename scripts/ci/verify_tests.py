@@ -489,6 +489,9 @@ if __name__ == "__main__":
     # M10RBESIDE496: work beside the M10-R render. M10RAmazeBorders: the photo's outer 16 pixels from strips.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RBeside496Test.java").is_file():
         SUITES.update(M10RBeside496Test=6, M10RAmazeBorders496Test=2)
+    # ZOOMRACE497: two threads set up the lenses while the camera opens.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/ZoomLenses497Test.java").is_file():
+        SUITES.update(ZoomLenses497Test=4)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

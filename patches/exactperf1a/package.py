@@ -255,6 +255,9 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
             if version_number(version) >= 496:
                 # M10RONEPASS496: without this entry every photo would silently take the slower band route.
                 assert b'M10RAmaze1A_nativeDevelop496' in new.read(f'lib/{abi}/libm10ramaze.so'), abi
+            if version_number(version) >= 497:
+                # M9ONEPASS497: likewise the M9 photo and its three separate steps.
+                assert b'M9ColourTrial1C_renderWholeNative' in new.read(f'lib/{abi}/libm9color.so'), abi
     unexpected, missing = actual_assets - required_assets - profile_assets, required_assets - actual_assets
     assert not unexpected and not missing, f'Asset set changed: unexpected={sorted(unexpected)} missing={sorted(missing)}'
     packaged_profile_assets = sorted(actual_assets & profile_assets)
@@ -668,10 +671,14 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'm10r/M10RBeside496;', b'M10RBESIDE496', b'beside496', b'M10RONEPASS496', b'onePass496',
                        b'nativeDevelop496', b'eaEdgeStrips496'):
             assert marker in dex, marker
+    if version_number(version) >= 497:
+        # M9ONEPASS497: sharpening, colour preparation and colour of an M9 photo in one pass.
+        for marker in (b'm9/render/M9SharpnessStage$Plan;', b'M9ONEPASS497', b'onePass497', b'renderWholeNative'):
+            assert marker in dex, marker
     if version in ('4.85-m10r-white-balance', '4.86-faster-fullres', '4.87-quick-preview', '4.88-switch-while-saving',
                    '4.89-faster-m9-colour', '4.90-faster-m10r', '4.91-faster-monochrom', '4.92-faster-m9',
                    '4.93-raw-look-fix', '4.94-quicker-shutter', '4.95-quicker-raw-save',
-                   '4.96-m10r-one-pass'):
+                   '4.96-m10r-one-pass', '4.97-m9-one-pass'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',
