@@ -492,6 +492,9 @@ if __name__ == "__main__":
     # ZOOMRACE497: two threads set up the lenses while the camera opens.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/ZoomLenses497Test.java").is_file():
         SUITES.update(ZoomLenses497Test=4)
+    # JPEGGREY498: grey photos compressed straight from the picture, with their metadata in the file.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/processing/GreyStrips498Test.java").is_file():
+        SUITES.update(GreyStrips498Test=9, MonoExif498Test=2)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

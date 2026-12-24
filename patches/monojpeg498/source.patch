@@ -1,0 +1,2159 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 6d2c8dffdd7b3e18b9c42f3166177885b211a11f..c8986ad8f610a095d66cf966ccd6cfc70cca01f9 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27510
++        versionCode 27511
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.97-m9-one-pass'
++        versionName '4.98-monochrom-jpeg'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.97_M9OnePass-${variant.name}.apk"
++            outputFileName = "M9Cam_4.98_MonochromJpeg-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/androidTest/java/com/particlesdevs/photoncamera/m9/render/StripJpegDeviceTest.java b/app/src/androidTest/java/com/particlesdevs/photoncamera/m9/render/StripJpegDeviceTest.java
+index e8a7ea76461318ae5f65e8bf23dd346b92bcb7e7..8f8d3933f328736e1a9cbfb493529d0e96122f8f 100644
+--- a/app/src/androidTest/java/com/particlesdevs/photoncamera/m9/render/StripJpegDeviceTest.java
++++ b/app/src/androidTest/java/com/particlesdevs/photoncamera/m9/render/StripJpegDeviceTest.java
+@@ -18,7 +18,10 @@ import org.junit.runner.RunWith;
+ import org.opencv.android.OpenCVLoader;
+ import static org.junit.Assert.*;
+ 
+-/** JPEGSTRIPS487: the packaged encoder on real Android, against Android's own JPEG of the same picture. */
++/**
++ * JPEGSTRIPS487: the packaged encoder on real Android, against Android's own JPEG of the same picture.
++ * JPEGGREY498: the app's own encoder for grey pictures gives the same file.
++ */
+ @RunWith(AndroidJUnit4.class)
+ public class StripJpegDeviceTest {
+     @Test public void savedPixelsProfileAndSamplingAreAndroids() throws Exception {
+@@ -64,4 +67,34 @@ public class StripJpegDeviceTest {
+         }
+         bitmap.recycle();
+     }
++
++    @Test public void aGreyPictureIsSavedAsTheSameFile() throws Exception {
++        int width = 1651, height = 1237;
++        int[] pixels = new int[width * height];
++        Random random = new Random(498);
++        for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) {
++            int v = (x / 40 + y / 25 & 1) * 90 + x * 120 / width + (x > width / 2 ? random.nextInt(40) : 0);
++            pixels[y * width + x] = 0xff000000 | v * 0x10101;
++        }
++        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
++        bitmap.setPixels(pixels, 0, width, 0, 0, width, height);
++        boolean app = true;
++        try { System.loadLibrary("monocolor"); } catch (UnsatisfiedLinkError notHere) { app = false; }
++        ByteArrayOutputStream usual = new ByteArrayOutputStream(), grey = new ByteArrayOutputStream();
++        StripJpeg487.Report was = StripJpeg487.write(bitmap, 95, usual);
++        StripJpeg487.Report now = StripJpeg487.writeGrey(bitmap, 95, () -> grey, head -> head.clone());
++        Bundle status = new Bundle();
++        status.putString("jpegEncoder498", now.json().toString());
++        InstrumentationRegistry.getInstrumentation().sendStatus(0, status);
++        assertArrayEquals("the file", usual.toByteArray(), grey.toByteArray());
++        assertEquals(was.strips, now.strips);
++        // Where both libraries load, the app's encoder must have done every strip.
++        if (OpenCVLoader.initLocal() && app) {
++            assertTrue(now.fallback, now.strips);
++            assertEquals(now.stripCount, now.greyStrips);
++            assertTrue(now.headError, now.head);
++            assertNotNull(now.measured);
++        }
++        bitmap.recycle();
++    }
+ }
+diff --git a/app/src/main/cpp/monochrom/jpegstrip498.h b/app/src/main/cpp/monochrom/jpegstrip498.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a307158d7bae7c9deb3f7172b6c326d189ef897
+--- /dev/null
++++ b/app/src/main/cpp/monochrom/jpegstrip498.h
+@@ -0,0 +1,346 @@
++// JPEGGREY498 (4.98): the compressed data of one strip of a baseline 4:2:0 JPEG, from finished grey RGBA.
++//
++// Gives byte for byte what the JPEG library in the app's OpenCV gives for the same rows and tables
++// (JPEGSTRIPS487 used it for every strip, and still does for any strip this declines), without
++// copying the picture to it and back. The arithmetic is that library's: its "slow integer" cosine
++// transform, and quantisation with halves away from zero.
++//
++// Where R = G = B the brightness is that value itself, and both colours are 128: every colour block
++// says "as the one before, and nothing else". Those are written without being computed.
++#pragma once
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++namespace jpegstrip498 {
++
++typedef int16_t S16 __attribute__((vector_size(16)));
++typedef uint16_t U16 __attribute__((vector_size(16)));
++typedef int32_t S32 __attribute__((vector_size(16)));
++typedef uint32_t U32 __attribute__((vector_size(16)));
++struct Code { uint32_t bits = 0, length = 0; };
++
++constexpr uint8_t ZIGZAG[64] = {
++    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
++    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63};
++
++/** What the header of the finished file says: brightness quantisation, and the Huffman codes. */
++class Tables {
++public:
++    alignas(16) uint16_t half[64], reciprocal[64], scale[64];   // natural order
++    Code dc[2][16], ac[2][256];                                 // brightness [0] and colour [1]
++    Code flat, still;        // a brightness block, or both colour blocks, with nothing new in them
++
++    /** The brightness quantisation table: 64 bytes, in the order of the file. */
++    bool quantisation(const uint8_t* table) {
++        for (int k = 0; k < 64; ++k) {
++            const uint32_t q = table[k];
++            if (q == 0) return false;
++            // Division by 8q (the transform's output is eight times too large) with halves away from
++            // zero, for any 15-bit value: add, multiply by the reciprocal, shift.
++            const uint32_t divisor = q * 8;
++            int b = 31 - __builtin_clz(divisor), r = 16 + b;
++            uint32_t fq = static_cast<uint32_t>((uint64_t(1) << r) / divisor), c = divisor / 2;
++            const uint32_t fr = static_cast<uint32_t>((uint64_t(1) << r) % divisor);
++            if (fr == 0) { fq >>= 1; --r; } else if (fr <= divisor / 2) ++c; else ++fq;
++            const int at = ZIGZAG[k];
++            half[at] = static_cast<uint16_t>(c);
++            reciprocal[at] = static_cast<uint16_t>(fq);
++            scale[at] = static_cast<uint16_t>(1u << (32 - r));
++        }
++        return true;
++    }
++
++    /** The Huffman segments of the file, each with its marker and length. */
++    bool huffman(const uint8_t* in, size_t size) {
++        for (size_t p = 0; p < size;) {
++            if (p + 4 > size || in[p] != 0xff || in[p + 1] != 0xc4) return false;
++            const size_t end = p + 2 + (size_t(in[p + 2]) << 8 | in[p + 3]);
++            if (end > size) return false;
++            for (size_t t = p + 4; t < end;) {
++                if (t + 17 > end || (in[t] & 0xee) != 0) return false;
++                const int id = in[t] & 1;
++                const bool wide = in[t] >> 4;
++                Code* const codes = wide ? ac[id] : dc[id];
++                size_t symbol = t + 17;
++                uint32_t code = 0;
++                for (uint32_t length = 1; length <= 16; ++length, code <<= 1) for (int n = in[t + length]; n > 0; --n) {
++                    if (symbol >= end || code >> length || (!wide && in[symbol] > 15)) return false;
++                    codes[in[symbol++]] = Code{code++, length};
++                }
++                t = symbol;
++            }
++            p = end;
++        }
++        // Every symbol an 8-bit grey picture can need.
++        for (int n = 0; n <= 11; ++n) if (!dc[0][n].length) return false;
++        for (int run = 0; run < 16; ++run) for (int n = 1; n <= 10; ++n) if (!ac[0][run << 4 | n].length) return false;
++        if (!ac[0][0].length || !ac[0][0xf0].length || !dc[1][0].length || !ac[1][0].length) return false;
++        flat = pair(dc[0][0], ac[0][0]);
++        still = pair(dc[1][0], ac[1][0]);
++        if (flat.length > 16 || still.length > 16) return false;
++        still = pair(still, still);
++        return true;
++    }
++
++private:
++    static Code pair(const Code& a, const Code& b) { return Code{a.bits << b.length | b.bits, a.length + b.length}; }
++};
++
++/**
++ * The bits of a strip, first bit highest. Always stores eight bytes and moves on by the whole ones, so
++ * that no branch depends on the picture. Kept in local variables where it matters: a byte written
++ * through it could otherwise be any other variable, as far as the compiler knows.
++ */
++struct Bits {
++    uint8_t* at;
++    uint64_t held = 0;       // the bits not stored for good, from the top
++    uint32_t count = 0;      // how many: 0 to 7
++    /** At most 57 bits. */
++    void put(uint32_t bits, uint32_t length) {
++        count += length;
++        held |= static_cast<uint64_t>(bits) << (64 - count);
++        const uint64_t turned = __builtin_bswap64(held);
++        std::memcpy(at, &turned, 8);
++        at += count >> 3;
++        held <<= count & 56;
++        count &= 7;
++    }
++    void put(const Code& code) { put(code.bits, code.length); }
++};
++
++/** Copies compressed bytes with the zero that the format wants after every 0xff. Returns the end. */
++inline uint8_t* stuffed(const uint8_t* from, const uint8_t* end, uint8_t* to) {
++    while (end - from >= 8) {
++        uint64_t v; std::memcpy(&v, from, 8);
++        std::memcpy(to, &v, 8);
++        if (((~v - 0x0101010101010101ull) & v & 0x8080808080808080ull) == 0) { from += 8; to += 8; continue; }
++        for (int i = 0; i < 8; ++i) { *to++ = *from; if (*from++ == 0xff) *to++ = 0; }
++    }
++    while (from < end) { *to++ = *from; if (*from++ == 0xff) *to++ = 0; }
++    return to;
++}
++
++inline S32 low(S16 v) { return __builtin_convertvector(__builtin_shufflevector(v, v, 0, 1, 2, 3), S32); }
++inline S32 top(S16 v) { return __builtin_convertvector(__builtin_shufflevector(v, v, 4, 5, 6, 7), S32); }
++inline S16 join(S32 a, S32 b) {
++    return __builtin_shufflevector(reinterpret_cast<S16>(a), reinterpret_cast<S16>(b), 0, 2, 4, 6, 8, 10, 12, 14);
++}
++inline U16 high(U16 a, U16 b) {   // upper halves of the products
++    const U32 x = __builtin_convertvector(__builtin_shufflevector(a, a, 0, 1, 2, 3), U32) * __builtin_convertvector(__builtin_shufflevector(b, b, 0, 1, 2, 3), U32);
++    const U32 y = __builtin_convertvector(__builtin_shufflevector(a, a, 4, 5, 6, 7), U32) * __builtin_convertvector(__builtin_shufflevector(b, b, 4, 5, 6, 7), U32);
++    return __builtin_shufflevector(reinterpret_cast<U16>(x), reinterpret_cast<U16>(y), 1, 3, 5, 7, 9, 11, 13, 15);
++}
++
++inline void transpose(S16* v) {
++    S16 a[8], b[8];
++    for (int i = 0; i < 4; ++i) {
++        a[2 * i] = __builtin_shufflevector(v[i], v[i + 4], 0, 8, 1, 9, 2, 10, 3, 11);
++        a[2 * i + 1] = __builtin_shufflevector(v[i], v[i + 4], 4, 12, 5, 13, 6, 14, 7, 15);
++    }
++    for (int i = 0; i < 4; ++i) {
++        b[2 * i] = __builtin_shufflevector(a[i], a[i + 4], 0, 8, 1, 9, 2, 10, 3, 11);
++        b[2 * i + 1] = __builtin_shufflevector(a[i], a[i + 4], 4, 12, 5, 13, 6, 14, 7, 15);
++    }
++    for (int i = 0; i < 4; ++i) {
++        v[2 * i] = __builtin_shufflevector(b[i], b[i + 4], 0, 8, 1, 9, 2, 10, 3, 11);
++        v[2 * i + 1] = __builtin_shufflevector(b[i], b[i + 4], 4, 12, 5, 13, 6, 14, 7, 15);
++    }
++}
++
++/** One pass of the library's jfdctint.c over eight lines at once. */
++template <bool FIRST> inline void pass(S16* d) {
++    constexpr int DOWN = FIRST ? 11 : 15, ROUND = 1 << (DOWN - 1);
++    const S16 t0 = d[0] + d[7], t7 = d[0] - d[7], t1 = d[1] + d[6], t6 = d[1] - d[6];
++    const S16 t2 = d[2] + d[5], t5 = d[2] - d[5], t3 = d[3] + d[4], t4 = d[3] - d[4];
++    const S16 t10 = t0 + t3, t13 = t0 - t3, t11 = t1 + t2, t12 = t1 - t2;
++    if (FIRST) { d[0] = (t10 + t11) << 2; d[4] = (t10 - t11) << 2; }
++    else { d[0] = (t10 + t11 + 2) >> 2; d[4] = (t10 - t11 + 2) >> 2; }
++    S32 out[6][2];
++    for (int side = 0; side < 2; ++side) {
++        const auto wide = [side](S16 v) { return side ? top(v) : low(v); };
++        const S32 e12 = wide(t12), e13 = wide(t13), z = (e12 + e13) * 4433;
++        out[0][side] = (z + e13 * 6270 + ROUND) >> DOWN;
++        out[1][side] = (z - e12 * 15137 + ROUND) >> DOWN;
++        const S32 o4 = wide(t4), o5 = wide(t5), o6 = wide(t6), o7 = wide(t7);
++        const S32 z1 = (o4 + o7) * -7373, z2 = (o5 + o6) * -20995;
++        const S32 a3 = o4 + o6, a4 = o5 + o7, z5 = (a3 + a4) * 9633;
++        const S32 z3 = a3 * -16069 + z5, z4 = a4 * -3196 + z5;
++        out[2][side] = (o4 * 2446 + z1 + z3 + ROUND) >> DOWN;
++        out[3][side] = (o5 * 16819 + z2 + z4 + ROUND) >> DOWN;
++        out[4][side] = (o6 * 25172 + z2 + z3 + ROUND) >> DOWN;
++        out[5][side] = (o7 * 12299 + z1 + z4 + ROUND) >> DOWN;
++    }
++    d[2] = join(out[0][0], out[0][1]); d[6] = join(out[1][0], out[1][1]);
++    d[7] = join(out[2][0], out[2][1]); d[5] = join(out[3][0], out[3][1]);
++    d[3] = join(out[4][0], out[4][1]); d[1] = join(out[5][0], out[5][1]);
++}
++
++/** Sums of the brightness over a 16 x 22 grid, and its histogram in 4 x 6 parts, of the whole picture. */
++struct Tally {
++    static constexpr int ROWS = 16, COLUMNS = 22, PART_ROWS = 4, PART_COLUMNS = 6, SIZE = ROWS * COLUMNS * 2 + PART_ROWS * PART_COLUMNS * 256;
++    int64_t sums[ROWS * COLUMNS] = {}, counts[ROWS * COLUMNS] = {}, histogram[PART_ROWS * PART_COLUMNS * 256] = {};
++
++    /** Rows [top, top + n) of a picture. Cell c of k takes samples c * size / k up to (c + 1) * size / k. */
++    void add(const uint8_t* rows, size_t apart, int n, int top, int width, int height) {
++        for (int y = 0; y < n; ++y, rows += apart) {
++            int64_t* const sum = sums + cell(top + y, height, ROWS) * COLUMNS;
++            int64_t* const count = counts + (sum - sums);
++            for (int c = 0; c < COLUMNS; ++c) {
++                const int from = edge(c, width, COLUMNS), to = edge(c + 1, width, COLUMNS);
++                uint32_t s = 0;
++                for (int x = from; x < to; ++x) s += rows[x];
++                sum[c] += s; count[c] += to - from;
++            }
++            const int part = cell(top + y, height, PART_ROWS) * PART_COLUMNS;
++            for (int c = 0; c < PART_COLUMNS; ++c) {
++                const int from = edge(c, width, PART_COLUMNS), to = edge(c + 1, width, PART_COLUMNS);
++                uint32_t some[4][256] = {};   // equal neighbours would wait for each other in one table
++                int x = from;
++                for (; x + 4 <= to; x += 4) { ++some[0][rows[x]]; ++some[1][rows[x + 1]]; ++some[2][rows[x + 2]]; ++some[3][rows[x + 3]]; }
++                for (; x < to; ++x) ++some[0][rows[x]];
++                int64_t* const h = histogram + (part + c) * 256;
++                for (int v = 0; v < 256; ++v) h[v] += some[0][v] + some[1][v] + some[2][v] + some[3][v];
++            }
++        }
++    }
++
++private:
++    static int edge(int cell, int size, int cells) { return static_cast<int>(static_cast<int64_t>(cell) * size / cells); }
++    static int cell(int at, int size, int cells) {
++        int c = static_cast<int>(static_cast<int64_t>(at) * cells / size);
++        while (c + 1 < cells && at >= edge(c + 1, size, cells)) ++c;
++        while (c > 0 && at < edge(c, size, cells)) --c;
++        return c;
++    }
++};
++
++class Strip {
++public:
++    explicit Strip(const Tables& tables) : t(tables) { }
++    /** The strip's compressed data. There is room behind it for two more bytes. */
++    std::vector<uint8_t> out;
++    size_t size = 0;
++
++    /** Rows [top, top + rows) of the picture. False when a pixel is coloured or not opaque. */
++    bool encode(const uint8_t* rgba, size_t stride, int width, int height, int top, int rows, Tally* tally) {
++        const int across = (width + 15) / 16, padded = across * 16;
++        grey.resize(static_cast<size_t>(padded) * 16);
++        // Blocks past these only fill up a group of four, and hold nothing.
++        const int columns = (width + 7) / 8, lines = (rows + 7) / 8;
++        int last = 0;
++        Bits bits{};
++        size_t used = 0;
++        for (int y = 0; y < rows; y += 16) {
++            const int n = std::min(16, rows - y);
++            if (!load(rgba + static_cast<size_t>(top + y) * stride, stride, width, n)) return false;
++            if (tally) tally->add(grey.data(), static_cast<size_t>(padded), n, top + y, width, height);
++            repeatEdges(width, padded, n);
++            const size_t most = static_cast<size_t>(across) * (4 * BLOCK + 4) + 16;
++            if (packed.size() < used + most) packed.resize(std::max(used + most, packed.size() * 2));
++            bits.at = packed.data() + used;
++            for (int group = 0; group < across; ++group) {
++                for (int k = 0; k < 4; ++k) {
++                    const int bx = group * 2 + (k & 1), by = k >> 1;
++                    if (bx < columns && y / 8 + by < lines)
++                        bits = block(bits, grey.data() + static_cast<size_t>(by * 8) * padded + bx * 8, padded, last);
++                    else bits.put(t.flat);
++                }
++                bits.put(t.still);
++            }
++            used = static_cast<size_t>(bits.at - packed.data());
++        }
++        if (bits.count) { bits.put((1u << (8 - bits.count)) - 1, 8 - bits.count); ++used; }   // the last byte ends in ones
++        if (out.size() < 2 * used + 8) out.resize(2 * used + 8);
++        size = static_cast<size_t>(stuffed(packed.data(), packed.data() + used, out.data()) - out.data());
++        return true;
++    }
++
++private:
++    /** More bytes than any block can take: a code of up to 16 bits and up to 11 more for each of 64 values. */
++    static constexpr size_t BLOCK = 64 * 27 / 8;
++    const Tables& t;
++    std::vector<uint8_t> grey, packed;
++
++    /** The code for a number of this many bits (and what came before it), followed by the number. */
++    static Bits number(Bits bits, const Code* codes, int value) {
++        const int sign = value >> 31, magnitude = (value ^ sign) - sign;
++        const uint32_t n = magnitude ? 32u - static_cast<uint32_t>(__builtin_clz(static_cast<uint32_t>(magnitude))) : 0u;
++        const Code code = codes[n];
++        bits.put(code.bits << n | (static_cast<uint32_t>(value + sign) & ((1u << n) - 1)), code.length + n);
++        return bits;
++    }
++
++    Bits block(Bits bits, const uint8_t* in, int stride, int& last) const {
++        S16 d[8];
++        for (int i = 0; i < 8; ++i) {
++            typedef uint8_t U8h __attribute__((vector_size(8)));
++            U8h row; std::memcpy(&row, in + static_cast<size_t>(i) * stride, 8);
++            d[i] = __builtin_convertvector(row, S16) - 128;
++        }
++        transpose(d); pass<true>(d); transpose(d); pass<false>(d);
++        alignas(16) int16_t natural[64], v[64];
++        for (int i = 0; i < 8; ++i) {
++            U16 half, reciprocal, scale;
++            std::memcpy(&half, t.half + 8 * i, 16);
++            std::memcpy(&reciprocal, t.reciprocal + 8 * i, 16);
++            std::memcpy(&scale, t.scale + 8 * i, 16);
++            const S16 sign = d[i] >> 15;
++            const U16 magnitude = reinterpret_cast<U16>((d[i] ^ sign) - sign);
++            const S16 q = (reinterpret_cast<S16>(high(high(magnitude + half, reciprocal), scale)) ^ sign) - sign;
++            std::memcpy(natural + 8 * i, &q, 16);
++        }
++        for (int k = 0; k < 64; ++k) v[k] = natural[ZIGZAG[k]];
++        bits = number(bits, t.dc[0], v[0] - last);
++        last = v[0];
++        // One bit for each value that is not zero.
++        uint8_t some[64];
++        for (int k = 0; k < 64; ++k) some[k] = v[k] != 0;
++        uint64_t left = 0;
++        for (int i = 0; i < 8; ++i) {
++            uint64_t eight; std::memcpy(&eight, some + 8 * i, 8);
++            left |= (eight * 0x0102040810204080ull >> 56) << (8 * i);
++        }
++        left &= ~uint64_t(1);
++        const Code* const ac = t.ac[0];
++        int before = 0;
++        for (; left; left &= left - 1) {
++            const int k = __builtin_ctzll(left);
++            int run = k - before - 1;
++            before = k;
++            for (; run > 15; run -= 16) bits.put(ac[0xf0]);
++            bits = number(bits, ac + (run << 4), v[k]);
++        }
++        if (before != 63) bits.put(ac[0]);
++        return bits;
++    }
++
++    /** Up to 16 rows. */
++    bool load(const uint8_t* rgba, size_t stride, int width, int n) {
++        const size_t padded = grey.size() / 16;
++        uint32_t every = 0xffffffffu, differ = 0;
++        for (int y = 0; y < n; ++y) {
++            const uint8_t* const in = rgba + static_cast<size_t>(y) * stride;
++            uint8_t* const to = grey.data() + static_cast<size_t>(y) * padded;
++            for (int x = 0; x < width; ++x) {
++                uint32_t p; std::memcpy(&p, in + static_cast<size_t>(x) * 4, 4);
++                every &= p; differ |= p ^ (p >> 8);
++                to[x] = static_cast<uint8_t>(p);
++            }
++        }
++        return every >> 24 == 255 && (differ & 0xffff) == 0;
++    }
++
++    /** The last column and row stand in for the ones a block still needs, as in the library. */
++    void repeatEdges(int width, int padded, int n) {
++        for (int y = 0; y < n; ++y) {
++            uint8_t* const row = grey.data() + static_cast<size_t>(y) * padded;
++            std::memset(row + width, row[width - 1], static_cast<size_t>(padded - width));
++        }
++        const uint8_t* const bottom = grey.data() + static_cast<size_t>(n - 1) * padded;
++        for (int y = n; y < 16; ++y) std::memcpy(grey.data() + static_cast<size_t>(y) * padded, bottom, static_cast<size_t>(padded));
++    }
++};
++}  // namespace jpegstrip498
+diff --git a/app/src/main/cpp/monochrom/jpegstrip498_jni.inc b/app/src/main/cpp/monochrom/jpegstrip498_jni.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..848a84eeb5743d033087bb333f4865ef42ce0185
+--- /dev/null
++++ b/app/src/main/cpp/monochrom/jpegstrip498_jni.inc
+@@ -0,0 +1,74 @@
++// JPEGGREY498: the entries GreyStrips498 calls. One handle per worker thread of one photograph.
++#include "jpegstrip498.h"
++
++namespace {
++struct GreyStrips498 {
++    int width = 0, height = 0;
++    jpegstrip498::Tables tables;
++    jpegstrip498::Tally tally;
++    jpegstrip498::Strip strip{tables};
++};
++}  // namespace
++
++/** tables = the 64 bytes of the brightness quantisation table, then the file's Huffman segments. 0 when they do not suit. */
++extern "C" JNIEXPORT jlong JNICALL
++Java_com_particlesdevs_photoncamera_processing_GreyStrips498_open(JNIEnv* env, jclass, jbyteArray tables, jint width, jint height) {
++    if (!tables || width < 1 || height < 1 || width > 65500 || height > 65500) return 0;
++    const jsize n = env->GetArrayLength(tables);
++    if (n < 64 || n > 4096) return 0;
++    uint8_t bytes[4096];
++    env->GetByteArrayRegion(tables, 0, n, reinterpret_cast<jbyte*>(bytes));
++    if (env->ExceptionCheck()) return 0;
++    std::unique_ptr<GreyStrips498> made(new (std::nothrow) GreyStrips498());
++    if (!made || !made->tables.quantisation(bytes) || !made->tables.huffman(bytes + 64, static_cast<size_t>(n) - 64)) return 0;
++    made->width = width; made->height = height;
++    return reinterpret_cast<jlong>(made.release());
++}
++
++/** The compressed rows [top, top + rows) and two spare bytes; null when these rows need the other encoder. */
++extern "C" JNIEXPORT jbyteArray JNICALL
++Java_com_particlesdevs_photoncamera_processing_GreyStrips498_encode(JNIEnv* env, jclass, jlong handle, jobject bitmap, jint top, jint rows) {
++    auto* const strips = reinterpret_cast<GreyStrips498*>(handle);
++    AndroidBitmapInfo info{};
++    if (!strips || !bitmap || top < 0 || rows < 1 || rows > strips->height - top
++            || AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS
++            || info.format != ANDROID_BITMAP_FORMAT_RGBA_8888
++            || info.width != static_cast<uint32_t>(strips->width) || info.height != static_cast<uint32_t>(strips->height)
++            || info.stride < info.width * 4u) return nullptr;
++    void* pixels = nullptr;
++    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS) return nullptr;
++    bool done = false;
++    try {
++        done = pixels && strips->strip.encode(static_cast<const uint8_t*>(pixels), info.stride, strips->width, strips->height,
++                                              top, rows, &strips->tally);
++    } catch (const std::bad_alloc&) {
++    }
++    AndroidBitmap_unlockPixels(env, bitmap);
++    if (!done) return nullptr;
++    const jsize size = static_cast<jsize>(strips->strip.size);
++    const jbyteArray out = env->NewByteArray(size + 2);
++    if (out) env->SetByteArrayRegion(out, 0, size, reinterpret_cast<const jbyte*>(strips->strip.out.data()));
++    return out;
++}
++
++/** Adds this worker's measurement to {sums, counts, histogram}, as Tally lays them out. */
++extern "C" JNIEXPORT void JNICALL
++Java_com_particlesdevs_photoncamera_processing_GreyStrips498_measured(JNIEnv* env, jclass, jlong handle, jlongArray into) {
++    auto* const strips = reinterpret_cast<GreyStrips498*>(handle);
++    using jpegstrip498::Tally;
++    if (!strips || !into || env->GetArrayLength(into) != Tally::SIZE) return;
++    std::unique_ptr<jlong[]> all(new (std::nothrow) jlong[Tally::SIZE]);
++    if (!all) return;   // the counts then do not add up to the picture, and it is measured again
++    env->GetLongArrayRegion(into, 0, Tally::SIZE, all.get());
++    const Tally& t = strips->tally;
++    size_t at = 0;
++    for (int64_t v : t.sums) all[at++] += v;
++    for (int64_t v : t.counts) all[at++] += v;
++    for (int64_t v : t.histogram) all[at++] += v;
++    env->SetLongArrayRegion(into, 0, Tally::SIZE, all.get());
++}
++
++extern "C" JNIEXPORT void JNICALL
++Java_com_particlesdevs_photoncamera_processing_GreyStrips498_close(JNIEnv*, jclass, jlong handle) {
++    delete reinterpret_cast<GreyStrips498*>(handle);
++}
+diff --git a/app/src/main/cpp/monochrom/monocolor_jni.cpp b/app/src/main/cpp/monochrom/monocolor_jni.cpp
+index ad82e5556b10eff18c5ed5945e741b2deaecc33a..6b9895ee560f6e30a34577d0aa7e963fa5dcf442 100644
+--- a/app/src/main/cpp/monochrom/monocolor_jni.cpp
++++ b/app/src/main/cpp/monochrom/monocolor_jni.cpp
+@@ -3221,3 +3221,6 @@ Java_com_particlesdevs_photoncamera_monochrom_render_M9NativeColorCore_renderMon
+ 
+ // MONORUNS491: the whole Monochrom photo in one pass (M9R35Renderer calls it first).
+ #include "monoruns491.inc"
++
++// JPEGGREY498: compresses finished grey pictures for the JPEG (GreyStrips498).
++#include "jpegstrip498_jni.inc"
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9EdgePlacementGate1ADiagnostic.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9EdgePlacementGate1ADiagnostic.java
+index fd6313a15a48fb336e2173d523c3c86a21726ae1..856ceb3f545155330c260ba5209adc6f8db4783a 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9EdgePlacementGate1ADiagnostic.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9EdgePlacementGate1ADiagnostic.java
+@@ -45,7 +45,10 @@ public final class M9EdgePlacementGate1ADiagnostic {
+ 
+     private M9EdgePlacementGate1ADiagnostic() {}
+ 
+-    public static JSONObject measure(Bitmap bitmap) {
++    public static JSONObject measure(Bitmap bitmap) { return measure(bitmap, null); }
++
++    /** JPEGGREY498: {@code measured} is GreyStrips498's measurement of this whole picture, or null. */
++    static JSONObject measure(Bitmap bitmap, long[] measured) {
+         final long startedNs = System.nanoTime();
+         JSONObject out = new JSONObject();
+         try {
+@@ -80,9 +83,20 @@ public final class M9EdgePlacementGate1ADiagnostic {
+             final long[] gridSums = new long[GRID_R * GRID_C];
+             final long[] gridCounts = new long[GRID_R * GRID_C];
+             final long[] regionHist = new long[REG_R * REG_C * 256];
+-            // MONOMEASURE495: M9's exact scan on independent row bands, instead of one core.
+-            final long pixelCount = com.particlesdevs.photoncamera.m9.render.M9EdgePlacementGate1ADiagnostic.scan(
+-                    bitmap, gridX, gridY, regX, regY, gridSums, gridCounts, regionHist);
++            // JPEGGREY498: the same sums, taken while the JPEG was compressed. In a grey picture the luma
++            // formula below gives the grey value itself.
++            final long pixelCount;
++            if (measured != null && measuredPixels(measured) == (long) width * height) {
++                System.arraycopy(measured, 0, gridSums, 0, gridSums.length);
++                System.arraycopy(measured, gridSums.length, gridCounts, 0, gridCounts.length);
++                System.arraycopy(measured, 2 * gridSums.length, regionHist, 0, regionHist.length);
++                pixelCount = (long) width * height;
++                out.put("measuredWithJpeg498", true);
++            } else {
++                // MONOMEASURE495: M9's exact scan on independent row bands, instead of one core.
++                pixelCount = com.particlesdevs.photoncamera.m9.render.M9EdgePlacementGate1ADiagnostic.scan(
++                        bitmap, gridX, gridY, regX, regY, gridSums, gridCounts, regionHist);
++            }
+ 
+             final double[] grid = new double[GRID_R * GRID_C];
+             double gridMean = 0.0;
+@@ -167,6 +181,15 @@ public final class M9EdgePlacementGate1ADiagnostic {
+         }
+     }
+ 
++    /** Pixels in a measurement laid out as sums, counts, histogram; -1 when it is not one. */
++    private static long measuredPixels(long[] measured) {
++        final int cells = GRID_R * GRID_C;
++        if (measured.length != 2 * cells + REG_R * REG_C * 256) return -1;
++        long pixels = 0;
++        for (int i = cells; i < 2 * cells; i++) pixels += measured[i];
++        return pixels;
++    }
++
+     private static JSONObject finish(JSONObject out, long startedNs) {
+         try { out.put("elapsedMs", (System.nanoTime() - startedNs) / 1_000_000.0); }
+         catch (Exception ignored) {}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9JpegFinalizeQueue.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9JpegFinalizeQueue.java
+index f3f7b996ff05db0a3c6c6bed60afcf9e6bf21450..a7e729be16dcbf0cb52f2e25ff00ac930eb008b0 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9JpegFinalizeQueue.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9JpegFinalizeQueue.java
+@@ -33,6 +33,9 @@ import java.util.concurrent.atomic.AtomicLong;
+  *
+  * Queue saturation never drops metadata. A rejected submit runs the exact finalization
+  * synchronously on the render worker as a preservation fallback.
++ *
++ * JPEGGREY498: {@link #withExif} gives the start of the file with the same metadata already in it, so
++ * that the finished JPEG need not be written a second time. Such a photo only has to be published.
+  */
+ public final class M9JpegFinalizeQueue {
+     private static final String TAG = "M9JpegFinalize";
+@@ -79,6 +82,7 @@ public final class M9JpegFinalizeQueue {
+         private volatile String exifSoftware;
+         private volatile int exifOrientation = -1;
+         private volatile boolean exifCompressionTagOmitted;
++        private volatile boolean writtenWithPhoto498;
+ 
+         Ticket(int queueDepthAtSubmit, int activeCountAtSubmit, int queueCapacity) {
+             this.queueDepthAtSubmit = queueDepthAtSubmit;
+@@ -123,6 +127,7 @@ public final class M9JpegFinalizeQueue {
+                 diag.put("jpegPublicationElapsedMs", publishElapsedNs >= 0 ? publishElapsedNs / 1_000_000.0 : -1.0);
+                 diag.put("jpegExifFallbackCountSnapshot", fallbackCountSnapshot);
+                 diag.put("jpegPublicationAfterExif", true);
++                diag.put("jpegExifWrittenWithPhoto498", writtenWithPhoto498);
+                 if (metadataSchema != null) diag.put("jpegMetadataSchema", metadataSchema);
+                 if (exifPhotographicSensitivity != null) diag.put("jpegExifPhotographicSensitivity", exifPhotographicSensitivity);
+                 if (exifCaptureDateTime != null) diag.put("jpegExifCaptureDateTime", exifCaptureDateTime);
+@@ -137,9 +142,83 @@ public final class M9JpegFinalizeQueue {
+         }
+     }
+ 
++    /** What was written, for the photo's record. */
++    public static final class Details {
++        private String dateTime, sensitivity, aperture;
++
++        private static Details apply(ExifInterface inter, Path jpegPath, ParseExif.ExifData exifData) {
++            // METADATAFIX1A_EXIF_FINALIZE: metadata-only normalization.
++            Details details = new Details();
++            details.dateTime = captureDateTimeFromPath(jpegPath, exifData.DATETIME);
++            if (details.dateTime != null && !details.dateTime.isEmpty()) {
++                inter.setAttribute(ExifInterface.TAG_DATETIME, details.dateTime);
++                inter.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, details.dateTime);
++                inter.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, details.dateTime);
++            }
++            inter.setAttribute(ExifInterface.TAG_ORIENTATION,
++                    String.valueOf(ExifInterface.ORIENTATION_NORMAL));
++            // Primary JPEG compression is identified by the JPEG stream itself; do not write
++            // JPEG quality (95) into the TIFF/EXIF Compression enum.
++            inter.setAttribute(ExifInterface.TAG_COMPRESSION, null);
++            inter.setAttribute(ExifInterface.TAG_SOFTWARE, M9_SOFTWARE);
++            details.aperture = apexApertureValue(exifData.F_NUMBER);
++            if (details.aperture != null) {
++                inter.setAttribute(ExifInterface.TAG_APERTURE_VALUE, details.aperture);
++            }
++            details.sensitivity = exifData.PHOTOGRAPHIC_SENSITIVITY;
++            return details;
++        }
++
++        private void note(Ticket ticket) {
++            ticket.metadataSchema = METADATA_SCHEMA;
++            ticket.exifPhotographicSensitivity = sensitivity;
++            ticket.exifCaptureDateTime = dateTime;
++            ticket.exifApertureValue = aperture;
++            ticket.exifSoftware = M9_SOFTWARE;
++            ticket.exifOrientation = ExifInterface.ORIENTATION_NORMAL;
++            ticket.exifCompressionTagOmitted = true;
++        }
++    }
++
++    /**
++     * JPEGGREY498: {@code head}, a JPEG up to its compressed picture, with the metadata runFinalize adds
++     * to a finished file. ExifInterface does it, on a small file that ends there. Puts a record of it in
++     * {@code details[0]}. Throws when anything but the metadata would change.
++     */
++    static byte[] withExif(byte[] head, Path jpegPath, ParseExif.ExifData exifData, Details[] details) throws java.io.IOException {
++        java.io.File small = java.io.File.createTempFile("exif498", ".jpg");
++        try {
++            byte[] file = java.util.Arrays.copyOf(head, head.length + 2);
++            file[head.length] = (byte) 0xff;
++            file[head.length + 1] = (byte) 0xd9;
++            java.nio.file.Files.write(small.toPath(), file);
++            ExifInterface inter = ParseExif.setAllAttributes(small, exifData);
++            if (inter == null) throw new java.io.IOException("ParseExif.setAllAttributes returned null");
++            Details written = Details.apply(inter, jpegPath, exifData);
++            inter.saveAttributes();
++            byte[] saved = java.nio.file.Files.readAllBytes(small.toPath());
++            int added = saved.length - file.length;
++            boolean same = added > 4 && saved[0] == (byte) 0xff && saved[1] == (byte) 0xd8 && saved[2] == (byte) 0xff && saved[3] == (byte) 0xe1;
++            for (int i = 2; same && i < file.length; i++) same = saved[i + added] == file[i];
++            if (!same) throw new java.io.IOException("the metadata changed more than itself");
++            details[0] = written;
++            return java.util.Arrays.copyOf(saved, saved.length - 2);
++        } finally {
++            if (!small.delete()) Log.w(TAG, "Left behind: " + small);
++        }
++    }
++
+     public static Ticket submit(Path jpegPath,
+                                 ParseExif.ExifData exifData,
+                                 ProcessingEventsListener processingEventsListener) {
++        return submit(jpegPath, exifData, null, processingEventsListener);
++    }
++
++    /** {@code written} is not null when the file has its metadata already. */
++    public static Ticket submit(Path jpegPath,
++                                ParseExif.ExifData exifData,
++                                Details written,
++                                ProcessingEventsListener processingEventsListener) {
+         if (jpegPath == null) throw new IllegalArgumentException("missing JPEG path");
+         if (exifData == null) throw new IllegalArgumentException("missing JPEG EXIF data");
+ 
+@@ -147,7 +226,7 @@ public final class M9JpegFinalizeQueue {
+                 EXECUTOR.getQueue().size(),
+                 EXECUTOR.getActiveCount(),
+                 MAX_PENDING);
+-        Runnable task = () -> runFinalize(ticket, jpegPath, exifData, processingEventsListener, true);
++        Runnable task = () -> runFinalize(ticket, jpegPath, exifData, written, processingEventsListener, true);
+         try {
+             ticket.asyncAccepted = true;
+             EXECUTOR.execute(task);
+@@ -160,7 +239,7 @@ public final class M9JpegFinalizeQueue {
+             ticket.fallbackCountSnapshot = FALLBACK_COUNT.incrementAndGet();
+             Log.d(TAG, "EXIFASYNC1A bounded metadata queue saturated; finalizing synchronously; fallbackCount="
+                     + ticket.fallbackCountSnapshot);
+-            runFinalize(ticket, jpegPath, exifData, processingEventsListener, false);
++            runFinalize(ticket, jpegPath, exifData, written, processingEventsListener, false);
+         }
+         return ticket;
+     }
+@@ -195,6 +274,7 @@ public final class M9JpegFinalizeQueue {
+     private static void runFinalize(Ticket ticket,
+                                     Path jpegPath,
+                                     ParseExif.ExifData exifData,
++                                    Details written,
+                                     ProcessingEventsListener processingEventsListener,
+                                     boolean backgroundThread) {
+         final long startedNs = System.nanoTime();
+@@ -202,41 +282,20 @@ public final class M9JpegFinalizeQueue {
+         try {
+             if (backgroundThread) Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+ 
+-            long stageStartedNs = System.nanoTime();
+-            ExifInterface inter = ParseExif.setAllAttributes(jpegPath.toFile(), exifData);
+-            ticket.exifSetupElapsedNs = System.nanoTime() - stageStartedNs;
+-            if (inter == null) throw new IllegalStateException("ParseExif.setAllAttributes returned null");
+-
+-            // METADATAFIX1A_EXIF_FINALIZE: metadata-only normalization.
+-            String captureDateTime = captureDateTimeFromPath(jpegPath, exifData.DATETIME);
+-            if (captureDateTime != null && !captureDateTime.isEmpty()) {
+-                inter.setAttribute(ExifInterface.TAG_DATETIME, captureDateTime);
+-                inter.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, captureDateTime);
+-                inter.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, captureDateTime);
+-            }
+-            inter.setAttribute(ExifInterface.TAG_ORIENTATION,
+-                    String.valueOf(ExifInterface.ORIENTATION_NORMAL));
+-            // Primary JPEG compression is identified by the JPEG stream itself; do not write
+-            // JPEG quality (95) into the TIFF/EXIF Compression enum.
+-            inter.setAttribute(ExifInterface.TAG_COMPRESSION, null);
+-            inter.setAttribute(ExifInterface.TAG_SOFTWARE, M9_SOFTWARE);
+-
+-            String apertureValue = apexApertureValue(exifData.F_NUMBER);
+-            if (apertureValue != null) {
+-                inter.setAttribute(ExifInterface.TAG_APERTURE_VALUE, apertureValue);
++            long stageStartedNs;
++            if (written != null) {
++                written.note(ticket);
++                ticket.writtenWithPhoto498 = true;
++            } else {
++                stageStartedNs = System.nanoTime();
++                ExifInterface inter = ParseExif.setAllAttributes(jpegPath.toFile(), exifData);
++                ticket.exifSetupElapsedNs = System.nanoTime() - stageStartedNs;
++                if (inter == null) throw new IllegalStateException("ParseExif.setAllAttributes returned null");
++                Details.apply(inter, jpegPath, exifData).note(ticket);
++                stageStartedNs = System.nanoTime();
++                inter.saveAttributes();
++                ticket.exifSaveElapsedNs = System.nanoTime() - stageStartedNs;
+             }
+-
+-            ticket.metadataSchema = METADATA_SCHEMA;
+-            ticket.exifPhotographicSensitivity = exifData.PHOTOGRAPHIC_SENSITIVITY;
+-            ticket.exifCaptureDateTime = captureDateTime;
+-            ticket.exifApertureValue = apertureValue;
+-            ticket.exifSoftware = M9_SOFTWARE;
+-            ticket.exifOrientation = ExifInterface.ORIENTATION_NORMAL;
+-            ticket.exifCompressionTagOmitted = true;
+-
+-            stageStartedNs = System.nanoTime();
+-            inter.saveAttributes();
+-            ticket.exifSaveElapsedNs = System.nanoTime() - stageStartedNs;
+             ticket.success = true;
+ 
+             // Photon publication remains strictly after EXIF saveAttributes(), exactly as before.
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9PrimaryRenderQueue.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9PrimaryRenderQueue.java
+index 0e487f7f9ed108d40fa8c58080d5ed5376b0ecfc..234df4da877feda52452a62e2e68e1740a42ef83 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9PrimaryRenderQueue.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9PrimaryRenderQueue.java
+@@ -253,7 +253,7 @@ public final class M9PrimaryRenderQueue {
+                 if(jpegRequested1L&&jpegPayloadSaved) {
+                     // PERF3F EXIFASYNC1A: unchanged JPEG payload/finalization path.
+                     jpegFinalizeTicket=M9JpegFinalizeQueue.submit(
+-                            jpegPath,renderResult.jpegExifData,processingEventsListener);
++                            jpegPath,renderResult.jpegExifData,renderResult.jpegDetails498,processingEventsListener);
+                 } else if(jpegRequested1L) {
+                     error=renderResult!=null?renderResult.error:"null renderer result";
+                     Log.e(TAG,"LEICAOUTPUTMODE1A requested JPEG payload failed: "+error);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java
+index 5f64640bfb306519a3fc702e922457d3a0dc0025..b52b0199a4b3deee0462226ece3983c5bdeed0d3 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java
+@@ -186,8 +186,24 @@ public final class M9R35Renderer {
+         /** MONORUNS491: writes the linear DNG to private storage; null when there is none, or it is done. */
+         private java.util.concurrent.Callable<JSONObject> dngStage491;
+ 
++        /** JPEGGREY498: the metadata in the JPEG already, or null when M9JpegFinalizeQueue has to add it. */
++        M9JpegFinalizeQueue.Details jpegDetails498;
++        /** What needs the finished picture but not before the JPEG: its measurement and thumbnail. Frees it. */
++        private Runnable afterJpeg498;
++
++        private void afterJpeg498() {
++            final Runnable after = afterJpeg498;
++            afterJpeg498 = null;
++            if (after == null) return;
++            final long started = System.nanoTime();
++            after.run();
++            try { diagnostics.put("afterJpegElapsedMs498", (System.nanoTime() - started) / 1_000_000.0); }
++            catch (org.json.JSONException impossible) { Log.w(TAG, "afterJpegElapsedMs498", impossible); }
++        }
++
+         /** Call once, on the render worker, after the JPEG has been passed on: it holds the DNG's samples. */
+         public void stageDng491() throws Exception {
++            afterJpeg498();
+             final java.util.concurrent.Callable<JSONObject> stage = dngStage491;
+             dngStage491 = null;
+             if (stage == null) return;
+@@ -207,6 +223,42 @@ public final class M9R35Renderer {
+         }
+     }
+ 
++    /**
++     * RENDERMETER1B: measures the finished picture for the photo's record. Nothing here changes the
++     * picture: Monochrom's tone path is the firmware's, so M9's edge placement is only noted, on hold.
++     */
++    private static void measureFinished498(JSONObject diagnostics, Bitmap bitmap, long[] measured, byte[] captureEvidenceBytes) {
++        try {
++            JSONObject luma = M9RenderedLumaDiagnostic.measure(bitmap, measured);
++            diagnostics.put("directRenderedLuma", luma);
++            JSONObject edge;
++            try {
++                JSONObject captureEvidence = captureEvidenceBytes != null
++                        ? new JSONObject(new String(captureEvidenceBytes, StandardCharsets.UTF_8)) : null;
++                edge = M9EdgePlacementBestFit2AController.evaluate(captureEvidence, diagnostics, luma);
++            } catch (Throwable evidenceError) {
++                edge = new JSONObject();
++                edge.put("schema", M9EdgePlacementBestFit2AController.SCHEMA);
++                edge.put("selector", "HOLD");
++                edge.put("eligible", false);
++                edge.put("reason", "capture_snapshot_parse_exception_fail_safe_hold");
++                edge.put("error", evidenceError.toString());
++            }
++            edge.put("captureSnapshotAvailable", captureEvidenceBytes != null);
++            edge.put("applied", false);
++            edge.put("treatment", "FROZEN");
++            edge.put("appliedEv", 0.0);
++            edge.put("selectorBeforeMono1AOverride", edge.optString("selector", "HOLD"));
++            edge.put("selector", "HOLD");
++            edge.put("reason", "MONO1A_firmware_tone_path_no_M9_edge_placement");
++            edge.put("attempts", new JSONArray());
++            diagnostics.put("edgePlacementBestFit2A", edge);
++            diagnostics.put("renderMeterDiagnostic", M9RenderMeterDiagnostic.evaluate(diagnostics));
++        } catch (Exception | OutOfMemoryError failed) { // The photo is saved; only its record is short of this.
++            Log.w(TAG, "Finished picture not measured", failed);
++        }
++    }
++
+     public static synchronized JSONObject snapshotJson() {
+         try {
+             return new JSONObject(lastDiagnostics.toString());
+@@ -515,121 +567,6 @@ public final class M9R35Renderer {
+             out.diagnostics.put("sourceFocalLengthUsedAsPhotographicPolicy", false);
+             long renderCoreElapsedMs = (System.nanoTime() - renderCoreStartedNs) / 1_000_000L;
+             bitmap = out.bitmap;
+-            // RENDERMETER1B read-only sparse sampling of the already-final bitmap.
+-            // No pixel, TC20, colour or JPEG state is mutated by this diagnostic.
+-            JSONObject frozenDirectLuma = M9RenderedLumaDiagnostic.measure(bitmap);
+-            out.diagnostics.put("directRenderedLuma", frozenDirectLuma);
+-            JSONObject edgeDecision;
+-            try {
+-                JSONObject captureEvidence = edgePlacementCaptureBytes != null
+-                        ? new JSONObject(new String(edgePlacementCaptureBytes, StandardCharsets.UTF_8)) : null;
+-                edgeDecision = M9EdgePlacementBestFit2AController.evaluate(captureEvidence, out.diagnostics, frozenDirectLuma);
+-            } catch (Throwable evidenceError) {
+-                edgeDecision = new JSONObject();
+-                edgeDecision.put("schema", M9EdgePlacementBestFit2AController.SCHEMA);
+-                edgeDecision.put("selector", "HOLD");
+-                edgeDecision.put("eligible", false);
+-                edgeDecision.put("reason", "capture_snapshot_parse_exception_fail_safe_hold");
+-                edgeDecision.put("error", evidenceError.toString());
+-            }
+-            edgeDecision.put("captureSnapshotAvailable", edgePlacementCaptureBytes != null);
+-            edgeDecision.put("applied", false);
+-            edgeDecision.put("treatment", "FROZEN");
+-            edgeDecision.put("appliedEv", 0.0);
+-            JSONArray edgeAttempts = new JSONArray();
+-            if (MONO1A_ENABLED) {
+-                edgeDecision.put("selectorBeforeMono1AOverride", edgeDecision.optString("selector", "HOLD"));
+-                edgeDecision.put("selector", "HOLD");
+-                edgeDecision.put("reason", "MONO1A_firmware_tone_path_no_M9_edge_placement");
+-            }
+-            String edgeSelector = MONO1A_ENABLED ? "HOLD" : edgeDecision.optString("selector", "HOLD");
+-
+-            if (edgeSelector.startsWith("DARK_")) {
+-                double[] ladder = M9EdgePlacementBestFit2AController.darkLadder(edgeSelector);
+-                for (double candidateEv : ladder) {
+-                    JSONObject attempt = new JSONObject();
+-                    attempt.put("candidateEv", candidateEv);
+-                    RenderCore candidateCore = null;
+-                    Bitmap candidateBitmap = null;
+-                    try {
+-                        long candidateStartedNs = System.nanoTime();
+-                        candidateCore = renderNativeSourceProduction1P(
+-                                frame.buffer, frame.width, frame.height,
+-                                encodedBlack, params.whiteLevel, params.whitePoint,
+-                                cameraRotation, candidateEv,
+-                                characteristics, diagnosticCaptureResult1A, sourceCfaPattern,
+-                                frame.m9DigitalZoom361);
+-                        candidateBitmap = candidateCore.bitmap;
+-                        JSONObject candidateSparse = M9EdgePlacementBestFit2AController.measureSparseLuma(candidateBitmap);
+-                        boolean safe = M9EdgePlacementBestFit2AController.acceptDarkCandidate(frozenDirectLuma, candidateSparse);
+-                        attempt.put("renderElapsedMs", (System.nanoTime() - candidateStartedNs) / 1_000_000.0);
+-                        attempt.put("q95Y", candidateSparse.optDouble("q95", Double.NaN));
+-                        attempt.put("brightFractionGE224", candidateSparse.optDouble("brightFractionGE224", Double.NaN));
+-                        attempt.put("accepted", safe);
+-                        edgeAttempts.put(attempt);
+-                        if (safe) {
+-                            if (bitmap != null && bitmap != candidateBitmap && !bitmap.isRecycled()) bitmap.recycle();
+-                            bitmap = candidateBitmap;
+-                            candidateBitmap = null;
+-                            edgeDecision.put("applied", true);
+-                            edgeDecision.put("treatment", "DARK_EXACT_RERENDER_GAIN_OFFSET");
+-                            edgeDecision.put("appliedEv", candidateEv);
+-                            break;
+-                        }
+-                    } catch (Throwable candidateError) {
+-                        attempt.put("accepted", false);
+-                        attempt.put("error", candidateError.toString());
+-                        edgeAttempts.put(attempt);
+-                        // A renderer exception is not a signal to try another photographic strength.
+-                        edgeDecision.put("rollbackReason", "candidate_render_exception_frozen_preserved");
+-                        break;
+-                    } finally {
+-                        if (candidateBitmap != null && !candidateBitmap.isRecycled()) candidateBitmap.recycle();
+-                    }
+-                }
+-                if (!edgeDecision.optBoolean("applied", false) && !edgeDecision.has("rollbackReason")) {
+-                    edgeDecision.put("rollbackReason", "no_dark_candidate_inside_highlight_budget");
+-                }
+-            } else if ("BRIGHT_LOWKEY_BROAD".equals(edgeSelector)) {
+-                Bitmap candidateBitmap = null;
+-                try {
+-                    candidateBitmap = M9EdgePlacementBestFit2AController.applyBrightPivot(
+-                            bitmap, M9EdgePlacementBestFit2AController.BRIGHT_MILD_STRENGTH);
+-                    if (candidateBitmap != null) {
+-                        if (bitmap != null && bitmap != candidateBitmap && !bitmap.isRecycled()) bitmap.recycle();
+-                        bitmap = candidateBitmap;
+-                        candidateBitmap = null;
+-                        edgeDecision.put("applied", true);
+-                        edgeDecision.put("treatment", "BRIGHT_RGB_PIVOT");
+-                        edgeDecision.put("appliedEv", -M9EdgePlacementBestFit2AController.BRIGHT_MILD_STRENGTH);
+-                        edgeDecision.put("strengthEv", M9EdgePlacementBestFit2AController.BRIGHT_MILD_STRENGTH);
+-                        edgeDecision.put("pivotYNormalized", M9EdgePlacementBestFit2AController.BRIGHT_PIVOT);
+-                    } else {
+-                        edgeDecision.put("rollbackReason", "bright_candidate_copy_failed_frozen_preserved");
+-                    }
+-                } catch (Throwable brightError) {
+-                    edgeDecision.put("rollbackReason", "bright_transform_exception_frozen_preserved");
+-                    edgeDecision.put("treatmentError", brightError.toString());
+-                } finally {
+-                    if (candidateBitmap != null && !candidateBitmap.isRecycled()) candidateBitmap.recycle();
+-                }
+-            }
+-
+-            edgeDecision.put("attempts", edgeAttempts);
+-            if (edgeDecision.optBoolean("applied", false)) {
+-                // Keep exported renderer diagnostics truthful to the actual JPEG pixels.
+-                out.diagnostics.put("directRenderedLumaFrozen", frozenDirectLuma);
+-                JSONObject finalDirectLuma = M9RenderedLumaDiagnostic.measure(bitmap);
+-                out.diagnostics.put("directRenderedLuma", finalDirectLuma);
+-                JSONObject finalGlobal = finalDirectLuma.optJSONObject("global");
+-                if (finalGlobal != null) {
+-                    edgeDecision.put("finalGlobalMedianY", finalGlobal.optDouble("median", Double.NaN));
+-                    edgeDecision.put("finalGlobalQ95Y", finalGlobal.optDouble("q95", Double.NaN));
+-                    edgeDecision.put("finalBrightFractionGE224", finalGlobal.optDouble("brightFractionGE224", Double.NaN));
+-                }
+-            }
+-            out.diagnostics.put("edgePlacementBestFit2A", edgeDecision);
+-
+             String dngName = dngPath.getFileName().toString();
+             int dot = dngName.lastIndexOf('.');
+             String stem = dot > 0 ? dngName.substring(0, dot) : dngName;
+@@ -659,25 +596,22 @@ public final class M9R35Renderer {
+             // M9ZOOMMETA368: framed 35 mm equivalent and digital zoom, matching the cropped JPEG.
+             com.particlesdevs.photoncamera.m9.M9ZoomMetadata368.applyTo(exif, captureResult, characteristics,
+                     frame == null ? 1.0 : frame.m9DigitalZoom361);
+-            // Thumbnail is a small independent copy; never retain/recycle the primary bitmap in an export worker.
+-            MonoDngExport1A.thumbnail(out.monoDngPending1A, bitmap);
+             final boolean jpegRequested1L=com.particlesdevs.photoncamera.settings.PreferenceKeys.isMonoJpegRequested();
+             final boolean monoDngRequested1L=com.particlesdevs.photoncamera.settings.PreferenceKeys.isMonoLinearDngRequested();
+             long jpegStartedNs=System.nanoTime();
+             long jpegEncodeWriteElapsedMs=-1L;
+-            boolean jpgSaved=true;
+             ImageSaver.Util.M9JpegSaveTiming jpegTiming=null;
++            final M9JpegFinalizeQueue.Details[] details498=new M9JpegFinalizeQueue.Details[1];
+             if(jpegRequested1L) {
+-                jpgSaved=ImageSaver.Util.saveBitmapAsJPGPayloadM9(jpgPath,bitmap,JPEG_QUALITY,exif);
++                // JPEGGREY498: compressed straight from the Bitmap, with its metadata in the file already.
++                final Path jpegPath498=jpgPath;
++                jpegTiming=ImageSaver.Util.saveGreyJpeg498(jpgPath,bitmap,JPEG_QUALITY,exif,
++                        head->M9JpegFinalizeQueue.withExif(head,jpegPath498,exif,details498));
+                 jpegEncodeWriteElapsedMs=(System.nanoTime()-jpegStartedNs)/1_000_000L;
+-                jpegTiming=ImageSaver.Util.consumeM9JpegSaveTiming();
+-                bitmap=null;
+-                if(!jpgSaved)throw new IllegalStateException("M9 JPEG payload save failed");
+-            } else {
+-                if(bitmap!=null&&!bitmap.isRecycled())bitmap.recycle();
+-                bitmap=null;
+-                jpgPath=null;
+-            }
++                if(jpegTiming==null)throw new IllegalStateException("M9 JPEG payload save failed");
++                if(!jpegTiming.encoder487.head)details498[0]=null;
++            } else jpgPath=null;
++            final MonoDngExport1A.Pending pending498=out.monoDngPending1A;
+             java.util.concurrent.Callable<JSONObject> dngStage491=null;
+             if(monoDngRequested1L) {
+                 // MONORUNS491: Result.stageDng491() writes it, once the caller has passed the JPEG on.
+@@ -809,7 +743,8 @@ public final class M9R35Renderer {
+             diag.put("source1cVisualAbEnabled", MonoDngExport1A.comparisons());
+             if (rawScalar1BPath != null) diag.put("source1cControlJpegPath", rawScalar1BPath.toString());
+             diag.put("source1cControlMode", "M9Y_Q14_DIAGNOSTIC_ONLY");
+-            diag.put("monochromPrimaryJpegPath", jpgPath.toString());
++            // DNGONLY498: there is none when only the DNG is wanted. This threw, and lost the photo.
++            if (jpgPath != null) diag.put("monochromPrimaryJpegPath", jpgPath.toString());
+             diag.put("monochromPrimaryMode", "SOURCE1D_NATIVE_DNG_XYZ_Y");
+             diag.put("monochromPrimarySpectralClaim", "active_sensor_DNG_XYZ_Y_common_scene_bridge_not_Leica_CCD_QE_truth");
+             if (source1cEqualRgbPath != null) {
+@@ -855,10 +790,9 @@ public final class M9R35Renderer {
+                 diag.put("jpegCompressCpuApproxElapsedMs", Math.max(0L, jpegTiming.compressNs - jpegTiming.streamWriteNs) / 1_000_000.0);
+                 diag.put("jpegFlushElapsedMs", jpegTiming.flushNs / 1_000_000.0);
+                 diag.put("jpegCloseElapsedMs", jpegTiming.closeNs / 1_000_000.0);
+-                diag.put("jpegRecycleElapsedMs", jpegTiming.recycleNs / 1_000_000.0);
+                 diag.put("jpegPayloadSaveHelperElapsedMs", jpegTiming.totalNs / 1_000_000.0);
+                 diag.put("jpegSaveHelperElapsedMs", jpegTiming.totalNs / 1_000_000.0);
+-                diag.put("jpegSaveHelperBoundary", "payload_before_exifasync1a");
++                diag.put("jpegSaveHelperBoundary", details498[0] != null ? "whole_file_jpeggrey498" : "payload_before_exifasync1a");
+                 diag.put("jpegStreamWriteCalls", jpegTiming.writeCalls);
+                 if (jpegTiming.encoder487 != null) diag.put("jpegEncoder487", jpegTiming.encoder487.json());
+             }
+@@ -877,7 +811,6 @@ public final class M9R35Renderer {
+                                 diag, iso, exposureTimeNs, dngPath,
+                                 frame != null ? frame.timestamp : -1L));
+             }
+-            diag.put("renderMeterDiagnostic", M9RenderMeterDiagnostic.evaluate(diag));
+             diag.put("outputRole", primaryRoute ? "primary_photon_jpeg" : "legacy_m9_sidecar");
+ 
+             // DEMOSAICMHCNEUTRAL1A-FROZEN1A: the historical same-RAW bank is dormant.
+@@ -1188,6 +1121,19 @@ public final class M9R35Renderer {
+                     + " ms; JPEG=" + (jpgPath!=null?jpgPath:"disabled") + "; monoDNG=" + monoDngRequested1L);
+             Result finished491=new Result(true,jpgPath,SAVE_PARITY_PNG?pngPath:null,null,diag,exif);
+             finished491.dngStage491=dngStage491;
++            finished491.jpegDetails498=details498[0];
++            final Bitmap picture498=bitmap;
++            final long[] measured498=jpegTiming!=null?jpegTiming.encoder487.measured:null;
++            finished491.afterJpeg498=()->{
++                try {
++                    // A small independent copy; the export worker never holds the picture itself.
++                    MonoDngExport1A.thumbnail(pending498,picture498);
++                    measureFinished498(diag,picture498,measured498,edgePlacementCaptureBytes);
++                } finally {
++                    if(!picture498.isRecycled())picture498.recycle();
++                }
++            };
++            bitmap=null;
+             return finished491;
+         } catch (Throwable t) {
+             if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9RenderedLumaDiagnostic.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9RenderedLumaDiagnostic.java
+index c191821f006efa9db73b69d11c51183237db9ecc..6c514844adb0fb815fd4ab8230ac47152c267e8b 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9RenderedLumaDiagnostic.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9RenderedLumaDiagnostic.java
+@@ -17,7 +17,10 @@ public final class M9RenderedLumaDiagnostic {
+ 
+     private M9RenderedLumaDiagnostic() {}
+ 
+-    public static JSONObject measure(Bitmap bitmap) {
++    public static JSONObject measure(Bitmap bitmap) { return measure(bitmap, null); }
++
++    /** JPEGGREY498: {@code measured} is GreyStrips498's measurement of this whole picture, or null. */
++    static JSONObject measure(Bitmap bitmap, long[] measured) {
+         JSONObject out = new JSONObject();
+         long startedNs = System.nanoTime();
+         try {
+@@ -77,7 +80,7 @@ public final class M9RenderedLumaDiagnostic {
+             out.put("global", global.toJson());
+             out.put("center50", center50.toJson());
+             out.put("middleCenter33", middleCenter33.toJson());
+-            out.put("edgePlacementGate1A", M9EdgePlacementGate1ADiagnostic.measure(bitmap));
++            out.put("edgePlacementGate1A", M9EdgePlacementGate1ADiagnostic.measure(bitmap, measured));
+             out.put("elapsedMs", (System.nanoTime() - startedNs) / 1_000_000.0);
+             out.put("valid", global.count > 0 && center50.count > 0 && middleCenter33.count > 0);
+             out.put("reason", "direct_finished_bitmap_luma_measured");
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoSaveQueue.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoSaveQueue.java
+index 48f9ce0c796626b3a0e1c5e35b47af4e9e01f351..986a4e3e007313e91b54fd03d70a328f7fa7309e 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoSaveQueue.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoSaveQueue.java
+@@ -82,7 +82,7 @@ public final class MonoSaveQueue {
+             M9R35Renderer.Result rendered=M9R35Renderer.renderAndSavePrimary(path,frame,chars,result,request,rotation);
+             if(rendered==null||!rendered.success)throw new IllegalStateException(rendered==null?"Missing rendered image":rendered.error);
+             M9JpegFinalizeQueue.Ticket exif=output.jpeg
+-                    ?M9JpegFinalizeQueue.submit(rendered.jpegPath,rendered.jpegExifData,events):null;
++                    ?M9JpegFinalizeQueue.submit(rendered.jpegPath,rendered.jpegExifData,rendered.jpegDetails498,events):null;
+             // MONORUNS491: the JPEG is on its way to the gallery; the 100 MB of a 50 MP DNG follow.
+             rendered.stageDng491();
+             boolean original=!output.unfilteredDng;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/GreyStrips498.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/GreyStrips498.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..dccf746a11e6285cd1dbd51b668162dbb51e538d
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/GreyStrips498.java
+@@ -0,0 +1,54 @@
++package com.particlesdevs.photoncamera.processing;
++
++import android.graphics.Bitmap;
++import com.particlesdevs.photoncamera.util.Log;
++
++/**
++ * JPEGGREY498: {@link StripJpeg487}'s strips of a finished grey picture, compressed by the app's own code
++ * straight from the Bitmap ({@code cpp/monochrom/jpegstrip498.h}). The bytes are the ones the usual
++ * encoder gives. While the brightness is at hand it is also measured, as
++ * {@code M9EdgePlacementGate1ADiagnostic} does.
++ */
++public final class GreyStrips498 implements StripJpeg487.Direct {
++    public static final String REVISION = "JPEGGREY498";
++    private static final String TAG = "GreyStrips498";
++    /** The measurement: sums, then counts, of a grid of 16 x 22; histograms of 4 x 6 parts. */
++    public static final int GRID = 16 * 22, HISTOGRAM = 4 * 6 * 256, SIZE = 2 * GRID + HISTOGRAM;
++
++    private long handle;
++
++    private GreyStrips498(long handle) { this.handle = handle; }
++
++    /** Null when the app's code cannot take this picture; the usual encoder does it then. */
++    static GreyStrips498 openOrNull(byte[] tables, int width, int height) {
++        if (tables == null || !Library.LOADED) return null;
++        long handle = open(tables, width, height);
++        return handle == 0 ? null : new GreyStrips498(handle);
++    }
++
++    @Override public byte[] encode(Bitmap bitmap, int top, int rows) { return encode(handle, bitmap, top, rows); }
++    @Override public void measured(long[] into) { measured(handle, into); }
++    @Override public void close() {
++        long done = handle;
++        handle = 0;
++        if (done != 0) close(done);
++    }
++
++    private static final class Library {
++        static final boolean LOADED = load();
++        private static boolean load() {
++            try {
++                System.loadLibrary("monocolor");
++                return true;
++            } catch (LinkageError | SecurityException missing) {
++                Log.w(TAG, "The usual JPEG encoder does grey pictures too: " + missing);
++                return false;
++            }
++        }
++    }
++
++    private static native long open(byte[] tables, int width, int height);
++    private static native byte[] encode(long strips, Bitmap bitmap, int top, int rows);
++    private static native void measured(long strips, long[] into);
++    private static native void close(long strips);
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageSaver.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageSaver.java
+index e30b07306c37fff9fc7b7ff97c0535e91e842fa3..3cd2c048bfc7ae73279b896f5acdfdebc87caa2f 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageSaver.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageSaver.java
+@@ -299,6 +299,30 @@ public class ImageSaver {
+             }
+         }
+ 
++        /**
++         * JPEGGREY498: a finished grey picture. {@code head} adds the photograph's details while the
++         * picture is compressed; {@code encoder487.head} says whether they are in the file. The caller
++         * keeps the Bitmap. Null when the file could not be written.
++         */
++        public static M9JpegSaveTiming saveGreyJpeg498(Path fileToSave, Bitmap img, int jpgQuality,
++                                                       ParseExif.ExifData exifData, StripJpeg487.Head head) {
++            exifData.COMPRESSION = null;
++            M9JpegSaveTiming timing = new M9JpegSaveTiming();
++            long started = System.nanoTime();
++            try {
++                timing.encoder487 = StripJpeg487.writeGrey(img, jpgQuality, () ->
++                        new java.io.BufferedOutputStream(new M9TimingOutputStream(Files.newOutputStream(fileToSave), timing), 64 * 1024), head);
++                timing.fileOpenNs = timing.encoder487.openNs;
++                timing.compressNs = System.nanoTime() - started;
++                return timing;
++            } catch (IOException e) {
++                Log.e(TAG, "Saving " + fileToSave.getFileName() + " failed", e);
++                return null;
++            } finally {
++                timing.totalNs = System.nanoTime() - started;
++            }
++        }
++
+         /*public static boolean saveBitmapAsAVIF(Path fileToSave, Bitmap img, int jpgQuality, ParseExif.ExifData exifData) {
+             exifData.COMPRESSION = String.valueOf(jpgQuality);
+             try {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/StripJpeg487.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/StripJpeg487.java
+index c21fe21eaa1fa76a768652d1058bd9a82de746b9..631928194385114788aa85cdab2d099b836021a7 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/StripJpeg487.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/StripJpeg487.java
+@@ -32,6 +32,10 @@ import org.opencv.imgcodecs.Imgcodecs;
+  *
+  * <p>Nothing is written before every strip is ready. Anything unexpected leaves the photograph to
+  * Android's own encoder.
++ *
++ * <p>JPEGGREY498: {@link #writeGrey} is for finished grey pictures. The app's own code compresses their
++ * strips straight from the Bitmap, to the same bytes, and measures them on the way. A strip it declines
++ * goes the usual way. The file can carry its photograph details from the start, too.
+  */
+ public final class StripJpeg487 {
+     public static final String REVISION = "JPEGSTRIPS487";
+@@ -39,6 +43,8 @@ public final class StripJpeg487 {
+     /** A multiple of 16: strips meet on the edge of a 4:2:0 block, so none sees its neighbour. */
+     static final int ROWS = 64;
+     static final int MAX_WORKERS = 6;
++    /** One more for a grey picture: this thread opens the file and prepares its start first. */
++    static final int GREY_WORKERS = 7;
+     /** Below this Android's encoder is quick, and starting threads is not worth it. */
+     static final long MIN_PIXELS = 1_000_000;
+ 
+@@ -49,26 +55,55 @@ public final class StripJpeg487 {
+     }
+     interface Encoders { Encoder open(int width, int quality); }
+ 
++    /** JPEGGREY498: compresses rows of the Bitmap itself. One per thread. */
++    interface Direct extends AutoCloseable {
++        /** The compressed rows and two spare bytes, or null when they need the usual encoder. */
++        byte[] encode(Bitmap bitmap, int top, int rows);
++        /** Adds what was measured of those rows. */
++        void measured(long[] into);
++        @Override void close();
++    }
++    interface Directs { Direct open(byte[] tables, int width, int height); }
++
++    /** Opens the file to write. Called while the picture is compressed. */
++    public interface Output { OutputStream open() throws IOException; }
++    /** Changes the start of the file, everything up to the compressed picture. */
++    public interface Head { byte[] with(byte[] head) throws IOException; }
++
+     /** How one photograph's JPEG was written. */
+     public static final class Report {
+         public boolean strips;
+         public String fallback;
+         public int stripCount, workers;
+         public long encodeNs, writeNs, bytes;
++        /** JPEGGREY498: strips compressed straight from the Bitmap. */
++        public int greyStrips;
++        public long openNs, headNs;
++        /** Whether {@link Head} changed the file, or why it did not. */
++        public boolean head;
++        public String headError;
++        /** {@link GreyStrips498}'s measurement of the whole picture, or null. */
++        public long[] measured;
+ 
+         public JSONObject json() throws JSONException {
+             JSONObject json = new JSONObject().put("revision", REVISION).put("encoder", strips ? "strips" : "android")
+                     .put("encodeMs", encodeNs / 1e6);
+             if (!strips) return json.put("reason", fallback == null ? JSONObject.NULL : fallback);
+-            return json.put("strips", stripCount).put("workers", workers).put("writeMs", writeNs / 1e6).put("bytes", bytes);
++            json.put("strips", stripCount).put("workers", workers).put("writeMs", writeNs / 1e6).put("bytes", bytes);
++            if (greyStrips > 0) json.put("greyStrips", greyStrips).put("openMs", openNs / 1e6).put("headMs", headNs / 1e6)
++                    .put("measured", measured != null);
++            return json;
+         }
+     }
+ 
++    /** Another one for tests on computers without the app's OpenCV. */
++    static Encoders usual = OpenCvEncoder::new;
++
+     private StripJpeg487() { }
+ 
+     /** Writes {@code bitmap} as a JPEG. Throws only when the output cannot be written or Android's encoder fails. */
+     public static Report write(Bitmap bitmap, int quality, OutputStream out) throws IOException {
+-        return write(bitmap, quality, out, OpenCvEncoder::new);
++        return write(bitmap, quality, out, usual);
+     }
+ 
+     static Report write(Bitmap bitmap, int quality, OutputStream out, Encoders encoders) throws IOException {
+@@ -77,11 +112,51 @@ public final class StripJpeg487 {
+         byte[][] file = null;
+         try {
+             report.fallback = unsuitable(bitmap);
+-            if (report.fallback == null) file = encode(bitmap, quality, encoders, report);
++            if (report.fallback == null) file = encode(bitmap, quality, encoders, null, null, null, report);
++        } catch (RuntimeException | LinkageError | OutOfMemoryError | IOException failure) {
++            Log.w(TAG, "Saving with Android's JPEG encoder: " + failure);
++            report.fallback = failure.toString();
++        }
++        return finish(file, bitmap, quality, out, report, started);
++    }
++
++    /**
++     * Writes a finished grey picture and closes the file. {@code head} may be null; when it fails, the
++     * file is written without its change and {@link Report#head} stays false.
++     */
++    public static Report writeGrey(Bitmap bitmap, int quality, Output output, Head head) throws IOException {
++        return writeGrey(bitmap, quality, output, head, usual, GreyStrips498::openOrNull);
++    }
++
++    static Report writeGrey(Bitmap bitmap, int quality, Output output, Head head, Encoders encoders, Directs directs) throws IOException {
++        Report report = new Report();
++        long started = System.nanoTime();
++        byte[][] file = null;
++        // Opened by this thread as soon as the others are at work. Its failure is the photograph's.
++        final OutputStream[] opened = new OutputStream[1];
++        final IOException[] refused = new IOException[1];
++        final Runnable open = () -> {
++            long from = System.nanoTime();
++            try { opened[0] = output.open(); }
++            catch (IOException e) { refused[0] = e; }
++            catch (RuntimeException e) { refused[0] = new IOException(e); }
++            report.openNs = System.nanoTime() - from;
++        };
++        try {
++            report.fallback = unsuitable(bitmap);
++            if (report.fallback == null) file = encode(bitmap, quality, encoders, directs, open, head, report);
+         } catch (RuntimeException | LinkageError | OutOfMemoryError | IOException failure) {
+             Log.w(TAG, "Saving with Android's JPEG encoder: " + failure);
+             report.fallback = failure.toString();
++            report.head = false;
++            report.measured = null;
+         }
++        if (opened[0] == null && refused[0] == null) open.run();
++        if (refused[0] != null) throw refused[0];
++        try (OutputStream out = opened[0]) { return finish(file, bitmap, quality, out, report, started); }
++    }
++
++    private static Report finish(byte[][] file, Bitmap bitmap, int quality, OutputStream out, Report report, long started) throws IOException {
+         if (file == null) {
+             if (!bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)) throw new IOException("JPEG encoder returned false");
+             report.encodeNs = System.nanoTime() - started;
+@@ -111,30 +186,51 @@ public final class StripJpeg487 {
+     /** 16 x 16 pixel blocks in one full strip: the restart interval. */
+     private static int blocks(int width) { return (width + 15) / 16 * (ROWS / 16); }
+ 
+-    private static byte[][] encode(Bitmap bitmap, int quality, Encoders encoders, Report report) throws IOException {
++    /** {@code directs}, {@code open} and {@code edit} are null unless the picture should be grey. */
++    private static byte[][] encode(Bitmap bitmap, int quality, Encoders encoders, Directs directs, Runnable open, Head edit,
++            Report report) throws IOException {
+         final int width = bitmap.getWidth(), height = bitmap.getHeight(), count = (height + ROWS - 1) / ROWS;
+         final byte[][] strips = new byte[count][];
+-        final AtomicInteger next = new AtomicInteger();
++        final boolean[] bare = new boolean[count];
++        final AtomicInteger next = new AtomicInteger(), greys = new AtomicInteger();
+         final AtomicReference<Throwable> failure = new AtomicReference<>();
++        // JPEGGREY498: the app's encoder needs this file's tables, and they do not depend on the picture.
++        final Header tile = directs == null ? null : tile(encoders, quality);
++        final byte[] tables = tile == null ? null : tile.greyTables();
++        final long[] measured = directs == null ? null : new long[GreyStrips498.SIZE];
+         Runnable work = () -> {
+-            try (Encoder encoder = encoders.open(width, quality)) {
+-                int[] pixels = new int[width * ROWS];
++            Encoder encoder = null;
++            int[] pixels = null;
++            try (Direct direct = directs == null ? null : directs.open(tables, width, height)) {
+                 for (int strip; failure.get() == null && (strip = next.getAndIncrement()) < count;) {
+                     int top = strip * ROWS, rows = Math.min(ROWS, height - top), size = width * rows, alpha = -1;
++                    if (direct != null && (strips[strip] = direct.encode(bitmap, top, rows)) != null) {
++                        bare[strip] = true;
++                        greys.incrementAndGet();
++                        continue;
++                    }
++                    if (encoder == null) {
++                        encoder = encoders.open(width, quality);
++                        pixels = new int[width * ROWS];
++                    }
+                     bitmap.getPixels(pixels, 0, width, 0, top, width, rows);
+                     for (int i = 0; i < size; i++) alpha &= pixels[i];
+                     if (alpha >>> 24 != 255) throw new IllegalStateException("picture is not opaque");
+                     strips[strip] = encoder.encode(pixels, width, rows);
+                 }
++                if (direct != null) synchronized (measured) { direct.measured(measured); }
+             } catch (Throwable problem) { // Reported below, on the thread that owns the photograph.
+                 failure.compareAndSet(null, problem);
++            } finally {
++                if (encoder != null) encoder.close();
+             }
+         };
+-        int workers = Math.max(1, Math.min(Math.min(MAX_WORKERS, Runtime.getRuntime().availableProcessors()), count));
++        int workers = Math.max(1, Math.min(Math.min(directs == null ? MAX_WORKERS : GREY_WORKERS, Runtime.getRuntime().availableProcessors()), count));
+         int priority = Process.getThreadPriority(Process.myTid());
+         Thread[] helpers = new Thread[workers - 1];
+         int running = 0;
+         boolean interrupted = false;
++        byte[] head = null;
+         try {
+             for (; running < helpers.length; running++) {
+                 Thread helper = new Thread(() -> {
+@@ -147,6 +243,10 @@ public final class StripJpeg487 {
+         } catch (OutOfMemoryError noThread) {
+             Log.w(TAG, "Fewer JPEG threads: " + noThread); // The strips are shared out as they are taken.
+         } finally {
++            if (directs != null) { // Short errands, while the others compress.
++                open.run();
++                if (edit != null) head = edited(edit, tile, bitmap, quality, report);
++            }
+             work.run();
+             // The bitmap may be recycled as soon as this returns.
+             for (int i = 0; i < running; i++) {
+@@ -161,7 +261,32 @@ public final class StripJpeg487 {
+         if (problem != null) throw new IOException("strip failed: " + problem, problem);
+         report.stripCount = count;
+         report.workers = running + 1;
+-        return join(strips, androidJpeg(bitmap, quality), width, height);
++        report.greyStrips = greys.get();
++        byte[][] file = join(strips, bare, tile, androidJpeg(bitmap, quality), width, height);
++        if (head != null) file[0] = head;
++        report.head = head != null;
++        if (greys.get() == count) report.measured = measured;
++        return file;
++    }
++
++    private static byte[] edited(Head edit, Header tile, Bitmap bitmap, int quality, Report report) {
++        long started = System.nanoTime();
++        try {
++            return edit.with(head(Header.read(androidJpeg(bitmap, quality)), tile, bitmap.getWidth(), bitmap.getHeight()));
++        } catch (Throwable problem) { // The caller can still add them to the finished file.
++            Log.w(TAG, "The photograph's details were not written with it: " + problem);
++            report.headError = problem.toString();
++            return null;
++        } finally {
++            report.headNs = System.nanoTime() - started;
++        }
++    }
++
++    /** What the strips' encoder writes around any picture at this quality, from a small grey one. */
++    private static Header tile(Encoders encoders, int quality) throws IOException {
++        int[] grey = new int[16 * 16];
++        Arrays.fill(grey, 0xff808080);
++        try (Encoder encoder = encoders.open(16, quality)) { return Header.read(encoder.encode(grey, 16, 16)); }
+     }
+ 
+     /** A small JPEG from Android's encoder: the metadata, tables and sampling this photograph must have. */
+@@ -218,6 +343,23 @@ public final class StripJpeg487 {
+         int width() { return u8(frame, 7) << 8 | u8(frame, 8); }
+         /** Component numbers, sampling and table choice. */
+         byte[] components() { return Arrays.copyOfRange(frame, 9, frame.length); }
++
++        void mustSuit(Header wanted) throws IOException {
++            if (!Arrays.deepEquals(quantisation, wanted.quantisation)) throw new IOException("different quality tables");
++            if (!Arrays.equals(components(), wanted.components()) || !Arrays.equals(scan, wanted.scan))
++                throw new IOException("different colour sampling");
++        }
++
++        private static final byte[] USUAL = {3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1};
++        private static final byte[] USUAL_SCAN = {(byte) 0xff, (byte) 0xda, 0, 12, 3, 1, 0, 2, 0x11, 3, 0x11, 0, 63, 0};
++
++        /** JPEGGREY498: the brightness table and the codes; null when they are arranged in another way. */
++        byte[] greyTables() {
++            if (!Arrays.equals(components(), USUAL) || !Arrays.equals(scan, USUAL_SCAN) || quantisation[0] == null) return null;
++            byte[] codes = huffman.toByteArray(), all = Arrays.copyOf(quantisation[0], 64 + codes.length);
++            System.arraycopy(codes, 0, all, 64, codes.length);
++            return all;
++        }
+     }
+ 
+     /**
+@@ -225,23 +367,37 @@ public final class StripJpeg487 {
+      * JPEG with the wanted metadata, whose tables and sampling the strips must share.
+      */
+     static byte[][] join(byte[][] strips, byte[] reference, int width, int height) throws IOException {
+-        Header wanted = Header.read(reference), first = null;
++        return join(strips, new boolean[strips.length], null, reference, width, height);
++    }
++
++    /** {@code bare} strips are compressed data and two spare bytes, for {@code tile}'s tables. */
++    private static byte[][] join(byte[][] strips, boolean[] bare, Header tile, byte[] reference, int width, int height) throws IOException {
++        Header wanted = Header.read(reference), first = tile;
+         byte[][] file = new byte[strips.length + 1][];
+         for (int i = 0; i < strips.length; i++) {
+-            Header strip = Header.read(strips[i]);
+-            if (first == null) first = strip;
+-            if (strip.width() != width || strip.height() != Math.min(ROWS, height - i * ROWS)) throw new IOException("strip size");
+-            if (!Arrays.deepEquals(strip.quantisation, wanted.quantisation)) throw new IOException("different quality tables");
+-            if (!Arrays.equals(strip.components(), wanted.components()) || !Arrays.equals(strip.scan, wanted.scan))
+-                throw new IOException("different colour sampling");
+-            if (!Arrays.equals(strip.huffman.toByteArray(), first.huffman.toByteArray())) throw new IOException("strips differ");
++            byte[] part = strips[i];
++            if (!bare[i]) {
++                Header strip = Header.read(strips[i]);
++                if (first == null) first = strip;
++                if (strip.width() != width || strip.height() != Math.min(ROWS, height - i * ROWS)) throw new IOException("strip size");
++                strip.mustSuit(wanted);
++                if (!Arrays.equals(strip.huffman.toByteArray(), first.huffman.toByteArray())) throw new IOException("strips differ");
++                part = Arrays.copyOfRange(strips[i], strip.start, strip.end + 2);
++            }
+             boolean last = i == strips.length - 1;
+-            byte[] part = Arrays.copyOfRange(strips[i], strip.start, strip.end + 2);
+             // A restart marker between strips, the end marker after the last.
++            part[part.length - 2] = (byte) 0xff;
+             part[part.length - 1] = (byte) (last ? 0xd9 : 0xd0 + (i & 7));
+             file[i + 1] = part;
+         }
+         if (first == null) throw new IOException("no strips");
++        file[0] = head(wanted, first, width, height);
++        return file;
++    }
++
++    /** The file up to its compressed picture: {@code wanted}'s metadata and tables, {@code like}'s codes. */
++    private static byte[] head(Header wanted, Header like, int width, int height) throws IOException {
++        like.mustSuit(wanted);
+         ByteArrayOutputStream head = new ByteArrayOutputStream(4096);
+         head.write(0xff);
+         head.write(0xd8);
+@@ -251,16 +407,17 @@ public final class StripJpeg487 {
+             head.write(new byte[]{(byte) 0xff, (byte) 0xdb, 0, 67, (byte) id});
+             head.write(wanted.quantisation[id]);
+         }
+-        byte[] frame = first.frame.clone();
++        byte[] frame = like.frame.clone();
+         frame[5] = (byte) (height >> 8);
+         frame[6] = (byte) height;
++        frame[7] = (byte) (width >> 8);
++        frame[8] = (byte) width;
+         head.write(frame);
+-        head.write(first.huffman.toByteArray());
++        head.write(like.huffman.toByteArray());
+         int interval = blocks(width);
+         head.write(new byte[]{(byte) 0xff, (byte) 0xdd, 0, 4, (byte) (interval >> 8), (byte) interval});
+-        head.write(first.scan);
+-        file[0] = head.toByteArray();
+-        return file;
++        head.write(like.scan);
++        return head.toByteArray();
+     }
+ 
+     private static int u8(byte[] bytes, int at) { return bytes[at] & 255; }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/monochrom/render/MonoExif498Test.java b/app/src/test/java/com/particlesdevs/photoncamera/monochrom/render/MonoExif498Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a492f75216b106518810cacfbad49a73a73f0b0b
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/monochrom/render/MonoExif498Test.java
+@@ -0,0 +1,124 @@
++package com.particlesdevs.photoncamera.monochrom.render;
++
++import static org.junit.Assert.*;
++
++import android.app.Application;
++import android.graphics.Bitmap;
++import androidx.exifinterface.media.ExifInterface;
++import com.particlesdevs.photoncamera.api.ParseExif;
++import java.io.ByteArrayOutputStream;
++import java.io.File;
++import java.io.IOException;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.Arrays;
++import org.json.JSONObject;
++import org.junit.Rule;
++import org.junit.Test;
++import org.junit.rules.TemporaryFolder;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++import org.robolectric.annotation.GraphicsMode;
++
++/** JPEGGREY498: a Monochrom JPEG written with its metadata is the file that adding it later gives. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++@GraphicsMode(GraphicsMode.Mode.NATIVE)
++public class MonoExif498Test {
++    @Rule public TemporaryFolder folder = new TemporaryFolder();
++
++    private static byte[] jpeg() {
++        Bitmap bitmap = Bitmap.createBitmap(320, 200, Bitmap.Config.ARGB_8888);
++        for (int y = 0; y < 200; y++) for (int x = 0; x < 320; x++) bitmap.setPixel(x, y, 0xff000000 | (x ^ y) % 256 * 0x10101);
++        ByteArrayOutputStream out = new ByteArrayOutputStream();
++        assertTrue(bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out));
++        return out.toByteArray();
++    }
++
++    /** Where the compressed picture starts. */
++    private static int picture(byte[] jpeg) {
++        int at = 2;
++        while (true) {
++            int next = at + 2 + ((jpeg[at + 2] & 255) << 8 | jpeg[at + 3] & 255);
++            if ((jpeg[at + 1] & 255) == 0xda) return next;
++            at = next;
++        }
++    }
++
++    private static ParseExif.ExifData exif(boolean full) {
++        ParseExif.ExifData exif = new ParseExif.ExifData();
++        exif.PHOTOGRAPHIC_SENSITIVITY = "640";
++        exif.EXPOSURE_TIME = "0.008";
++        if (full) {
++            exif.F_NUMBER = "1.63";
++            exif.FOCAL_LENGTH = "870/100";
++            exif.IMAGE_DESCRIPTION = "text, and one \u00e9";
++            exif.FOCAL_LENGTH_35MM = "48";
++            exif.DIGITAL_ZOOM_RATIO = "208/100";
++            exif.DATETIME = "2026:12:24 09:10:11";
++            exif.COMPRESSION = "95";
++        }
++        return exif;
++    }
++
++    private long leftBehind() {
++        String[] names = new File(System.getProperty("java.io.tmpdir")).list((d, n) -> n.startsWith("exif498"));
++        return names == null ? 0 : names.length;
++    }
++
++    @Test public void theFileIsTheOneAddingItLaterGives() throws Exception {
++        long before = leftBehind();
++        byte[] jpeg = jpeg();
++        int start = picture(jpeg);
++        for (boolean full : new boolean[]{true, false})
++            for (String name : new String[]{"IMG_20261224_091011_1798072800451_Monochrom.jpg", "other.jpg"}) {
++                Path later = folder.newFolder().toPath().resolve(name), with = folder.newFolder().toPath().resolve(name);
++                Files.write(later, jpeg);
++                M9JpegFinalizeQueue.Ticket old = M9JpegFinalizeQueue.submit(later, exif(full), null);
++                old.awaitCompletion();
++                assertTrue(old.isSuccess());
++
++                M9JpegFinalizeQueue.Details[] details = new M9JpegFinalizeQueue.Details[1];
++                byte[] head = M9JpegFinalizeQueue.withExif(Arrays.copyOf(jpeg, start), with, exif(full), details);
++                ByteArrayOutputStream file = new ByteArrayOutputStream();
++                file.write(head);
++                file.write(jpeg, start, jpeg.length - start);
++                Files.write(with, file.toByteArray());
++                byte[] written = Files.readAllBytes(with);
++                assertArrayEquals(Files.readAllBytes(later), written);
++                assertEquals("640", new ExifInterface(with.toFile()).getAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY));
++
++                M9JpegFinalizeQueue.Ticket ticket = M9JpegFinalizeQueue.submit(with, exif(full), details[0], null);
++                ticket.awaitCompletion();
++                assertTrue(ticket.isSuccess());
++                assertArrayEquals("only published", written, Files.readAllBytes(with));
++                JSONObject was = new JSONObject(), now = new JSONObject();
++                old.appendDiagnostics(was);
++                ticket.appendDiagnostics(now);
++                assertTrue(now.getBoolean("jpegExifWrittenWithPhoto498"));
++                assertFalse(was.getBoolean("jpegExifWrittenWithPhoto498"));
++                int same = 0;
++                for (java.util.Iterator<String> keys = was.keys(); keys.hasNext(); ) {
++                    String key = keys.next();
++                    if (key.endsWith("Ms") || key.endsWith("498") || key.contains("Queue") || key.contains("Depth")) continue;
++                    assertEquals(key, String.valueOf(was.get(key)), String.valueOf(now.opt(key)));
++                    same++;
++                }
++                assertTrue("compared " + same, same >= 6);
++            }
++        assertEquals("no small files left", before, leftBehind());
++    }
++
++    @Test public void aStartItCannotReadIsRefused() throws Exception {
++        long before = leftBehind();
++        byte[] jpeg = jpeg();
++        Path path = folder.getRoot().toPath().resolve("photo.jpg");
++        for (byte[] bad : new byte[][]{new byte[0], new byte[40], Arrays.copyOf(jpeg, 30)}) {
++            M9JpegFinalizeQueue.Details[] details = new M9JpegFinalizeQueue.Details[1];
++            assertThrows(IOException.class, () -> M9JpegFinalizeQueue.withExif(bad, path, exif(true), details));
++            assertNull(details[0]);
++        }
++        assertEquals(before, leftBehind());
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/monochrom/render/MonoSave498.java b/app/src/test/java/com/particlesdevs/photoncamera/monochrom/render/MonoSave498.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8cd14ce6864f41bc9de7528cb52c89e8bd787345
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/monochrom/render/MonoSave498.java
+@@ -0,0 +1,164 @@
++package com.particlesdevs.photoncamera.monochrom.render;
++
++import static org.junit.Assert.*;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.Mockito.*;
++
++import android.graphics.Bitmap;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureRequest;
++import android.hardware.camera2.CaptureResult;
++import android.util.SizeF;
++import androidx.exifinterface.media.ExifInterface;
++import com.particlesdevs.photoncamera.api.ParseExif;
++import com.particlesdevs.photoncamera.api.Settings;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.capture.CaptureController;
++import com.particlesdevs.photoncamera.control.Gravity;
++import com.particlesdevs.photoncamera.pro.SensorSpecifics;
++import com.particlesdevs.photoncamera.pro.Specific;
++import com.particlesdevs.photoncamera.pro.SupportedDevice;
++import com.particlesdevs.photoncamera.processing.GreyPhoto498;
++import com.particlesdevs.photoncamera.processing.ImageFrame;
++import com.particlesdevs.photoncamera.processing.ProcessingEventsListener;
++import com.particlesdevs.photoncamera.processing.StripJpeg487;
++import com.particlesdevs.photoncamera.settings.PreferenceKeys;
++import com.particlesdevs.photoncamera.util.FileManager;
++import java.io.File;
++import java.io.OutputStream;
++import java.lang.reflect.Field;
++import java.nio.ByteBuffer;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.List;
++import java.util.concurrent.CopyOnWriteArrayList;
++import org.json.JSONObject;
++
++/**
++ * Monochrom photos through the whole save queue, in each of the three save modes, for the golden render
++ * check, which has the app's native code. RAW only used to fail, and to lose the photo (DNGONLY498).
++ */
++public final class MonoSave498 {
++    private MonoSave498() { }
++
++    private static void set(Object owner, String field, Object value) throws Exception {
++        for (Class<?> c = owner.getClass(); c != null; c = c.getSuperclass()) {
++            for (Field f : c.getDeclaredFields()) if (f.getName().equals(field)) {
++                f.setAccessible(true);
++                f.set(owner, value);
++                return;
++            }
++        }
++        throw new AssertionError(field);
++    }
++
++    private static com.particlesdevs.photoncamera.settings.SettingsManager manager() throws Exception {
++        Field keys = PreferenceKeys.class.getDeclaredField("preferenceKeys"), manager = PreferenceKeys.class.getDeclaredField("settingsManager");
++        keys.setAccessible(true);
++        manager.setAccessible(true);
++        return (com.particlesdevs.photoncamera.settings.SettingsManager) manager.get(keys.get(null));
++    }
++
++    /** {@code app} is the mocked PhotonCamera; {@code photo} what the renderer makes of {@code raw}. */
++    public static String check(PhotonCamera app, Bitmap photo, ByteBuffer raw, int width, int height,
++            CameraCharacteristics chars, CaptureResult result) throws Exception {
++        File root = Files.createTempDirectory("monosave498").toFile(), camera = new File(root, "Camera"), files = new File(root, "files");
++        assertTrue(camera.mkdirs() && files.mkdirs());
++        when(app.getApplicationContext()).thenReturn(app);
++        when(app.getFilesDir()).thenReturn(files);
++        when(app.getCacheDir()).thenReturn(files);
++        Settings settings = mock(Settings.class);
++        settings.mCameraID = "0";
++        settings.cfaPattern = -1;
++        set(app, "mSettings", settings);
++        set(app, "mGravity", mock(Gravity.class));
++        set(app, "mCaptureController", mock(CaptureController.class));
++        SupportedDevice device = mock(SupportedDevice.class);
++        device.specific = new Specific(null);
++        device.sensorSpecifics = new SensorSpecifics();
++        set(app, "mSupportedDevice", device);
++        set(app, "mSettingsManager", manager());
++        when(chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)).thenReturn(new SizeF(13.1f, 9.8f));
++
++        File was = FileManager.sDCIM_CAMERA;
++        Object encoder = GreyPhoto498.testEncoder(null);
++        StringBuilder done = new StringBuilder();
++        try {
++            FileManager.sDCIM_CAMERA = camera;
++            for (int mode = 0; mode < 3; mode++) {
++                manager().getDefaultPreferences().edit().putString("pref_save_raw_key", "" + mode).commit();
++                manager().set(com.particlesdevs.photoncamera.settings.SettingsManager.SCOPE_GLOBAL, "pref_m9_save_diagnostic_files", true);
++                done.append(save(mode, camera, photo, raw, width, height, chars, result));
++            }
++        } finally {
++            FileManager.sDCIM_CAMERA = was;
++            GreyPhoto498.testEncoder(encoder);
++        }
++        return done.toString();
++    }
++
++    private static String save(int mode, File camera, Bitmap photo, ByteBuffer raw, int width, int height,
++            CameraCharacteristics chars, CaptureResult result) throws Exception {
++        String stem = "IMG_20261224_09101" + mode + "_179807280045" + mode + "_Monochrom";
++        Path dng = camera.toPath().resolve(stem + ".dng"), jpeg = camera.toPath().resolve(stem + ".jpg");
++        raw.rewind();
++        ImageFrame frame = new ImageFrame(raw);
++        frame.width = width;
++        frame.height = height;
++        List<String> saved = new CopyOnWriteArrayList<>(), errors = new CopyOnWriteArrayList<>();
++        ProcessingEventsListener events = mock(ProcessingEventsListener.class);
++        doAnswer(call -> saved.add(call.getArgument(0) + " " + ((Path) call.getArgument(1)).getFileName()))
++                .when(events).notifyImageSavedStatus(anyBoolean(), any());
++        doAnswer(call -> errors.add(String.valueOf((Object) call.getArgument(0)))).when(events).onProcessingError(any());
++        assertTrue(MonoSaveQueue.enqueue(dng, frame, chars, result, mock(CaptureRequest.class), 0, 0, 0, events));
++        long deadline = System.nanoTime() + 30_000_000_000L;
++        boolean wantJpeg = mode != 2, wantDng = mode != 0;
++        while (System.nanoTime() < deadline && errors.isEmpty()
++                && !(MonoSaveQueue.inFlightCount() == 0 && (!wantJpeg || !saved.isEmpty()) && (!wantDng || Files.exists(dng)))) Thread.sleep(20);
++        assertEquals("mode " + mode, List.of(), errors);
++        assertEquals("mode " + mode + " JPEG", wantJpeg, Files.exists(jpeg));
++        assertEquals("mode " + mode + " DNG", wantDng, Files.exists(dng));
++        if (wantDng) assertTrue("the whole DNG", Files.size(dng) > 2L * width * height);
++        if (wantJpeg) {
++            assertEquals(List.of("true " + jpeg.getFileName()), saved);
++            // The same picture saved the way it was until now: its metadata added to the finished file.
++            Path later = Files.createDirectory(camera.toPath().resolve("later" + mode)).resolve(jpeg.getFileName());
++            try (OutputStream out = Files.newOutputStream(later)) { assertTrue(StripJpeg487.write(photo, 95, out).strips); }
++            ExifInterface exif = new ExifInterface(jpeg.toFile());
++            assertEquals("M9Cam", exif.getAttribute(ExifInterface.TAG_SOFTWARE));
++            ParseExif.ExifData data = ParseExif.parse(result, null);
++            data.DATETIME = exif.getAttribute(ExifInterface.TAG_DATETIME);
++            M9JpegFinalizeQueue.Ticket ticket = M9JpegFinalizeQueue.submit(later, data, null);
++            ticket.awaitCompletion();
++            assertTrue(ticket.isSuccess());
++            assertArrayEquals("mode " + mode + ": the file", Files.readAllBytes(later), Files.readAllBytes(jpeg));
++        }
++        // How it was done, from the photo's own record.
++        JSONObject all = record(new File(camera.getParentFile(), "files/m9diag_spool"), stem), render = all.getJSONObject("rendererDiagnostics");
++        assertTrue(render.getJSONObject("directRenderedLuma").getBoolean("valid"));
++        assertEquals("HOLD", render.getJSONObject("edgePlacementBestFit2A").getString("selector"));
++        assertTrue(render.getJSONObject("renderMeterDiagnostic").has("directRenderedLuma"));
++        assertEquals(wantJpeg, render.getJSONObject("directRenderedLuma").getJSONObject("edgePlacementGate1A").has("measuredWithJpeg498"));
++        if (wantJpeg) {
++            JSONObject encoder = render.getJSONObject("jpegEncoder487");
++            assertEquals("every strip straight from the picture", encoder.getInt("strips"), encoder.getInt("greyStrips"));
++            assertTrue("its metadata in the file from the start", all.getBoolean("jpegExifWrittenWithPhoto498"));
++        }
++        if (wantDng) assertEquals("primary_JPEG_appearance_preview_only", render.getJSONObject("monoDngExport").getString("thumbnailStatus"));
++        assertTrue(all.getBoolean("jpegSaved") && all.getBoolean("linearDngPublished"));
++        return " mode " + mode + ": " + (wantJpeg ? Files.size(jpeg) + " byte JPEG " : "") + (wantDng ? Files.size(dng) + " byte DNG" : "") + ";";
++    }
++
++    /** Kept in the app's own storage while the app is not on screen, as in this test. */
++    private static JSONObject record(File spool, String stem) throws Exception {
++        for (long deadline = System.nanoTime() + 20_000_000_000L; ; Thread.sleep(20)) {
++            File[] files = spool.listFiles((d, name) -> name.contains(stem + "_MONO_PRIMARY") && name.endsWith(".stage"));
++            try {
++                if (files != null && files.length == 1) return new JSONObject(new String(Files.readAllBytes(files[0].toPath()), StandardCharsets.UTF_8));
++            } catch (org.json.JSONException stillWriting) { // Again.
++            }
++            assertTrue("no record of " + stem, System.nanoTime() < deadline);
++        }
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/processing/GreyPhoto498.java b/app/src/test/java/com/particlesdevs/photoncamera/processing/GreyPhoto498.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e9c6f7774af2f085732f46ebbda6c2207d0ff174
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/processing/GreyPhoto498.java
+@@ -0,0 +1,65 @@
++package com.particlesdevs.photoncamera.processing;
++
++import static org.junit.Assert.*;
++
++import android.graphics.Bitmap;
++import java.io.ByteArrayOutputStream;
++
++/**
++ * JPEGGREY498, for the golden render check, which has the app's native code: a finished Monochrom photo is
++ * compressed straight from its Bitmap to the bytes the usual route gives, and measured as the scan does.
++ */
++public final class GreyPhoto498 {
++    private GreyPhoto498() { }
++
++    /** The usual encoder is the test one from here on; null puts back what was there. */
++    public static Object testEncoder(Object back) {
++        Object was = StripJpeg487.usual;
++        StripJpeg487.usual = back != null ? (StripJpeg487.Encoders) back : (width, quality) -> new SharedTableJpeg487(quality);
++        return was;
++    }
++
++    public static String check(Bitmap photo) throws Exception {
++        ByteArrayOutputStream usual = new ByteArrayOutputStream(), grey = new ByteArrayOutputStream();
++        StripJpeg487.Encoders encoders = (width, quality) -> new SharedTableJpeg487(quality);
++        assertTrue(StripJpeg487.write(photo, 95, usual, encoders).strips);
++        StripJpeg487.Report report = StripJpeg487.writeGrey(photo, 95, () -> grey, null, encoders, GreyStrips498::openOrNull);
++        assertNull(report.fallback, report.fallback);
++        assertEquals("every strip by the app's code", report.stripCount, report.greyStrips);
++        assertArrayEquals("the file", usual.toByteArray(), grey.toByteArray());
++
++        org.json.JSONObject scanned = measurement(photo, null), taken = measurement(photo, report.measured);
++        assertTrue("taken from the JPEG", ((org.json.JSONObject) taken.get("edgePlacementGate1A")).getBoolean("measuredWithJpeg498"));
++        assertEquals("the measurement", plain(scanned), plain(taken));
++
++        // One pixel that is not grey: only its strip goes the usual way.
++        int x = photo.getWidth() / 3, y = photo.getHeight() / 2, was = photo.getPixel(x, y);
++        photo.setPixel(x, y, was ^ 1);
++        usual.reset();
++        grey.reset();
++        StripJpeg487.write(photo, 95, usual, encoders);
++        StripJpeg487.Report toned = StripJpeg487.writeGrey(photo, 95, () -> grey, null, encoders, GreyStrips498::openOrNull);
++        photo.setPixel(x, y, was);
++        assertEquals(toned.stripCount - 1, toned.greyStrips);
++        assertNull(toned.measured);
++        assertArrayEquals("the file with one coloured pixel", usual.toByteArray(), grey.toByteArray());
++        return report.stripCount + " strips, " + report.bytes + " bytes";
++    }
++
++    /** The photo's record of its brightness: read from the picture, or from what was measured of it. */
++    private static org.json.JSONObject measurement(Bitmap photo, long[] measured) throws Exception {
++        java.lang.reflect.Method measure = Class.forName("com.particlesdevs.photoncamera.monochrom.render.M9RenderedLumaDiagnostic")
++                .getDeclaredMethod("measure", Bitmap.class, long[].class);
++        measure.setAccessible(true);
++        org.json.JSONObject record = (org.json.JSONObject) measure.invoke(null, photo, measured);
++        assertTrue(record.toString(), record.getJSONObject("edgePlacementGate1A").getBoolean("valid"));
++        return record;
++    }
++
++    /** All of it but how long it took and how it was taken. */
++    private static String plain(org.json.JSONObject record) throws Exception {
++        String text = record.toString();
++        assertTrue(text.length() > 500);
++        return text.replaceAll(",?\"[A-Za-z0-9]*(elapsed|Elapsed)[A-Za-z0-9]*\":[-0-9.E]+", "").replace(",\"measuredWithJpeg498\":true", "");
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/processing/GreyStrips498Test.java b/app/src/test/java/com/particlesdevs/photoncamera/processing/GreyStrips498Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f6b4375efc28bbc25142f83d68a68fd89af980ee
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/processing/GreyStrips498Test.java
+@@ -0,0 +1,250 @@
++package com.particlesdevs.photoncamera.processing;
++
++import static org.junit.Assert.*;
++
++import android.app.Application;
++import android.graphics.Bitmap;
++import java.io.ByteArrayOutputStream;
++import java.io.FilterOutputStream;
++import java.io.IOException;
++import java.util.Arrays;
++import java.util.Random;
++import java.util.concurrent.atomic.AtomicInteger;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++import org.robolectric.annotation.GraphicsMode;
++
++/**
++ * JPEGGREY498: the grey route writes the file the usual one writes. The app's own encoder is stood in for
++ * here, by strips of the test encoder without their headers; {@link GreyPhoto498} tries the real one.
++ */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++@GraphicsMode(GraphicsMode.Mode.NATIVE)
++public class GreyStrips498Test {
++    private static final int WIDTH = 1251, HEIGHT = 877, STRIPS = 14;
++
++    private static Bitmap picture() {
++        int[] p = new int[WIDTH * HEIGHT];
++        Random random = new Random(498);
++        for (int y = 0; y < HEIGHT; y++) for (int x = 0; x < WIDTH; x++) {
++            int v = (x / 37 + y / 23) % 5 == 0 ? 250 : x * 255 / WIDTH;
++            if (x > WIDTH / 2) v = Math.max(0, Math.min(255, v + random.nextInt(60) - 30));
++            p[y * WIDTH + x] = 0xff000000 | v * 0x10101;
++        }
++        Bitmap bitmap = Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888);
++        bitmap.setPixels(p, 0, WIDTH, 0, 0, WIDTH, HEIGHT);
++        return bitmap;
++    }
++
++    /** The usual encoders and the grey ones, and what became of them. */
++    private static class Crew {
++        final AtomicInteger usual = new AtomicInteger(), usualStrips = new AtomicInteger(), open = new AtomicInteger();
++        final AtomicInteger direct = new AtomicInteger(), files = new AtomicInteger(), closed = new AtomicInteger();
++        final ByteArrayOutputStream file = new ByteArrayOutputStream();
++        byte[] tables;
++
++        final StripJpeg487.Encoders encoders = (width, quality) -> {
++            usual.incrementAndGet();
++            open.incrementAndGet();
++            SharedTableJpeg487 encoder = new SharedTableJpeg487(quality);
++            return new StripJpeg487.Encoder() {
++                @Override public byte[] encode(int[] argb, int w, int rows) { usualStrips.incrementAndGet(); return encoder.encode(argb, w, rows); }
++                @Override public void close() { open.decrementAndGet(); }
++            };
++        };
++        final StripJpeg487.Directs directs = (tables, width, height) -> {
++            this.tables = tables;
++            assertEquals(WIDTH, width);
++            assertEquals(HEIGHT, height);
++            direct.incrementAndGet();
++            open.incrementAndGet();
++            return new StripJpeg487.Direct() {
++                private int pixels;
++                @Override public byte[] encode(Bitmap bitmap, int top, int rows) {
++                    byte[] made = grey(bitmap, top, rows);
++                    if (made != null) pixels += width * rows;
++                    return made;
++                }
++                @Override public void measured(long[] into) { into[GreyStrips498.GRID] += pixels; }
++                @Override public void close() { open.decrementAndGet(); }
++            };
++        };
++        final StripJpeg487.Output output = () -> {
++            files.incrementAndGet();
++            return new FilterOutputStream(file) {
++                @Override public void write(byte[] b, int off, int len) { file.write(b, off, len); }
++                @Override public void close() { closed.incrementAndGet(); }
++            };
++        };
++
++        byte[] grey(Bitmap bitmap, int top, int rows) {
++            int[] pixels = new int[WIDTH * rows];
++            bitmap.getPixels(pixels, 0, WIDTH, 0, top, WIDTH, rows);
++            byte[] strip = new SharedTableJpeg487(95).encode(pixels, WIDTH, rows);
++            try {
++                StripJpeg487.Header header = StripJpeg487.Header.read(strip);
++                byte[] bare = Arrays.copyOfRange(strip, header.start, header.end + 2);
++                bare[bare.length - 1] = bare[bare.length - 2] = 0; // two spare bytes, whatever is in them
++                return bare;
++            } catch (IOException bad) { throw new AssertionError(bad); }
++        }
++
++        StripJpeg487.Report write(StripJpeg487.Head head) throws IOException {
++            StripJpeg487.Report report = StripJpeg487.writeGrey(picture(), 95, output, head, encoders, directs);
++            assertEquals("everything is closed", 0, open.get());
++            assertEquals("one file", 1, files.get());
++            assertEquals("closed once", 1, closed.get());
++            return report;
++        }
++    }
++
++    private static byte[] usual() throws IOException {
++        ByteArrayOutputStream out = new ByteArrayOutputStream();
++        assertTrue(StripJpeg487.write(picture(), 95, out, (w, q) -> new SharedTableJpeg487(q)).strips);
++        return out.toByteArray();
++    }
++
++    @Test public void theFileIsTheUsualOne() throws Exception {
++        Crew crew = new Crew();
++        StripJpeg487.Report report = crew.write(null);
++        assertNull(report.fallback);
++        assertArrayEquals(usual(), crew.file.toByteArray());
++        assertEquals(STRIPS, report.greyStrips);
++        assertEquals("only for the tables", 1, crew.usualStrips.get());
++        assertEquals(report.workers, crew.direct.get());
++        assertEquals("every worker's pixels", (long) WIDTH * HEIGHT, report.measured[GreyStrips498.GRID]);
++        assertEquals(crew.file.size(), report.bytes);
++        assertFalse(report.head);
++        assertEquals("strips", report.json().getString("encoder"));
++        assertEquals(STRIPS, report.json().getInt("greyStrips"));
++        assertTrue(report.json().getBoolean("measured"));
++        // The brightness table and then the codes, as the file has them.
++        StripJpeg487.Header header = StripJpeg487.Header.read(new SharedTableJpeg487(95).encode(new int[256], 16, 16));
++        assertArrayEquals(header.quantisation[0], Arrays.copyOf(crew.tables, 64));
++        assertArrayEquals(header.huffman.toByteArray(), Arrays.copyOfRange(crew.tables, 64, crew.tables.length));
++    }
++
++    @Test public void stripsItDeclinesAreCompressedTheUsualWay() throws Exception {
++        Crew crew = new Crew() {
++            @Override byte[] grey(Bitmap bitmap, int top, int rows) { return top / 64 % 3 == 1 ? null : super.grey(bitmap, top, rows); }
++        };
++        StripJpeg487.Report report = crew.write(null);
++        assertArrayEquals(usual(), crew.file.toByteArray());
++        assertEquals(STRIPS - 5, report.greyStrips);
++        assertNull("a measurement of some of the picture is none", report.measured);
++    }
++
++    @Test public void withoutTheAppsEncoderTheFileIsTheSame() throws Exception {
++        Crew crew = new Crew();
++        StripJpeg487.Report report = StripJpeg487.writeGrey(picture(), 95, crew.output, null, crew.encoders, (t, w, h) -> null);
++        assertArrayEquals(usual(), crew.file.toByteArray());
++        assertTrue(report.strips);
++        assertEquals(0, report.greyStrips);
++        assertNull(report.measured);
++        assertFalse(report.json().has("greyStrips"));
++        assertEquals(0, crew.open.get());
++        assertNull("no library in this test", GreyStrips498.openOrNull(new byte[64], 10, 10));
++    }
++
++    @Test public void aFailureLeavesAndroidsFile() throws Exception {
++        Crew crew = new Crew() {
++            @Override byte[] grey(Bitmap bitmap, int top, int rows) {
++                if (top == 320) throw new OutOfMemoryError("test");
++                return super.grey(bitmap, top, rows);
++            }
++        };
++        StripJpeg487.Report report = crew.write(head -> new byte[]{1, 2, 3});
++        ByteArrayOutputStream android = new ByteArrayOutputStream();
++        assertTrue(picture().compress(Bitmap.CompressFormat.JPEG, 95, android));
++        assertArrayEquals(android.toByteArray(), crew.file.toByteArray());
++        assertFalse(report.strips);
++        assertTrue(report.fallback, report.fallback.contains("test"));
++        assertFalse("its start was not changed", report.head);
++        assertNull(report.measured);
++    }
++
++    @Test public void theStartOfTheFileCanBeChanged() throws Exception {
++        byte[] usual = usual();
++        byte[][] given = new byte[1][];
++        Crew crew = new Crew();
++        StripJpeg487.Report report = crew.write(head -> {
++            given[0] = head;
++            byte[] more = Arrays.copyOf(head, head.length + 3);
++            more[head.length + 2] = 7;
++            return more;
++        });
++        assertTrue(report.head);
++        assertNull(report.headError);
++        int length = given[0].length;
++        assertArrayEquals("all before the compressed picture", Arrays.copyOf(usual, length), given[0]);
++        byte[] file = crew.file.toByteArray();
++        assertEquals(usual.length + 3, file.length);
++        assertEquals(7, file[length + 2]);
++        assertArrayEquals(Arrays.copyOfRange(usual, length, usual.length), Arrays.copyOfRange(file, length + 3, file.length));
++    }
++
++    @Test public void aStartThatCannotBeChangedIsLeft() throws Exception {
++        for (Throwable problem : new Throwable[]{new IOException("no room"), new IllegalStateException("odd"), new OutOfMemoryError("small")}) {
++            Crew crew = new Crew();
++            StripJpeg487.Report report = crew.write(head -> {
++                if (problem instanceof IOException) throw (IOException) problem;
++                if (problem instanceof Error) throw (Error) problem;
++                throw (RuntimeException) problem;
++            });
++            assertArrayEquals(usual(), crew.file.toByteArray());
++            assertFalse(report.head);
++            assertEquals(problem.toString(), report.headError);
++            assertNotNull(report.measured);
++        }
++    }
++
++    @Test public void aFileThatCannotBeOpenedOrFilledIsReported() {
++        for (boolean opens : new boolean[]{false, true}) {
++            Crew crew = new Crew();
++            AtomicInteger closed = new AtomicInteger(), tries = new AtomicInteger();
++            StripJpeg487.Output output = () -> {
++                tries.incrementAndGet();
++                if (!opens) throw new IOException("disk full");
++                return new java.io.OutputStream() {
++                    @Override public void write(int b) throws IOException { throw new IOException("disk full"); }
++                    @Override public void close() { closed.incrementAndGet(); }
++                };
++            };
++            IOException failure = assertThrows(IOException.class,
++                    () -> StripJpeg487.writeGrey(picture(), 95, output, null, crew.encoders, crew.directs));
++            assertEquals("disk full", failure.getMessage());
++            assertEquals(1, tries.get());
++            assertEquals(opens ? 1 : 0, closed.get());
++            assertEquals(0, crew.open.get());
++        }
++    }
++
++    @Test public void anUnsuitablePictureGoesToAndroidsEncoder() throws Exception {
++        Bitmap small = Bitmap.createBitmap(200, 100, Bitmap.Config.ARGB_8888);
++        small.eraseColor(0xff777777);
++        Crew crew = new Crew();
++        StripJpeg487.Report report = StripJpeg487.writeGrey(small, 95, crew.output, head -> new byte[0], crew.encoders, crew.directs);
++        ByteArrayOutputStream android = new ByteArrayOutputStream();
++        assertTrue(small.compress(Bitmap.CompressFormat.JPEG, 95, android));
++        assertArrayEquals(android.toByteArray(), crew.file.toByteArray());
++        assertFalse(report.head);
++        assertEquals(1, crew.closed.get());
++        assertEquals(0, crew.direct.get());
++    }
++
++    @Test public void onlyTheUsualArrangementOfTablesIsOffered() throws Exception {
++        byte[] jpeg = new SharedTableJpeg487(95).encode(new int[256], 16, 16);
++        assertNotNull(StripJpeg487.Header.read(jpeg).greyTables());
++        StripJpeg487.Header sampling = StripJpeg487.Header.read(jpeg), scan = StripJpeg487.Header.read(jpeg), quality = StripJpeg487.Header.read(jpeg);
++        sampling.frame[11] = 0x11;
++        scan.scan[7] = 0;
++        scan.scan[6] = 0x11;
++        quality.quantisation[0] = null;
++        assertNull(sampling.greyTables());
++        assertNull(scan.greyTables());
++        assertNull(quality.greyTables());
++    }
++}

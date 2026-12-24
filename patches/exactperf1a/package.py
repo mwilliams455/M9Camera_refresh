@@ -675,10 +675,15 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # M9ONEPASS497: sharpening, colour preparation and colour of an M9 photo in one pass.
         for marker in (b'm9/render/M9SharpnessStage$Plan;', b'M9ONEPASS497', b'onePass497', b'renderWholeNative'):
             assert marker in dex, marker
+    if version_number(version) >= 498:
+        # JPEGGREY498: a grey photo is compressed straight from its Bitmap, with its metadata in the file.
+        for marker in (b'processing/GreyStrips498;', b'JPEGGREY498', b'greyStrips', b'jpegExifWrittenWithPhoto498',
+                       b'measuredWithJpeg498', b'afterJpegElapsedMs498'):
+            assert marker in dex, marker
     if version in ('4.85-m10r-white-balance', '4.86-faster-fullres', '4.87-quick-preview', '4.88-switch-while-saving',
                    '4.89-faster-m9-colour', '4.90-faster-m10r', '4.91-faster-monochrom', '4.92-faster-m9',
                    '4.93-raw-look-fix', '4.94-quicker-shutter', '4.95-quicker-raw-save',
-                   '4.96-m10r-one-pass', '4.97-m9-one-pass'):
+                   '4.96-m10r-one-pass', '4.97-m9-one-pass', '4.98-monochrom-jpeg'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',
@@ -1034,6 +1039,10 @@ with zipfile.ZipFile(final) as signed:
                   'libmonocolor.so': 'Java_com_particlesdevs_photoncamera_monochrom_render_M9NativeColorCore_renderMonochromeRuns491',
                   }[Path(name).name]
         assert marker in symbols, (name, marker)
+        if version_number(version) >= 498 and Path(name).name == 'libmonocolor.so':
+            # JPEGGREY498: the JPEG encoder for grey pictures, in both ABIs.
+            for entry in ('open', 'encode', 'measured', 'close'):
+                assert f'Java_com_particlesdevs_photoncamera_processing_GreyStrips498_{entry}' in symbols, (name, entry)
         if amaze350 and Path(name).name == 'libm9color.so':
             # The phone's arm64 library carries the vector AMaZE; 32-bit ARM keeps the scalar path.
             assert 'm9_amaze_simd_path' in symbols, name

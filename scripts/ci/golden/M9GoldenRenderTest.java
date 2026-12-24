@@ -192,6 +192,7 @@ public class M9GoldenRenderTest {
             assertPlausible(c.name, bitmap);
             sizes.put(c.name, bitmap.getWidth() + "x" + bitmap.getHeight());
             if (c.scene.equals("patches") && c.rotation == 0 && c.zoom == 1.0) patchMeans.put(c.name, patchMeans(bitmap));
+            if (c.renderer.equals(MONO)) greyJpeg498(c, bitmap);
             bitmap.recycle();
             System.out.println(REVISION + " " + c.name + " " + sizes.get(c.name) + " " + actual.get(c.name)
                     + " (" + c.width + "x" + c.height + " RAW, " + renderMs + " ms)");
@@ -424,6 +425,27 @@ public class M9GoldenRenderTest {
         } catch (ClassNotFoundException before492) {
             return false;
         }
+    }
+
+    /**
+     * 4.98 and later: the native code compresses a finished Monochrom photo to the usual JPEG's bytes, and
+     * the save queue writes the right files in each save mode (patches/monojpeg498).
+     */
+    private static void greyJpeg498(Case c, Bitmap bitmap) throws Exception {
+        Class<?> check, save;
+        try {
+            Class.forName("com.particlesdevs.photoncamera.processing.GreyStrips498");
+        } catch (ClassNotFoundException before498) {
+            return;
+        }
+        check = Class.forName("com.particlesdevs.photoncamera.processing.GreyPhoto498");
+        System.out.println(REVISION + " " + c.name + " JPEG straight from the picture: "
+                + check.getMethod("check", Bitmap.class).invoke(null, bitmap));
+        if (!c.name.equals("monochrom/midtones")) return;
+        save = Class.forName("com.particlesdevs.photoncamera.monochrom.render.MonoSave498");
+        System.out.println(REVISION + " " + c.name + " saved:" + method(save, "check", 7).invoke(null,
+                PhotonCamera.getAppContext(), bitmap, scene(c.scene, -1, c.width, c.height), c.width, c.height,
+                characteristics(c.width, c.height), captureResult()));
     }
 
     /** 4.97 and later: one native pass sharpens, prepares and colours the M9 photo (patches/m9onepass497). */

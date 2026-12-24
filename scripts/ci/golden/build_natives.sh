@@ -3,7 +3,7 @@
 # golden-render harness (M9GoldenRenderTest). Same sources and photographic compiler flags as the
 # app (-O3 -ffp-contract=off -fno-fast-math), x86-64 baseline only, so results do not depend on
 # the CPU (-march=x86-64: the GCC of GitHub's Ubuntu 26.04 image targets x86-64-v3 by default).
-# The Android bitmap API is provided by bitmap_host.cpp. GPUNOISE476: phase_noise_gpu.cpp is built
+# The Android bitmap API is provided by bitmap_host.cpp, RAW memory by allocator_host.cpp. GPUNOISE476: phase_noise_gpu.cpp is built
 # without its EGL path here, so the golden render always uses the processor filter.
 #   build_natives.sh SOURCE_TREE OPENCV_JAVA_SO OUT_DIR
 set -euo pipefail
@@ -22,6 +22,7 @@ g++ "${flags[@]}" -fopenmp -I"$cpp/colourtrial1c/upstream/include" -shared -o "$
     "$out/bitmap_host.o" -lpthread
 g++ "${flags[@]}" -shared -o "$out/libmonocolor.so" "$cpp/monochrom/monocolor_jni.cpp" "$out/bitmap_host.o" -lpthread
 g++ "${flags[@]}" -I"$cpp" -shared -o "$out/libm9sharpness.so" "$cpp/m9_sharpness.cpp" "$out/bitmap_host.o" -lpthread
+g++ "${flags[@]}" -shared -o "$out/liballocator.so" "$here/allocator_host.cpp"
 cp "$opencv" "$out/libopencv_java4.so"
 rm -f "$out/bitmap_host.o"
 ls -la "$out"
