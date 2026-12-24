@@ -179,6 +179,7 @@ public class M9GoldenRenderTest {
         System.out.println(REVISION + " java " + System.getProperty("java.version") + " " + System.getProperty("java.vendor")
                 + ", OpenCV " + org.opencv.core.Core.VERSION + ", " + Runtime.getRuntime().availableProcessors() + " CPUs");
 
+        ahead500();
         Map<String, String> actual = new TreeMap<>();
         Map<String, String> sizes = new TreeMap<>();
         Map<String, double[][]> patchMeans = new TreeMap<>();
@@ -392,6 +393,16 @@ public class M9GoldenRenderTest {
                     assertEquals(c.name + " " + step, "native", steps.getString(step));
                 }
             }
+            // M9PROCESSORUSE500: every step of the photo is in the record.
+            if (ahead500 != null) {
+                Field notes = core.getClass().getDeclaredField("diagnostics");
+                notes.setAccessible(true);
+                org.json.JSONArray use = ((JSONObject) notes.get(core)).getJSONObject("processorUse500").getJSONArray("steps");
+                StringBuilder names = new StringBuilder();
+                for (int i = 0; i < use.length(); i++) names.append(use.getJSONObject(i).getString("step")).append(' ');
+                assertEquals(c.name, "raw_scale_and_shading noise_filter_and_demosaic noise_step scale_back_and_meter colour ",
+                        names.toString());
+            }
             // M9ONEPASS497: likewise the three steps that its single pass replaces.
             if (onePass497()) {
                 Field notes = core.getClass().getDeclaredField("diagnostics");
@@ -415,6 +426,29 @@ public class M9GoldenRenderTest {
         Field f = core.getClass().getDeclaredField("bitmap");
         f.setAccessible(true);
         return (Bitmap) f.get(core);
+    }
+
+    private static String ahead500;
+
+    /** 5.00 and later: the meter's comparison with OpenCV runs before the photo needs it, on a thread of its own. */
+    private static void ahead500() throws Exception {
+        Method start;
+        try {
+            Class.forName("com.particlesdevs.photoncamera.m9.render.M9ProcessorUse500");
+            start = method(Class.forName("com.particlesdevs.photoncamera.m9.render.M9Steps492"), "checkAhead", 0);
+        } catch (ClassNotFoundException before500) {
+            return;
+        }
+        long started = System.nanoTime();
+        start.invoke(null);
+        long returned = System.nanoTime();
+        Field answer = Class.forName("com.particlesdevs.photoncamera.m9.render.M9Steps492").getDeclaredField("shrinkMatches");
+        answer.setAccessible(true);
+        while (answer.get(null) == null && System.nanoTime() - started < 60_000_000_000L) Thread.sleep(1);
+        assertEquals("the comparison ahead of the photo gave no answer", Boolean.TRUE, answer.get(null));
+        ahead500 = "started in " + (returned - started) / 1000 / 1000.0 + " ms, answered after "
+                + (System.nanoTime() - started) / 1_000_000L + " ms";
+        System.out.println(REVISION + " meter comparison ahead of the photo: " + ahead500);
     }
 
     /** 4.92 and later: lens shading, the scale restore and the meter's reduction are native (patches/m9overlap492). */

@@ -498,6 +498,9 @@ if __name__ == "__main__":
     # RAWSAVE499 and JPEGDETAILS499: RAWs written around their samples, and M10-R JPEGs with their details.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/processing/DngAround499Test.java").is_file():
         SUITES.update(DngAround499Test=5, M10RDngLookTest=8, StripJpeg487Test=10, M9DngProfileStagingTest=4)
+    # M9WRITEONCE500 and M9AHEAD500: M9 JPEGs written once, and what is done while the cores are free.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9Ahead500Test.java").is_file():
+        SUITES.update(M9WriteOnce500Test=8, M9Ahead500Test=7)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
