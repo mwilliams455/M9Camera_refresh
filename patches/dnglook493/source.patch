@@ -1,0 +1,300 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index b0b28b974c48ad75cd5991e07b13d1f39a712ba3..036fdd20387d753856a7add5e67be0c634924013 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27505
++        versionCode 27506
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.92-faster-m9'
++        versionName '4.93-raw-look-fix'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.92_FasterM9-${variant.name}.apk"
++            outputFileName = "M9Cam_4.93_RawLookFix-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfileExport.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfileExport.java
+index 6b0fe9009c802914117a7f54782d7408d40fa2a2..71528e70c948948708fdc2afe3ca9f1591d82b80 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfileExport.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfileExport.java
+@@ -59,6 +59,7 @@ public final class M9DngProfileExport {
+             report.put("leicaContrastIndex",contrastLevel);report.put("leicaContrastLevel",M9Contrast.name(contrastLevel));
+             report.put("status","embedded");report.put("profileName",result.name);report.put("profileDigest",result.digest);
+             report.put("generationElapsedMs",profile.elapsedMs);report.put("addedBytes",result.addedBytes);
++            report.put("exposureRevision","DNGLOOK493");report.put("openingPushEv",result.pushEv);
+             report.put("lookRevision","PROFILEPAR393");report.put("lookWorkers",M9DngProfile.LOOK_WORKERS);
+             report.put("renderGain",profile.gain);report.put("source","capture_owned_common_scene_to_m9");
+             report.put("lightroomSelection","named_profile_digest_neutral_settings");
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfileWriter.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfileWriter.java
+index 52ff4573eaa0fc18640f78dfe5be4fe9c845a551..6c0ca4971eef047b647e9ec26384a9397690ed43 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfileWriter.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfileWriter.java
+@@ -22,12 +22,18 @@ public final class M9DngProfileWriter {
+     private static final int[] TYPE_SIZE={0,1,1,2,4,8,1,1,2,4,8,4,8,4};
+     private static final int[] PROFILE_TAGS={700,50934,50936,50940,50941,50981,50982,51108,51109,51110};
+     private static final double[] D50={.3457/.3585,1,(1-.3457-.3585)/.3585};
++    /** The most ISOPUSH390 lifts a RAW, in EV. */
++    private static final double MAX_PUSH_EV=4;
+     private M9DngProfileWriter() {}
+ 
+     public static final class Result {
+         public final String name,digest;
+         public final long addedBytes;
+-        Result(String name,String digest,long addedBytes) { this.name=name;this.digest=digest;this.addedBytes=addedBytes; }
++        /** DNGLOOK493: how far the RAW's baseline exposure opens it to match the JPEG, in EV. */
++        public final double pushEv;
++        Result(String name,String digest,long addedBytes,double pushEv) {
++            this.name=name;this.digest=digest;this.addedBytes=addedBytes;this.pushEv=pushEv;
++        }
+     }
+     public record Tables(int hues, int saturations, int values, byte[] look, byte[] tone) {
+         static Tables m9(M9DngProfile p) {
+@@ -310,11 +316,14 @@ public final class M9DngProfileWriter {
+                 for(int code:PROFILE_TAGS) if(tags.containsKey(code) && !(m10r && code==700)) throw new IOException("Existing profile/XMP must not be overwritten");
+                 for(int code:new int[]{330,50725,50726,50931,50932,50937,50938,50939,50942,51022})
+                     if(tags.containsKey(code) && !(m10r && code==330)) throw new IOException("Unsupported existing profile structure "+code);
+-                // The M9 native writer uses -0.5 EV. The M10-R native writer uses the
+-                // DNG default of zero. Cancel the file's actual baseline for the sampled look.
++                // DNGLOOK493: the M9 native writer uses -0.5 EV and the M10-R one the DNG default of
++                // zero. Both add the push of a RAW that received less sensitivity than it asked for
++                // (ISOPUSH390). The JPEG, and so the sampled look, comes after that push: the look
++                // cancels the writer's own default only, and the push opens the RAW at the JPEG's
++                // exposure.
+                 double baseline=tags.containsKey(50730)?rationals(f,tags.get(50730),1)[0]:0;
+-                if(!m10r && baseline!=-.5) throw new IOException("Unexpected camera baseline exposure");
+-                double offset=-baseline;
++                double offset=m10r?0:-M9DngExportMetadata.BASELINE_EXPOSURE_EV, push=baseline+offset;
++                if(!m10r && !(tags.containsKey(50730) && push>-1e-4 && push<MAX_PUSH_EV+1e-4)) throw new IOException("Unexpected camera baseline exposure "+baseline);
+                 String digest=fingerprint(f,tags,profile,name,offset);
+                 byte[] packet=xmp(name,digest);
+                 if (m10r && tags.containsKey(700)) packet=mergeReviewXmp(tags.get(700).read(f),packet);
+@@ -330,15 +339,7 @@ public final class M9DngProfileWriter {
+                 add(f,tags,50981,4,3,M9DngProfile.le(12).putInt(profile.hues).putInt(profile.saturations).putInt(profile.values).array());
+                 add(f,tags,50982,11,profile.look.length/4,profile.look);
+                 add(f,tags,51108,4,1,M9DngProfile.le(4).putInt(1).array());
+-                long tailBeforeOffset=f.getFilePointer();
+                 if(!m10r) add(f,tags,51109,10,1,M9DngProfile.le(8).putInt(1).putInt(2).array());
+-                else if(offset!=0) {
+-                    // Negate the exact stored rational, retaining the profile fingerprint's value.
+-                    ByteBuffer ev=wrap(tags.get(50730).read(f));
+-                    int num=Math.negateExact(ev.getInt()), den=ev.getInt();
+-                    f.seek(tailBeforeOffset);
+-                    add(f,tags,51109,10,1,M9DngProfile.le(8).putInt(num).putInt(den).array());
+-                }
+                 add(f,tags,51110,4,1,M9DngProfile.le(4).putInt(1).array());
+                 add(f,tags,700,1,packet.length,packet);
+                 align(f);long root=f.getFilePointer();
+@@ -349,7 +350,7 @@ public final class M9DngProfileWriter {
+                 TreeMap<Integer,Entry> check=readRoot(f);
+                 if(check.size()!=tags.size()||!fingerprint(f,check,profile,name,offset).equals(digest))
+                     throw new IOException("Written profile verification failed");
+-                result=new Result(name,digest,f.length()-originalLength);
++                result=new Result(name,digest,f.length()-originalLength,push);
+             }
+             return result;
+     }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/processing/DngLookPush493Test.java b/app/src/test/java/com/particlesdevs/photoncamera/processing/DngLookPush493Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9061a34cc89b3679ee9565d8018051fb8156d535
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/processing/DngLookPush493Test.java
+@@ -0,0 +1,149 @@
++package com.particlesdevs.photoncamera.processing;
++
++import static org.junit.Assert.assertArrayEquals;
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertTrue;
++import static org.junit.Assert.fail;
++
++import org.junit.Rule;
++import org.junit.Test;
++import org.junit.rules.TemporaryFolder;
++
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.nio.file.Files;
++import java.nio.file.Path;
++
++/**
++ * DNGLOOK493: a 50 MP photo that asked for more than about ISO 800 opens its RAW brighter by the
++ * sensitivity it did not receive (ISOPUSH390). An M9 RAW with such a push was refused its Leica
++ * look ("Unexpected camera baseline exposure"), and the M10-R look took the push back out again,
++ * so the RAW opened darker than its JPEG.
++ */
++public class DngLookPush493Test {
++    private static final int OFF = 0, AUTO = 1, WHITE = 1023;
++    private static final double[] BLACK = {64, 64, 64, 64};
++    /** Requested and delivered ISO: the two photos that failed, 3.90's, a third stop, and the cap. */
++    private static final int[][] SHORTFALLS = {{1600, 800}, {2500, 801}, {1000, 800}, {25600, 800}};
++
++    @Rule public TemporaryFolder folder = new TemporaryFolder();
++
++    private static RawSensitivityPush push(int[] iso) {
++        RawSensitivityPush push = RawSensitivityPush.of(AUTO, OFF, iso[0], iso[1]);
++        assertTrue(push.applied());
++        return push;
++    }
++
++    /** A rational the way a TIFF writer stores it, exact or rounded. */
++    private static int[] rational(double ev) {
++        int denominator = ev == Math.rint(ev * 2) / 2 ? 2 : 1000003;
++        return new int[] {(int) Math.round(ev * denominator), denominator};
++    }
++
++    private static ByteBuffer wrap(byte[] file) { return ByteBuffer.wrap(file).order(ByteOrder.LITTLE_ENDIAN); }
++
++    private static int entry(ByteBuffer b, int code) {
++        int ifd = b.getInt(4), count = b.getShort(ifd) & 65535;
++        for (int i = 0; i < count; i++) if ((b.getShort(ifd + 2 + 12 * i) & 65535) == code) return ifd + 2 + 12 * i;
++        return -1;
++    }
++
++    private static double exposure(ByteBuffer b, int code) {
++        int entry = entry(b, code);
++        if (entry < 0) return 0;
++        int at = b.getInt(entry + 8);
++        return (double) b.getInt(at) / b.getInt(at + 4);
++    }
++
++    /** The exposure a DNG reader applies with the embedded profile selected. */
++    private static double opening(byte[] file) {
++        return exposure(wrap(file), 50730) + exposure(wrap(file), 51109);
++    }
++
++    private static byte[] value(byte[] file, int code) {
++        ByteBuffer b = wrap(file);
++        int entry = entry(b, code), at = b.getInt(entry + 8);
++        return java.util.Arrays.copyOfRange(file, at, at + 4 * b.getInt(entry + 4));
++    }
++
++    private byte[] m9(byte[] raw) throws Exception {
++        Path staged = folder.newFile().toPath();
++        Files.write(staged, raw);
++        M9DngProfileWriter.embedInPlace(staged, M9DngProfileStagingTest.profile(), "M9 Probe Standard");
++        return Files.readAllBytes(staged);
++    }
++
++    private byte[] m10r(byte[] raw) throws Exception {
++        Path staged = folder.newFile().toPath();
++        Files.write(staged, raw);
++        new M10RDngLook("Standard test", (rgb, out) -> {
++            for (int i = 0; i < out.length; i++) {
++                int pixel = 0xff000000;
++                for (int c = 0; c < 3; c++)
++                    pixel |= (int) Math.round(255 * Math.pow((rgb[3 * i + c] & 65535) / 65535., .45)) << (16 - 8 * c);
++                out[i] = pixel;
++            }
++        }).writeTo(staged);
++        return Files.readAllBytes(staged);
++    }
++
++    /** The reader's brightness must be the renderer's, which normalises with a lower white level. */
++    private static void assertOpensLikeTheJpeg(RawSensitivityPush push, byte[] file) {
++        double opened = Math.pow(2, opening(file)) / (WHITE - BLACK[0]);
++        double rendered = 1.0 / (push.whiteLevel(WHITE, BLACK) - BLACK[0]);
++        // The pushed white level is a whole sensor code.
++        double oneCode = .5 / (push.whiteLevel(WHITE, BLACK) - BLACK[0]);
++        assertEquals("Opened against rendered brightness", 1, opened / rendered, oneCode + 1e-5);
++    }
++
++    @Test public void pushedM9RawKeepsItsLookAndOpensLikeTheJpeg() throws Exception {
++        byte[] plain = m9(M9DngProfileStagingTest.syntheticDng(24, 16, false, 5));
++        assertEquals(0, opening(plain), 0);
++        for (int[] iso : SHORTFALLS) {
++            RawSensitivityPush push = push(iso);
++            int[] stored = rational(M9DngExportMetadata.BASELINE_EXPOSURE_EV + push.baselineExposureEv());
++            byte[] raw = M9DngProfileStagingTest.syntheticDng(24, 16, false, 5, stored);
++            byte[] looked = m9(raw);
++            assertEquals(push.baselineExposureEv(), opening(looked), 1e-5);
++            assertOpensLikeTheJpeg(push, looked);
++            assertEquals(.5, exposure(wrap(looked), 51109), 0);
++            for (int i = 8; i < raw.length; i++) assertEquals("original byte " + i, raw[i], looked[i]);
++            // The look follows the push, so it is the one of a photo that needed none.
++            assertArrayEquals(value(plain, 50940), value(looked, 50940));
++            assertArrayEquals(value(plain, 50982), value(looked, 50982));
++        }
++    }
++
++    @Test public void pushedM10RRawOpensLikeTheJpeg() throws Exception {
++        byte[] plain = m10r(M9DngProfileStagingTest.syntheticDng(24, 16, false, 6, null));
++        assertEquals(0, opening(plain), 0);
++        for (int[] iso : SHORTFALLS) {
++            RawSensitivityPush push = push(iso);
++            byte[] raw = M9DngProfileStagingTest.syntheticDng(24, 16, false, 6, rational(push.baselineExposureEv()));
++            byte[] looked = m10r(raw);
++            assertEquals(push.baselineExposureEv(), opening(looked), 1e-5);
++            assertOpensLikeTheJpeg(push, looked);
++            for (int i = 8; i < raw.length; i++) assertEquals("original byte " + i, raw[i], looked[i]);
++            assertArrayEquals(value(plain, 50940), value(looked, 50940));
++            assertArrayEquals(value(plain, 50982), value(looked, 50982));
++        }
++    }
++
++    @Test public void anExposureNoM9WriterStoresIsStillRefused() throws Exception {
++        for (int[] stored : new int[][] {null, {-1, 1}, {-501, 1000}, {4, 1}}) {
++            byte[] raw = M9DngProfileStagingTest.syntheticDng(24, 16, false, 7, stored);
++            Path staged = folder.newFile().toPath();
++            Files.write(staged, raw);
++            try {
++                M9DngProfileWriter.embedInPlace(staged, M9DngProfileStagingTest.profile(), "M9 Probe Standard");
++                fail("Exposure " + java.util.Arrays.toString(stored) + " must be refused");
++            } catch (M9DngProfileWriter.StagingNotRestoredException corrupt) {
++                throw corrupt;
++            } catch (IOException expected) {
++                assertTrue(expected.getMessage().contains("baseline exposure"));
++            }
++            assertArrayEquals(raw, Files.readAllBytes(staged));
++        }
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/processing/M9DngProfileStagingTest.java b/app/src/test/java/com/particlesdevs/photoncamera/processing/M9DngProfileStagingTest.java
+index 4cf89e280a20acd39f151573cde5e82b8af63673..0070ac1d2af15024195d31944651f2e92f4807a8 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/processing/M9DngProfileStagingTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/processing/M9DngProfileStagingTest.java
+@@ -45,6 +45,11 @@ public class M9DngProfileStagingTest {
+ 
+     /** Minimal classic little-endian RAW16 CFA DNG with the tags the profile writer requires. */
+     static byte[] syntheticDng(int width, int height, boolean withExistingProfile, long seed) throws IOException {
++        return syntheticDng(width, height, withExistingProfile, seed, new int[] {-5000, 10000});
++    }
++
++    /** With the BaselineExposure rational a camera writer stored, or none. */
++    static byte[] syntheticDng(int width, int height, boolean withExistingProfile, long seed, int[] baseline) throws IOException {
+         Random random = new Random(seed);
+         byte[] pixels = new byte[width * height * 2]; random.nextBytes(pixels);
+         List<Tag> tags = new ArrayList<>();
+@@ -65,7 +70,7 @@ public class M9DngProfileStagingTest {
+         tags.add(new Tag(50708, 2, model.length, model));
+         tags.add(new Tag(50721, 10, 9, rationals(true, .8, -.2, .1, -.1, 1.1, .15, .05, .1, .7)));
+         tags.add(new Tag(50728, 5, 3, rationals(false, .5, 1, .75)));
+-        tags.add(new Tag(50730, 10, 1, rationals(true, -.5)));
++        if (baseline != null) tags.add(new Tag(50730, 10, 1, le(8).putInt(baseline[0]).putInt(baseline[1]).array()));
+         tags.add(new Tag(50778, 3, 1, shorts(21)));
+         if (withExistingProfile) tags.add(new Tag(50936, 2, 2, new byte[] {'X', 0}));
+         tags.add(new Tag(50964, 10, 9, rationals(true, .6, .3, .0642, .2, .7, .1, .02, .1, .7049)));
+@@ -106,7 +111,7 @@ public class M9DngProfileStagingTest {
+         throw new IOException("firmware curve asset not found from " + new File(".").getAbsolutePath());
+     }
+ 
+-    private static M9DngProfile profile() throws IOException {
++    static M9DngProfile profile() throws IOException {
+         double[] matrix = {.9, .08, .02, .05, .9, .05, .01, .09, .9};
+         return new M9DngProfile(matrix, 1.37, firmwareCurve(), M9Saturation.STANDARD);
+     }
