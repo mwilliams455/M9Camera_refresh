@@ -478,6 +478,10 @@ if __name__ == "__main__":
     # DNGLOOK493: the look and opening exposure of a RAW that received less sensitivity than it asked for.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/processing/DngLookPush493Test.java").is_file():
         SUITES.update(DngLookPush493Test=3)
+    # SHUTTER494: the photograph's request built during the focus wait, and its records written after it is sent.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/ShutterRequest494Test.java").is_file():
+        SUITES.update(ShutterRequest494Test=11, ShutterTiming494Test=4, CaptureAudit494Test=4,
+                      M10RShutterTimes494Test=1, MonoDngPublishing494Test=1)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

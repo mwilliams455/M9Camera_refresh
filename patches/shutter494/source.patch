@@ -1,0 +1,1784 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 036fdd20387d753856a7add5e67be0c634924013..bd5fb4bc6f336389f3a6cdc114c6ccbe780aa62c 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27506
++        versionCode 27507
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.93-raw-look-fix'
++        versionName '4.94-quicker-shutter'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.93_RawLookFix-${variant.name}.apk"
++            outputFileName = "M9Cam_4.94_QuickerShutter-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index f832f9ab6f307b432aa4d1258d56b7977d31f675..edc7abf07b4e74a5121f9f5703b17e3bdc1024f8 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -945,11 +945,13 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             // wait timeout, too bad! Begin capture anyway.
+             if (hitTimeoutLocked()) {
+                 Log.w(TAG, "Timed out waiting for pre-capture sequence to complete.");
++                focusWait494("timeLimit");
+                 mState = STATE_PICTURE_TAKEN;
+                 captureStillPicture();
+                 return;
+             }
+             if (afState == null) {
++                focusWait494("noFocusState");
+                 mState = STATE_PICTURE_TAKEN;
+                 captureStillPicture();
+             } else if (CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED == afState ||
+@@ -958,9 +960,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 Integer aeState = result.get(CaptureResult.CONTROL_AE_STATE);
+                 if (aeState == null ||
+                         aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED) {
++                    focusWait494("focusHeld");
+                     mState = STATE_PICTURE_TAKEN;
+                     captureStillPicture();
+                 } else {
++                    focusWait494("focusHeldThenExposureSequence");
+                     runPreCaptureSequence();
+                 }
+             }
+@@ -3405,6 +3409,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+             if (!M9FocusContinuity2B.canTrigger(mode, minimum)) {
+                 // Manual/fixed-focus lenses cannot acknowledge an AF lock.
++                focusWait494("noAutofocus");
+                 mState = STATE_PICTURE_TAKEN;
+                 captureStillPicture();
+                 return;
+@@ -3417,6 +3422,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 configureMonoPreview();
+             mPreviewInputRequest = mPreviewRequestBuilder.build();
+                 mCaptureSession.setRepeatingRequest(mPreviewInputRequest, mCaptureCallback, mBackgroundHandler);
++                if (attempt != null) {
++                    attempt.steps494.step("focusRequested");
++                    prepareWhileFocusing494(attempt);
++                }
+             } catch (Exception e) {
+                 if (attempt != null) failStillCapture(attempt, "Camera could not begin autofocus.");
+                 else mState = STATE_PREVIEW;
+@@ -5538,7 +5547,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         final var timing = attempt == null ? null : attempt.m10rTiming;
+         try {
+             long callBeginNs = timing == null ? 0 : SystemClock.elapsedRealtimeNanos();
++            if (attempt != null) attempt.steps494.step("requestSending");
+             session.captureBurst(requests, callback, mBackgroundHandler);
++            if (attempt != null) attempt.steps494.step("requestSent");
+             if (timing != null) timing.stillRequestSubmitted(callBeginNs);
+         } catch (CameraAccessException | RuntimeException e) {
+             if (attempt == null) throw e;
+@@ -5617,6 +5628,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             StillCaptureAttempt attempt = beginStillCapture();
+             if (attempt == null) return;
+             attempt.dispatchedElapsedNs = dispatchNs;
++            attempt.steps494.pressed(dispatchNs);
++            attempt.steps494.step("admitted", attempt.admittedElapsedNs);
++            attempt.steps494.focusAtPress(mPreviewCaptureResult);
+         }
+         if (mCameraAfModes.length > 1) lockFocus();
+         else {
+@@ -6435,6 +6449,180 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         m9LivePairPreviewAfState1P = afState;
+     }
+ 
++    private void focusWait494(String ended) {
++        StillCaptureAttempt attempt = activeStillCapture;
++        if (attempt != null) attempt.steps494.note("focusWaitEnded", ended);
++    }
++
++    /**
++     * SHUTTER494: the camera has just been asked to hold its focus, and the photograph waits for the
++     * answer or for 0.1 s. Build its request in that time; it used to be built afterwards.
++     */
++    void prepareWhileFocusing494(StillCaptureAttempt attempt) {
++        if (isDualSession) return;
++        try {
++            SensorConfigInjector.applyToSensor(getTunablePhysicalId(), this);
++            if (isZslMode()) return;
++            attempt.prepared494 = buildStill494(com.particlesdevs.photoncamera.renderprofile.RenderProfile.isMonochrom()
++                    ? null : M9WhiteBalance.captured(com.particlesdevs.photoncamera.renderprofile.ProfileCapture.freeze(
++                            m10Drive, attempt.whiteBalanceAtPress)));
++            attempt.steps494.step("requestPrepared");
++        } catch (CameraAccessException | RuntimeException e) {
++            // The shutter builds the request itself, as it always did, and reports any real failure.
++            attempt.prepared494 = null;
++            Log.w(TAG, "SHUTTER494 request not prepared early", e);
++        }
++    }
++
++    /** Everything buildStill494 reads that could differ between the press and the photograph. */
++    private List<Object> stillInputs494(M9WhiteBalance white) {
++        var manual = paramController;
++        boolean touch = mTouchFocus != null && mTouchFocus.isTouchFocus;
++        return Arrays.asList(mCameraDevice, mCaptureSession, mCameraCharacteristics, mPreviewRequestBuilder,
++                physicalID, getTunablePhysicalId(), PhotonCamera.getSettings().mCameraID,
++                PhotonCamera.getSettings().selectedMode,
++                com.particlesdevs.photoncamera.renderprofile.RenderProfile.isMonochrom(),
++                com.particlesdevs.photoncamera.renderprofile.RenderProfile.selected(),
++                mImageReaderRaw, mImageReaderPreview, mTargetFormat, mPreviewTargetFormat, isDualSession,
++                useMaximumResolutionKey, oisMode, mFlashed,
++                PhotonCamera.getGravity().getCameraRotation(mSensorOrientation),
++                touch, touch ? Arrays.toString(mPreviewRequestBuilder.get(CaptureRequest.CONTROL_AE_REGIONS)) : null,
++                touch ? Arrays.toString(mPreviewRequestBuilder.get(CaptureRequest.CONTROL_AF_REGIONS)) : null,
++                PreferenceKeys.getAeMeteringStd(),
++                com.particlesdevs.photoncamera.m9.preview.M9CentreMetering1A.enabled(),
++                white == null ? null : white.encode(), manual == null ? 0 : manual.WB,
++                manual != null && manual.isSpotWb, manual == null ? null : manual.spotGains,
++                manual == null ? null : manual.spotTransform);
++    }
++
++    /** The request prepared during the focus wait if nothing it depends on has changed, else a new one. */
++    private StillPrep494 takeStillPrep494(StillCaptureAttempt attempt, M9WhiteBalance white) throws CameraAccessException {
++        StillPrep494 early = attempt == null ? null : attempt.prepared494;
++        if (attempt != null) attempt.prepared494 = null;
++        boolean usable = early != null && early.builtFrom(stillInputs494(white));
++        if (attempt != null) attempt.steps494.note("requestUsed",
++                usable ? "preparedWhileFocusing" : early == null ? "builtAtShutter" : "rebuiltAfterChange");
++        return usable ? early : buildStill494(white);
++    }
++
++    /**
++     * SHUTTER494: the still request except its exposure, focus and tag, step by step in the order both
++     * shutters always used. {@code white} is null for Monochrom, whose request carries no M9 white balance.
++     */
++    private StillPrep494 buildStill494(M9WhiteBalance white) throws CameraAccessException {
++        final List<Object> inputs = stillInputs494(white);
++        final boolean mono = com.particlesdevs.photoncamera.renderprofile.RenderProfile.isMonochrom();
++        final CameraMode mode = PhotonCamera.getSettings().selectedMode;
++        final CaptureRequest.Builder captureBuilder;
++        if(mode == CameraMode.RAWVIDEO) {
++            captureBuilder = mCameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
++            captureBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, getSelectedFpsRange());
++        } else {
++            captureBuilder = mCameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
++        }
++        if (isDualSession && mTargetFormat == mPreviewTargetFormat)
++            captureBuilder.addTarget(mImageReaderPreview.getSurface());
++        else
++            captureBuilder.addTarget(mImageReaderRaw.getSurface());
++        if (mFlashed) captureBuilder.set(FLASH_MODE, FLASH_MODE_TORCH);
++        captureBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_CANCEL);
++
++        applyOisMode(captureBuilder, true);
++
++        if (paramController != null && paramController.WB != 0) {
++            int wbVal = paramController.WB;
++            if (wbVal >= 2000) {
++                RggbChannelVector gains;
++                ColorSpaceTransform transform;
++
++                if (paramController.isSpotWb && paramController.spotGains != null) {
++                    gains = paramController.spotGains;
++                    transform = (paramController.spotTransform != null)
++                            ? paramController.spotTransform
++                            : ColorTemperatureConverter.createColorTransform(wbVal, mCameraCharacteristics);
++
++                    Log.d("WB_RESULT_DEBUG", "captureStillPicture Spot WB Set: Kelvin=" + wbVal
++                            + " | Tint=" + paramController.spotTintStr
++                            + " | Measured Gains=" + gains
++                            + " | Transform=" + transform);
++                } else {
++                    gains = ColorTemperatureConverter.kelvinToRggb(wbVal, mCameraCharacteristics);
++                    transform = ColorTemperatureConverter.createColorTransform(wbVal, mCameraCharacteristics);
++
++                    Log.d("WB_RESULT_DEBUG", "captureStillPicture Manual WB Set: Kelvin=" + wbVal
++                            + " | Gains=" + gains
++                            + " | Transform=" + transform);
++                }
++
++                captureBuilder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF);
++                captureBuilder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX);
++                captureBuilder.set(CaptureRequest.COLOR_CORRECTION_GAINS, gains);
++                if (transform != null) {
++                    captureBuilder.set(CaptureRequest.COLOR_CORRECTION_TRANSFORM, transform);
++                }
++            }
++        }
++
++        if (white != null) white.applyRequest(captureBuilder, mCameraCharacteristics);
++        captureBuilder.set(CaptureRequest.JPEG_ORIENTATION, PhotonCamera.getGravity().getCameraRotation(mSensorOrientation));
++        applyZoom(captureBuilder, false);
++        if (mTouchFocus != null && mTouchFocus.isTouchFocus) {
++            captureBuilder.set(CaptureRequest.CONTROL_AE_REGIONS, mPreviewRequestBuilder.get(CaptureRequest.CONTROL_AE_REGIONS));
++            captureBuilder.set(CaptureRequest.CONTROL_AF_REGIONS, mPreviewRequestBuilder.get(CaptureRequest.CONTROL_AF_REGIONS));
++        } else {
++            applyAeMeteringRegions(captureBuilder);
++        }
++        // M9CAPTUREREQUEST1A: latch the A/B policy once per shutter. The helper's
++        // burst flag controls only its three automatic remosaic assignments.
++        // Only M9 photographs store the record; M10-R needs just the policy.
++        final boolean m9AuditEligible = !mono && M9Config.isCaptureTest()
++                && PhotonCamera.getSettings().selectedMode != CameraMode.RAWVIDEO
++                && PhotonCamera.getSettings().selectedMode != CameraMode.UNLIMITED;
++        final M9CaptureRequestAudit1A.Start m9CaptureAudit = !m9AuditEligible ? null
++                : CameraMode.usesM10RStillPipeline(mode)
++                ? M9CaptureRequestAudit1A.policy(physicalID, PhotonCamera.getSettings().mCameraID)
++                : M9CaptureRequestAudit1A.begin(captureBuilder, mCameraCharacteristics,
++                    physicalID, PhotonCamera.getSettings().mCameraID,
++                    mImageReaderRaw.getWidth(), mImageReaderRaw.getHeight(),
++                    isDualSession, useMaximumResolutionKey,
++                    isDualSession && mTargetFormat == mPreviewTargetFormat ? "analysis" : "raw");
++        VendorTagUtils.builderSessionApply(captureBuilder,
++                m9CaptureAudit == null || !m9CaptureAudit.omitRemosaic,
++                useMaximumResolutionKey, physicalID);
++        M9CaptureRequestAudit1A.afterVendor(m9CaptureAudit, captureBuilder);
++        applyIszIfActive(captureBuilder, physicalID);
++        try {
++            captureBuilder.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON);
++        } catch (Exception e) {
++            Log.d(TAG, "Failed to set LENS_SHADING_MAP_MODE_ON:" + Log.getStackTraceString(e));
++        }
++        return new StillPrep494(captureBuilder, m9CaptureAudit, inputs);
++    }
++
++    /**
++     * SHUTTER494: records that nothing in the photograph depends on are written once it has been
++     * requested. The camera's callbacks for the photograph use this same thread, so they all find them done.
++     */
++    private void later494(List<Runnable> afterRequest, Runnable work) {
++        if (afterRequest == null) work.run();
++        else afterRequest.add(work);
++    }
++
++    /** Before the records: the gyro should already be running when the exposure starts. */
++    private void prepareGyro494(List<Runnable> afterRequest, Runnable work) {
++        if (afterRequest == null) work.run();
++        else afterRequest.add(0, work);
++    }
++
++    private void afterRequest494(StillCaptureAttempt attempt, List<Runnable> afterRequest) {
++        if (afterRequest == null || !isCurrentStill(attempt) || !attempt.submitted) return;
++        for (Runnable work : afterRequest) {
++            try { work.run(); }
++            catch (RuntimeException e) { Log.w(TAG, "SHUTTER494 record not written", e); }
++        }
++        attempt.steps494.step("recordsWritten");
++    }
++
+     private synchronized void captureStillPicture() {
+         if(com.particlesdevs.photoncamera.renderprofile.RenderProfile.isMonochrom()){captureStillPictureMono();return;}
+         final StillCaptureAttempt attempt = activeStillCapture;
+@@ -6443,6 +6631,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             if (null == mCameraDevice) {
+                 return;
+             }
++            final ShutterTiming494 steps494 = attempt == null ? new ShutterTiming494() : attempt.steps494;
++            steps494.step("focusAnswered");
++            // SHUTTER494: null for the capture kinds that keep the old order.
++            final List<Runnable> afterRequest494 = attempt == null || isDualSession ? null : new ArrayList<>();
+             final com.particlesdevs.photoncamera.renderprofile.ProfileCapture.Snapshot shutterSettings=
+                     M10RAutoWhite449.freeze(com.particlesdevs.photoncamera.renderprofile.ProfileCapture.freeze(
+                             m10Drive, attempt == null ? null : attempt.whiteBalanceAtPress),
+@@ -6455,7 +6647,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                         attempt == null ? 0 : attempt.admittedElapsedNs, m9LivePairShutterElapsedNs1P);
+                 if (attempt != null) attempt.m10rTiming = shutterSettings.m10rTiming;
+             }
+-            SensorConfigInjector.applyToSensor(getTunablePhysicalId(), this);
++            if (attempt == null || attempt.prepared494 == null)
++                SensorConfigInjector.applyToSensor(getTunablePhysicalId(), this);
+             if (isZslMode()) {
+                 triggerZslCapture();
+                 return;
+@@ -6568,26 +6761,17 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                             - m9LiveGlIntendedUpdatedElapsedMs1B)
+                         : -1L)
+                     + " displayedRawTimestampNs=" + m9CapturePreviewTimestampNs1B);
++            steps494.step("exposureChosen");
+             // This is the CaptureRequest.Builder that we use to take a picture.
+-            final CaptureRequest.Builder captureBuilder;
+-            if(PhotonCamera.getSettings().selectedMode.equals(CameraMode.RAWVIDEO)) {
+-                captureBuilder = mCameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
+-                captureBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, getSelectedFpsRange());
+-            } else {
+-                captureBuilder = mCameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+-            }
++            final StillPrep494 request494 = takeStillPrep494(attempt, M9WhiteBalance.captured(shutterSettings));
++            final CaptureRequest.Builder captureBuilder = request494.builder;
++            final M9CaptureRequestAudit1A.Start m9CaptureAudit = request494.audit;
+             if (m10Port) captureBuilder.setTag(shutterSettings);
+             else if (capturePlan1A != null) captureBuilder.setTag(capturePlan1A);
+             float focus = mFocus;
+             double frametime = ExposureIndex.time2sec(m9CaptureExposureNs1B);
+             //this.mCaptureSession.stopRepeating();
+-            if(isDualSession) {
+-                if (mTargetFormat != mPreviewTargetFormat)
+-                    captureBuilder.addTarget(mImageReaderRaw.getSurface());
+-                else
+-                    captureBuilder.addTarget(mImageReaderPreview.getSurface());
+-            } else {
+-                captureBuilder.addTarget(mImageReaderRaw.getSurface());
++            if(!isDualSession) {
+                 CameraMode selectedMode = PhotonCamera.getSettings().selectedMode;
+ 
+                 // M9LIVEGL1S_PREVIEWSURFACELOCK1A
+@@ -6621,6 +6805,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             cameraRotation = PhotonCamera.getGravity().getCameraRotation(mSensorOrientation);
+             final int m9LivePairRotation1P = cameraRotation;
+             final String m9LivePairPhysicalId1P = physicalID;
++            final org.json.JSONObject[] livePair494 = new org.json.JSONObject[1];
++            later494(afterRequest494, () -> {
+             final org.json.JSONObject m9LivePairPreviewSnapshot1P =
+                     M9LivePairDiagnostics1P.capturePreviewSnapshot(
+                             m9LivePairShutterElapsedNs1P, m9LivePairShutterWallMs1P,
+@@ -6640,87 +6826,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                         M9LivePairDiagnostics1P.focusSnapshot2B(mPreviewRequestBuilder.build(),
+                                 mPreviewCaptureResult));
+             } catch (org.json.JSONException ignored) { }
++            livePair494[0] = m9LivePairPreviewSnapshot1P;
++            });
+ 
+             //captureBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER,CaptureRequest.CONTROL_AF_TRIGGER_CANCEL);
+             //setCaptureAEMode(captureBuilder);
+-            if (mFlashed) captureBuilder.set(FLASH_MODE, FLASH_MODE_TORCH);
+-            Log.d(TAG, "Focus:" + focus);
+-            captureBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_CANCEL);
+-
+-            applyOisMode(captureBuilder, true);
+-
+-            if (paramController != null && paramController.WB != 0) {
+-                int wbVal = paramController.WB;
+-                if (wbVal >= 2000) {
+-                    RggbChannelVector gains;
+-                    ColorSpaceTransform transform;
+-
+-                    if (paramController.isSpotWb && paramController.spotGains != null) {
+-                        gains = paramController.spotGains;
+-                        transform = (paramController.spotTransform != null)
+-                                ? paramController.spotTransform
+-                                : ColorTemperatureConverter.createColorTransform(wbVal, mCameraCharacteristics);
+-
+-                        Log.d("WB_RESULT_DEBUG", "captureStillPicture Spot WB Set: Kelvin=" + wbVal
+-                                + " | Tint=" + paramController.spotTintStr
+-                                + " | Measured Gains=" + gains
+-                                + " | Transform=" + transform);
+-                    } else {
+-                        gains = ColorTemperatureConverter.kelvinToRggb(wbVal, mCameraCharacteristics);
+-                        transform = ColorTemperatureConverter.createColorTransform(wbVal, mCameraCharacteristics);
+-
+-                        Log.d("WB_RESULT_DEBUG", "captureStillPicture Manual WB Set: Kelvin=" + wbVal
+-                                + " | Gains=" + gains
+-                                + " | Transform=" + transform);
+-                    }
+-
+-                    captureBuilder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF);
+-                    captureBuilder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX);
+-                    captureBuilder.set(CaptureRequest.COLOR_CORRECTION_GAINS, gains);
+-                    if (transform != null) {
+-                        captureBuilder.set(CaptureRequest.COLOR_CORRECTION_TRANSFORM, transform);
+-                    }
+-                }
+-            }
+-
+-            for (int i = 0; i < 3; i++) {
+-                Log.d(TAG, "Temperature:" + mPreviewTemp[i]);
+-            }
+-            Log.d(TAG, "CaptureBuilderStarted!");
+-            //setAutoFlash(captureBuilder);
+-            //int rotation = Interface.getGravity().getCameraRotation();//activity.getWindowManager().getDefaultDisplay().getRotation();
+-            M9WhiteBalance.captured(shutterSettings).applyRequest(captureBuilder, mCameraCharacteristics);
+-            captureBuilder.set(CaptureRequest.JPEG_ORIENTATION, PhotonCamera.getGravity().getCameraRotation(mSensorOrientation));
+-            applyZoom(captureBuilder, false);
+-            if (mTouchFocus != null && mTouchFocus.isTouchFocus) {
+-                captureBuilder.set(CaptureRequest.CONTROL_AE_REGIONS, mPreviewRequestBuilder.get(CaptureRequest.CONTROL_AE_REGIONS));
+-                captureBuilder.set(CaptureRequest.CONTROL_AF_REGIONS, mPreviewRequestBuilder.get(CaptureRequest.CONTROL_AF_REGIONS));
+-            } else {
+-                applyAeMeteringRegions(captureBuilder);
+-            }
+-            // M9CAPTUREREQUEST1A: latch the A/B policy once per shutter. The helper's
+-            // burst flag controls only its three automatic remosaic assignments.
+-            final boolean m9AuditEligible = M9Config.isCaptureTest()
+-                    && PhotonCamera.getSettings().selectedMode != CameraMode.RAWVIDEO
+-                    && PhotonCamera.getSettings().selectedMode != CameraMode.UNLIMITED;
+-            final M9CaptureRequestAudit1A.Start m9CaptureAudit = m9AuditEligible
+-                    ? M9CaptureRequestAudit1A.begin(captureBuilder, mCameraCharacteristics,
+-                        physicalID, PhotonCamera.getSettings().mCameraID,
+-                        mImageReaderRaw.getWidth(), mImageReaderRaw.getHeight(),
+-                        isDualSession, useMaximumResolutionKey,
+-                        isDualSession && mTargetFormat == mPreviewTargetFormat ? "analysis" : "raw")
+-                    : null;
+-            VendorTagUtils.builderSessionApply(captureBuilder,
+-                    m9CaptureAudit == null || !m9CaptureAudit.omitRemosaic,
+-                    useMaximumResolutionKey, physicalID);
+-            M9CaptureRequestAudit1A.afterVendor(m9CaptureAudit, captureBuilder);
+-            applyIszIfActive(captureBuilder, physicalID);
+-            try {
+-                captureBuilder.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON);
+-            } catch (Exception e) {
+-                Log.d(TAG, "Failed to set LENS_SHADING_MAP_MODE_ON:" + Log.getStackTraceString(e));
+-            }
+-
+             captures = new ArrayList<>();
+             BurstShakiness = new ArrayList<>();
+             mExposures = new HashMap<>();
+@@ -6787,7 +6897,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     captures.add(com.particlesdevs.photoncamera.renderprofile.ProfileCapture.bind(captureBuilder.build(),shutterSettings));
+                     mCaptureRequest = com.particlesdevs.photoncamera.renderprofile.ProfileCapture.bind(captureBuilder.build(),shutterSettings);
+                 }
+-                PhotonCamera.getGyro().PrepareGyroBurst(times, BurstShakiness);
++                final ArrayList<GyroBurst> shakiness494 = BurstShakiness;
++                prepareGyro494(afterRequest494, () -> PhotonCamera.getGyro().PrepareGyroBurst(times, shakiness494));
+             }
+ 
+             //img
+@@ -6803,8 +6914,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+ 
+             final long[] baseFrameNumber = {0};
+             final int[] maxFrameCount = {frameCount};
+-            com.particlesdevs.photoncamera.m9.preview.M9MeterTiming1A.recordShutter(m9MeterTimingDiagnostics356());
+-            com.particlesdevs.photoncamera.m9.preview.M9ShutterTrace1A.begin(m9LivePairPreviewSnapshot1P, mTextureView);
++            later494(afterRequest494, () -> {
++                com.particlesdevs.photoncamera.m9.preview.M9MeterTiming1A.recordShutter(m9MeterTimingDiagnostics356());
++                com.particlesdevs.photoncamera.m9.preview.M9ShutterTrace1A.begin(livePair494[0], mTextureView);
++            });
++            later494(afterRequest494, () -> M9CaptureRequestAudit1A.record(m9CaptureAudit));
+             final AtomicBoolean m9LivePairWritten1P = new AtomicBoolean(false);
+ 
+             cameraEventsListener.onCaptureStillPictureStarted("CaptureStarted!");
+@@ -6822,6 +6936,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                                              @NonNull CaptureRequest request,
+                                              long timestamp,
+                                              long frameNumber) {
++                    steps494.exposed(timestamp);
+                     if (shutterSettings.m10rTiming != null)
+                         shutterSettings.m10rTiming.captureStarted(frameNumber, timestamp);
+                     if (shutterSettings.drive != null) shutterSettings.drive.sensorStarted(timestamp);
+@@ -6876,9 +6991,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     // M9LIVEGL1P_LIVEPAIRDIAG1A: one asynchronous sidecar per shutter.
+                     if (m9LivePairWritten1P.compareAndSet(false, true)) {
+                         com.particlesdevs.photoncamera.m9.preview.M9ShutterTrace1A.completed(
+-                            m9LivePairPreviewSnapshot1P, result, m9LivePairPhysicalId1P);
++                            livePair494[0], result, m9LivePairPhysicalId1P);
+                         processExecutor.execute(() -> M9LivePairDiagnostics1P.writeCompleted(
+-                                m9LivePairPreviewSnapshot1P, request, result,
++                                livePair494[0], request, result,
+                                 m9LivePairPhysicalId1P, m9LivePairRotation1P));
+                     }
+                     Object time = result.get(CaptureResult.SENSOR_TIMESTAMP);
+@@ -7062,6 +7177,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     case PHOTO:
+                     case MOTION:
+                         submitStillBurst(attempt, mCaptureSession, captures, CaptureCallback);
++                        afterRequest494(attempt, afterRequest494);
+                         break;
+                 }
+             }
+@@ -8703,6 +8819,9 @@ public void updateMonoLivePairPreview1E(
+     }
+ private void captureStillPictureMono() {
+         final StillCaptureAttempt attempt = activeStillCapture;
++        final ShutterTiming494 steps494 = attempt == null ? new ShutterTiming494() : attempt.steps494;
++        steps494.step("focusAnswered");
++        final List<Runnable> afterRequest494 = attempt == null || isDualSession ? null : new ArrayList<>();
+         final com.particlesdevs.photoncamera.renderprofile.ProfileCapture.Snapshot shutterSettings =
+                 monoBracketSettings!=null?monoBracketSettings:com.particlesdevs.photoncamera.renderprofile.ProfileCapture.freeze();
+         try {
+@@ -8712,7 +8831,8 @@ private void captureStillPictureMono() {
+             // MONOLIVEGL1E_LIVEPAIRDIAG1A: shutter-time identity only.
+             final long monoLivePairShutterElapsedNs1E = SystemClock.elapsedRealtimeNanos();
+             final long monoLivePairShutterWallMs1E = System.currentTimeMillis();
+-            SensorConfigInjector.applyToSensor(getTunablePhysicalId(), this);
++            if (attempt == null || attempt.prepared494 == null)
++                SensorConfigInjector.applyToSensor(getTunablePhysicalId(), this);
+             if (isZslMode()) {
+                 triggerZslCapture();
+                 return;
+@@ -8726,24 +8846,13 @@ private void captureStillPictureMono() {
+                     ? monoLivePairShutterSelector1E.iso : -1;
+             final long monoLivePairShutterSelectorExposureNs1E = monoLivePairShutterSelector1E != null
+                     ? monoLivePairShutterSelector1E.exposure : -1L;
++            steps494.step("exposureChosen");
+             // This is the CaptureRequest.Builder that we use to take a picture.
+-            final CaptureRequest.Builder captureBuilder;
+-            if(PhotonCamera.getSettings().selectedMode.equals(CameraMode.RAWVIDEO)) {
+-                captureBuilder = mCameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
+-                captureBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, getSelectedFpsRange());
+-            } else {
+-                captureBuilder = mCameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+-            }
++            final CaptureRequest.Builder captureBuilder = takeStillPrep494(attempt, null).builder;
+             float focus = mFocus;
+             double frametime = ExposureIndex.time2sec(monoLivePairShutterSelector1E.exposure);
+             //this.mCaptureSession.stopRepeating();
+-            if(isDualSession) {
+-                if (mTargetFormat != mPreviewTargetFormat)
+-                    captureBuilder.addTarget(mImageReaderRaw.getSurface());
+-                else
+-                    captureBuilder.addTarget(mImageReaderPreview.getSurface());
+-            } else {
+-                captureBuilder.addTarget(mImageReaderRaw.getSurface());
++            if(!isDualSession) {
+                 CameraMode selectedMode = PhotonCamera.getSettings().selectedMode;
+                 if (!managedMaximum() && (frametime > 0.06 && !isDualSession || selectedMode == CameraMode.RAWVIDEO
+                         || selectedMode == CameraMode.UNLIMITED || !MonoIsoExpoSelector.HDR)) {
+@@ -8754,6 +8863,8 @@ private void captureStillPictureMono() {
+             cameraRotation = PhotonCamera.getGravity().getCameraRotation(mSensorOrientation);
+             final int monoLivePairRotation1E = cameraRotation;
+             final String monoLivePairPhysicalId1E = physicalID;
++            final org.json.JSONObject[] livePair494 = new org.json.JSONObject[1];
++            later494(afterRequest494, () -> {
+             final org.json.JSONObject monoLivePairPreviewSnapshot1E =
+                     MonoLivePairDiagnostics1E.capturePreviewSnapshot(
+                             monoLivePairShutterElapsedNs1E, monoLivePairShutterWallMs1E,
+@@ -8774,71 +8885,11 @@ private void captureStillPictureMono() {
+                     monoLivePairPreviewSnapshot1E.put("centreMetering435",monoCentreMeteringDiagnostics435());
+             } catch(org.json.JSONException ignored) {}
+             attachMonoReadinessFailure1C(monoLivePairPreviewSnapshot1E, monoLivePairShutterElapsedNs1E);
++            livePair494[0] = monoLivePairPreviewSnapshot1E;
++            });
+ 
+             //captureBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER,CaptureRequest.CONTROL_AF_TRIGGER_CANCEL);
+             //setCaptureAEMode(captureBuilder);
+-            if (mFlashed) captureBuilder.set(FLASH_MODE, FLASH_MODE_TORCH);
+-            Log.d(TAG, "Focus:" + focus);
+-            captureBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_CANCEL);
+-
+-            applyOisMode(captureBuilder, true);
+-
+-            if (paramController != null && paramController.WB != 0) {
+-                int wbVal = paramController.WB;
+-                if (wbVal >= 2000) {
+-                    RggbChannelVector gains;
+-                    ColorSpaceTransform transform;
+-
+-                    if (paramController.isSpotWb && paramController.spotGains != null) {
+-                        gains = paramController.spotGains;
+-                        transform = (paramController.spotTransform != null)
+-                                ? paramController.spotTransform
+-                                : ColorTemperatureConverter.createColorTransform(wbVal, mCameraCharacteristics);
+-
+-                        Log.d("WB_RESULT_DEBUG", "captureStillPicture Spot WB Set: Kelvin=" + wbVal
+-                                + " | Tint=" + paramController.spotTintStr
+-                                + " | Measured Gains=" + gains
+-                                + " | Transform=" + transform);
+-                    } else {
+-                        gains = ColorTemperatureConverter.kelvinToRggb(wbVal, mCameraCharacteristics);
+-                        transform = ColorTemperatureConverter.createColorTransform(wbVal, mCameraCharacteristics);
+-
+-                        Log.d("WB_RESULT_DEBUG", "captureStillPicture Manual WB Set: Kelvin=" + wbVal
+-                                + " | Gains=" + gains
+-                                + " | Transform=" + transform);
+-                    }
+-
+-                    captureBuilder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF);
+-                    captureBuilder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX);
+-                    captureBuilder.set(CaptureRequest.COLOR_CORRECTION_GAINS, gains);
+-                    if (transform != null) {
+-                        captureBuilder.set(CaptureRequest.COLOR_CORRECTION_TRANSFORM, transform);
+-                    }
+-                }
+-            }
+-
+-            for (int i = 0; i < 3; i++) {
+-                Log.d(TAG, "Temperature:" + mPreviewTemp[i]);
+-            }
+-            Log.d(TAG, "CaptureBuilderStarted!");
+-            //setAutoFlash(captureBuilder);
+-            //int rotation = Interface.getGravity().getCameraRotation();//activity.getWindowManager().getDefaultDisplay().getRotation();
+-            captureBuilder.set(CaptureRequest.JPEG_ORIENTATION, PhotonCamera.getGravity().getCameraRotation(mSensorOrientation));
+-            applyZoom(captureBuilder, false);
+-            if (mTouchFocus != null && mTouchFocus.isTouchFocus) {
+-                captureBuilder.set(CaptureRequest.CONTROL_AE_REGIONS, mPreviewRequestBuilder.get(CaptureRequest.CONTROL_AE_REGIONS));
+-                captureBuilder.set(CaptureRequest.CONTROL_AF_REGIONS, mPreviewRequestBuilder.get(CaptureRequest.CONTROL_AF_REGIONS));
+-            } else {
+-                applyAeMeteringRegions(captureBuilder);
+-            }
+-            VendorTagUtils.builderSessionApply(captureBuilder, true, useMaximumResolutionKey, physicalID);
+-            applyIszIfActive(captureBuilder, physicalID);
+-            try {
+-                captureBuilder.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON);
+-            } catch (Exception e) {
+-                Log.d(TAG, "Failed to set LENS_SHADING_MAP_MODE_ON:" + Log.getStackTraceString(e));
+-            }
+-
+             captures = new ArrayList<>();
+             BurstShakiness = new ArrayList<>();
+             mExposures = new HashMap<>();
+@@ -8907,7 +8958,8 @@ private void captureStillPictureMono() {
+                     captures.add(com.particlesdevs.photoncamera.renderprofile.ProfileCapture.bind(captureBuilder.build(),shutterSettings));
+                     mCaptureRequest = com.particlesdevs.photoncamera.renderprofile.ProfileCapture.bind(captureBuilder.build(),shutterSettings);
+                 }
+-                PhotonCamera.getGyro().PrepareGyroBurst(times, BurstShakiness);
++                final ArrayList<GyroBurst> shakiness494 = BurstShakiness;
++                prepareGyro494(afterRequest494, () -> PhotonCamera.getGyro().PrepareGyroBurst(times, shakiness494));
+             }
+ 
+             //img
+@@ -8936,6 +8988,10 @@ private void captureStillPictureMono() {
+                                              @NonNull CaptureRequest request,
+                                              long timestamp,
+                                              long frameNumber) {
++                    steps494.exposed(timestamp);
++                    // QUICKPREVIEW487, missing here until 4.94: the viewfinder still shows this moment.
++                    if (attempt != null && baseFrameNumber[0] == 0 && M9Config.isCaptureTest())
++                        com.particlesdevs.photoncamera.m9.QuickPreview487.INSTANCE.started(timestamp);
+ 
+                     if (baseFrameNumber[0] == 0) {
+                         baseFrameNumber[0] = frameNumber;
+@@ -8968,7 +9024,7 @@ private void captureStillPictureMono() {
+                     // MONOLIVEGL1E_LIVEPAIRDIAG1A: one bounded in-memory pair per shutter; export is deferred.
+                     if (monoLivePairWritten1E.compareAndSet(false, true)) {
+                         MonoLivePairDiagnostics1E.writeCompleted(
+-                                monoLivePairPreviewSnapshot1E, request, result,
++                                livePair494[0], request, result,
+                                 monoLivePairPhysicalId1E, monoLivePairRotation1E);
+                     }
+                     Object time = result.get(CaptureResult.SENSOR_TIMESTAMP);
+@@ -9101,8 +9157,10 @@ private void captureStillPictureMono() {
+             if (isDualSession)
+                 createCameraPreviewSession(true);
+             else {
++            steps494.step("viewfinderStopping");
+             mCaptureSession.stopRepeating();
+             mCaptureSession.abortCaptures();
++            steps494.step("viewfinderStopped");
+                 switch (PhotonCamera.getSettings().selectedMode) {
+                     case UNLIMITED:
+                         mCaptureSession.setRepeatingBurst(captures, CaptureCallback, mBackgroundHandler);
+@@ -9114,6 +9172,7 @@ private void captureStillPictureMono() {
+                     case PHOTO:
+                     case MOTION:
+                         submitStillBurst(attempt, mCaptureSession, captures, CaptureCallback);
++                        afterRequest494(attempt, afterRequest494);
+                         break;
+                 }
+             }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/ShutterTiming494.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/ShutterTiming494.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..af63634701908ae1c48b31fc62fb4b143e01e4e9
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/ShutterTiming494.java
+@@ -0,0 +1,75 @@
++package com.particlesdevs.photoncamera.capture;
++
++import android.hardware.camera2.CaptureResult;
++import android.os.SystemClock;
++import java.util.LinkedHashMap;
++import java.util.Map;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/**
++ * SHUTTER494: when each step between the press and the exposure finished, for one photograph in any
++ * mode. The camera thread writes the steps; a save thread reads them later for the photo's record.
++ */
++public final class ShutterTiming494 {
++    public static final String REVISION = "SHUTTER494";
++    /** More photographs than can wait to be saved at once. */
++    static final int KEEP = 24;
++    private static final LinkedHashMap<Long, ShutterTiming494> BY_SENSOR_TIME = new LinkedHashMap<>();
++
++    private final LinkedHashMap<String, Long> steps = new LinkedHashMap<>();
++    private final LinkedHashMap<String, Object> notes = new LinkedHashMap<>();
++    private long pressNs;
++
++    synchronized void pressed(long elapsedNs) { pressNs = elapsedNs; }
++
++    /** Elapsed-realtime nanoseconds; the first time a step is reached counts. */
++    synchronized void step(String name, long elapsedNs) { steps.putIfAbsent(name, elapsedNs); }
++
++    void step(String name) { step(name, SystemClock.elapsedRealtimeNanos()); }
++
++    synchronized void note(String name, Object value) {
++        if (value != null) notes.put(name, value);
++    }
++
++    /** What the newest viewfinder frame said about focus at the press, and how old that frame was. */
++    void focusAtPress(CaptureResult newest) {
++        try {
++            if (newest == null) return;
++            note("focusStateAtPress", newest.get(CaptureResult.CONTROL_AF_STATE));
++            note("focusModeAtPress", newest.get(CaptureResult.CONTROL_AF_MODE));
++            note("lensStateAtPress", newest.get(CaptureResult.LENS_STATE));
++            note("exposureStateAtPress", newest.get(CaptureResult.CONTROL_AE_STATE));
++            Long sensor = newest.get(CaptureResult.SENSOR_TIMESTAMP);
++            if (sensor != null) note("focusStateSensorNs", sensor);
++        } catch (RuntimeException unavailable) { /* a record never stops a photograph */ }
++    }
++
++    /** The exposure has started: from here the photograph is known by its sensor time. */
++    void exposed(long sensorNs) {
++        step("startedCallback");
++        note("sensorNs", sensorNs);
++        synchronized (BY_SENSOR_TIME) {
++            BY_SENSOR_TIME.put(sensorNs, this);
++            while (BY_SENSOR_TIME.size() > KEEP) BY_SENSOR_TIME.remove(BY_SENSOR_TIME.keySet().iterator().next());
++        }
++    }
++
++    /** The record of the photograph exposed at this sensor time, or null. Never throws. */
++    public static JSONObject record(long sensorNs) {
++        ShutterTiming494 timing;
++        synchronized (BY_SENSOR_TIME) { timing = BY_SENSOR_TIME.get(sensorNs); }
++        try { return timing == null ? null : timing.json(); }
++        catch (JSONException | RuntimeException unavailable) { return null; }
++    }
++
++    synchronized JSONObject json() throws JSONException {
++        JSONObject after = new JSONObject();
++        for (Map.Entry<String, Long> step : steps.entrySet())
++            after.put(step.getKey(), pressNs > 0 ? (step.getValue() - pressNs) / 1e6 : JSONObject.NULL);
++        JSONObject out = new JSONObject().put("revision", REVISION).put("pressElapsedNs", pressNs)
++                .put("msAfterPress", after);
++        for (Map.Entry<String, Object> note : notes.entrySet()) out.put(note.getKey(), note.getValue());
++        return out;
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/StillCaptureAttempt.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/StillCaptureAttempt.java
+index f7eca9e3c440f3a3f7fb37d327f0519ecf798bcf..25b6bc145e370de5f7fc21f47489f47d7a44ca23 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/StillCaptureAttempt.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/StillCaptureAttempt.java
+@@ -25,6 +25,9 @@ final class StillCaptureAttempt {
+     com.particlesdevs.photoncamera.m9.M9WhiteBalance whiteBalanceAtPress;
+     long dispatchedElapsedNs, admittedElapsedNs;
+     volatile com.particlesdevs.photoncamera.m9.render.M10RCaptureTiming m10rTiming;
++    /** SHUTTER494: when each step finished, and the request prepared during the focus wait. Camera thread. */
++    final ShutterTiming494 steps494 = new ShutterTiming494();
++    StillPrep494 prepared494;
+     Runnable deadline;
+     // MONOPLANWAIT1A: one bounded readiness wait per shutter, before RAW submission.
+     long exposurePlanDeadlineMs = -1L;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/StillPrep494.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/StillPrep494.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9427c5f0f9e33cebcf21312cb4938c24c72369b
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/StillPrep494.java
+@@ -0,0 +1,23 @@
++package com.particlesdevs.photoncamera.capture;
++
++import android.hardware.camera2.CaptureRequest;
++import com.particlesdevs.photoncamera.m9.capture.M9CaptureRequestAudit1A;
++import java.util.List;
++
++/**
++ * SHUTTER494: a still request with everything in it except the exposure and the focus settings.
++ *
++ * <p>It is built while the camera is asked to hold its focus, time the shutter used to spend waiting,
++ * and used only if everything it was built from is unchanged when the photograph is taken.
++ */
++final class StillPrep494 {
++    final CaptureRequest.Builder builder;
++    final M9CaptureRequestAudit1A.Start audit;
++    private final List<Object> inputs;
++
++    StillPrep494(CaptureRequest.Builder builder, M9CaptureRequestAudit1A.Start audit, List<Object> inputs) {
++        this.builder = builder; this.audit = audit; this.inputs = inputs;
++    }
++
++    boolean builtFrom(List<Object> now) { return inputs.equals(now); }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/capture/M9CaptureRequestAudit1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/capture/M9CaptureRequestAudit1A.java
+index 9b69962b547aa48d4864449a0edcb1bde6b40f93..06826ec566ce0a5da8b85a4e3a7965b7b8c6d2b6 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/capture/M9CaptureRequestAudit1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/capture/M9CaptureRequestAudit1A.java
+@@ -73,25 +73,87 @@ public final class M9CaptureRequestAudit1A {
+         public final boolean omitRemosaic;
+         final String physicalId;
+         final String cameraId;
+-        final String header;
++        volatile String header;
+         volatile String afterVendor;
+         volatile String rawAfterVendor;
+-        final M9RawReadoutAudit1A readout;
++        volatile M9RawReadoutAudit1A readout;
+         final Set<String> names;
+-        Start(boolean omit, String physicalId, String cameraId, String header,
+-              Set<String> names, M9RawReadoutAudit1A readout) {
++        /** SHUTTER494: false when only the policy was latched, so there is nothing to record. */
++        final boolean recorded;
++        /** SHUTTER494: record() writes the two halves after the photograph has been requested. */
++        private Runnable writeBefore, writeAfter;
++        Start(boolean omit, String physicalId, String cameraId, Set<String> names, boolean recorded) {
+             this.omitRemosaic = omit; this.physicalId = physicalId; this.cameraId = cameraId;
+-            this.header = header; this.names = names; this.readout = readout;
++            this.names = names; this.recorded = recorded;
+         }
+     }
+ 
++    /** SHUTTER494: the shutter's remosaic choice without a record. M10-R photographs store none. */
++    public static Start policy(String physicalId, String cameraId) {
++        return new Start(omitEnabled(PhotonCamera.getSettingsManagerStatic()), physicalId, cameraId, names(), false);
++    }
++
++    /**
++     * SHUTTER494: write what begin() and afterVendor() saw. The shutter calls this once the photograph
++     * has been requested, so the writing no longer delays the exposure. Same thread as begin().
++     */
++    public static void record(Start start) {
++        if (start == null || !start.recorded) return;
++        Runnable before = start.writeBefore, after = start.writeAfter;
++        start.writeBefore = null; start.writeAfter = null;
++        if (before != null) before.run();
++        if (after != null) after.run();
++    }
++
++    /** Custom keys can change any value, so with those everything is still written at once. */
++    private static boolean customKeys(String physicalId) {
++        try {
++            SettingsManager settings = PhotonCamera.getSettingsManagerStatic();
++            return settings != null && !TunableKeyManager.loadKeys(settings.getContext(), physicalId).isEmpty();
++        } catch (RuntimeException unknown) { return true; }
++    }
++
++    /**
++     * The lens's own copies of the keys the vendor helper sets. No other step between here and the
++     * exposure changes a lens's own copy of a recorded key, so the rest can be read afterwards.
++     */
++    private static Map<String, JSONObject> vendorMember(CaptureRequest.Builder b, String physical) {
++        Map<String, JSONObject> read = new HashMap<>();
++        if (Build.VERSION.SDK_INT < 28 || physical == null) return read;
++        for (int i = 0; i < VENDOR.length; i++) {
++            JSONObject v;
++            try {
++                v = i < 3 ? value(b.getPhysicalCameraKey(new CaptureRequest.Key<>(VENDOR[i], byte[].class), physical))
++                        : value(b.getPhysicalCameraKey(new CaptureRequest.Key<>(VENDOR[i], int[].class), physical));
++            } catch (Throwable e) { v = error("physical_read", e); }
++            read.put(VENDOR[i], v);
++        }
++        return read;
++    }
++
+     public static Start begin(CaptureRequest.Builder builder, CameraCharacteristics chars,
+             String physicalId, String cameraId, int width, int height,
+             boolean dualSession, boolean maximumResolution, String declaredTargets) {
+         boolean omit = omitEnabled(PhotonCamera.getSettingsManagerStatic());
+         Set<String> names = names();
+-        M9RawReadoutAudit1A readout = new M9RawReadoutAudit1A(chars);
++        Start start = new Start(omit, physicalId, cameraId, names, true);
++        CaptureRequest before = builder.build();
++        Map<String, JSONObject> member = vendorMember(builder, physicalId);
++        start.writeBefore = () -> writeBefore(start, before, member, builder, chars, width, height,
++                dualSession, maximumResolution, declaredTargets);
++        if (customKeys(physicalId)) record(start);
++        return start;
++    }
++
++    private static void writeBefore(Start start, CaptureRequest before, Map<String, JSONObject> member,
++            CaptureRequest.Builder builder, CameraCharacteristics chars, int width, int height,
++            boolean dualSession, boolean maximumResolution, String declaredTargets) {
++        boolean omit = start.omitRemosaic;
++        String physicalId = start.physicalId, cameraId = start.cameraId;
++        Set<String> names = start.names;
+         String header;
++        M9RawReadoutAudit1A readout = new M9RawReadoutAudit1A(chars);
++        start.readout = readout;
+         try {
+             JSONObject d = new JSONObject();
+             d.put("revision", REVISION);
+@@ -107,11 +169,11 @@ public final class M9CaptureRequestAudit1A {
+             d.put("targetEvidence", "CaptureController_addTarget_branch_not_HAL_verification");
+             d.put("maximumResolutionFlag", maximumResolution);
+             d.put("tunableConfigurationAtShutter", tunables(physicalId, names));
+-            d.put("beforeAutomaticVendorHelper", builder(builder, names, physicalId));
++            d.put("beforeAutomaticVendorHelper", builder(before, member, builder, names, physicalId));
+             d.put("characteristics", characteristics(chars));
+             d.put("rawReadoutRevision", M9RawReadoutAudit1A.REVISION);
+             d.put("rawReadoutCapabilities", M9RawReadoutAudit1A.capabilities(chars));
+-            d.put("rawReadoutBeforeVendorHelper", readout.builder(builder, physicalId));
++            d.put("rawReadoutBeforeVendorHelper", readout.builder(before, builder, physicalId));
+             d.put("availableRequestKeyNames", keyNames(chars == null ? null : chars.getAvailableCaptureRequestKeys()));
+             d.put("availableSessionKeyNames", Build.VERSION.SDK_INT >= 28 && chars != null
+                     ? keyNames(chars.getAvailableSessionKeys()) : JSONObject.NULL);
+@@ -119,15 +181,20 @@ public final class M9CaptureRequestAudit1A {
+             d.put("experimentScope", "Only automatic vendor remosaic assignments omitted in B; template defaults, clientName, pixel mode and custom tunables retained");
+             header = d.toString();
+         } catch (Throwable error) { header = error("begin", error).toString(); }
+-        return new Start(omit, physicalId, cameraId, header, names, readout);
++        start.header = header;
+     }
+ 
+     public static void afterVendor(Start start, CaptureRequest.Builder builder) {
+-        if (start == null) return;
+-        try { start.rawAfterVendor = start.readout.builder(builder, start.physicalId).toString(); }
+-        catch (Throwable ignored) {}
+-        try { start.afterVendor = builder(builder, start.names, start.physicalId).toString(); }
+-        catch (Throwable e) { start.afterVendor = error("afterVendor", e).toString(); }
++        if (start == null || !start.recorded) return;
++        CaptureRequest after = builder.build();
++        Map<String, JSONObject> member = vendorMember(builder, start.physicalId);
++        start.writeAfter = () -> {
++            try { start.rawAfterVendor = start.readout.builder(after, builder, start.physicalId).toString(); }
++            catch (Throwable ignored) {}
++            try { start.afterVendor = builder(after, member, builder, start.names, start.physicalId).toString(); }
++            catch (Throwable e) { start.afterVendor = error("afterVendor", e).toString(); }
++        };
++        if (start.writeBefore == null) record(start);
+     }
+ 
+     // Snapshot the settings here. The returned task has no reference to the
+@@ -167,8 +234,9 @@ public final class M9CaptureRequestAudit1A {
+ 
+     public static void completed(Start start, CameraCaptureSession session,
+                                  CaptureRequest request, TotalCaptureResult result) {
+-        if (start == null || result == null) return;
++        if (start == null || !start.recorded || result == null) return;
+         try {
++            record(start);
+             Long timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP);
+             if (timestamp == null || timestamp <= 0) return;
+             JSONObject d = new JSONObject(start.header);
+@@ -258,8 +326,8 @@ public final class M9CaptureRequestAudit1A {
+         out.put("physicalId", physical); return out;
+     }
+ 
+-    private static JSONObject builder(CaptureRequest.Builder b, Set<String> names, String physical) throws Exception {
+-        CaptureRequest r = b.build();
++    private static JSONObject builder(CaptureRequest r, Map<String, JSONObject> read, CaptureRequest.Builder b,
++            Set<String> names, String physical) throws Exception {
+         JSONObject out = request(r, names, physical), member = new JSONObject();
+         if (Build.VERSION.SDK_INT >= 28 && physical != null) {
+             Map<String, CaptureRequest.Key<?>> keys = new HashMap<>();
+@@ -271,6 +339,7 @@ public final class M9CaptureRequestAudit1A {
+             for (String name : names) {
+                 CaptureRequest.Key<?> k = keys.get(name);
+                 if (k == null) { member.put(name, state("not_listed")); continue; }
++                if (read.containsKey(name)) { member.put(name, read.get(name)); continue; }
+                 try { member.put(name, value(b.getPhysicalCameraKey(k, physical))); }
+                 catch (Throwable e) { member.put(name, error("physical_read", e)); }
+             }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/capture/M9RawReadoutAudit1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/capture/M9RawReadoutAudit1A.java
+index 2ad91d90163d464460ef5eb7cd356eabd2b2ecc8..42c1dd7dae93fe955b4fd27540db1ebd50841730 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/capture/M9RawReadoutAudit1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/capture/M9RawReadoutAudit1A.java
+@@ -66,10 +66,11 @@ public final class M9RawReadoutAudit1A {
+         return out;
+     }
+ 
+-    JSONObject builder(CaptureRequest.Builder b, String physicalId) {
++    /** SHUTTER494: r is what b held at the time; the lens's own copies of these names do not change after it. */
++    JSONObject builder(CaptureRequest r, CaptureRequest.Builder b, String physicalId) {
+         JSONObject out = new JSONObject();
+         try {
+-            CaptureRequest r = b.build(); out = request(r);
++            out = request(r);
+             if (Build.VERSION.SDK_INT < 28 || physicalId == null) return out;
+             Map<String, CaptureRequest.Key<?>> keys = new HashMap<>(requests);
+             List<CaptureRequest.Key<?>> present = r.getKeys();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java
+index e9cdf281c7beae1063207dd0afb85506e159962f..48d6263510eb7bd9be5ae02516776ade3bcdfa00 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M10RCaptureTiming.java
+@@ -231,6 +231,7 @@ public final class M10RCaptureTiming {
+                 .put("queueRejected", queueRejected).put("error", value(error))
+                 .put("timingMs", times).put("drive", value(drive)).put("rendererDiagnostics", value(completedRenderer))
+                 .put("exposure483", value(exposure483))
++                .put("shutter494", value(com.particlesdevs.photoncamera.capture.ShutterTiming494.record(sensorTimestamp)))
+                 .put("queueMemory479", queueMemory479)
+                 .put("quickPreview487", com.particlesdevs.photoncamera.m9.QuickPreview487.INSTANCE.record(captureFilename, dispatch))
+                 .put("keepAlive479", com.particlesdevs.photoncamera.capture.PhotoSaveService.toJson());
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
+index 99e981da86baeba628b9e8ba6d6910695f17c6f9..2b0f7cef37b0ea03bb4e7f7f693e2d53a58631db 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
+@@ -359,6 +359,7 @@ public final class M9PrimaryRenderQueue {
+             throw new IllegalArgumentException("missing Photon-owned RAW frame");
+         }
+ 
++        final long sensorTime494 = ownedFrame.timestamp;
+         final org.json.JSONObject m9CaptureAudit =
+                 com.particlesdevs.photoncamera.m9.capture.M9CaptureRequestAudit1A.take(
+                         ownedFrame.timestamp, captureResult);
+@@ -453,6 +454,8 @@ public final class M9PrimaryRenderQueue {
+                                 .put("renderEnd", com.particlesdevs.photoncamera.capture.RawCaptureBudget
+                                         .memoryJson("renderEnd", IN_FLIGHT_COUNT.get()))
+                                 .put("keepAlive", com.particlesdevs.photoncamera.capture.PhotoSaveService.toJson()));
++                        renderResult.diagnostics.put("shutter494", com.particlesdevs.photoncamera.capture
++                                .ShutterTiming494.record(sensorTime494));
+                         renderResult.diagnostics.put("quickPreview487", com.particlesdevs.photoncamera.m9.QuickPreview487
+                                 .INSTANCE.record(dngPath.getFileName().toString(), 0));
+                     } catch (org.json.JSONException ignored) { }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/export/MonoDngExport1A.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/export/MonoDngExport1A.java
+index 687990da627b0da06f1f68f080416ae8ffcc18a3..727a7958a5bd40af69c627d471f44658b1516ec3 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/export/MonoDngExport1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/export/MonoDngExport1A.java
+@@ -237,6 +237,24 @@ public final class MonoDngExport1A {
+     private static void note(JSONObject o,String key,Object v){try{o.put(key,v);}catch(Exception ignored){}}
+ 
+ 
++    /** SHUTTER494: how long each step of saving this DNG took, for the photograph's record. Null if unknown. */
++    public static JSONObject publishing494(String outputPath) {
++        MonoDngSpool1B active=store;
++        if(active==null)return null;
++        for(java.util.Properties state:active.snapshots()) {
++            if(!outputPath.equals(state.getProperty("outputPath")))continue;
++            JSONObject o=new JSONObject();
++            for(String key:new java.util.TreeSet<>(state.stringPropertyNames())) {
++                if(!key.endsWith("Ms")&&!key.endsWith("Rows")&&!key.equals("publicTransport")&&!key.equals("stagedBytes")
++                        &&!key.equals("attempts"))continue;
++                String value=state.getProperty(key);
++                try {note(o,key,Double.valueOf(value));}catch(NumberFormatException text){note(o,key,value);}
++            }
++            return o;
++        }
++        return null;
++    }
++
+     public static boolean awaitPublished(String outputPath,long timeoutMs) throws InterruptedException {
+         long deadline=android.os.SystemClock.elapsedRealtime()+timeoutMs;
+         while(android.os.SystemClock.elapsedRealtime()<deadline) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoSaveQueue.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoSaveQueue.java
+index ab33259b89515b0f34e891171a26d7459ae0f576..48f9ce0c796626b3a0e1c5e35b47af4e9e01f351 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoSaveQueue.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoSaveQueue.java
+@@ -108,6 +108,7 @@ public final class MonoSaveQueue {
+                         .put("renderStart",memoryAtRender479)
+                         .put("renderEnd",com.particlesdevs.photoncamera.capture.RawCaptureBudget.memoryJson("renderEnd",pending.get()))
+                         .put("keepAlive",com.particlesdevs.photoncamera.capture.PhotoSaveService.toJson()));
++                diagnostic.put("shutter494",com.particlesdevs.photoncamera.capture.ShutterTiming494.record(frame.timestamp));
+                 diagnostic.put("integrationRevision","MONOSAVEPIPE1A").put("renderer","Monochrom")
+                         .put("rendererDiagnostics",rendered.diagnostics).put("settingsFrozenAtShutter",true)
+                         .put("ownershipTransferMs",ownershipMs).put("captureMetadataMs",metadataMs)
+@@ -165,6 +166,9 @@ public final class MonoSaveQueue {
+                             .put("completionSyncFallback",fallback).put("completionQueueWaitMs",(started-ready)/1000000L)
+                             .put("completionExifWaitMs",(exifFinished-started)/1000000L)
+                             .put("completionDngWaitMs",(dngFinished-exifFinished)/1000000L)
++                            .put("linearDngPublishing494",output.dng?MonoDngExport1A.publishing494(destination):null)
++                            .put("quickPreview487",com.particlesdevs.photoncamera.m9.QuickPreview487.INSTANCE
++                                    .record(path.getFileName().toString(),0))
+                             .put("saveElapsedMs",(System.nanoTime()-enqueued)/1000000L);
+                     if(exif!=null)exif.appendDiagnostics(diagnostic);
+                     Path sidecar=path.resolveSibling(path.getFileName().toString().replace(".dng","_MONO_PRIMARY.json"));
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/ShutterHarness494.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/ShutterHarness494.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..346804d4ca8e7a49bf6d32b4fb8711f7748806f1
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/ShutterHarness494.java
+@@ -0,0 +1,207 @@
++package com.particlesdevs.photoncamera.capture;
++
++import android.app.Application;
++import android.graphics.SurfaceTexture;
++import android.hardware.camera2.*;
++import android.hardware.camera2.params.RggbChannelVector;
++import android.media.ImageReader;
++import android.os.Handler;
++import android.os.Looper;
++import android.view.Surface;
++import com.particlesdevs.photoncamera.api.CameraEventsListener;
++import com.particlesdevs.photoncamera.api.CameraMode;
++import com.particlesdevs.photoncamera.api.Settings;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.control.Gravity;
++import com.particlesdevs.photoncamera.control.Gyro;
++import com.particlesdevs.photoncamera.control.TouchFocus;
++import com.particlesdevs.photoncamera.m10r.M10RHostPreview;
++import com.particlesdevs.photoncamera.manual.ParamController;
++import com.particlesdevs.photoncamera.processing.SaverImplementation;
++import com.particlesdevs.photoncamera.renderprofile.RenderProfile;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import java.lang.reflect.Field;
++import java.time.Duration;
++import java.util.*;
++import java.util.concurrent.atomic.AtomicInteger;
++import org.mockito.MockedStatic;
++import org.robolectric.util.ReflectionHelpers;
++import static org.junit.Assert.*;
++import static org.mockito.ArgumentMatchers.*;
++import static org.mockito.Mockito.*;
++import static org.robolectric.Shadows.shadowOf;
++
++/** The real shutter, from the press to the camera, with only the camera and the phone's sensors replaced. */
++final class ShutterHarness494 implements AutoCloseable {
++    final CaptureController controller;
++    final CameraCaptureSession session = mock(CameraCaptureSession.class);
++    final CameraEventsListener events = mock(CameraEventsListener.class);
++    final Settings settings = mock(Settings.class);
++    final Gravity gravity = mock(Gravity.class);
++    final Gyro gyro = mock(Gyro.class);
++    final CameraCharacteristics characteristics = org.robolectric.shadows.ShadowCameraCharacteristics.newCameraCharacteristics();
++    final CaptureRequest.Builder preview;
++    /** What reached the camera and what the shutter did, in order. */
++    final List<String> order = new ArrayList<>();
++    final List<CaptureRequest> sent = new ArrayList<>();
++    CameraCaptureSession.CaptureCallback stillCallback;
++    int requestsBuilt;
++    /** Makes the camera refuse this many more new requests. */
++    int refuse;
++    /** What the newest request asked for at the moment it was sent. Robolectric keeps settings in the builder. */
++    SortedMap<String, String> sentSettings;
++    CaptureRequest.Builder newest;
++    private static final AtomicInteger CAMERAS = new AtomicInteger();
++    private CameraDevice device;
++    private final Handler handler = new Handler(Looper.getMainLooper());
++    private final MockedStatic<PhotonCamera> photon = mockStatic(PhotonCamera.class);
++    private final MockedStatic<RenderProfile> render = mockStatic(RenderProfile.class);
++    private final MockedStatic<M10RHostPreview> meter = mockStatic(M10RHostPreview.class);
++    /** Saving loads native libraries; everything up to the camera is the app's own code. */
++    private final org.mockito.MockedConstruction<com.particlesdevs.photoncamera.processing.ImageSaver> saver =
++            mockConstruction(com.particlesdevs.photoncamera.processing.ImageSaver.class, (made, how) ->
++                    ReflectionHelpers.setField(made, "implementation", mock(SaverImplementation.class)));
++
++    ShutterHarness494(RenderProfile profile) throws Exception {
++        Application context = org.robolectric.RuntimeEnvironment.getApplication();
++        SettingsManager manager = new SettingsManager(context);
++        photon.when(PhotonCamera::getSettingsManagerStatic).thenReturn(manager);
++        photon.when(PhotonCamera::getResourcesStatic).thenReturn(context.getResources());
++        photon.when(PhotonCamera::getAppContext).thenReturn(context);
++        photon.when(() -> PhotonCamera.getStringStatic(anyInt())).thenAnswer(i -> context.getString(i.getArgument(0)));
++        photon.when(PhotonCamera::getSettings).thenReturn(settings);
++        photon.when(PhotonCamera::getGravity).thenReturn(gravity);
++        photon.when(PhotonCamera::getGyro).thenReturn(gyro);
++        com.particlesdevs.photoncamera.settings.PreferenceKeys.initialise(manager);
++        settings.selectedMode = CameraMode.PHOTO; settings.mCameraID = "0";
++        when(gravity.getCameraRotation(anyInt())).thenReturn(90);
++        doAnswer(i -> { order.add("gyro"); return null; }).when(gyro).PrepareGyroBurst(any(), any());
++        render.when(RenderProfile::selected).thenReturn(profile);
++        render.when(RenderProfile::isMonochrom).thenReturn(profile == RenderProfile.MONOCHROM);
++        meter.when(() -> M10RHostPreview.shutter(any(), any())).thenReturn(new M10RHostPreview.Pair(12_500_000L, 320));
++
++        CameraManager cameras = (CameraManager)context.getSystemService(android.content.Context.CAMERA_SERVICE);
++        var shadow = org.robolectric.shadow.api.Shadow.<org.robolectric.shadows.ShadowCameraCharacteristics>extract(characteristics);
++        shadow.set(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE, new android.graphics.Rect(0, 0, 4096, 3072));
++        shadow.set(CameraCharacteristics.CONTROL_MAX_REGIONS_AE, 3);
++        shadow.set(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE, 6.67f);
++        shadow.set(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE, new android.util.Range<>(19_701L, 30_000_000_000L));
++        shadow.set(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE, new android.util.Range<>(50, 12_800));
++        shadow.set(CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY, 3_200);
++        shadow.set(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION, new int[]{0, 1});
++        String camera = "shutter494." + CAMERAS.incrementAndGet();
++        shadowOf(cameras).addCamera(camera, characteristics);
++        cameras.openCamera(camera, new CameraDevice.StateCallback() {
++            @Override public void onOpened(CameraDevice opened) { device = opened; }
++            @Override public void onDisconnected(CameraDevice lost) { }
++            @Override public void onError(CameraDevice failed, int error) { }
++        }, handler);
++        idle(0);
++        preview = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
++        preview.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
++        device = spy(device);
++        doAnswer(i -> {
++            if (refuse-- > 0) throw new CameraAccessException(CameraAccessException.CAMERA_ERROR, "test");
++            requestsBuilt++; order.add("build");
++            newest = (CaptureRequest.Builder)i.callRealMethod();
++            return newest;
++        }).when(device).createCaptureRequest(anyInt());
++
++        controller = mock(CaptureController.class, CALLS_REAL_METHODS);
++        // A mock skips the constructor: give every field its declared default first.
++        defaults(controller);
++        set("previewSessionGeneration", new AtomicInteger(12)); set("openToken", new AtomicInteger(7));
++        set("focusCommandGeneration", new AtomicInteger());
++        set("configuredSessionGeneration", 12); set("configuredOpenToken", 7);
++        set("isCameraResumed", true); set("mCameraDevice", device); set("mCaptureSession", session);
++        set("cameraEventsListener", events); set("rawCaptureLock", new Object());
++        set("physicalID", "2"); set("logicalID", "0");
++        controller.mPreviewRequestBuilder = preview; controller.mBackgroundHandler = handler;
++        controller.mTouchFocus = mock(TouchFocus.class);
++        set("paramController", mock(ParamController.class));
++        controller.debugCallback = mock(ProcessCallbacks.class);
++        controller.mPreviewIso = 200; controller.mPreviewExposureTime = 10_000_000L; controller.mFocus = 0.4f;
++        controller.mPreviewTemp = new android.util.Rational[]{new android.util.Rational(1, 2), new android.util.Rational(1, 1), new android.util.Rational(2, 3)};
++        CaptureController.mCameraCharacteristics = characteristics;
++        set("mCameraAfModes", new int[]{0, 1, 4});
++        ImageReader raw = mock(ImageReader.class);
++        Surface rawSurface = new Surface(new SurfaceTexture(1));
++        when(raw.getSurface()).thenReturn(rawSurface); when(raw.getWidth()).thenReturn(4096); when(raw.getHeight()).thenReturn(3072);
++        set("mImageReaderRaw", raw); set("surface", new Surface(new SurfaceTexture(2)));
++        set("mCaptureCallback", controller.createPreviewCaptureCallback());
++        doReturn(false).when(controller).useMonoExposurePlan1A();
++        doReturn(new org.json.JSONObject()).when(controller).m9MeterTimingDiagnostics356();
++        doAnswer(i -> { order.add("photograph"); sent.addAll(i.getArgument(0)); sentSettings = settings(newest); stillCallback = i.getArgument(1); return 9; })
++                .when(session).captureBurst(anyList(), any(), any());
++        CaptureController.burst = false; CaptureController.isProcessing = false;
++        SaverImplementation.IMAGE_BUFFER = new ArrayList<>();
++    }
++
++    private static void defaults(CaptureController c) throws Exception {
++        for (Field f : CaptureController.class.getDeclaredFields()) {
++            if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
++            f.setAccessible(true);
++            if (f.get(c) != null && !(f.getType().isPrimitive())) continue;
++            if (f.getType() == Object.class && !f.getName().startsWith("m1")) f.set(c, new Object());
++            else if (f.getType() == Map.class || f.getType() == HashMap.class) f.set(c, new HashMap<>());
++            else if (f.getType() == AtomicInteger.class) f.set(c, new AtomicInteger());
++            else if (java.lang.reflect.Modifier.isFinal(f.getModifiers()) && !f.getType().isInterface()
++                    && !f.getType().isPrimitive()) {
++                try {
++                    var made = f.getType().getDeclaredConstructor(); made.setAccessible(true);
++                    f.set(c, made.newInstance());
++                } catch (ReflectiveOperationException needsArguments) { /* not used by the shutter */ }
++            }
++        }
++    }
++
++    void set(String name, Object value) { ReflectionHelpers.setField(controller, name, value); }
++    void idle(long ms) { shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms)); }
++    StillCaptureAttempt attempt;
++    void press() {
++        controller.takePicture();
++        attempt = ReflectionHelpers.getField(controller, "activeStillCapture");
++    }
++    void meterReads(long time, int iso) {
++        meter.when(() -> M10RHostPreview.shutter(any(), any())).thenReturn(new M10RHostPreview.Pair(time, iso));
++    }
++    boolean waitingForFocus() { return controller.mState == 1; }
++
++    /** A viewfinder frame with this focus state arrives. */
++    void viewfinder(Integer focusState) {
++        TotalCaptureResult frame = mock(TotalCaptureResult.class);
++        when(frame.get(CaptureResult.CONTROL_AF_STATE)).thenReturn(focusState);
++        ReflectionHelpers.<CameraCaptureSession.CaptureCallback>getField(controller, "mCaptureCallback")
++                .onCaptureProgressed(session, mock(CaptureRequest.class), frame);
++    }
++
++    /** Which surfaces the newest request draws to, as a count of each kind. */
++    int targets() {
++        Collection<?> all = ReflectionHelpers.getField(ReflectionHelpers.getField(newest, "mRequest"), "mSurfaceSet");
++        return all.size();
++    }
++
++    org.json.JSONObject record() throws Exception { return attempt.steps494.json(); }
++
++    /** Every setting of a request, as text, for comparing two requests. */
++    static SortedMap<String, String> settings(CaptureRequest.Builder request) {
++        SortedMap<String, String> all = new TreeMap<>();
++        for (Field f : CaptureRequest.class.getFields()) {
++            if (f.getType() != CaptureRequest.Key.class) continue;
++            try {
++                CaptureRequest.Key<?> key = (CaptureRequest.Key<?>)f.get(null);
++                Object v = request.get(key);
++                if (v != null) all.put(key.getName(), v instanceof Object[] a ? Arrays.deepToString(a)
++                        : v instanceof RggbChannelVector g ? g.getRed() + "," + g.getGreenEven() + "," + g.getGreenOdd() + "," + g.getBlue()
++                        : v.toString());
++            } catch (ReflectiveOperationException | RuntimeException unavailable) { /* not readable here */ }
++        }
++        return all;
++    }
++
++    @Override public void close() {
++        try { controller.cancelPendingStill(); } catch (RuntimeException ignored) { }
++        saver.close(); meter.close(); render.close(); photon.close();
++        CaptureController.burst = false; SaverImplementation.IMAGE_BUFFER.clear();
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/ShutterRequest494Test.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/ShutterRequest494Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a0fca40159744bd7a499b52afb1308821fae263b
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/ShutterRequest494Test.java
+@@ -0,0 +1,200 @@
++package com.particlesdevs.photoncamera.capture;
++
++import android.app.Application;
++import android.graphics.Rect;
++import android.hardware.camera2.CameraAccessException;
++import android.hardware.camera2.CaptureRequest;
++import android.hardware.camera2.params.MeteringRectangle;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.m9.M9WhiteBalance;
++import com.particlesdevs.photoncamera.m9.QuickPreview487;
++import com.particlesdevs.photoncamera.manual.ParamController;
++import com.particlesdevs.photoncamera.renderprofile.RenderProfile;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import java.util.List;
++import org.json.JSONObject;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++import org.robolectric.util.ReflectionHelpers;
++import static org.junit.Assert.*;
++import static org.mockito.ArgumentMatchers.*;
++import static org.mockito.Mockito.*;
++
++/** SHUTTER494: the photograph's request is built while the camera holds focus, and records follow the request. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class ShutterRequest494Test {
++    private static final RenderProfile[] MODES = {RenderProfile.M9, RenderProfile.M10R, RenderProfile.MONOCHROM};
++    private static final int HELD = 4;
++    interface Change { void apply(ShutterHarness494 h) throws Exception; }
++
++    @Test public void everyModeBuildsOneRequestDuringTheFocusWaitAndRecordsAfterSending() throws Exception {
++        for (RenderProfile mode : MODES) try (ShutterHarness494 h = new ShutterHarness494(mode)) {
++            h.press();
++            assertTrue(mode.toString(), h.waitingForFocus());
++            assertEquals("ready before focus answers: " + mode, List.of("build"), h.order);
++            h.viewfinder(HELD);
++            assertEquals(mode.toString(), List.of("build", "photograph", "gyro"), h.order);
++            assertEquals(1, h.sent.size());
++            assertTrue(h.attempt.submitted); assertNull(h.attempt.prepared494);
++            JSONObject record = h.record();
++            assertEquals("preparedWhileFocusing", record.getString("requestUsed"));
++            assertEquals("focusHeld", record.getString("focusWaitEnded"));
++            JSONObject after = record.getJSONObject("msAfterPress");
++            String[] steps = {"admitted", "focusRequested", "requestPrepared", "focusAnswered", "exposureChosen",
++                    "requestSending", "requestSent", "recordsWritten"};
++            for (int i = 1; i < steps.length; i++)
++                assertTrue(mode + " " + steps[i], after.getDouble(steps[i]) >= after.getDouble(steps[i - 1]));
++            assertEquals(mode == RenderProfile.MONOCHROM, after.has("viewfinderStopped"));
++            verify(h.events, never()).onProcessingError(any());
++        }
++    }
++
++    @Test public void preparedRequestAsksForExactlyWhatOneBuiltAtTheShutterAsksFor() throws Exception {
++        for (RenderProfile mode : MODES) {
++            Object early, late; int earlyTargets;
++            try (ShutterHarness494 h = new ShutterHarness494(mode)) {
++                h.press(); h.viewfinder(HELD); early = h.sentSettings; earlyTargets = h.targets();
++                assertTrue(h.sentSettings.size() >= 9);
++            }
++            try (ShutterHarness494 h = new ShutterHarness494(mode)) {
++                h.press(); h.attempt.prepared494 = null; h.viewfinder(HELD); late = h.sentSettings;
++                assertEquals("builtAtShutter", h.record().getString("requestUsed"));
++                assertEquals(mode.toString(), earlyTargets, h.targets());
++            }
++            assertEquals(mode.toString(), late, early);
++        }
++    }
++
++    /** Whatever changes while focus is held, the photograph gets the new value. */
++    @Test public void changesDuringTheFocusWaitRebuildTheRequest() throws Exception {
++        changed("rotation", "android.jpeg.orientation", "180",
++                h -> when(h.gravity.getCameraRotation(anyInt())).thenReturn(180));
++        changed("flash", "android.flash.mode", "2", h -> h.controller.mFlashed = true);
++        changed("manual white", "android.colorCorrection.gains", "1.8,1.0,1.0,2.1", h -> {
++            ParamController c = ReflectionHelpers.getField(h.controller, "paramController");
++            c.WB = 5100; c.isSpotWb = true;
++            c.spotGains = new android.hardware.camera2.params.RggbChannelVector(1.8f, 1f, 1f, 2.1f);
++        });
++        changed("full resolution", "android.sensor.pixelMode", "1", h -> h.set("useMaximumResolutionKey", true));
++        changed("stabiliser", "android.lens.opticalStabilizationMode", "0", h -> h.controller.oisMode = 2);
++        changed("touched subject", "android.control.aeRegions", "[(x:10, y:20, w:290, h:380, wt:700)]", h -> {
++            MeteringRectangle[] r = {new MeteringRectangle(new Rect(10, 20, 300, 400), 700)};
++            h.preview.set(CaptureRequest.CONTROL_AE_REGIONS, r);
++            h.preview.set(CaptureRequest.CONTROL_AF_REGIONS, r);
++            h.controller.mTouchFocus.isTouchFocus = true;
++        });
++    }
++    private void changed(String what, String key, String value, Change change) throws Exception {
++        for (RenderProfile mode : MODES) try (ShutterHarness494 h = new ShutterHarness494(mode)) {
++            h.press();
++            assertNotEquals(what, value, ShutterHarness494.settings(h.newest).get(key));
++            change.apply(h);
++            h.viewfinder(HELD);
++            assertEquals(what + " " + mode, "rebuiltAfterChange", h.record().getString("requestUsed"));
++            assertEquals(what + " " + mode, value, h.sentSettings.get(key));
++            assertEquals(1, h.sent.size());
++        }
++    }
++
++    @Test public void whiteBalanceIsTheOneSetAtThePress() throws Exception {
++        try (ShutterHarness494 h = new ShutterHarness494(RenderProfile.M9)) {
++            h.press();
++            PhotonCamera.getSettingsManagerStatic().getDefaultPreferences().edit()
++                    .putString(M9WhiteBalance.KEY, M9WhiteBalance.kelvin(3600).encode()).commit();
++            h.viewfinder(HELD);
++            assertEquals("preparedWhileFocusing", h.record().getString("requestUsed"));
++        }
++    }
++
++    @Test public void failingToPrepareEarlyStillTakesThePhotograph() throws Exception {
++        for (RenderProfile mode : MODES) try (ShutterHarness494 h = new ShutterHarness494(mode)) {
++            h.refuse = 1;
++            h.press();
++            assertTrue(h.waitingForFocus()); assertNull(h.attempt.prepared494); assertEquals(0, h.requestsBuilt);
++            h.viewfinder(HELD);
++            assertEquals(List.of("build", "photograph", "gyro"), h.order);
++            assertEquals("builtAtShutter", h.record().getString("requestUsed"));
++            verify(h.events, never()).onProcessingError(any());
++        }
++    }
++
++    @Test public void aRequestTheCameraKeepsRefusingIsReportedAsBefore() throws Exception {
++        for (RenderProfile mode : MODES) try (ShutterHarness494 h = new ShutterHarness494(mode)) {
++            h.refuse = 2;
++            h.press(); h.viewfinder(HELD);
++            assertTrue(h.sent.isEmpty());
++            verify(h.events).onProcessingError("Camera could not prepare the photograph.");
++        }
++    }
++
++    @Test public void aFailedRecordCannotLoseThePhotograph() throws Exception {
++        for (RenderProfile mode : MODES) try (ShutterHarness494 h = new ShutterHarness494(mode)) {
++            doThrow(new IllegalStateException("test")).when(h.gyro).PrepareGyroBurst(any(), any());
++            h.press(); h.viewfinder(HELD);
++            assertEquals(1, h.sent.size());
++            assertTrue(h.controller.isCurrentStill(h.attempt));
++            assertTrue(h.record().getJSONObject("msAfterPress").has("recordsWritten"));
++            verify(h.events, never()).onProcessingError(any());
++        }
++    }
++
++    @Test public void focusThatNeverAnswersStillEndsAtTheSameLimit() throws Exception {
++        try (ShutterHarness494 h = new ShutterHarness494(RenderProfile.M10R)) {
++            h.press();
++            h.idle(60); h.viewfinder(3);
++            assertTrue("still waiting", h.sent.isEmpty());
++            h.idle(60); h.viewfinder(3);
++            assertEquals(1, h.sent.size());
++            assertEquals("timeLimit", h.record().getString("focusWaitEnded"));
++            assertEquals("preparedWhileFocusing", h.record().getString("requestUsed"));
++        }
++    }
++
++    @Test public void theExposureIsChosenWhenTheCameraAnswersNotAtThePress() throws Exception {
++        try (ShutterHarness494 h = new ShutterHarness494(RenderProfile.M10R)) {
++            h.press();
++            h.meterReads(40_000_000L, 1600);
++            h.viewfinder(HELD);
++            assertEquals("40000000", h.sentSettings.get("android.sensor.exposureTime"));
++            assertEquals("1600", h.sentSettings.get("android.sensor.sensitivity"));
++            assertEquals("preparedWhileFocusing", h.record().getString("requestUsed"));
++        }
++    }
++
++    /** Monochrom never reported its exposure, so it had no quick preview until 4.94. */
++    @Test public void everyModeStartsItsQuickPreviewOnceWhenTheExposureStarts() throws Exception {
++        QuickPreview487 previews = QuickPreview487.INSTANCE;
++        for (RenderProfile mode : MODES) try (ShutterHarness494 h = new ShutterHarness494(mode)) {
++            QuickPreview487.Listener screen = mock(QuickPreview487.Listener.class);
++            previews.setListener(screen);
++            try {
++                h.press(); h.viewfinder(HELD);
++                verify(screen, never()).started(anyLong());
++                long sensor = 9_000_000_000L + mode.ordinal();
++                h.stillCallback.onCaptureStarted(h.session, h.sent.get(0), sensor, 41);
++                h.stillCallback.onCaptureStarted(h.session, h.sent.get(0), sensor + 1, 42);
++                verify(screen, times(1)).started(anyLong());
++                assertTrue(mode.toString(), previews.processing());
++                assertTrue(ShutterTiming494.record(sensor).getJSONObject("msAfterPress").has("startedCallback"));
++                h.controller.failStillCapture(h.attempt, "test");
++                assertFalse("a failed photograph leaves no preview: " + mode, previews.processing());
++            } finally { previews.clearListener(screen); previews.captureFailed(); }
++        }
++    }
++
++    @Test public void theNextPhotographPreparesItsOwnRequest() throws Exception {
++        try (ShutterHarness494 h = new ShutterHarness494(RenderProfile.M9)) {
++            h.press();
++            StillPrep494 first = h.attempt.prepared494;
++            assertNotNull(first);
++            h.controller.cancelPendingStill();
++            h.controller.mState = 0;
++            h.press();
++            assertNotNull(h.attempt.prepared494);
++            assertNotSame(first, h.attempt.prepared494);
++        }
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/ShutterTiming494Test.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/ShutterTiming494Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e2f57aed1390a072fae043d75fa6b1d8d0df3972
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/ShutterTiming494Test.java
+@@ -0,0 +1,53 @@
++package com.particlesdevs.photoncamera.capture;
++
++import android.app.Application;
++import android.hardware.camera2.CaptureResult;
++import org.json.JSONObject;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++import static org.junit.Assert.*;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.Mockito.*;
++
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class ShutterTiming494Test {
++    @Test public void stepsAreMillisecondsAfterThePressAndTheFirstTimeCounts() throws Exception {
++        ShutterTiming494 t = new ShutterTiming494();
++        t.pressed(5_000_000_000L);
++        t.step("focusAnswered", 5_101_500_000L); t.step("focusAnswered", 5_900_000_000L);
++        t.note("requestUsed", "preparedWhileFocusing"); t.note("missing", null);
++        JSONObject json = t.json();
++        assertEquals("SHUTTER494", json.getString("revision"));
++        assertEquals(101.5, json.getJSONObject("msAfterPress").getDouble("focusAnswered"), 1e-9);
++        assertEquals("preparedWhileFocusing", json.getString("requestUsed"));
++        assertFalse(json.has("missing"));
++    }
++
++    @Test public void aPhotographFindsItsOwnRecordBySensorTime() throws Exception {
++        for (long i = 1; i <= ShutterTiming494.KEEP + 3; i++) {
++            ShutterTiming494 t = new ShutterTiming494();
++            t.pressed(i); t.note("photograph", i); t.exposed(-1000 - i);
++        }
++        assertNull("oldest dropped", ShutterTiming494.record(-1003));
++        assertEquals(4, ShutterTiming494.record(-1004).getLong("photograph"));
++        assertEquals(ShutterTiming494.KEEP + 3, ShutterTiming494.record(-1003 - ShutterTiming494.KEEP).getLong("photograph"));
++        assertNull("never taken here", ShutterTiming494.record(123456789L));
++    }
++
++    @Test public void aPhotographWithoutAPressTimeRecordsNoTimes() throws Exception {
++        ShutterTiming494 t = new ShutterTiming494();
++        t.step("requestSent", 7);
++        assertTrue(t.json().getJSONObject("msAfterPress").isNull("requestSent"));
++    }
++
++    @Test public void unreadableFocusStateIsLeftOut() throws Exception {
++        CaptureResult broken = mock(CaptureResult.class);
++        when(broken.get(any())).thenThrow(new IllegalArgumentException("test"));
++        ShutterTiming494 t = new ShutterTiming494();
++        t.focusAtPress(broken); t.focusAtPress(null);
++        assertFalse(t.json().has("focusStateAtPress"));
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/capture/CaptureAudit494Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/capture/CaptureAudit494Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0511ef912c31d0387de8aa730d083abea93d0ef0
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/capture/CaptureAudit494Test.java
+@@ -0,0 +1,141 @@
++package com.particlesdevs.photoncamera.m9.capture;
++
++import android.app.Application;
++import android.hardware.camera2.*;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import com.particlesdevs.photoncamera.settings.TunableKeyManager;
++import com.particlesdevs.photoncamera.api.VendorTagUtils;
++import java.util.*;
++import org.json.JSONObject;
++import org.junit.*;
++import org.junit.runner.RunWith;
++import org.mockito.MockedStatic;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.annotation.Config;
++import org.robolectric.annotation.Implementation;
++import org.robolectric.annotation.Implements;
++import org.robolectric.shadow.api.Shadow;
++import static org.junit.Assert.*;
++import static org.mockito.ArgumentMatchers.*;
++import static org.mockito.Mockito.*;
++
++/** SHUTTER494: the request record is written after the photograph is requested and says what it always said. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class, shadows = CaptureAudit494Test.FakeBuilder.class)
++public class CaptureAudit494Test {
++    /** As on a phone: a built request keeps the values of its moment; the builder goes on changing. */
++    @Implements(CaptureRequest.Builder.class)
++    public static class FakeBuilder {
++        static Map<String, Object> global, lens;
++        static List<CaptureRequest.Key<?>> keys;
++        static int reads;
++        @Implementation protected CaptureRequest build() {
++            reads++;
++            Map<String, Object> then = new HashMap<>(global);
++            CaptureRequest r = mock(CaptureRequest.class);
++            when(r.getKeys()).thenReturn(new ArrayList<>(keys));
++            when(r.get(any())).thenAnswer(g -> then.get(g.<CaptureRequest.Key<?>>getArgument(0).getName()));
++            return r;
++        }
++        @Implementation protected <T> T getPhysicalCameraKey(CaptureRequest.Key<T> key, String camera) {
++            reads++;
++            @SuppressWarnings("unchecked") T value = (T)lens.get(key.getName());
++            return value;
++        }
++    }
++    private static final String REMOSAIC = "xiaomi.remosaic.enabled", QUAD = "xiaomi.quadcfa.enabled";
++    private MockedStatic<PhotonCamera> photon;
++    private MockedStatic<TunableKeyManager> custom;
++    private final Map<String, Object> global = new HashMap<>(), lens = new HashMap<>();
++    private CaptureRequest.Builder builder;
++    private final CameraCharacteristics chars = mock(CameraCharacteristics.class);
++
++    @Before public void setup() {
++        SettingsManager manager = new SettingsManager(RuntimeEnvironment.getApplication());
++        photon = mockStatic(PhotonCamera.class);
++        photon.when(PhotonCamera::getSettingsManagerStatic).thenReturn(manager);
++        custom = mockStatic(TunableKeyManager.class);
++        custom.when(() -> TunableKeyManager.loadKeys(any(), any())).thenReturn(List.of());
++        List<CaptureRequest.Key<?>> keys = List.of(CaptureRequest.SENSOR_SENSITIVITY, CaptureRequest.SENSOR_EXPOSURE_TIME,
++                CaptureRequest.CONTROL_AE_MODE, new CaptureRequest.Key<>(REMOSAIC, byte[].class),
++                new CaptureRequest.Key<>(QUAD, byte[].class));
++        when(chars.getAvailableCaptureRequestKeys()).thenReturn(keys);
++        when(chars.getAvailableCaptureResultKeys()).thenReturn(List.of());
++        FakeBuilder.global = global; FakeBuilder.lens = lens; FakeBuilder.keys = keys; FakeBuilder.reads = 0;
++        builder = Shadow.newInstanceOf(CaptureRequest.Builder.class);
++        global.clear(); lens.clear();
++        global.put("android.sensor.sensitivity", 100); global.put("android.control.aeMode", 1);
++        lens.put("android.control.aeMode", 1);
++    }
++    @After public void close() { custom.close(); photon.close(); }
++
++    private M9CaptureRequestAudit1A.Start shutter(boolean writeAtOnce) {
++        M9CaptureRequestAudit1A.Start start = M9CaptureRequestAudit1A.begin(builder, chars, "2", "0", 4096, 3072, false, true, "raw");
++        if (writeAtOnce) M9CaptureRequestAudit1A.record(start);
++        for (Map<String, Object> m : List.of(global, lens)) { m.put(REMOSAIC, new byte[]{1}); m.put(QUAD, new byte[]{1}); }
++        M9CaptureRequestAudit1A.afterVendor(start, builder);
++        if (writeAtOnce) M9CaptureRequestAudit1A.record(start);
++        // The shutter then chooses the exposure on the same builder.
++        global.put("android.sensor.sensitivity", 1600); global.put("android.sensor.exposureTime", 40_000_000L);
++        global.put("android.control.aeMode", 0);
++        return start;
++    }
++
++    @Test public void writtenLaterSaysWhatWrittenAtOnceSaid() throws Exception {
++        M9CaptureRequestAudit1A.Start now = shutter(true);
++        setupAgain();
++        M9CaptureRequestAudit1A.Start later = shutter(false);
++        assertNull("nothing written before the photograph is requested", later.header);
++        assertNull(later.afterVendor);
++        M9CaptureRequestAudit1A.record(later);
++        assertEquals(now.header, later.header);
++        assertEquals(now.afterVendor, later.afterVendor);
++        assertEquals(now.rawAfterVendor, later.rawAfterVendor);
++
++        JSONObject before = new JSONObject(later.header).getJSONObject("beforeAutomaticVendorHelper");
++        JSONObject after = new JSONObject(later.afterVendor);
++        for (String part : new String[]{"global", "physicalMember"}) for (String key : new String[]{REMOSAIC, QUAD}) {
++            assertEquals(part + key, "null", before.getJSONObject(part).getJSONObject(key).getString("status"));
++            assertEquals(part + key, "present", after.getJSONObject(part).getJSONObject(key).getString("status"));
++        }
++        assertEquals("exposure chosen later is not in it", 100,
++                after.getJSONObject("global").getJSONObject("android.sensor.sensitivity").getInt("value"));
++    }
++    private void setupAgain() {
++        global.clear(); lens.clear();
++        global.put("android.sensor.sensitivity", 100); global.put("android.control.aeMode", 1);
++        lens.put("android.control.aeMode", 1);
++    }
++
++    @Test public void customKeysAreStillReadAtOnce() {
++        VendorTagUtils.TunableKey key = mock(VendorTagUtils.TunableKey.class);
++        custom.when(() -> TunableKeyManager.loadKeys(any(), any())).thenReturn(List.of(key));
++        M9CaptureRequestAudit1A.Start start = shutter(false);
++        assertNotNull(start.header); assertNotNull(start.afterVendor);
++    }
++
++    @Test public void aFinishedPhotographWritesARecordStillWaiting() {
++        M9CaptureRequestAudit1A.Start start = shutter(false);
++        TotalCaptureResult result = mock(TotalCaptureResult.class);
++        M9CaptureRequestAudit1A.completed(start, mock(CameraCaptureSession.class), mock(CaptureRequest.class), result);
++        assertNotNull(start.header); assertNotNull(start.afterVendor);
++    }
++
++    @Test public void m10rKeepsThePolicyAndWritesNothing() {
++        SettingsManager manager = PhotonCamera.getSettingsManagerStatic();
++        for (boolean omit : new boolean[]{true, false}) {
++            manager.set(SettingsManager.SCOPE_GLOBAL, M9CaptureRequestAudit1A.OMIT_KEY, omit);
++            M9CaptureRequestAudit1A.Start full = M9CaptureRequestAudit1A.begin(builder, chars, "2", "0", 1, 1, false, false, "raw");
++            M9CaptureRequestAudit1A.Start start = M9CaptureRequestAudit1A.policy("2", "0");
++            assertEquals("same choice as the full record", full.omitRemosaic, start.omitRemosaic);
++            FakeBuilder.reads = 0;
++            M9CaptureRequestAudit1A.afterVendor(start, builder);
++            M9CaptureRequestAudit1A.record(start);
++            M9CaptureRequestAudit1A.completed(start, mock(CameraCaptureSession.class), mock(CaptureRequest.class), mock(TotalCaptureResult.class));
++            assertEquals("the builder is not read", 0, FakeBuilder.reads);
++            assertNull(start.header); assertNull(start.afterVendor);
++        }
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M10RShutterTimes494Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M10RShutterTimes494Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f46a54a8c100e507b45cc99b9122d190df43dc0
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M10RShutterTimes494Test.java
+@@ -0,0 +1,40 @@
++package com.particlesdevs.photoncamera.m9.render;
++
++import android.app.Application;
++import android.hardware.camera2.CaptureResult;
++import com.particlesdevs.photoncamera.capture.ShutterTiming494;
++import com.particlesdevs.photoncamera.m9.M9SaveSelection;
++import java.lang.reflect.Method;
++import java.nio.file.Paths;
++import org.json.JSONObject;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++import org.robolectric.util.ReflectionHelpers;
++import org.robolectric.util.ReflectionHelpers.ClassParameter;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++/** SHUTTER494: the steps between the press and the exposure reach the M10-R photograph's own record. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class M10RShutterTimes494Test {
++    private static JSONObject recordOf(long sensorNs) throws Exception {
++        CaptureResult result = mock(CaptureResult.class);
++        when(result.get(CaptureResult.SENSOR_TIMESTAMP)).thenReturn(sensorNs);
++        M10RCaptureTiming timing = new M10RCaptureTiming();
++        timing.prepare(Paths.get("/DCIM/IMG_1.dng"), M9SaveSelection.fromMode(0, false), 4096, 3072, sensorNs, null, result, null);
++        Method json = M10RCaptureTiming.class.getDeclaredMethod("json", JSONObject.class); json.setAccessible(true);
++        return (JSONObject)json.invoke(timing, new JSONObject());
++    }
++    @Test public void thePhotographsOwnStepsAreInItsRecord() throws Exception {
++        ShutterTiming494 steps = ReflectionHelpers.callConstructor(ShutterTiming494.class);
++        ReflectionHelpers.callInstanceMethod(steps, "pressed", ClassParameter.from(long.class, 1_000_000L));
++        ReflectionHelpers.callInstanceMethod(steps, "step", ClassParameter.from(String.class, "requestSent"), ClassParameter.from(long.class, 141_000_000L));
++        ReflectionHelpers.callInstanceMethod(steps, "exposed", ClassParameter.from(long.class, 777_000L));
++        JSONObject mine = recordOf(777_000L);
++        assertEquals(140.0, mine.getJSONObject("shutter494").getJSONObject("msAfterPress").getDouble("requestSent"), 0);
++        assertTrue("another photograph's times are never borrowed", recordOf(888_000L).isNull("shutter494"));
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/monochrom/export/MonoDngPublishing494Test.java b/app/src/test/java/com/particlesdevs/photoncamera/monochrom/export/MonoDngPublishing494Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d04efad396ccddc843ab1658271dd6b696c33793
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/monochrom/export/MonoDngPublishing494Test.java
+@@ -0,0 +1,47 @@
++package com.particlesdevs.photoncamera.monochrom.export;
++
++import android.app.Application;
++import java.util.List;
++import java.util.Properties;
++import org.json.JSONObject;
++import org.junit.After;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++import org.robolectric.util.ReflectionHelpers;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++/** SHUTTER494: a Monochrom photograph's record says how long each step of saving its DNG took. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class MonoDngPublishing494Test {
++    @After public void close() { ReflectionHelpers.setStaticField(MonoDngExport1A.class, "store", null); }
++
++    private static Properties job(String output, String... pairs) {
++        Properties p = new Properties();
++        p.setProperty("outputPath", output); p.setProperty("payloadSha256", "abc");
++        for (int i = 0; i < pairs.length; i += 2) p.setProperty(pairs[i], pairs[i + 1]);
++        return p;
++    }
++
++    @Test public void theTimesOfThisPhotographsOwnDngAreReported() throws Exception {
++        assertNull("no queue yet", MonoDngExport1A.publishing494("/DCIM/b.dng"));
++        MonoDngSpool1B queue = mock(MonoDngSpool1B.class);
++        when(queue.snapshots()).thenReturn(List.of(
++                job("/DCIM/a.dng", "publicCopyAndFlushMs", "1.0"),
++                job("/DCIM/b.dng", "publicCopyAndFlushMs", "812.5", "publicConflictQueryRows", "2430",
++                        "publicFinalVerifyMs", "604.25", "publicTransport", "document", "attempts", "1",
++                        "publicFinalUri", "content://private/place")));
++        ReflectionHelpers.setStaticField(MonoDngExport1A.class, "store", queue);
++        JSONObject times = MonoDngExport1A.publishing494("/DCIM/b.dng");
++        assertEquals(812.5, times.getDouble("publicCopyAndFlushMs"), 0);
++        assertEquals(604.25, times.getDouble("publicFinalVerifyMs"), 0);
++        assertEquals(2430, times.getInt("publicConflictQueryRows"));
++        assertEquals("document", times.getString("publicTransport"));
++        for (String other : new String[]{"publicFinalUri", "outputPath", "payloadSha256"}) assertFalse(other, times.has(other));
++        assertNull(MonoDngExport1A.publishing494("/DCIM/c.dng"));
++        assertNull(MonoDngExport1A.publishing494(""));
++    }
++}

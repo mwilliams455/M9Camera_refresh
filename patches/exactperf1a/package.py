@@ -650,9 +650,14 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # DNGLOOK493: the M9 photo's JSON says how far its RAW opens to match the JPEG.
         for marker in (b'DNGLOOK493', b'openingPushEv'):
             assert marker in dex, marker
+    if version_number(version) >= 494:
+        # SHUTTER494: the photo's JSON says when each step between the press and the exposure finished.
+        for marker in (b'capture/ShutterTiming494;', b'capture/StillPrep494;', b'SHUTTER494', b'shutter494',
+                       b'preparedWhileFocusing', b'linearDngPublishing494'):
+            assert marker in dex, marker
     if version in ('4.85-m10r-white-balance', '4.86-faster-fullres', '4.87-quick-preview', '4.88-switch-while-saving',
                    '4.89-faster-m9-colour', '4.90-faster-m10r', '4.91-faster-monochrom', '4.92-faster-m9',
-                   '4.93-raw-look-fix'):
+                   '4.93-raw-look-fix', '4.94-quicker-shutter'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',
