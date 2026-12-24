@@ -675,6 +675,12 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # M9ONEPASS497: sharpening, colour preparation and colour of an M9 photo in one pass.
         for marker in (b'm9/render/M9SharpnessStage$Plan;', b'M9ONEPASS497', b'onePass497', b'renderWholeNative'):
             assert marker in dex, marker
+    if version_number(version) >= 499:
+        # RAWSAVE499: a RAW is written around the camera's samples, with its look sampled meanwhile.
+        # JPEGDETAILS499: M10-R JPEGs are written once, with their details.
+        for marker in (b'processing/DngAround499;', b'processing/JpegDetails499;', b'RAWSAVE499', b'around_samples',
+                       b'dngWriter499', b'dngLook499', b'detailsWritten'):
+            assert marker in dex, marker
     if version_number(version) >= 498:
         # JPEGGREY498: a grey photo is compressed straight from its Bitmap, with its metadata in the file.
         for marker in (b'processing/GreyStrips498;', b'JPEGGREY498', b'greyStrips', b'jpegExifWrittenWithPhoto498',
@@ -683,7 +689,8 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
     if version in ('4.85-m10r-white-balance', '4.86-faster-fullres', '4.87-quick-preview', '4.88-switch-while-saving',
                    '4.89-faster-m9-colour', '4.90-faster-m10r', '4.91-faster-monochrom', '4.92-faster-m9',
                    '4.93-raw-look-fix', '4.94-quicker-shutter', '4.95-quicker-raw-save',
-                   '4.96-m10r-one-pass', '4.97-m9-one-pass', '4.98-monochrom-jpeg'):
+                   '4.96-m10r-one-pass', '4.97-m9-one-pass', '4.98-monochrom-jpeg',
+                   '4.99-m10r-raw-save'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',
@@ -1063,6 +1070,9 @@ with zipfile.ZipFile(final) as signed:
             # DNGTAGONCE478: the DNG writer that keeps one entry per tag, in both ABIs.
             assert 'm9_dng_tag_once478' in symbols, name
             assert b'DNGTAGONCE478_later_write_replaces' in lib.read_bytes(), name
+        if version_number(version) >= 499 and Path(name).name == 'libdngCreator.so':
+            # RAWSAVE499: the DNG without its samples, in both ABIs.
+            assert 'Java_com_particlesdevs_photoncamera_processing_DngCreator_around499' in symbols, name
         lib.unlink()
 report = dict(status='PASS', version=version, versionCode=code, sha256=sha(final.read_bytes()),
               bytes=final.stat().st_size, parent=parent,

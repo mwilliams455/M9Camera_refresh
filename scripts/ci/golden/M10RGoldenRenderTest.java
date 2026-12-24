@@ -625,7 +625,7 @@ public class M10RGoldenRenderTest {
                 .withConversion(frame, false, "golden_direct_raw16", new Rect(0, 0, w, h));
 
         Map<String, Object> settings = new HashMap<>();
-        settings.put("pref_save_raw_key", "0");
+        settings.put("pref_save_raw_key", "1"); // JPEG and RAW: the RAW carries the look as a profile.
         settings.put("pref_m10r_contrast", c.contrast);
         settings.put("pref_m10r_saturation", c.saturation);
         settings.put("pref_m10r_jpg_sharpness", c.sharpness);
@@ -639,6 +639,7 @@ public class M10RGoldenRenderTest {
 
         M10RNativeRenderer.Result r = M10RNativeRenderer.render(frame, chars, result, request, c.rotation);
         assertTrue(c.name + ": no picture", r.bitmap != null);
+        sharedLook499(c, r.dngLook);
         // M10RRUNS490: Java can write the rows too, so a native write that never runs would go unnoticed.
         JSONObject writes = r.diagnostics.getJSONObject("nativeRuns490");
         assertTrue(c.name + ": rows not written natively " + writes,
@@ -654,6 +655,22 @@ public class M10RGoldenRenderTest {
             else white = status + "/" + decision.optString("authority", "none") + "/" + decision.optString("reason", "none");
         }
         return new Rendered(r.bitmap, white, r.diagnostics, r.dngProfile);
+    }
+
+    private static final java.util.Set<String> LOOKS499 = new java.util.HashSet<>();
+
+    /** 4.99 and later: the RAW's look is the same when several threads sample it (patches/rawsave499). */
+    private static void sharedLook499(Case c, Object look) throws Exception {
+        assertTrue(c.name + ": no profile for the RAW", look != null);
+        if (!LOOKS499.add(c.contrast + "/" + c.saturation + "/" + (c.neutral == DAYLIGHT) + "/" + c.white)) return;
+        Class<?> check;
+        try {
+            check = Class.forName("com.particlesdevs.photoncamera.processing.M10RLook499");
+        } catch (ClassNotFoundException before499) {
+            return;
+        }
+        System.out.println(REVISION + " " + c.name + " RAW profile: "
+                + check.getMethod("check", look.getClass()).invoke(null, look));
     }
 
     static Rational rational(float x) {
