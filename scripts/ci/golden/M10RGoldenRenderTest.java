@@ -224,6 +224,9 @@ public class M10RGoldenRenderTest {
             whites.put(c.name, r.white);
             M9GoldenRenderTest.preview(c.name, r.bitmap);
             M9GoldenRenderTest.assertPlausible(c.name, r.bitmap);
+            // M10RONEPASS496: a refused photo falls back to the bands and looks the same, so ask for the route.
+            assertEquals(c.name + ": reconstruction and colour route", c.saturation.equals("standard") ? "applied" : "other_settings",
+                    r.diagnostics.getJSONObject("onePass496").getString("status"));
             if (c.name.startsWith("m10r/white-manual")) patchMeans.put(c.name, M9GoldenRenderTest.patchMeans(r.bitmap));
             r.bitmap.recycle();
             System.out.println(REVISION + " " + c.name + " " + sizes.get(c.name) + " " + actual.get(c.name)

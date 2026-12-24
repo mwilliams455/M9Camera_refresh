@@ -252,6 +252,9 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                 # M10RVECTOR486: the phone's arm64 library carries the vector AMaZE; 32-bit ARM keeps the scalar path.
                 vector = b'M10RVECTOR486_PORTABLE_VECTOR' in new.read(f'lib/{abi}/libm10ramaze.so')
                 assert vector == (abi == 'arm64-v8a'), (abi, 'libm10ramaze.so', vector)
+            if version_number(version) >= 496:
+                # M10RONEPASS496: without this entry every photo would silently take the slower band route.
+                assert b'M10RAmaze1A_nativeDevelop496' in new.read(f'lib/{abi}/libm10ramaze.so'), abi
     unexpected, missing = actual_assets - required_assets - profile_assets, required_assets - actual_assets
     assert not unexpected and not missing, f'Asset set changed: unexpected={sorted(unexpected)} missing={sorted(missing)}'
     packaged_profile_assets = sorted(actual_assets & profile_assets)
@@ -660,9 +663,15 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'util/SafChildProbe495;', b'SAFPROBE495', b'publicConflictCheck495', b'one_name', b'whole_folder',
                        b'PHONESTATE495', b'phoneState495', b'lensPositionInPhoto'):
             assert marker in dex, marker
+    if version_number(version) >= 496:
+        # M10RONEPASS496: the photo in one pass over its tiles. M10RBESIDE496: RAW scaling and statistics beside the render.
+        for marker in (b'm10r/M10RBeside496;', b'M10RBESIDE496', b'beside496', b'M10RONEPASS496', b'onePass496',
+                       b'nativeDevelop496', b'eaEdgeStrips496'):
+            assert marker in dex, marker
     if version in ('4.85-m10r-white-balance', '4.86-faster-fullres', '4.87-quick-preview', '4.88-switch-while-saving',
                    '4.89-faster-m9-colour', '4.90-faster-m10r', '4.91-faster-monochrom', '4.92-faster-m9',
-                   '4.93-raw-look-fix', '4.94-quicker-shutter', '4.95-quicker-raw-save'):
+                   '4.93-raw-look-fix', '4.94-quicker-shutter', '4.95-quicker-raw-save',
+                   '4.96-m10r-one-pass'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',

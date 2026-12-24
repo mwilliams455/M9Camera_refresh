@@ -1,0 +1,1813 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index a1d6ffd0f7c0e7a818c6644e477e283a1a3c01a3..7d0a17fcd65cdd1d6794b81c2ea0fcb7f25b986a 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27508
++        versionCode 27509
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '4.95-quicker-raw-save'
++        versionName '4.96-m10r-one-pass'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_4.95_QuickerRawSave-${variant.name}.apk"
++            outputFileName = "M9Cam_4.96_M10ROnePass-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/cpp/m10r/CMakeLists.txt b/app/src/main/cpp/m10r/CMakeLists.txt
+index b06b117ba4d97e961e14ee1cbec3744b745eec02..4ac30b8fb13a7b77673b8a66d03861c72b9162b9 100644
+--- a/app/src/main/cpp/m10r/CMakeLists.txt
++++ b/app/src/main/cpp/m10r/CMakeLists.txt
+@@ -14,10 +14,12 @@ add_library(m10rperspective175 SHARED m10rPerspectiveJpeg.cpp)
+ target_link_libraries(m10rperspective175 PRIVATE jnigraphics)
+ add_library(m10ramaze SHARED
+     ${CMAKE_CURRENT_SOURCE_DIR}/amaze1a/jni.cpp
++    ${CMAKE_CURRENT_SOURCE_DIR}/amaze1a/develop496_jni.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/amaze1a/upstream/amaze_m10r_fix1.cc
+     ${CMAKE_CURRENT_SOURCE_DIR}/amaze1a/upstream/border.cc
+ )
+ set_target_properties(m10ramaze PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
++target_link_libraries(m10ramaze PRIVATE jnigraphics)
+ target_include_directories(m10ramaze PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/amaze1a/upstream/include)
+ # PREVIEW1B: AMaZE uses bounded std::thread workers. A static OpenMP runtime
+ # here aborts when another packaged native library has initialized its copy.
+diff --git a/app/src/main/cpp/m10r/amaze1a/develop496.h b/app/src/main/cpp/m10r/amaze1a/develop496.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f14ee4c3bf2705069782bbb58c833622bab0b576
+--- /dev/null
++++ b/app/src/main/cpp/m10r/amaze1a/develop496.h
+@@ -0,0 +1,204 @@
++// M10RONEPASS496 (4.96): a whole photo from the scaled RAW to the finished, turned picture in one pass.
++//
++// The photo used to go through 24 bands, and each band through four steps: RAW to float, AMaZE, colour,
++// and the turned write. Every step started its own threads and waited for the slowest of them, about 100
++// times a photo, and handed 6 to 24 MB to the next one. Here each worker takes a 128 x 128 tile all the
++// way while it is in its cache, and the workers run without a stop from the first tile to the last.
++//
++// Every value is made by the same operations as there: AMaZE reads the same floats and works on the same
++// tiles, roundSpan() rounds them, and m10r_fast496 or m10r_runs490 gives the colour. patches/onepass496
++// compares the pictures and the counters.
++#pragma once
++#include "session.h"
++#include "../m10rBandWrite490.h"
++#include "../m10rColourFast496.h"
++#include "../m10rColourTables496.h"
++#include <array>
++#include <memory>
++#include <mutex>
++#include <vector>
++
++namespace m10r_develop496 {
++using m10r_amaze1a::Border;
++using m10r_amaze1a::Session;
++
++// The colour path's settings for one photo, with its two tables.
++struct Look {
++    double inverse, src[9], working[9], out[9];
++    int32_t gain[3];
++    std::vector<double> luma;
++    std::array<uint8_t, m10r_tables496::INPUT_MAX + 1> dg{};
++    std::unique_ptr<const m10r_fast496::Colour> fast;
++
++    // False when the DG table is not the photo's usual kind, which only the band route draws.
++    bool prepare(const jint* tone, const jint* table) {
++        if (!m10r_tables496::prepareDirectDg(table, dg)) return false;
++        luma.resize(m10r_tables496::INPUT_MAX + 1);
++        for (int i = 0; i <= m10r_tables496::INPUT_MAX; ++i) luma[i] = m10r_tables496::mappedLuma(i, tone);
++        fast.reset(new m10r_fast496::Colour(inverse, src, gain, working, out, luma.data(), dg.data()));
++        if (!fast->ready()) fast.reset();
++        return true;
++    }
++    // Colour for n pixels, at most RUN. False when a value is not finite.
++    bool colour(const int32_t* const* rgb, int n, int32_t* argb, m10r_runs490::Clips& clips) const {
++        if (fast) { fast->run(rgb[0], rgb[1], rgb[2], n, argb, clips); return true; }
++        uint16_t triplets[3 * m10r_runs490::RUN];
++        for (int i = 0; i < n; ++i)
++            for (int c = 0; c < 3; ++c) triplets[3 * i + c] = static_cast<uint16_t>(rgb[c][i]);
++        return m10r_runs490::run(triplets, n, inverse, src, gain, working, out, luma.data(), dg.data(), argb, clips);
++    }
++};
++
++// The picture's outer 16 pixels as RGB16 triplets: whole rows at the top and bottom, and for every
++// sensor row its first and its last 16 pixels, side by side.
++struct Edges { const uint16_t *top, *bottom, *sides; };
++
++// One RAW tile as the floats that Session::convertRow() makes. Its division becomes a multiplication
++// when that gives the same float for every RAW value.
++class Source {
++    const Session& session;
++    const uint16_t* const raw;
++    double divisor[3], factor[3];
++    bool same = true;
++public:
++    Source(const Session& s, const uint16_t* frame) : session(s), raw(frame) {
++        for (int c = 0; c < 3; ++c) {
++            divisor[c] = s.neutral(c) * s.headroom;
++            factor[c] = 1.0 / divisor[c];
++            int different = 0;
++            for (int v = 0; v < 65536; ++v)
++                different += static_cast<float>(v * factor[c]) != static_cast<float>(static_cast<double>(v) / divisor[c]);
++            same = same && different == 0;
++        }
++    }
++    void operator()(int top, int left, int rows, int columns, float* own, int stride) const {
++        for (int y = 0; y < rows; ++y) {
++            const uint16_t* const in = raw + static_cast<size_t>(top + y) * session.width + left;
++            float* const to = own + static_cast<size_t>(y) * stride;
++            const int even = session.channel(top + y, left), odd = session.channel(top + y, left + 1);
++            const int pairs = columns / 2;
++            if (same) {
++                const double a = factor[even], b = factor[odd];
++                for (int k = 0; k < pairs; ++k) {
++                    to[2 * k] = static_cast<float>(in[2 * k] * a);
++                    to[2 * k + 1] = static_cast<float>(in[2 * k + 1] * b);
++                }
++            } else {
++                const double a = divisor[even], b = divisor[odd];
++                for (int k = 0; k < pairs; ++k) {
++                    to[2 * k] = static_cast<float>(static_cast<double>(in[2 * k]) / a);
++                    to[2 * k + 1] = static_cast<float>(static_cast<double>(in[2 * k + 1]) / b);
++                }
++            }
++            if (columns & 1) to[columns - 1] = static_cast<float>(static_cast<double>(in[columns - 1]) / divisor[even]);
++        }
++    }
++};
++
++// n x m pixels (argb, row after row), whose first one is sensor column x, row y, into the turned picture.
++inline void place(const uint32_t* argb, int n, int m, int x, int y, int width, int height, int rotation,
++                  uint8_t* base, size_t stride) {
++    using m10r_bandwrite490::rgba;
++    if (rotation == 0 || rotation == 180) {
++        for (int j = 0; j < m; ++j) {
++            const uint32_t* const in = argb + static_cast<size_t>(j) * n;
++            if (rotation == 0) {
++                auto* const to = reinterpret_cast<uint32_t*>(base + static_cast<size_t>(y + j) * stride) + x;
++                for (int i = 0; i < n; ++i) to[i] = rgba(in[i]);
++            } else {
++                auto* const to = reinterpret_cast<uint32_t*>(base + static_cast<size_t>(height - 1 - y - j) * stride) + (width - x - n);
++                for (int i = 0; i < n; ++i) to[n - 1 - i] = rgba(in[i]);
++            }
++        }
++        return;
++    }
++    // A sensor column becomes a picture row: eight at a time, each in one go.
++    constexpr int COLUMNS = 8;
++    const bool clockwise = rotation == 90;
++    uint32_t turned[COLUMNS][256];
++    const int column = clockwise ? height - y - m : y;
++    for (int from = 0; from < n; from += COLUMNS) {
++        const int c = std::min(COLUMNS, n - from);
++        for (int j = 0; j < m; ++j) {
++            const uint32_t* const in = argb + static_cast<size_t>(j) * n + from;
++            const int to = clockwise ? m - 1 - j : j;
++            for (int i = 0; i < c; ++i) turned[i][to] = rgba(in[i]);
++        }
++        for (int i = 0; i < c; ++i) {
++            const int row = clockwise ? x + from + i : width - 1 - x - from - i;
++            std::memcpy(base + static_cast<size_t>(row) * stride + static_cast<size_t>(column) * 4, turned[i],
++                        static_cast<size_t>(m) * 4);
++        }
++    }
++}
++
++// Draws the whole picture, stride bytes a row, and adds the first six counters of m10rColour3I.cpp.
++// The session gives the measures and the neutral; its band state is not used. Throws when a value is
++// not finite: the picture is then unfinished, and the band route draws it again and reports the failure.
++inline void develop(const Session& s, const uint16_t* raw, const Edges& edges, const Look& look, int rotation,
++                    uint8_t* picture, size_t stride, int workers, int64_t* counts) {
++    constexpr int RUN = m10r_runs490::RUN, MOST = 128 + 2 * Border;
++    const int width = s.width, height = s.height;
++    static constexpr unsigned patterns[4][2][2] = {{{0, 1}, {1, 2}}, {{1, 0}, {2, 1}}, {{1, 2}, {0, 1}}, {{2, 1}, {1, 0}}};
++    const Source source(s, raw);
++    m10r_runs490::Clips all;
++    std::mutex lock;
++
++    const AmazeSource496 input = [&](int top, int left, int rows, int columns, float* own, int step) {
++        source(top, left, rows, columns, own, step);
++    };
++    const AmazeTile490 finish = [&](int top, int left, int rows, int columns, const float* const* r,
++                                    const float* const* g, const float* const* b) {
++        // The tile's pixels, and with them the edge of the picture that they touch.
++        const int x0 = std::max(left, Border), x1 = std::min(left + columns, width - Border);
++        const int y0 = std::max(top, Border), y1 = std::min(top + rows, height - Border);
++        if (x0 >= x1 || y0 >= y1) return;
++        const int fromX = x0 == Border ? 0 : x0, toX = x1 == width - Border ? width : x1;
++        const int fromY = y0 == Border ? 0 : y0, toY = y1 == height - Border ? height : y1;
++        const int n = toX - fromX, m = toY - fromY;
++        if (n > MOST || m > MOST) throw std::logic_error("M10RONEPASS496 tile size");
++        int32_t rgb[3][RUN + MOST];
++        uint32_t argb[MOST * MOST];
++        int32_t* const plane[3] = {rgb[0], rgb[1], rgb[2]};
++        m10r_runs490::Clips clips;
++        int waiting = 0, drawn = 0;
++        const auto colour = [&](int count) {
++            if (!look.colour(plane, count, reinterpret_cast<int32_t*>(argb) + drawn, clips))
++                throw std::runtime_error("M10RONEPASS496 nonfinite colour");
++            drawn += count;
++        };
++        for (int y = fromY; y < toY; ++y) {
++            const auto edge = [&](const uint16_t* triplets, int count, int at) {
++                for (int i = 0; i < count; ++i)
++                    for (int c = 0; c < 3; ++c) rgb[c][waiting + at + i] = triplets[3 * i + c];
++            };
++            if (y < Border) edge(edges.top + (static_cast<size_t>(y) * width + fromX) * 3, n, 0);
++            else if (y >= height - Border)
++                edge(edges.bottom + (static_cast<size_t>(y - (height - Border)) * width + fromX) * 3, n, 0);
++            else {
++                const uint16_t* const side = edges.sides + static_cast<size_t>(y) * 2 * Border * 3;
++                if (fromX < x0) edge(side, Border, 0);
++                const int skip = x0 - left, at = waiting + x0 - fromX;
++                s.roundPlanes(r[y - top] + skip, g[y - top] + skip, b[y - top] + skip, x1 - x0,
++                              rgb[0] + at, rgb[1] + at, rgb[2] + at);
++                if (toX > x1) edge(side + Border * 3, Border, x1 - fromX);
++            }
++            waiting += n;
++            if (waiting >= RUN) {
++                colour(RUN);
++                waiting -= RUN;
++                for (auto& one : rgb) std::memmove(one, one + RUN, static_cast<size_t>(waiting) * sizeof(int32_t));
++            }
++        }
++        if (waiting > 0) colour(waiting);
++        place(argb, n, m, fromX, fromY, width, height, rotation, picture, stride);
++        std::lock_guard<std::mutex> hold(lock);
++        for (int k = 0; k < 6; ++k) all.v[k] += clips.v[k];
++    };
++    const rpError done = amaze_demosaic(width, height, 0, 0, width, height, nullptr, nullptr, nullptr, nullptr,
++            patterns[s.cfa], [](double) { return false; }, s.initGain, Border, 65535.f, 65535.f, 2, false, workers,
++            finish, input);
++    if (done != RP_NO_ERROR) throw std::runtime_error("AMAZE1A upstream failure " + std::to_string(int(done)));
++    for (int k = 0; k < 6; ++k) counts[k] += all.v[k];
++}
++}  // namespace m10r_develop496
+diff --git a/app/src/main/cpp/m10r/amaze1a/develop496_jni.cpp b/app/src/main/cpp/m10r/amaze1a/develop496_jni.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c49d8d719c76456e057d69b2df5387537ddb8ea
+--- /dev/null
++++ b/app/src/main/cpp/m10r/amaze1a/develop496_jni.cpp
+@@ -0,0 +1,69 @@
++#include <android/bitmap.h>
++#include <jni.h>
++#include <vector>
++#include "develop496.h"
++#include "native.h"
++using m10r_amaze1a::HeldArray;
++using m10r_amaze1a::Native;
++using m10r_amaze1a::Session;
++using m10r_amaze1a::ptr;
++
++// M10RONEPASS496: the whole photo at once (develop496.h). 0: drawn. Anything else: not, or not to the
++// end; the band route then draws the picture from the start.
++extern "C" JNIEXPORT jint JNICALL
++Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeDevelop496(
++ JNIEnv* env,jclass,jlong handle,jshortArray top,jshortArray bottom,jshortArray sides,jdouble inverseStorageScale,
++ jdoubleArray source,jintArray gains,jdoubleArray working,jdoubleArray output,jintArray tone,jintArray dg,
++ jobject bitmap,jint rotation,jlongArray counts) {
++    using namespace m10r_tables496;
++    Native* n=ptr(handle);
++    if(!n || !top || !bottom || !sides || !source || !gains || !working || !output || !tone || !dg || !bitmap || !counts) return -1;
++    const Session& s=n->session;
++    const int64_t strip=int64_t(s.width)*m10r_amaze1a::Border*3,columns=int64_t(s.height)*2*m10r_amaze1a::Border*3;
++    if(env->GetArrayLength(top)!=strip || env->GetArrayLength(bottom)!=strip || env->GetArrayLength(sides)!=columns
++            || env->GetArrayLength(source)<9 || env->GetArrayLength(working)<9 || env->GetArrayLength(output)<9
++            || env->GetArrayLength(gains)<3 || env->GetArrayLength(tone)<TONE_ENTRIES || env->GetArrayLength(dg)<=DG_INDEX_MAX
++            || env->GetArrayLength(counts)<10
++            || (rotation!=0 && rotation!=90 && rotation!=180 && rotation!=270)) return -1;
++    const bool turned=rotation==90 || rotation==270;
++    AndroidBitmapInfo info{};
++    if(AndroidBitmap_getInfo(env,bitmap,&info)!=ANDROID_BITMAP_RESULT_SUCCESS) return -2;
++    if(info.format!=ANDROID_BITMAP_FORMAT_RGBA_8888 || info.width!=uint32_t(turned?s.height:s.width)
++            || info.height!=uint32_t(turned?s.width:s.height)) return -3;
++    try {
++        // Small arrays are copied; only the RAW is read where it is.
++        std::vector<uint16_t> edge(size_t(2*strip+columns));
++        auto* const at=reinterpret_cast<jshort*>(edge.data());
++        env->GetShortArrayRegion(top,0,jsize(strip),at);
++        env->GetShortArrayRegion(bottom,0,jsize(strip),at+strip);
++        env->GetShortArrayRegion(sides,0,jsize(columns),at+2*strip);
++        std::vector<jint> toneTable(TONE_ENTRIES),dgTable(DG_INDEX_MAX+1);
++        env->GetIntArrayRegion(tone,0,jsize(toneTable.size()),toneTable.data());
++        env->GetIntArrayRegion(dg,0,jsize(dgTable.size()),dgTable.data());
++        m10r_develop496::Look look;
++        look.inverse=inverseStorageScale;
++        env->GetDoubleArrayRegion(source,0,9,look.src);
++        env->GetDoubleArrayRegion(working,0,9,look.working);
++        env->GetDoubleArrayRegion(output,0,9,look.out);
++        env->GetIntArrayRegion(gains,0,3,look.gain);
++        jlong total[10]={};
++        env->GetLongArrayRegion(counts,0,10,total);
++        if(env->ExceptionCheck()) return -1;
++        if(!look.prepare(toneTable.data(),dgTable.data())) return -5;
++        void* pixels=nullptr;
++        if(AndroidBitmap_lockPixels(env,bitmap,&pixels)!=ANDROID_BITMAP_RESULT_SUCCESS || !pixels) return -4;
++        struct Unlock { JNIEnv* env; jobject bitmap; ~Unlock() { AndroidBitmap_unlockPixels(env,bitmap); } } unlock{env,bitmap};
++        int64_t clips[6]={};
++        {
++            HeldArray frame(env,n->raw,JNI_ABORT);
++            m10r_develop496::develop(s,frame.data,{edge.data(),edge.data()+strip,edge.data()+2*strip},look,rotation,
++                    static_cast<uint8_t*>(pixels),info.stride,s.workers,clips);
++        }
++        for(int k=0;k<6;++k) total[k]+=clips[k];
++        // As the band route counts: every pixel examined, every pixel in gamut.
++        for(int k=8;k<10;++k) total[k]+=jlong(s.width)*s.height;
++        env->SetLongArrayRegion(counts,0,10,total);
++        return 0;
++    }catch(const std::bad_alloc&) { return -6; }
++    catch(...) { return -7; }
++}
+diff --git a/app/src/main/cpp/m10r/amaze1a/jni.cpp b/app/src/main/cpp/m10r/amaze1a/jni.cpp
+index 687cabbff38d6ccf07148bb852a9398c5b69d1ad..b91d10e4487b178942af95de3148f5cf4873c7dd 100644
+--- a/app/src/main/cpp/m10r/amaze1a/jni.cpp
++++ b/app/src/main/cpp/m10r/amaze1a/jni.cpp
+@@ -1,36 +1,17 @@
+ #include <jni.h>
+ #include <memory>
+ #include <new>
+-#include "session.h"
+-#include "workers.h"
++#include "native.h"
++using m10r_amaze1a::HeldArray;
++using m10r_amaze1a::Native;
+ using m10r_amaze1a::Session;
++using m10r_amaze1a::ptr;
+ namespace {
+ void report(JNIEnv* env,const char* type,const char* text) {
+     if(env->ExceptionCheck()) return;
+     jclass klass=env->FindClass(type);
+     if(klass){env->ThrowNew(klass,text);env->DeleteLocalRef(klass);}
+ }
+-// ROLLING1A: the session converts source rows band by band from the caller's
+-// RAW array, which Java keeps unchanged until close (global reference).
+-struct Native {
+-    Session session;
+-    jshortArray raw=nullptr;
+-    Native(int w,int h,int cfa,double scale,double nr,double nb,int workers)
+-      : session(w,h,cfa,scale,nr,nb,workers,m10r_amaze1a::BandRows,false) {}
+-};
+-// SHAREDLOAD487, M10RRUNS490: a Java array while its rows are read or written. No JNI call and no
+-// wait on a Java thread may happen while it is held.
+-struct HeldArray {
+-    JNIEnv* const env; const jshortArray array; const jint after; uint16_t* const data;
+-    HeldArray(JNIEnv* e,jshortArray a,jint mode)
+-      : env(e),array(a),after(mode),data(static_cast<uint16_t*>(e->GetPrimitiveArrayCritical(a,nullptr))) {
+-        if(!data) throw std::bad_alloc();
+-    }
+-    ~HeldArray() { env->ReleasePrimitiveArrayCritical(array,data,after); }
+-    HeldArray(const HeldArray&)=delete;
+-    HeldArray& operator=(const HeldArray&)=delete;
+-};
+-Native* ptr(jlong h) { return reinterpret_cast<Native*>(static_cast<intptr_t>(h)); }
+ void loadWindow(JNIEnv* env,Native* n,int top,int rows) {
+     HeldArray frame(env,n->raw,JNI_ABORT);
+     n->session.loadWindowFrom(top,rows,frame.data);
+diff --git a/app/src/main/cpp/m10r/amaze1a/native.h b/app/src/main/cpp/m10r/amaze1a/native.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7e3fff06460a211bb74795ac2902b0146ab32f65
+--- /dev/null
++++ b/app/src/main/cpp/m10r/amaze1a/native.h
+@@ -0,0 +1,30 @@
++// What M10RAmaze1A.java holds between calls. Shared by jni.cpp and develop496_jni.cpp.
++#pragma once
++#include <jni.h>
++#include <new>
++#include "session.h"
++#include "workers.h"
++
++namespace m10r_amaze1a {
++// ROLLING1A: the session converts source rows band by band from the caller's
++// RAW array, which Java keeps unchanged until close (global reference).
++struct Native {
++    Session session;
++    jshortArray raw=nullptr;
++    Native(int w,int h,int cfa,double scale,double nr,double nb,int workers)
++      : session(w,h,cfa,scale,nr,nb,workers,BandRows,false) {}
++};
++// SHAREDLOAD487, M10RRUNS490: a Java array while its rows are read or written. No JNI call and no
++// wait on a Java thread may happen while it is held.
++struct HeldArray {
++    JNIEnv* const env; const jshortArray array; const jint after; uint16_t* const data;
++    HeldArray(JNIEnv* e,jshortArray a,jint mode)
++      : env(e),array(a),after(mode),data(static_cast<uint16_t*>(e->GetPrimitiveArrayCritical(a,nullptr))) {
++        if(!data) throw std::bad_alloc();
++    }
++    ~HeldArray() { env->ReleasePrimitiveArrayCritical(array,data,after); }
++    HeldArray(const HeldArray&)=delete;
++    HeldArray& operator=(const HeldArray&)=delete;
++};
++inline Native* ptr(jlong h) { return reinterpret_cast<Native*>(static_cast<intptr_t>(h)); }
++}  // namespace m10r_amaze1a
+diff --git a/app/src/main/cpp/m10r/amaze1a/session.h b/app/src/main/cpp/m10r/amaze1a/session.h
+index 4327b5a2ba2db62f97124d0a896b7d9a422400be..b1400622128dfe4d5b1e172e13ac7ee996218d29 100644
+--- a/app/src/main/cpp/m10r/amaze1a/session.h
++++ b/app/src/main/cpp/m10r/amaze1a/session.h
+@@ -215,18 +215,35 @@ public:
+             throw std::invalid_argument("AMAZE1A invalid output row");
+         roundSpan(rRows[y]+Border,gRows[y]+Border,bRows[y]+Border,width-2*Border,rgb);
+     }
+-    void roundSpan(const float* r,const float* g,const float* b,int count,uint16_t* rgb) const {
+-        bool finite = true;
+-        for (int x = 0; x < count; ++x) {
++    // M10RONEPASS496: roundNonnegative16() of the restored values, one channel and one operation per
++    // loop, so that the compiler can vectorise it.
++    void roundPlanes(const float* r,const float* g,const float* b,int count,int32_t* red,int32_t* green,int32_t* blue) const {
++        const float* const in[3]={r,g,b};
++        int32_t* const out[3]={red,green,blue};
++        int32_t bad=0;
++        for(int c=0;c<3;++c) {
+             // The gains are validated and too small to overflow a double
+             // multiplied by a finite float. All three channels are checked.
+-            finite &= std::isfinite(r[x]) & std::isfinite(g[x]) & std::isfinite(b[x]);
+-            rgb[0] = roundNonnegative16(double(r[x]) * headroom * nr);
+-            rgb[1] = roundNonnegative16(double(g[x]) * headroom);
+-            rgb[2] = roundNonnegative16(double(b[x]) * headroom * nb);
+-            rgb += 3;
++            const float* const v=in[c];
++            int32_t* const to=out[c];
++            const double gain=headroom,back=neutral(c);
++            for(int x=0;x<count;++x) bad+=v[x]-v[x]!=0.0f;
++            for(int x=0;x<count;++x) {
++                const double value=double(v[x])*gain*back,up=value>0.0?value:0.0,held=up<65535.0?up:65535.0;
++                const int32_t lower=int32_t(held);
++                to[x]=lower+(held>=double(lower)+0.5);
++            }
++        }
++        if(bad) throw std::runtime_error("AMAZE1A nonfinite reconstruction");
++    }
++    void roundSpan(const float* r,const float* g,const float* b,int count,uint16_t* rgb) const {
++        constexpr int RUN=256;
++        int32_t plane[3][RUN];
++        for(int from=0;from<count;from+=RUN) {
++            const int n=std::min(RUN,count-from);
++            roundPlanes(r+from,g+from,b+from,n,plane[0],plane[1],plane[2]);
++            for(int x=0;x<n;++x) for(int c=0;c<3;++c) rgb[3*(from+x)+c]=uint16_t(plane[c][x]);
+         }
+-        if (!finite) throw std::runtime_error("AMAZE1A nonfinite reconstruction");
+     }
+ };
+ }
+diff --git a/app/src/main/cpp/m10r/amaze1a/upstream/amaze_m10r_fix1.cc b/app/src/main/cpp/m10r/amaze1a/upstream/amaze_m10r_fix1.cc
+index 3bfb97965e7943df45ba1e81d27231035e169450..e87824d197ffd420ae78c9a085bd6af2a8bed04e 100644
+--- a/app/src/main/cpp/m10r/amaze1a/upstream/amaze_m10r_fix1.cc
++++ b/app/src/main/cpp/m10r/amaze1a/upstream/amaze_m10r_fix1.cc
+@@ -43,6 +43,7 @@
+ #include <array>
+ #include <cstring>
+ #include <memory>
++#include <vector>
+ 
+ #include "bayerhelper.h"
+ #include "librtprocess.h"
+@@ -65,7 +66,7 @@ using namespace librtprocess;
+ #define M10R_INDEPENDENT_SITES
+ #endif
+ 
+-rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int winw, int winh, const float * const *rawData, float **red, float **green, float **blue, const unsigned cfarray[2][2], const std::function<bool(double)> &setProgCancel, double initGain, int border, float inputScale, float outputScale, std::size_t chunkSize, bool measure, int workers, const AmazeTile490 &tileDone)
++rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int winw, int winh, const float * const *rawData, float **red, float **green, float **blue, const unsigned cfarray[2][2], const std::function<bool(double)> &setProgCancel, double initGain, int border, float inputScale, float outputScale, std::size_t chunkSize, bool measure, int workers, const AmazeTile490 &tileDone, const AmazeSource496 &tileRaw)
+ {
+     BENCHFUN
+     std::unique_ptr<StopWatch> stop;
+@@ -175,6 +176,12 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+         float **const greenOut = tileDone ? ownRows[1] : green;
+         float **const blueOut = tileDone ? ownRows[2] : blue;
+ 
++        // M10RONEPASS496: with a source, each tile reads its own copy of its part of the RAW. A row has a
++        // few spare samples, because the vector code reads four at a time.
++        constexpr int ownStride = ts + 8;
++        const std::unique_ptr<float[]> ownRaw(tileRaw ? new float[ownStride * ts]() : nullptr);
++        std::vector<const float *> ownRawRows(tileRaw ? raw_height : 0);
++
+         constexpr int cldf = 2; // factor to multiply cache line distance. 1 = 64 bytes, 2 = 128 bytes ...
+         // assign working space
+         std::unique_ptr<char, decltype(&free)> storage(
+@@ -238,6 +245,13 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+                 for (int tile = first; tile < std::min(first + batch, tileCount); ++tile) {
+                     const int top = winy - 16 + (tile / columns) * (ts - 32);
+                     const int left = winx - 16 + (tile % columns) * (ts - 32);
++                    if (tileRaw) {
++                        const int y0 = std::max(0, top), x0 = std::max(0, left);
++                        const int y1 = std::min(raw_height, top + ts), x1 = std::min(raw_width, left + ts);
++                        tileRaw(y0, x0, y1 - y0, x1 - x0, ownRaw.get(), ownStride);
++                        for (int y = y0; y < y1; ++y) ownRawRows[y] = ownRaw.get() + (y - y0) * ownStride - x0;
++                    }
++                    const float * const * const rawRows = tileRaw ? ownRawRows.data() : rawData;
+                     const int outTop = tileDone ? -16 : top;
+                     const int outLeft = tileDone ? -16 : left;
+                     // M10R SCRATCH1A: each independent tile starts from the
+@@ -277,7 +291,7 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+ 
+                             for (int cc = ccmin; cc < ccmax; cc += 4) {
+                                 int indx1 = rr * ts + cc;
+-                                vfloat tempv = LVFU(rawData[row][cc + left]) / cinScalev;
++                                vfloat tempv = LVFU(rawRows[row][cc + left]) / cinScalev;
+                                 STVF(cfa[indx1], tempv);
+                                 STVF(rgbgreen[indx1], tempv );
+                             }
+@@ -290,13 +304,13 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+                         int cc = ccmin;
+                         for (; cc < ccmax - 3; cc += 4) {
+                             int indx1 = rr * ts + cc;
+-                            vfloat tempv = LVFU(rawData[row][cc + left]) / cinScalev;
++                            vfloat tempv = LVFU(rawRows[row][cc + left]) / cinScalev;
+                             STVF(cfa[indx1], tempv );
+                             STVF(rgbgreen[indx1], tempv );
+                         }
+                         for (; cc < ccmax; ++cc) {
+                             int indx1 = rr * ts + cc;
+-                            float temp = rawData[row][cc + left] / inputScale;
++                            float temp = rawRows[row][cc + left] / inputScale;
+                             cfa[indx1] = temp;
+                             rgbgreen[indx1] = temp;
+                         }
+@@ -307,7 +321,7 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+                         for (int rr = 0; rr < 16; rr++)
+                             for (int cc = ccmin; cc < ccmax; cc += 4) {
+                                 int indx1 = (rrmax + rr) * ts + cc;
+-                                vfloat tempv = LVFU(rawData[(winy + height - rr - 2)][left + cc]) / cinScalev;
++                                vfloat tempv = LVFU(rawRows[(winy + height - rr - 2)][left + cc]) / cinScalev;
+                                 STVF(cfa[indx1], tempv );
+                                 STVF(rgbgreen[indx1], tempv );
+                             }
+@@ -319,7 +333,7 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+                     if (rrmin > 0) {
+                         for (int rr = 0; rr < 16; rr++)
+                             for (int cc = ccmin, row = 32 - rr + top; cc < ccmax; cc++) {
+-                                cfa[rr * ts + cc] = (rawData[row][cc + left]) / inputScale;
++                                cfa[rr * ts + cc] = (rawRows[row][cc + left]) / inputScale;
+                                 rgbgreen[rr * ts + cc] = cfa[rr * ts + cc];
+                             }
+                     }
+@@ -330,7 +344,7 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+ 
+                         for (int cc = ccmin; cc < ccmax; cc++) {
+                             int indx1 = rr * ts + cc;
+-                            cfa[indx1] = (rawData[row][cc + left]) / inputScale;
++                            cfa[indx1] = (rawRows[row][cc + left]) / inputScale;
+                             rgbgreen[indx1] = cfa[indx1];
+                         }
+                     }
+@@ -339,7 +353,7 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+                     if (rrmax < rr1) {
+                         for (int rr = 0; rr < 16; rr++)
+                             for (int cc = ccmin; cc < ccmax; cc++) {
+-                                cfa[(rrmax + rr)*ts + cc] = (rawData[(winy + height - rr - 2)][left + cc]) / inputScale;
++                                cfa[(rrmax + rr)*ts + cc] = (rawRows[(winy + height - rr - 2)][left + cc]) / inputScale;
+                                 rgbgreen[(rrmax + rr)*ts + cc] = cfa[(rrmax + rr) * ts + cc];
+                             }
+                     }
+@@ -350,7 +364,7 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+                     if (ccmin > 0) {
+                         for (int rr = rrmin; rr < rrmax; rr++)
+                             for (int cc = 0, row = rr + top; cc < 16; cc++) {
+-                                cfa[rr * ts + cc] = (rawData[row][32 - cc + left]) / inputScale;
++                                cfa[rr * ts + cc] = (rawRows[row][32 - cc + left]) / inputScale;
+                                 rgbgreen[rr * ts + cc] = cfa[rr * ts + cc];
+                             }
+                     }
+@@ -359,7 +373,7 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+                     if (ccmax < cc1) {
+                         for (int rr = rrmin; rr < rrmax; rr++)
+                             for (int cc = 0; cc < 16; cc++) {
+-                                cfa[rr * ts + ccmax + cc] = (rawData[(top + rr)][(winx + width - cc - 2)]) / inputScale;
++                                cfa[rr * ts + ccmax + cc] = (rawRows[(top + rr)][(winx + width - cc - 2)]) / inputScale;
+                                 rgbgreen[rr * ts + ccmax + cc] = cfa[rr * ts + ccmax + cc];
+                             }
+                     }
+@@ -368,7 +382,7 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+                     if (rrmin > 0 && ccmin > 0) {
+                         for (int rr = 0; rr < 16; rr++)
+                             for (int cc = 0; cc < 16; cc++) {
+-                                cfa[(rr)*ts + cc] = (rawData[winy + 32 - rr][winx + 32 - cc]) / inputScale;
++                                cfa[(rr)*ts + cc] = (rawRows[winy + 32 - rr][winx + 32 - cc]) / inputScale;
+                                 rgbgreen[(rr)*ts + cc] = cfa[(rr) * ts + cc];
+                             }
+                     }
+@@ -376,7 +390,7 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+                     if (rrmax < rr1 && ccmax < cc1) {
+                         for (int rr = 0; rr < 16; rr++)
+                             for (int cc = 0; cc < 16; cc++) {
+-                                cfa[(rrmax + rr)*ts + ccmax + cc] = (rawData[(winy + height - rr - 2)][(winx + width - cc - 2)]) / inputScale;
++                                cfa[(rrmax + rr)*ts + ccmax + cc] = (rawRows[(winy + height - rr - 2)][(winx + width - cc - 2)]) / inputScale;
+                                 rgbgreen[(rrmax + rr)*ts + ccmax + cc] = cfa[(rrmax + rr) * ts + ccmax + cc];
+                             }
+                     }
+@@ -384,7 +398,7 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+                     if (rrmin > 0 && ccmax < cc1) {
+                         for (int rr = 0; rr < 16; rr++)
+                             for (int cc = 0; cc < 16; cc++) {
+-                                cfa[(rr)*ts + ccmax + cc] = (rawData[(winy + 32 - rr)][(winx + width - cc - 2)]) / inputScale;
++                                cfa[(rr)*ts + ccmax + cc] = (rawRows[(winy + 32 - rr)][(winx + width - cc - 2)]) / inputScale;
+                                 rgbgreen[(rr)*ts + ccmax + cc] = cfa[(rr) * ts + ccmax + cc];
+                             }
+                     }
+@@ -392,7 +406,7 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+                     if (rrmax < rr1 && ccmin > 0) {
+                         for (int rr = 0; rr < 16; rr++)
+                             for (int cc = 0; cc < 16; cc++) {
+-                                cfa[(rrmax + rr)*ts + cc] = (rawData[(winy + height - rr - 2)][(winx + 32 - cc)]) / inputScale;
++                                cfa[(rrmax + rr)*ts + cc] = (rawRows[(winy + height - rr - 2)][(winx + 32 - cc)]) / inputScale;
+                                 rgbgreen[(rrmax + rr)*ts + cc] = cfa[(rrmax + rr) * ts + cc];
+                             }
+                     }
+diff --git a/app/src/main/cpp/m10r/amaze1a/upstream/include/librtprocess.h b/app/src/main/cpp/m10r/amaze1a/upstream/include/librtprocess.h
+index cc0bb78a0d0001f19ef7b891acc1ba8ba97e7ac1..938f0921200298dbff6ae61a3dcbda634407a173 100644
+--- a/app/src/main/cpp/m10r/amaze1a/upstream/include/librtprocess.h
++++ b/app/src/main/cpp/m10r/amaze1a/upstream/include/librtprocess.h
+@@ -51,7 +51,10 @@ RTPROCESS_API rpError ahd_demosaic (int width, int height, const float * const *
+ // its size and row pointers to its red, green and blue. The planes are reused for the next tile.
+ using AmazeTile490 = std::function<void(int top, int left, int rows, int columns,
+         const float * const *red, const float * const *green, const float * const *blue)>;
+-RTPROCESS_API rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int winw, int winh, const float * const *rawData, float **red, float **green, float **blue, const unsigned cfarray[2][2], const std::function<bool(double)> &setProgCancel, double initGain, int border, float inputScale, float outputScale, std::size_t chunkSize = 2, bool measure = false, int workers = 1, const AmazeTile490 &tileDone = nullptr);
++// M10RONEPASS496: fills one tile's own copy of the RAW, rows x columns samples from (top, left), stride
++// floats from row to row. It is called on the worker that then makes the tile, and rawData is not read.
++using AmazeSource496 = std::function<void(int top, int left, int rows, int columns, float *own, int stride)>;
++RTPROCESS_API rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int winw, int winh, const float * const *rawData, float **red, float **green, float **blue, const unsigned cfarray[2][2], const std::function<bool(double)> &setProgCancel, double initGain, int border, float inputScale, float outputScale, std::size_t chunkSize = 2, bool measure = false, int workers = 1, const AmazeTile490 &tileDone = nullptr, const AmazeSource496 &tileRaw = nullptr);
+ RTPROCESS_API rpError bayerfast_demosaic(int width, int height, const float * const *rawData, float **red, float **green, float **blue, const unsigned cfarray[2][2], const std::function<bool(double)> &setProgCancel, double initGain);
+ RTPROCESS_API rpError dcb_demosaic(int width, int height, const float * const *rawData, float **red, float **green, float **blue, const unsigned cfarray[2][2], const std::function<bool(double)> &setProgCancel, int iterations, bool dcb_enhance);
+ RTPROCESS_API rpError hphd_demosaic(int width, int height, const float * const *rawData, float **red, float **green, float **blue, const unsigned cfarray[2][2], const std::function<bool(double)> &setProgCancel);
+diff --git a/app/src/main/cpp/m10r/m10rColour3I.cpp b/app/src/main/cpp/m10r/m10rColour3I.cpp
+index 113d0092db2325d75de0eba22f8bf5dcb21e7618..a3284bc1e4de1d2c49ba58321a4f80b696123d08 100644
+--- a/app/src/main/cpp/m10r/m10rColour3I.cpp
++++ b/app/src/main/cpp/m10r/m10rColour3I.cpp
+@@ -2,7 +2,8 @@
+ #include "m10rSaturation.h"
+ #include "m10rToneCal1A.h"
+ #include "m10rToneCache3I.h"
+-#include "m10rColourRuns490.h"
++#include "m10rColourFast496.h"
++#include "m10rColourTables496.h"
+ #include <chrono>
+ #include <array>
+ #include <atomic>
+@@ -18,10 +19,7 @@
+ 
+ namespace {
+ constexpr double ASN_SCALE = 256.0;
+-constexpr int INPUT_MAX = 0x3fff;
+-constexpr int TONE_ENTRIES = 10240;
+-constexpr int DG_INDEX_MAX = 0x7fff;
+-constexpr int DG_OUT_MAX = 0x3fff;
++using namespace m10r_tables496;
+ constexpr int THREADS = 8;
+ // WORKERS485: phones mix fast and slow cores, so a free core takes the next block of pixels
+ // instead of waiting for the slowest of eight equal shares. Every pixel is computed alone.
+@@ -46,20 +44,10 @@ inline int toneInput(double y, Counts& c) {
+     return std::max(0, std::min(INPUT_MAX, q));
+ }
+ 
+-inline int medium(int x, const jint* tone) {
+-    int xx = std::max(0, std::min(TONE_ENTRIES * 2 - 1, x));
+-    int64_t p = static_cast<int64_t>(xx) * static_cast<int64_t>(tone[xx >> 1]);
+-    return static_cast<int>(p >> 15);
+-}
+-
+ inline double scaledInput(uint16_t value, double inverseStorageScale) {
+     return value / 65535.0 * inverseStorageScale;
+ }
+ 
+-inline double mappedLuma(int code, const jint* tone) {
+-    return medium(code, tone) / static_cast<double>(INPUT_MAX);
+-}
+-
+ // Values depend on this tile's storage scale and tone curve. Workers only read
+ // the completed tables. Short tiles and low-memory calls use the same formulas directly.
+ struct ColourInputTables {
+@@ -89,23 +77,6 @@ inline int srgb8(double linear) {
+     return static_cast<int>(std::floor(e * 255.0 + 0.5));
+ }
+ 
+-inline int linear8(double linear) {
+-    if (!std::isfinite(linear)) return 0;
+-    const double c = std::max(0.0, std::min(1.0, linear));
+-    return static_cast<int>(std::floor(c * 255.0 + 0.5));
+-}
+-
+-// With CC1 before DG and unity saturation, each in-range DG output reaches
+-// linear8 directly. Use the same double division and rounding for each input
+-// code once per tile. A custom out-of-range table still uses gamut projection.
+-bool prepareDirectDg(const jint* dgt, std::array<uint8_t, INPUT_MAX + 1>& output) {
+-    for (int i = 0; i <= INPUT_MAX; ++i) {
+-        const int value = dgt[i];
+-        if (value < 0 || value > DG_OUT_MAX) return false;
+-        output[i] = static_cast<uint8_t>(linear8(value / static_cast<double>(DG_OUT_MAX)));
+-    }
+-    return true;
+-}
+ }
+ 
+ #ifdef M10R_SATURATION_TILES_ONLY
+@@ -172,6 +143,14 @@ Java_com_particlesdevs_photoncamera_m10r_M10RColour3I_nativeProcessTile(
+     const bool useDirectDg = cc1BeforeDg && saturationWord == 8192 && pixels >= INPUT_MAX + 1
+             && prepareDirectDg(dgt, directDg);
+ 
++    // M10RONEPASS496: single precision decides nearly every pixel, m10rColourRuns490.h the rest.
++    std::unique_ptr<const m10r_fast496::Colour> fast;
++    if (useDirectDg && tables) {
++        fast.reset(new (std::nothrow) m10r_fast496::Colour(inverseStorageScale, src, ca9, workingMat, outMat,
++                                                           tables->luma.data(), directDg.data()));
++        if (fast && !fast->ready()) fast.reset();
++    }
++
+     const int nthreads = std::max(1, std::min(THREADS, pixels / 32768));
+     std::vector<Counts> local(static_cast<size_t>(nthreads));
+     std::vector<std::thread> workers;
+@@ -193,7 +172,8 @@ Java_com_particlesdevs_photoncamera_m10r_M10RColour3I_nativeProcessTile(
+             while (lumaTable && i == whole && i < end) {
+                 const int n = std::min(m10r_runs490::RUN, end - i);
+                 whole = i + n;
+-                if (!m10r_runs490::run(reinterpret_cast<const uint16_t*>(rgb) + size_t(i) * 3, n, inverseStorageScale,
++                if (fast) fast->run(reinterpret_cast<const uint16_t*>(rgb) + size_t(i) * 3, n, argb + i, clips);
++                else if (!m10r_runs490::run(reinterpret_cast<const uint16_t*>(rgb) + size_t(i) * 3, n, inverseStorageScale,
+                         src, ca9, workingMat, outMat, lumaTable, directDg.data(), argb + i, clips)) break;
+                 i = whole;
+             }
+diff --git a/app/src/main/cpp/m10r/m10rColourFast496.h b/app/src/main/cpp/m10r/m10rColourFast496.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f8d596b78f61ce471ba83b1a6373733504bcac34
+--- /dev/null
++++ b/app/src/main/cpp/m10r/m10rColourFast496.h
+@@ -0,0 +1,199 @@
++// M10RONEPASS496 (4.96): the photo's usual colour path (see m10rColourRuns490.h) in single precision.
++//
++// The result is a byte per channel, so nearly every pixel is decided long before the last digits. Each
++// value here carries a bound on how far it can be from the double-precision one. A pixel whose bytes
++// or counters could come out differently within that bound is not decided here: it goes through
++// m10r_runs490::run(), unchanged. So the bytes and the counters are always those of run().
++#pragma once
++#include "m10rColourRuns490.h"
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <vector>
++
++namespace m10r_fast496 {
++using m10r_runs490::RUN;
++using m10r_runs490::Clips;
++
++class Colour {
++    // The four matrices of run(), folded where nothing nonlinear lies between them.
++    float balance[3][3], light[3], paint[3][3];
++    // Bounds, per unit of (red + green + blue) of the RAW value.
++    float balanceSlack[3], lightSlack, paintSlack[3];
++    std::vector<float> tone;       // luma[] as float
++    std::vector<uint16_t> level;   // dg[] | 256: the code below has another byte | 512: the code above has
++    double inverse, src[9], working[9], out[9];
++    int32_t gain[3];
++    const double* luma;
++    const uint8_t* dg;
++    bool usable = false;
++
++public:
++    static constexpr int CODES = 16384;
++    static constexpr double U = 0x1p-24;   // half a unit in the last place of a float
++
++    // luma and dg have CODES entries and must outlive this object.
++    Colour(double inverseStorageScale, const double* source, const int32_t* gains, const double* work,
++           const double* output, const double* lumaTable, const uint8_t* dgTable)
++        : inverse(inverseStorageScale), luma(lumaTable), dg(dgTable) {
++        std::copy(source, source + 9, src);
++        std::copy(work, work + 9, working);
++        std::copy(output, output + 9, out);
++        std::copy(gains, gains + 3, gain);
++        for (int k = 0; k < 3; ++k) if (gain[k] <= 0) return;
++        bool good = true;
++        double most[3], bend = 0.0;
++        for (int k = 0; k < 3; ++k) {
++            most[k] = 0.0;
++            for (int j = 0; j < 3; ++j) {
++                const double m = src[3 * k + j] * inverse / 65535.0 * gain[k] / 256.0;
++                balance[k][j] = static_cast<float>(m);
++                most[k] = std::max(most[k], std::fabs(m));
++            }
++            balanceSlack[k] = static_cast<float>(6.0 * U * most[k]);
++        }
++        for (int k = 0; k < 3; ++k) {
++            const double back = 256.0 / gain[k];
++            const double y = (1024.0 * working[k] + 2661.0 * working[3 + k] + 410.0 * working[6 + k]) / 4096.0 * back;
++            light[k] = static_cast<float>(y);
++            // run() adds three products, which can cancel here: its rounding is far below U all the same.
++            bend += (1024.0 * std::fabs(working[k]) + 2661.0 * std::fabs(working[3 + k]) + 410.0 * std::fabs(working[6 + k]))
++                    / 4096.0 * back * most[k];
++        }
++        for (int i = 0; i < 3; ++i) {
++            double reach = 0.0;
++            for (int k = 0; k < 3; ++k) {
++                double p = 0.0, size = 0.0;
++                for (int j = 0; j < 3; ++j) {
++                    p += out[3 * i + j] * working[3 * j + k];
++                    size += std::fabs(out[3 * i + j] * working[3 * j + k]);
++                }
++                const double scale = m10r_runs490::TOP * 256.0 / gain[k];
++                paint[i][k] = static_cast<float>(p * scale);
++                reach += size * scale * most[k];
++            }
++            paintSlack[i] = static_cast<float>(12.0 * U * reach);
++            good &= std::isfinite(reach) && reach < 1.0e9;
++        }
++        lightSlack = static_cast<float>(12.0 * U * bend);
++        tone.resize(CODES);
++        level.resize(CODES);
++        // The slack also keeps y clear of the 1e-12 below which run() does not divide.
++        good &= std::isfinite(bend) && bend < 1.0e6 && bend * U > 1.0e-13;
++        for (int i = 0; i < CODES; ++i) {
++            good &= luma[i] == 0.0 || (std::fabs(luma[i]) > 1.0e-15 && std::fabs(luma[i]) < 1.0e3);
++            tone[i] = static_cast<float>(luma[i]);
++            level[i] = static_cast<uint16_t>(dg[i] | (i > 0 && dg[i - 1] != dg[i] ? 256 : 0)
++                    | (i + 1 < CODES && dg[i + 1] != dg[i] ? 512 : 0));
++        }
++        for (int k = 0; k < 3; ++k) good &= most[k] > 1.0e-9 && most[k] < 1.0;
++        usable = good;
++    }
++    bool ready() const { return usable; }
++
++    // The same for RGB triplets.
++    void run(const uint16_t* rgb, int n, int32_t* argb, Clips& total) const {
++        int32_t in[3][RUN];
++        for (int i = 0; i < n; ++i) { in[0][i] = rgb[3 * i]; in[1][i] = rgb[3 * i + 1]; in[2][i] = rgb[3 * i + 2]; }
++        run(in[0], in[1], in[2], n, argb, total);
++    }
++
++    // n pixels (at most RUN) of whole RAW values 0 to 65535, as m10r_runs490::run() with the
++    // constructor's settings. Returns how many of them run() itself decided.
++    int run(const int32_t* red, const int32_t* green, const int32_t* blue, int n, int32_t* argb, Clips& total) const {
++        float v[3][RUN], held[3][RUN], sum[RUN], y[RUN], perY[RUN], slackY[RUN], mapped[RUN], ratio[RUN], part[RUN], bound[RUN];
++        int32_t doubt[RUN], code[RUN], over[3][RUN], under[RUN], bright[RUN], lows[RUN], highs[RUN], at[RUN], found[RUN];
++        constexpr float TOPF = 16383.0f;
++        constexpr float ROUND = static_cast<float>(4.0 * U);
++
++        for (int i = 0; i < n; ++i) v[0][i] = static_cast<float>(red[i]);
++        for (int i = 0; i < n; ++i) v[1][i] = static_cast<float>(green[i]);
++        for (int i = 0; i < n; ++i) v[2][i] = static_cast<float>(blue[i]);
++        for (int i = 0; i < n; ++i) sum[i] = v[0][i] + v[1][i] + v[2][i];
++        for (int i = 0; i < n; ++i) doubt[i] = 0;
++        for (int k = 0; k < 3; ++k) {
++            const float a = balance[k][0], b = balance[k][1], c = balance[k][2], slack = balanceSlack[k];
++            float* const h = held[k];
++            int32_t* const o = over[k];
++            for (int i = 0; i < n; ++i) {
++                const float t = a * v[0][i] + b * v[1][i] + c * v[2][i], up = t > 0.0f ? t : 0.0f;
++                h[i] = up < 1.0f ? up : 1.0f;
++                o[i] = t > 1.0f;
++                doubt[i] |= std::fabs(t - 1.0f) <= slack * sum[i] + ROUND;
++            }
++        }
++        {
++            const float a = light[0], b = light[1], c = light[2], slack = lightSlack;
++            for (int i = 0; i < n; ++i) {
++                const float t = a * held[0][i] + b * held[1][i] + c * held[2][i], e = slack * sum[i];
++                const float up = t > 0.0f ? t : 0.0f, p = (up < 1.0f ? up : 1.0f) * TOPF + 0.5f;
++                const int32_t whole = static_cast<int32_t>(p);
++                const float rest = p - static_cast<float>(whole), edge = e * TOPF + ROUND * p;
++                y[i] = t;
++                slackY[i] = e;
++                code[i] = whole;
++                under[i] = t < 0.0f;
++                bright[i] = t > 1.0f;
++                // Too close to 0 (counted, and divided by), to 1 (counted), or to another code.
++                doubt[i] |= int(std::fabs(t) < 64.0f * e) | int(std::fabs(t - 1.0f) <= e + ROUND) | int(rest <= edge) | int(rest >= 1.0f - edge);
++            }
++        }
++        for (int i = 0; i < n; ++i) mapped[i] = tone[static_cast<size_t>(code[i])];
++        for (int i = 0; i < n; ++i) {
++            const float t = y[i], safe = t > 0.0f ? t : 1.0f, q = 1.0f / safe;
++            perY[i] = t > 0.0f ? q : 0.0f;
++        }
++        for (int i = 0; i < n; ++i) ratio[i] = mapped[i] * perY[i];
++        for (int i = 0; i < n; ++i) { lows[i] = under[i]; highs[i] = bright[i]; argb[i] = static_cast<int32_t>(0xff000000u); }
++        for (int k = 0; k < 3; ++k) {
++            const float a = paint[k][0], b = paint[k][1], c = paint[k][2], slack = paintSlack[k];
++            for (int i = 0; i < n; ++i) {
++                const float t = (a * held[0][i] + b * held[1][i] + c * held[2][i]) * ratio[i];
++                const float up = t > 0.0f ? t : 0.0f, p = (up < TOPF ? up : TOPF) + 0.5f;
++                const int32_t whole = static_cast<int32_t>(p);
++                // From the matrices, from the division by y, and from rounding. All 0 where the ratio is.
++                const float e = slack * sum[i] * std::fabs(ratio[i]) + std::fabs(t) * (1.05f * slackY[i] * perY[i] + 2.0f * ROUND);
++                at[i] = whole;
++                part[i] = p - static_cast<float>(whole);
++                bound[i] = e + ROUND * p;
++                lows[i] += t < 0.0f;
++                highs[i] += t > TOPF;
++                doubt[i] |= int(std::fabs(t) < e) | int(std::fabs(t - TOPF) <= e) | int(!(e < 0.25f));
++            }
++            for (int i = 0; i < n; ++i) found[i] = level[static_cast<size_t>(at[i])];
++            const int shift = 16 - 8 * k;
++            for (int i = 0; i < n; ++i) {
++                const int32_t below = part[i] <= bound[i], above = part[i] >= 1.0f - bound[i];
++                doubt[i] |= (below & (found[i] >> 8)) | (above & (found[i] >> 9));
++                argb[i] |= (found[i] & 255) << shift;
++            }
++        }
++        int32_t clip[5] = {}, open = 0;
++        for (int i = 0; i < n; ++i) {
++            const int32_t sure = ~-doubt[i];   // all ones, or 0 when the pixel is in doubt
++            clip[0] += over[0][i] & sure;
++            clip[1] += over[1][i] & sure;
++            clip[2] += over[2][i] & sure;
++            clip[3] += lows[i] & sure;
++            clip[4] += highs[i] & sure;
++            open += doubt[i];
++        }
++        for (int k = 0; k < 5; ++k) total.v[k] += clip[k];
++        if (open == 0) return 0;
++        uint16_t again[3 * RUN];
++        int32_t place[RUN], exact[RUN];
++        int m = 0;
++        for (int i = 0; i < n; ++i) {
++            if (!doubt[i]) continue;
++            again[3 * m] = static_cast<uint16_t>(red[i]);
++            again[3 * m + 1] = static_cast<uint16_t>(green[i]);
++            again[3 * m + 2] = static_cast<uint16_t>(blue[i]);
++            place[m++] = i;
++        }
++        // It refuses only values that are not finite, and usable leaves no way to those.
++        m10r_runs490::run(again, m, inverse, src, gain, working, out, luma, dg, exact, total);
++        for (int i = 0; i < m; ++i) argb[place[i]] = exact[i];
++        return m;
++    }
++};
++}  // namespace m10r_fast496
+diff --git a/app/src/main/cpp/m10r/m10rColourTables496.h b/app/src/main/cpp/m10r/m10rColourTables496.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a032f1e46bdc661dd2d662b1898d8430d68f93a6
+--- /dev/null
++++ b/app/src/main/cpp/m10r/m10rColourTables496.h
+@@ -0,0 +1,43 @@
++// The tone and DG lookups of the photo's colour path. Moved out of m10rColour3I.cpp unchanged, so that
++// the one-pass development (amaze1a/develop496.h) uses the same ones.
++#pragma once
++#include <jni.h>
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++
++namespace m10r_tables496 {
++constexpr int INPUT_MAX = 0x3fff;
++constexpr int TONE_ENTRIES = 10240;
++constexpr int DG_INDEX_MAX = 0x7fff;
++constexpr int DG_OUT_MAX = 0x3fff;
++
++inline int medium(int x, const jint* tone) {
++    int xx = std::max(0, std::min(TONE_ENTRIES * 2 - 1, x));
++    int64_t p = static_cast<int64_t>(xx) * static_cast<int64_t>(tone[xx >> 1]);
++    return static_cast<int>(p >> 15);
++}
++
++inline double mappedLuma(int code, const jint* tone) {
++    return medium(code, tone) / static_cast<double>(INPUT_MAX);
++}
++
++inline int linear8(double linear) {
++    if (!std::isfinite(linear)) return 0;
++    const double c = std::max(0.0, std::min(1.0, linear));
++    return static_cast<int>(std::floor(c * 255.0 + 0.5));
++}
++
++// With CC1 before DG and unity saturation, each in-range DG output reaches
++// linear8 directly. Use the same double division and rounding for each input
++// code once per tile. A custom out-of-range table still uses gamut projection.
++inline bool prepareDirectDg(const jint* dgt, std::array<uint8_t, INPUT_MAX + 1>& output) {
++    for (int i = 0; i <= INPUT_MAX; ++i) {
++        const int value = dgt[i];
++        if (value < 0 || value > DG_OUT_MAX) return false;
++        output[i] = static_cast<uint8_t>(linear8(value / static_cast<double>(DG_OUT_MAX)));
++    }
++    return true;
++}
++}  // namespace m10r_tables496
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmaze1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmaze1A.java
+index 4339b93a5a4036dbdc6c9aa37add65f4e9cacaa3..d1b0ebb2eed516fdaaa6005db25c930f06cb2b38 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmaze1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmaze1A.java
+@@ -12,6 +12,9 @@ public final class M10RAmaze1A implements AutoCloseable {
+     private static native long nativeOpen(short[] raw,int w,int h,int cfa,double scale,double nr,double nb,int workers);
+     private static native void nativeReadBand(long handle,int top,int rows,short[] rgb);
+     private static native void nativeReadSampledBand(long handle,int top,int rows,int gridWidth,int gridHeight,short[] samples);
++    private static native int nativeDevelop496(long handle,short[] top,short[] bottom,short[] sides,
++            double inverseStorageScale,double[] source,int[] gains,double[] working,double[] output,
++            int[] tone,int[] dg,android.graphics.Bitmap bitmap,int rotation,long[] counts);
+     private static native void nativeClose(long handle);
+     /** M10RVECTOR486: which AMaZE path the library was compiled with. */
+     private static native String nativePath486();
+@@ -86,6 +89,20 @@ public final class M10RAmaze1A implements AutoCloseable {
+         if(handle==0) throw new IllegalStateException("AMAZE1A session closed");
+         nativeReadSampledBand(handle,top,rows,gridWidth,gridHeight,samples);
+     }
++    /**
++     * M10RONEPASS496: the whole photo in one go, from the scaled RAW to the turned bitmap: demosaic, Standard
++     * colour and tone, and the EA edges. Returns "applied" and adds to counts, or why it did not: counts are
++     * then unchanged, and the bitmap must be drawn band by band.
++     */
++    synchronized String develop(M10RAmazeBorders.Edges edges,double inverseStorageScale,double[] source,int[] gains,
++            double[] working,double[] output,int[] tone,int[] dg,android.graphics.Bitmap bitmap,int rotation,long[] counts) {
++        if(handle==0) throw new IllegalStateException("AMAZE1A session closed");
++        try {
++            int refused=nativeDevelop496(handle,edges.top,edges.bottom,edges.sides,inverseStorageScale,source,gains,
++                    working,output,tone,dg,bitmap,rotation,counts);
++            return refused==0?"applied":"refused_"+refused;
++        } catch(UnsatisfiedLinkError old) { return "library_without_it"; }
++    }
+     @Override public synchronized void close() {
+         long pointer=handle; handle=0;
+         if(pointer!=0) nativeClose(pointer);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmazeBorders.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmazeBorders.java
+index 3cbd83182e03d3781e665bb043a222675afb6e9d..ebcc69ade88aaf841260c54a0a1f4cdabce270e6 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmazeBorders.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmazeBorders.java
+@@ -1,44 +1,130 @@
+ package com.particlesdevs.photoncamera.m10r;
+ 
+-/** OpenCV EA supplies the outer 16 pixels. AMaZE overwrites every other pixel in a central band. */
++import org.opencv.core.CvType;
++import org.opencv.core.Mat;
++import org.opencv.imgproc.Imgproc;
++
++/**
++ * OpenCV EA supplies the outer 16 pixels. AMaZE overwrites every other pixel of a band.
++ *
++ * M10RBESIDE496: the first and last band of a photo used to be demosaiced twice from side to side. EA now
++ * makes only the photo's edges there too: both sides of every band, and the top and bottom 16 rows.
++ */
+ final class M10RAmazeBorders {
+     static final int BORDER = 16; // m10r_amaze1a::Border in amaze1a/session.h
+     private static final int SIDE = BORDER + 4; // EA neighbourhood on the inner edge of each strip
+-    private final int width, rightStart;
+-    final int packedWidth;
+-    private final short[] raw;
+-    final short[] rgb;
+-    int bands;
+ 
+-    M10RAmazeBorders(int width, int blockRows, int halo) {
++    /** EA demosaic of a rows x columns Bayer piece; fills rgb with whole rows of the result, from firstRow on. */
++    interface Ea { void demosaic(short[] raw, int rows, int columns, int code, int firstRow, short[] rgb); }
++
++    private final int width, height, halo, rightStart;
++    private final int packedWidth;
++    private final int blockRows;
++    private short[] raw, rgb;
++    private final Ea ea;
++    int bands, edges;
++
++    M10RAmazeBorders(int width, int height, int blockRows, int halo) {
++        this(width, height, blockRows, halo, M10RAmazeBorders::openCv);
++    }
++
++    M10RAmazeBorders(int width, int height, int blockRows, int halo, Ea ea) {
+         this.width = width;
++        this.height = height;
++        this.halo = halo;
++        this.ea = ea;
+         // Each strip starts on the same Bayer phase as its position in the full sensor.
+         rightStart = (width - SIDE) & ~1;
+         packedWidth = SIDE + width - rightStart;
+-        raw = new short[packedWidth * (blockRows + 2 * halo + 2)];
+-        rgb = new short[3 * packedWidth * blockRows];
++        this.blockRows = blockRows;
+     }
+ 
+-    boolean interiorBand(int y, int rows, int height) {
+-        return rightStart >= SIDE && y >= BORDER && y + rows <= height - BORDER;
++    /** The outer 16 pixels of the whole photo, for M10RAmaze1A.develop(). */
++    static final class Edges {
++        /** RGB triplets: the first and last 16 rows, and for every row its first and its last 16 pixels. */
++        final short[] top, bottom, sides;
++        Edges(short[] top, short[] bottom, short[] sides) { this.top = top; this.bottom = bottom; this.sides = sides; }
+     }
+ 
+-    short[] packRaw(short[] source, int y, int rows) {
++    /** Null for a photo too narrow to have two separate sides. */
++    Edges edges(short[] sensor, int code) {
++        if (rightStart < SIDE || height < 2 * BORDER) return null;
++        short[] in = new short[packedWidth * height], out = new short[in.length * 3];
++        packSides(sensor, 0, height, in);
++        ea.demosaic(in, height, packedWidth, code, 0, out);
++        int count = BORDER * 3;
++        short[] sides = new short[height * 2 * count];
++        for (int row = 0; row < height; row++) copySides(out, row, sides, row * 2 * count, count);
++        short[][] strips = new short[2][width * count];
++        wholeRows(sensor, 0, BORDER, 0, BORDER, code, strips[0]);
++        wholeRows(sensor, height - BORDER, BORDER, height - BORDER, height, code, strips[1]);
++        return new Edges(strips[0], strips[1], sides);
++    }
++
++    private void packSides(short[] sensor, int first, int rows, short[] packed) {
+         for (int row = 0; row < rows; row++) {
+-            int src = (y + row) * width, dst = row * packedWidth;
+-            System.arraycopy(source, src, raw, dst, SIDE);
+-            System.arraycopy(source, src + rightStart, raw, dst + SIDE, width - rightStart);
++            int src = (first + row) * width, dst = row * packedWidth;
++            System.arraycopy(sensor, src, packed, dst, SIDE);
++            System.arraycopy(sensor, src + rightStart, packed, dst + SIDE, width - rightStart);
+         }
+-        return raw;
+     }
+ 
+-    void copyRgbBorders(short[] destination, int rows) {
+-        int count = BORDER * 3;
+-        for (int row = 0; row < rows; row++) {
+-            int src = row * packedWidth * 3, dst = row * width * 3;
+-            System.arraycopy(rgb, src, destination, dst, count);
+-            System.arraycopy(rgb, src + packedWidth * 3 - count, destination, dst + width * 3 - count, count);
++    /** One packed RGB row's 16 pixels at each end, to at and to at + step. */
++    private void copySides(short[] packed, int row, short[] to, int at, int step) {
++        int src = row * packedWidth * 3, count = BORDER * 3;
++        System.arraycopy(packed, src, to, at, count);
++        System.arraycopy(packed, src + packedWidth * 3 - count, to, at + step, count);
++    }
++
++    /** Writes the photo's outer 16 pixels among sensor rows [y, y + rows) into band, which starts at row y. */
++    void fill(short[] sensor, int y, int rows, int code, short[] band) {
++        if (rightStart < SIDE) {
++            wholeRows(sensor, y, rows, 0, height, code, band);
++            return;
++        }
++        if (raw == null) {
++            raw = new short[packedWidth * (blockRows + 2 * halo + 2)];
++            rgb = new short[3 * packedWidth * blockRows];
+         }
++        int first = firstRow(y), source = lastRow(y + rows) - first;
++        packSides(sensor, first, source, raw);
++        ea.demosaic(raw, source, packedWidth, code, y - first, rgb);
++        for (int row = 0; row < rows; row++) copySides(rgb, row, band, row * width * 3, (width - BORDER) * 3);
+         bands++;
++        wholeRows(sensor, y, rows, 0, BORDER, code, band);
++        wholeRows(sensor, y, rows, height - BORDER, height, code, band);
++    }
++
++    /** The same for the rows of [y, y + rows) that are also in [from, to), from side to side. */
++    private void wholeRows(short[] sensor, int y, int rows, int from, int to, int code, short[] band) {
++        int start = Math.max(y, from), end = Math.min(y + rows, to);
++        if (start >= end) return;
++        int first = firstRow(start), source = lastRow(end) - first;
++        short[] in = new short[Math.multiplyExact(source, width)];
++        System.arraycopy(sensor, first * width, in, 0, in.length);
++        short[] out = new short[Math.multiplyExact(end - start, width * 3)];
++        ea.demosaic(in, source, width, code, start - first, out);
++        System.arraycopy(out, 0, band, (start - y) * width * 3, out.length);
++        edges++;
++    }
++
++    /** A source piece starts and, inside the photo, ends on the Bayer phase of the sensor's first row. */
++    private int firstRow(int y) { return Math.max(0, y - halo) & ~1; }
++
++    private int lastRow(int end) {
++        int last = Math.min(height, end + halo);
++        return last < height ? last + (last & 1) : last;
++    }
++
++    private static void openCv(short[] raw, int rows, int columns, int code, int firstRow, short[] rgb) {
++        Mat in = new Mat(rows, columns, CvType.CV_16UC1), out = new Mat();
++        try {
++            in.put(0, 0, raw);
++            Imgproc.cvtColor(in, out, code);
++            out.get(firstRow, 0, rgb);
++        } finally {
++            in.release();
++            out.release();
++        }
+     }
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RBeside496.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RBeside496.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8a972c0c3e5f26f9e89df80a255ab2af7bc617e
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RBeside496.java
+@@ -0,0 +1,102 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.concurrent.Callable;
++import java.util.concurrent.ExecutionException;
++import java.util.concurrent.FutureTask;
++import java.util.concurrent.LinkedBlockingQueue;
++import java.util.concurrent.RejectedExecutionException;
++import java.util.concurrent.ThreadPoolExecutor;
++import java.util.concurrent.TimeUnit;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/**
++ * M10RBESIDE496 (4.96): one more thread for one M10-R render.
++ *
++ * Scaling the RAW does not need the photo's white, and the RAW statistics end up only in the JSON, yet the
++ * render did them one after another on its own thread. They now run here, in the order they are given.
++ *
++ * Work here reads the photo's RAW, so nothing may outlive the render: close() waits for all of it, also
++ * after a failure. Results and failures reach the render through result(), as if it had done the work itself.
++ */
++final class M10RBeside496 implements AutoCloseable {
++    static final String REVISION = "M10RBESIDE496";
++
++    /** One piece of work, and how long it took. */
++    static final class Work<T> {
++        private final FutureTask<T> task;
++        private volatile long startedNs, endedNs;
++
++        private Work(Callable<T> body) {
++            task = new FutureTask<>(() -> {
++                startedNs = System.nanoTime();
++                try { return body.call(); }
++                finally { endedNs = System.nanoTime(); }
++            });
++        }
++
++        /** Waits for the work. Its own exception or error is thrown here unchanged. */
++        T result() throws Exception {
++            try { return await(); }
++            catch (ExecutionException failure) {
++                Throwable cause = failure.getCause();
++                if (cause instanceof Exception) throw (Exception) cause;
++                if (cause instanceof Error) throw (Error) cause;
++                throw failure;
++            }
++        }
++
++        private T await() throws ExecutionException {
++            boolean interrupted = false;
++            try {
++                for (;;) {
++                    try { return task.get(); }
++                    catch (InterruptedException again) { interrupted = true; }
++                }
++            } finally { if (interrupted) Thread.currentThread().interrupt(); }
++        }
++
++        /** Meaningful after result(). */
++        double ms() { return (endedNs - startedNs) / 1_000_000.0; }
++    }
++
++    private final ThreadPoolExecutor helper = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
++            new LinkedBlockingQueue<>(), task -> new Thread(task, "M10R-beside"));
++    private final List<Work<?>> given = new ArrayList<>();
++    private long waitedNs;
++
++    <T> Work<T> start(Callable<T> body) {
++        Work<T> work = new Work<>(body);
++        given.add(work);
++        try { helper.execute(work.task); }
++        catch (OutOfMemoryError | RejectedExecutionException noThread) { work.task.run(); }
++        return work;
++    }
++
++    /** result(), counting how long the render had to wait for it. */
++    <T> T take(Work<T> work) throws Exception {
++        long start = System.nanoTime();
++        try { return work.result(); }
++        finally { waitedNs += System.nanoTime() - start; }
++    }
++
++    double waitedMs() { return waitedNs / 1_000_000.0; }
++
++    /** Every field of facts, in its order, after those of the photo's record. */
++    static void merge(JSONObject facts, JSONObject record) throws JSONException {
++        for (var keys = facts.keys(); keys.hasNext();) {
++            String key = keys.next();
++            record.put(key, facts.get(key));
++        }
++    }
++
++    @Override public void close() {
++        helper.shutdown();
++        for (Work<?> work : given) {
++            try { work.await(); }
++            catch (ExecutionException alreadyReported) { /* result() gave it to the render, if it still mattered */ }
++        }
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RColour3I.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RColour3I.java
+index adfff5a90e7baf91cec0973a521c035247bc47bd..c288de5f3d270fb86f096e9e7c14744e5a606245 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RColour3I.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RColour3I.java
+@@ -17,6 +17,11 @@ final class M10RColour3I {
+             double[] out, int[] tone, int[] dg, int[] argb, long[] counts,
+             boolean cc1BeforeDg, boolean cacheEnabled, long[] performance);
+ 
++    /** M10RONEPASS496: whether process() would draw Standard saturation with this library's own code. */
++    static boolean standardAvailable() {
++        return BuildConfig.M10R_TONE_ENCODE3I && BuildConfig.M10R_TONE_CACHE3H && AVAILABLE;
++    }
++
+     private final long[] performance = new long[12];
+     private final long[] totals = new long[6];
+     private long pixels, encoderPreparationNs;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+index f02a21e488a05181656453a785a34d787832f9a1..465d13a334c95641ef2521ad674ae596f8d16301 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -21,8 +21,6 @@ import com.particlesdevs.photoncamera.processing.render.Converter;
+ import org.json.JSONArray;
+ import org.json.JSONObject;
+ import org.opencv.android.OpenCVLoader;
+-import org.opencv.core.CvType;
+-import org.opencv.core.Mat;
+ import org.opencv.imgproc.Imgproc;
+ 
+ import java.nio.ByteBuffer;
+@@ -376,6 +374,16 @@ public final class M10RNativeRenderer {
+     private static Result render(ImageFrame frame, CameraCharacteristics characteristics, CaptureResult captureResult,
+             CaptureRequest captureRequest, int cameraRotation, java.util.function.Consumer<M10RPhotoDngProfile> rawFinished,
+             M10RPhotoPipeline.Stages stages, boolean measureCpu) throws Exception {
++        // Everything beside the render has ended before the RAW and the reconstruction are let go.
++        try (M10RBeside496 beside = new M10RBeside496()) {
++            return render(frame, characteristics, captureResult, captureRequest, cameraRotation, rawFinished, stages,
++                    measureCpu, beside);
++        }
++    }
++
++    private static Result render(ImageFrame frame, CameraCharacteristics characteristics, CaptureResult captureResult,
++            CaptureRequest captureRequest, int cameraRotation, java.util.function.Consumer<M10RPhotoDngProfile> rawFinished,
++            M10RPhotoPipeline.Stages stages, boolean measureCpu, M10RBeside496 beside) throws Exception {
+         long startNs = System.nanoTime();
+         M10RStageTiming3E timing3E = new M10RStageTiming3E("frameMetadata", startNs, System::nanoTime, measureCpu);
+         JSONObject d = photographDiagnostics(frame, characteristics, captureResult, captureRequest);
+@@ -394,7 +402,7 @@ public final class M10RNativeRenderer {
+         if (cfaObj == null || cfaObj < 0 || cfaObj > 3) {
+             throw new IllegalStateException("unsupported/missing Bayer CFA: " + cfaObj);
+         }
+-        int cfa = cfaObj;
++        final int cfa = cfaObj;
+         d.put("cfaPatternCode", cfa);
+         d.put("cfaPatternName", cfaName(cfa));
+         d.put("fourBayerPatternsSupported", true);
+@@ -429,6 +437,20 @@ public final class M10RNativeRenderer {
+         timing3E.next("sourceColourPreparation");
+ // METERAREA1A_INSERT_END
+         M10RShading437 shading = M10RShading437.read(frame, characteristics, captureResult, d);
++        final double[] black = resolveBlack(characteristics, captureResult);
++        // ISOPUSH390: a frame that received less sensitivity than it asked for is normalised
++        // with a lower white level, so it reads as if the requested ISO had been delivered.
++        final com.particlesdevs.photoncamera.processing.RawSensitivityPush isoPush390 =
++                com.particlesdevs.photoncamera.processing.RawSensitivityPush.of(captureRequest, captureResult);
++        final int sourceWhite390 = resolveWhite(characteristics, captureResult);
++        final int white = isoPush390.whiteLevel(sourceWhite390, black);
++        // M10RBESIDE496: neither the scaling nor the statistics need the photo's white, which is found meanwhile.
++        final JSONObject rawFacts496 = new JSONObject();
++        final M10RBeside496.Work<M10RPhotoNormalization3G.Result> scaling496 = beside.start(() ->
++                scaleBayer496(frame.buffer, frame.width, frame.height, cfa, black, white, shading));
++        final M10RBeside496.Work<BayerFrame> statistics496 = beside.start(() ->
++                normalizeBayer(frame.buffer, frame.width, frame.height, cfa, black, white, shading,
++                        scaling496.result(), rawFacts496));
+         PreparedColour colour = preparePhotographColour(frame, characteristics, captureResult, captureRequest, d, timing3E, shading);
+         SourceModel source = colour.source;
+         double[] targetAsn = colour.copyTargetAsn();
+@@ -508,23 +530,23 @@ public final class M10RNativeRenderer {
+         d.put("commonToneGainPreservesWorkingRgbRatios", true);
+         d.put("nonlinearPerChannelCurveApplied", true);
+ 
+-        double[] black = resolveBlack(characteristics, captureResult);
+-        // ISOPUSH390: a frame that received less sensitivity than it asked for is normalised
+-        // with a lower white level, so it reads as if the requested ISO had been delivered.
+-        final com.particlesdevs.photoncamera.processing.RawSensitivityPush isoPush390 =
+-                com.particlesdevs.photoncamera.processing.RawSensitivityPush.of(captureRequest, captureResult);
+-        final int sourceWhite390 = resolveWhite(characteristics, captureResult);
+-        int white = isoPush390.whiteLevel(sourceWhite390, black);
+         d.put("isoPush390", isoPush390.toJson(sourceWhite390, white));
+         timing3E.next("rawNormalizationWithInlineMeterStats");
+-        BayerFrame normalized = normalizeBayer(
+-                frame.buffer, frame.width, frame.height, cfa, black, white, shading, d);
++        final M10RPhotoNormalization3G.Result scaled496 = beside.take(scaling496);
++        // Without the native scaling, the statistics loop scales the RAW as well.
++        final BayerFrame normalized = scaled496.prepared == null ? beside.take(statistics496)
++                : new BayerFrame(scaled496.prepared.normalized, scaled496.prepared.storageScale, -1);
+ 
+-        timing3E.next("whiteBalanceDiagnostic");
+         // WBPROBE1D observes this capture only. Its proposal cannot change source,
+         // reconstruction, renderer matrices, exposure metering or preview state.
+-        M10RWhiteBalanceDiagnostics1D.append(d, normalized.data, frame.width, frame.height,
+-                cfa, normalized.storageScale, source.sceneKelvin, characteristics, captureRequest, captureResult);
++        final JSONObject whiteFacts496 = new JSONObject();
++        final double sceneKelvin496 = source.sceneKelvin;
++        final CaptureResult probed496 = captureResult;
++        final M10RBeside496.Work<Void> whiteProbe496 = beside.start(() -> {
++            M10RWhiteBalanceDiagnostics1D.append(whiteFacts496, normalized.data, frame.width, frame.height,
++                    cfa, normalized.storageScale, sceneKelvin496, characteristics, captureRequest, probed496);
++            return null;
++        });
+ 
+         if (stages != null) {
+             timing3E.next("waitingForReconstruction");
+@@ -537,8 +559,6 @@ public final class M10RNativeRenderer {
+         d.put("openCvAndroidAar", "org.opencv:opencv:4.13.0");
+         d.put("openCvPurpose", "single_frame_Bayer_EA_demosaic_only");
+ 
+-        Mat tileRaw = null;
+-        Mat tileBgr = null;
+         Bitmap bitmap = null;
+ // AMAZE1A_INSERT_BEGIN
+         M10RAmaze1A amaze = null;
+@@ -560,11 +580,7 @@ public final class M10RNativeRenderer {
+             bitmap = Bitmap.createBitmap(outputWidth, outputHeight, Bitmap.Config.ARGB_8888);
+             final int blockRows = 256;
+             final int demosaicHaloRows = 4;
+-            short[] bgr = new short[Math.multiplyExact(frame.width * blockRows, 3)];
+-            M10RAmazeBorders borders = new M10RAmazeBorders(frame.width, blockRows, demosaicHaloRows);
+-            int[] argb = new int[frame.width * blockRows];
+-            int[] oriented = new int[frame.width * blockRows];
+-            short[] rawTileData = new short[Math.multiplyExact(frame.width, blockRows + 2*demosaicHaloRows + 2)];
++            M10RAmazeBorders borders = new M10RAmazeBorders(frame.width, frame.height, blockRows, demosaicHaloRows);
+             long[] neutralClipCounts = new long[3];
+             M10RToneDg1A.Diagnostics toneDgStats = new M10RToneDg1A.Diagnostics();
+             double inverseStorageScale = 1.0 / normalized.storageScale;
+@@ -602,38 +618,38 @@ public final class M10RNativeRenderer {
+             final double[][] yBlend1ASums = new double[12][11];
+ 
+             int nativeWrites490 = 0;
+-            for (int y0 = 0; y0 < frame.height; y0 += blockRows) {
++            // M10RONEPASS496: the usual photo in one pass over its tiles. The loop below draws the same picture
++            // band by band, for every other setting and when the pass refused.
++            String onePass496 = "other_settings";
++            long onePassNs496 = 0L;
++            if (!BuildConfig.M10R_LEGACY_DIAGNOSTICS3F && BuildConfig.M10R_COLOR_ORDER1A && renderedColor.applied
++                    && saturation == M10RSaturation.STANDARD && M10RColour3I.standardAvailable()) {
++                timing3E.next("eaDemosaicAndTransfers");
++                M10RAmazeBorders.Edges edges = borders.edges(normalized.data, demosaicCode(cfa));
++                timing3E.next("onePassReconstructionColourAndWrite");
++                long onePassStartNs = System.nanoTime();
++                onePass496 = edges == null ? "too_narrow" : amaze.develop(edges, inverseStorageScale, srcToTargetCamera, ca9,
++                        targetToWorking, workingToSrgb, nativeToneTable, nativeDgTable, bitmap, rotation, nativeExactCounts);
++                onePassNs496 = System.nanoTime() - onePassStartNs;
++            }
++            final boolean drawn496 = "applied".equals(onePass496);
++            if (drawn496) for (int y0 = 0; y0 < frame.height; y0 += blockRows) {
++                // Standard photos stay in gamut: the band route counts nothing here either.
++                gamutRowBands.put(new JSONObject()
++                        .put("sensorY0", y0).put("sourceRows", Math.min(blockRows, frame.height - y0))
++                        .put("mappedPixels", 0L).put("preHighRGB", json(new long[3])).put("preLowRGB", json(new long[3])));
++                nativeWrites490++;
++            }
++            short[] bgr = drawn496 ? null : new short[Math.multiplyExact(frame.width * blockRows, 3)];
++            int[] argb = drawn496 ? null : new int[frame.width * blockRows];
++            int[] oriented = drawn496 ? null : new int[frame.width * blockRows];
++            for (int y0 = 0; !drawn496 && y0 < frame.height; y0 += blockRows) {
+                 timing3E.next("eaDemosaicAndTransfers");
+                 int rows = Math.min(blockRows, frame.height - y0);
+                 int shortCount = frame.width * rows * 3;
+                 if (bgr.length < shortCount) bgr = new short[shortCount];
+ 
+-                // Keep tile row 0 on the same Bayer phase as full-frame row 0.
+-                int srcY0 = Math.max(0, y0 - demosaicHaloRows);
+-                if ((srcY0 & 1) != 0) srcY0--;
+-                int srcY1 = Math.min(frame.height, y0 + rows + demosaicHaloRows);
+-                if ((srcY1 & 1) != 0 && srcY1 < frame.height) srcY1++;
+-                int tileRows = srcY1 - srcY0;
+-                boolean sidesOnly = borders.interiorBand(y0, rows, frame.height);
+-                int eaWidth = sidesOnly ? borders.packedWidth : frame.width;
+-                short[] eaInput = sidesOnly ? borders.packRaw(normalized.data, srcY0, tileRows) : rawTileData;
+-                if (!sidesOnly)
+-                    System.arraycopy(normalized.data, srcY0 * frame.width, eaInput, 0, frame.width * tileRows);
+-
+-                tileRaw = new Mat(tileRows, eaWidth, CvType.CV_16UC1);
+-                tileRaw.put(0, 0, eaInput);
+-                tileBgr = new Mat();
+-                Imgproc.cvtColor(tileRaw, tileBgr, demosaicCode(cfa));
+-                tileRaw.release();
+-                tileRaw = null;
+-
+-                int centralRow = y0 - srcY0;
+-                if (sidesOnly) {
+-                    tileBgr.get(centralRow, 0, borders.rgb);
+-                    borders.copyRgbBorders(bgr, rows);
+-                } else {
+-                    tileBgr.get(centralRow, 0, bgr);
+-                }
++                borders.fill(normalized.data, y0, rows, demosaicCode(cfa), bgr);
+ // AMAZE1A_INSERT_BEGIN
+                 timing3E.next("amazeBandReconstruction");
+                 long amazeBandStartNs = System.nanoTime();
+@@ -810,8 +826,6 @@ public final class M10RNativeRenderer {
+                 }
+                 }
+                 timing3E.next("tileReleaseAndOrientedBitmapWrite");
+-                tileBgr.release();
+-                tileBgr = null;
+ 
+                 // Write directly into final orientation: no second full-size bitmap.
+                 if (M10RJpegNative.writeBand(bitmap, argb, frame.width, frame.height, y0, rows, rotation)) {
+@@ -835,6 +849,15 @@ public final class M10RNativeRenderer {
+                     throw new IllegalStateException("unsupported camera rotation: " + rotation);
+                 }
+             }
++            timing3E.next("besideTheRender");
++            final BayerFrame measured496 = beside.take(statistics496);
++            beside.take(whiteProbe496);
++            M10RBeside496.merge(rawFacts496, d);
++            M10RBeside496.merge(whiteFacts496, d);
++            d.put("beside496", new JSONObject().put("revision", M10RBeside496.REVISION)
++                    .put("rawScalingMs", scaling496.ms()).put("rawStatisticsMs", statistics496.ms())
++                    .put("whiteProbeMs", whiteProbe496.ms()).put("renderWaitedMs", beside.waitedMs())
++                    .put("pixelsChanged", false));
+             timing3E.next("diagnosticSummaryJson");
+             neutralClipCounts[0] = nativeExactCounts[0];
+             neutralClipCounts[1] = nativeExactCounts[1];
+@@ -845,7 +868,7 @@ public final class M10RNativeRenderer {
+             toneDgStats.lumaDgLow = nativeExactCounts[6];
+             toneDgStats.lumaDgHigh = nativeExactCounts[7];
+             d.put("neutralDomainClipCounts", json(neutralClipCounts));
+-            d.put("sourceWhiteLevelClipCount", normalized.sourceWhiteClipCount);
++            d.put("sourceWhiteLevelClipCount", measured496.sourceWhiteClipCount);
+             d.put("toneDg1aSignalStatistics", annotateSignalStatistics2X(
+                     BuildConfig.M10R_LEGACY_DIAGNOSTICS3F ? toneDgStats.json() : new JSONObject(),
+                     nativeExactCounts, BuildConfig.M10R_LEGACY_DIAGNOSTICS3F));
+@@ -996,8 +1019,6 @@ public final class M10RNativeRenderer {
+             amaze = null;
+             // All RAW reads and native demosaic allocations have finished. The remainder uses the bitmap.
+             if (stages != null) {
+-                if (tileRaw != null) { tileRaw.release(); tileRaw = null; }
+-                if (tileBgr != null) { tileBgr.release(); tileBgr = null; }
+                 timing3E.next("waitingForFileFinishing");
+                 stages.beginFinishing();
+             }
+@@ -1016,6 +1037,10 @@ public final class M10RNativeRenderer {
+             d.put("diagnosticSamplingStride", BuildConfig.M10R_LEGACY_DIAGNOSTICS3F ? 64 : JSONObject.NULL);
+             d.put("diagnosticSamplingAffectsPixels", false);
+             d.put("eaBorderOnlyBands1692", borders.bands);
++            d.put("eaEdgeStrips496", borders.edges);
++            d.put("onePass496", new JSONObject().put("revision", "M10RONEPASS496").put("status", onePass496)
++                    .put("ms", onePassNs496 / 1_000_000.0)
++                    .put("replaces", "amazeBandsMs_nativeColour3I_and_band_writes").put("pixelsChanged", false));
+             d.put("demosaicTileRows", blockRows);
+             d.put("demosaicHaloRows", demosaicHaloRows);
+             d.put("fullFrameBgrMatAllocated", false);
+@@ -1322,8 +1347,6 @@ public final class M10RNativeRenderer {
+ // AMAZE1A_INSERT_BEGIN
+             if (amaze != null) amaze.close();
+ // AMAZE1A_INSERT_END
+-            if (tileRaw != null) tileRaw.release();
+-            if (tileBgr != null) tileBgr.release();
+         }
+     }
+ 
+@@ -2642,23 +2665,33 @@ public final class M10RNativeRenderer {
+                 targetToWorking, workingToSrgb, targetNeutralRaw[1], M10RChartColour417.enabled());
+     }
+ 
+-    private static BayerFrame normalizeBayer(ByteBuffer buffer, int width, int height,
+-                                             int cfa, double[] black, int white,
+-                                             M10RShading437 shading, JSONObject d) throws Exception {
+-        int pixels = Math.multiplyExact(width, height);
++    private static ByteBuffer sensorData496(ByteBuffer buffer, int pixels) {
+         ByteBuffer dup = buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN);
+         dup.position(0);
+         if (dup.remaining() < Math.multiplyExact(pixels, 2)) {
+             throw new IllegalArgumentException("RAW buffer too small");
+         }
++        return dup;
++    }
++
++    /** The native scaling alone. A result without prepared samples leaves the scaling to normalizeBayer(). */
++    private static M10RPhotoNormalization3G.Result scaleBayer496(ByteBuffer buffer, int width, int height,
++            int cfa, double[] black, int white, M10RShading437 shading) {
++        return M10RPhotoNormalization3G.tryPrepare(BuildConfig.M10R_NATIVE_NORMALIZE3G,
++                sensorData496(buffer, Math.multiplyExact(width, height)), width, height, cfa, black, white,
++                shading.gains, shading.cols, shading.rows, 1.0 / shading.maxGain);
++    }
++
++    private static BayerFrame normalizeBayer(ByteBuffer buffer, int width, int height,
++                                             int cfa, double[] black, int white, M10RShading437 shading,
++                                             M10RPhotoNormalization3G.Result preparation3G, JSONObject d) throws Exception {
++        int pixels = Math.multiplyExact(width, height);
++        ByteBuffer dup = sensorData496(buffer, pixels);
+         ShortBuffer raw = dup.asShortBuffer();
+         float[] map = shading.gains;
+         int cols = shading.cols, rows = shading.rows;
+         double maxGain = shading.maxGain;
+         double storageScale = 1.0 / maxGain;
+-        M10RPhotoNormalization3G.Result preparation3G = M10RPhotoNormalization3G.tryPrepare(
+-                BuildConfig.M10R_NATIVE_NORMALIZE3G, dup, width, height, cfa,
+-                black, white, map, cols, rows, storageScale);
+         M10RExposureRaw1B.Prepared native3G = preparation3G.prepared;
+         final boolean sparse3G = native3G != null;
+         long javaScanStart3G = System.nanoTime();
+@@ -2787,7 +2820,7 @@ public final class M10RNativeRenderer {
+                 .put("nativeWorkers", sparse3G ? M10RPhotoNormalization3G.WORKERS : 0)
+                 .put("nativePreparationMs", preparation3G.elapsedNs / 1_000_000.0)
+                 .put("javaScanAndSetupMs", javaScanNs3G / 1_000_000.0)
+-                .put("subtimingsNestedIn", "rendererTiming3E.rawNormalizationWithInlineMeterStats")
++                .put("subtimingsNestedIn", "beside496")
+                 .put("subtimingsExclude", "initial_metadata_map_copy_and_final_diagnostic_JSON")
+                 .put("javaSensorSitesVisited", javaSites3G)
+                 .put("statsScan1693", sparse3G ? "row_buffer_meter_union" : "full_java_normalization")
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RAmazeBorders496Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RAmazeBorders496Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5677e09789326c287ffd9dceb8b2f13bb277a3bb
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RAmazeBorders496Test.java
+@@ -0,0 +1,87 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertNull;
++import static org.junit.Assert.assertTrue;
++
++import java.util.Arrays;
++import java.util.Random;
++import org.junit.Test;
++
++/** The photo's outer 16 pixels from strips, against an EA of the whole photo. */
++public class M10RAmazeBorders496Test {
++    private static final int BLOCK = 256, HALO = 4, BORDER = M10RAmazeBorders.BORDER;
++    private static final short UNTOUCHED = 0x5a5a;
++
++    /** Like EA: every output pixel depends on 5 x 5 samples, on its Bayer phase and on where the piece ends. */
++    private static void ea(short[] raw, int rows, int columns, int code, int firstRow, short[] rgb) {
++        int wanted = Math.min(rgb.length, (rows - firstRow) * columns * 3);
++        for (int at = 0; at < wanted; at += 3) {
++            int y = firstRow + at / 3 / columns, x = at / 3 % columns;
++            int sum = code + 31 * (y & 1) + 77 * (x & 1);
++            for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++) {
++                int yy = Math.max(0, Math.min(rows - 1, y + dy)), xx = Math.max(0, Math.min(columns - 1, x + dx));
++                sum = sum * 33 + raw[yy * columns + xx];
++            }
++            for (int c = 0; c < 3; c++) rgb[at + c] = (short) (sum >> (c * 7));
++        }
++    }
++
++    private static short[] raw(int width, int height, int seed) {
++        short[] raw = new short[width * height];
++        Random random = new Random(seed);
++        for (int i = 0; i < raw.length; i++) raw[i] = (short) random.nextInt();
++        return raw;
++    }
++
++    private static final int[][] SIZES = {{64, 64}, {65, 67}, {96, 256}, {97, 257}, {70, 260}, {128, 271}, {99, 300}, {80, 512},
++            {81, 529}, {41, 64}, {40, 64}, {39, 70}, {30, 64}};
++
++    @Test public void everyBandGetsThePhotosOwnEdge() {
++        for (int[] size : SIZES) {
++            int width = size[0], height = size[1];
++            short[] raw = raw(width, height, width * 1000 + height), whole = new short[raw.length * 3];
++            ea(raw, height, width, 9, 0, whole);
++            M10RAmazeBorders borders = new M10RAmazeBorders(width, height, BLOCK, HALO, M10RAmazeBorders496Test::ea);
++            for (int y0 = 0; y0 < height; y0 += BLOCK) {
++                int rows = Math.min(BLOCK, height - y0);
++                short[] band = new short[width * BLOCK * 3];
++                Arrays.fill(band, UNTOUCHED);
++                borders.fill(raw, y0, rows, 9, band);
++                boolean narrow = width < 40;
++                for (int i = 0; i < band.length; i++) {
++                    int y = y0 + i / 3 / width, x = i / 3 % width;
++                    boolean edge = y < height && (y < BORDER || y >= height - BORDER || x < BORDER || x >= width - BORDER);
++                    if (edge) assertEquals(width + "x" + height + " at " + x + "," + y, whole[y * width * 3 + i % (width * 3)], band[i]);
++                    else if (!narrow) assertEquals("wrote inside the photo or past the band", UNTOUCHED, band[i]);
++                }
++            }
++        }
++    }
++
++    @Test public void theWholePhotosEdgesAreTheSame() {
++        int compared = 0;
++        for (int[] size : SIZES) {
++            int width = size[0], height = size[1];
++            short[] raw = raw(width, height, width * 1000 + height), whole = new short[raw.length * 3];
++            ea(raw, height, width, 9, 0, whole);
++            M10RAmazeBorders.Edges edges = new M10RAmazeBorders(width, height, BLOCK, HALO, M10RAmazeBorders496Test::ea).edges(raw, 9);
++            if (width < 40) {
++                assertNull("two sides that overlap", edges);
++                continue;
++            }
++            int row = width * 3, side = BORDER * 3;
++            assertEquals(row * BORDER, edges.top.length);
++            assertEquals(row * BORDER, edges.bottom.length);
++            assertEquals(height * 2 * side, edges.sides.length);
++            assertTrue(Arrays.equals(Arrays.copyOfRange(whole, 0, row * BORDER), edges.top));
++            assertTrue(Arrays.equals(Arrays.copyOfRange(whole, row * (height - BORDER), row * height), edges.bottom));
++            for (int y = 0; y < height; y++) for (int i = 0; i < side; i++) {
++                assertEquals(whole[y * row + i], edges.sides[y * 2 * side + i]);
++                assertEquals(whole[(y + 1) * row - side + i], edges.sides[(y * 2 + 1) * side + i]);
++            }
++            compared++;
++        }
++        assertEquals(11, compared);
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RBeside496Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RBeside496Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b54b5fc40e612ffe53361781f74d7a1bce038cf0
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RBeside496Test.java
+@@ -0,0 +1,109 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertNotEquals;
++import static org.junit.Assert.assertSame;
++import static org.junit.Assert.assertTrue;
++import static org.junit.Assert.fail;
++
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Collections;
++import java.util.List;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicBoolean;
++import java.util.concurrent.atomic.AtomicReference;
++import org.json.JSONObject;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++
++@RunWith(RobolectricTestRunner.class)
++@Config(manifest = Config.NONE, application = android.app.Application.class)
++public class M10RBeside496Test {
++    @Test(timeout = 20_000) public void workRunsBesideTheRenderInTheOrderGiven() throws Exception {
++        List<String> order = Collections.synchronizedList(new ArrayList<>());
++        CountDownLatch renderGoesOn = new CountDownLatch(1);
++        AtomicReference<Thread> thread = new AtomicReference<>();
++        try (M10RBeside496 beside = new M10RBeside496()) {
++            M10RBeside496.Work<Integer> scaling = beside.start(() -> {
++                assertTrue("the render never went on", renderGoesOn.await(10, TimeUnit.SECONDS));
++                thread.set(Thread.currentThread());
++                order.add("scaling");
++                return 7;
++            });
++            // As the RAW statistics do: they read the scaling's result on the same thread.
++            M10RBeside496.Work<Integer> statistics = beside.start(() -> { order.add("statistics"); return scaling.result() + 1; });
++            order.add("render");
++            renderGoesOn.countDown();
++            assertEquals(8, (int) beside.take(statistics));
++            assertEquals(7, (int) beside.take(scaling));
++            assertTrue(scaling.ms() >= 0 && statistics.ms() >= 0 && beside.waitedMs() >= 0);
++        }
++        assertEquals(Arrays.asList("render", "scaling", "statistics"), order);
++        assertNotEquals(Thread.currentThread(), thread.get());
++        thread.get().join(10_000);
++        assertTrue("the thread outlived the render", !thread.get().isAlive());
++    }
++
++    @Test(timeout = 20_000) public void failuresReachTheRenderUnchanged() throws Exception {
++        IllegalArgumentException small = new IllegalArgumentException("RAW buffer too small");
++        OutOfMemoryError memory = new OutOfMemoryError("test");
++        try (M10RBeside496 beside = new M10RBeside496()) {
++            M10RBeside496.Work<Void> first = beside.start(() -> { throw small; });
++            M10RBeside496.Work<Void> second = beside.start(() -> { throw memory; });
++            M10RBeside496.Work<Integer> third = beside.start(() -> 3);
++            try { beside.take(first); fail(); } catch (IllegalArgumentException e) { assertSame(small, e); }
++            try { beside.take(second); fail(); } catch (OutOfMemoryError e) { assertSame(memory, e); }
++            assertEquals("a failure stopped the work after it", 3, (int) beside.take(third));
++        }
++    }
++
++    @Test(timeout = 20_000) public void nothingOutlivesARenderThatFails() throws Exception {
++        CountDownLatch started = new CountDownLatch(1);
++        AtomicBoolean done = new AtomicBoolean();
++        try (M10RBeside496 beside = new M10RBeside496()) {
++            beside.start(() -> {
++                started.countDown();
++                Thread.sleep(300);
++                done.set(true);
++                return null;
++            });
++            beside.start(() -> { throw new IllegalStateException("nobody asks for this one"); });
++            started.await();
++            throw new IllegalStateException("render");
++        } catch (IllegalStateException render) {
++            assertEquals("render", render.getMessage());
++            assertTrue("the RAW was let go while it was still read", done.get());
++        }
++    }
++
++    @Test(timeout = 20_000) public void anInterruptWaitsForTheWorkAndIsKept() throws Exception {
++        AtomicBoolean done = new AtomicBoolean();
++        try (M10RBeside496 beside = new M10RBeside496()) {
++            M10RBeside496.Work<Integer> work = beside.start(() -> { Thread.sleep(200); done.set(true); return 5; });
++            Thread.currentThread().interrupt();
++            assertEquals(5, (int) beside.take(work));
++            assertTrue(done.get());
++            assertTrue("the interrupt was lost", Thread.currentThread().isInterrupted());
++        } finally {
++            Thread.interrupted();
++        }
++    }
++
++    @Test(timeout = 20_000) public void workIsDoneHereWhenThereIsNoThreadForIt() throws Exception {
++        M10RBeside496 beside = new M10RBeside496();
++        beside.close();
++        AtomicReference<Thread> thread = new AtomicReference<>();
++        assertEquals(4, (int) beside.start(() -> { thread.set(Thread.currentThread()); return 4; }).result());
++        assertSame(Thread.currentThread(), thread.get());
++    }
++
++    @Test public void factsJoinTheRecordAsTheyAre() throws Exception {
++        JSONObject record = new JSONObject().put("before", 1);
++        M10RBeside496.merge(new JSONObject().put("a", JSONObject.NULL).put("b", new JSONObject().put("c", 2.5)), record);
++        assertEquals("{\"before\":1,\"a\":null,\"b\":{\"c\":2.5}}", record.toString());
++    }
++}

@@ -22,7 +22,8 @@ lib m10rexposureprep -O3 "$m10r/m10rExposurePrep1E.cpp"
 lib m10rfirmwareshadow -O3 "$m10r/mfmshadow2r/jni.cpp" "$m10r/mfmshadow2r/firmware_metering.cpp" \
     "$m10r/mfmshadow2r/m10r_metering.cpp" "$m10r/mfmshadow2r/m10r_statistics.cpp"
 lib m10rperspective175 -O3 "$m10r/m10rPerspectiveJpeg.cpp"
-lib m10ramaze -O2 -I"$m10r/amaze1a/upstream/include" "$m10r/amaze1a/jni.cpp" \
+onepass=(); [ -f "$m10r/amaze1a/develop496_jni.cpp" ] && onepass=("$m10r/amaze1a/develop496_jni.cpp")
+lib m10ramaze -O2 -I"$m10r/amaze1a/upstream/include" "$m10r/amaze1a/jni.cpp" "${onepass[@]}" \
     "$m10r/amaze1a/upstream/amaze_m10r_fix1.cc" "$m10r/amaze1a/upstream/border.cc"
 rm -f "$out/bitmap_host.o"
 ls -la "$out"

@@ -486,6 +486,9 @@ if __name__ == "__main__":
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/util/SafChildProbe495Test.java").is_file():
         SUITES.update(SafChildProbe495Test=4, DiagnosticSafWriter495Test=5, MonoDngPublicWriter495Test=5,
                       MonoMeasure495Test=2, ShutterTiming495Test=2)
+    # M10RBESIDE496: work beside the M10-R render. M10RAmazeBorders: the photo's outer 16 pixels from strips.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RBeside496Test.java").is_file():
+        SUITES.update(M10RBeside496Test=6, M10RAmazeBorders496Test=2)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
