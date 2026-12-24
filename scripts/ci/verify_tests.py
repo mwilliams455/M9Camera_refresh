@@ -482,6 +482,10 @@ if __name__ == "__main__":
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/ShutterRequest494Test.java").is_file():
         SUITES.update(ShutterRequest494Test=11, ShutterTiming494Test=4, CaptureAudit494Test=4,
                       M10RShutterTimes494Test=1, MonoDngPublishing494Test=1)
+    # SAFPROBE495: one name asked of the phone's storage. MONOMEASURE495: Monochrom's measurements on several cores.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/util/SafChildProbe495Test.java").is_file():
+        SUITES.update(SafChildProbe495Test=4, DiagnosticSafWriter495Test=5, MonoDngPublicWriter495Test=5,
+                      MonoMeasure495Test=2, ShutterTiming495Test=2)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
