@@ -501,6 +501,9 @@ if __name__ == "__main__":
     # M9WRITEONCE500 and M9AHEAD500: M9 JPEGs written once, and what is done while the cores are free.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9Ahead500Test.java").is_file():
         SUITES.update(M9WriteOnce500Test=8, M9Ahead500Test=7)
+    # PHONEBOOST501 and JPEGDATE501: dark scenes in M10-R and Monochrom, and when an M10-R photo was taken.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/processing/parameters/PhoneBoost501Test.java").is_file():
+        SUITES.update(PhoneBoost501Test=4, M10RPhoneBoost501Test=8, M10RPhotoDate501Test=2, MonoPlanObservationTest=38)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
