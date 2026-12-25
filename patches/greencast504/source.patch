@@ -1,0 +1,767 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 471562d21bc12a3d8095f73d8d92a53fa200a754..d408be023e4497b601641b6055384d4f6f8f20bd 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27516
++        versionCode 27517
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '5.03-meter-and-shutter'
++        versionName '5.04-green-cast'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_5.03_MeterAndShutter-${variant.name}.apk"
++            outputFileName = "M9Cam_5.04_GreenCast-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9GreenLean504.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9GreenLean504.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..20eb240307d28e68db2de6601c9f3be17fa410c2
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9GreenLean504.java
+@@ -0,0 +1,131 @@
++package com.particlesdevs.photoncamera.m9.render;
++
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.renderprofile.ProfileCapture;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/**
++ * M9GREENLEAN504: takes a small green lean out of M9's Auto white in dim scenes. A test switch, off by default.
++ *
++ * <p>Where the lamp white (4.19) and the M9's own estimator (4.24) stand aside, M9 Auto uses the phone's white.
++ * On white paper, a white door and bedding whose true colour is known from the RAW, that white leaves 0.03 to
++ * 0.09 stops of green under lamps and in low sun, and none in cool daylight. The grey search that already reads
++ * every photo ({@link M9LampWhite419}) comes within 0.02 stops on the paper and the door. It was only ever asked
++ * how warm the light is, never whether the phone's white leans green.
++ *
++ * <p>Green here means how far red and blue together sit below green, in stops. Taking it out divides red and blue
++ * by the same amount, so their balance, which is how warm the photo looks, stays as it was.
++ *
++ * <p>A frame full of leaves, grass or teal glass fools a grey search: it takes the leaves for grey. Simulated on
++ * three real photos, that reads as 0.33 stops or more, far beyond any real lean. So a lean fades out of
++ * trust from {@link #FADE_FROM} and is ignored from {@link #FADE_NONE}, no more than {@link #CAP} is ever
++ * removed, and few greys count for less. It also fades out with brightness exactly as the lamp white does, so
++ * daylight outdoors (EV100 10 and up) is never touched.
++ *
++ * <p>In very dark photos noise pulls the reading the other way, towards less green, so it corrects too little
++ * there rather than too much.
++ */
++public final class M9GreenLean504 {
++    public static final String REVISION = "M9GREENLEAN504";
++    public static final String SWITCH = "pref_m9_green_lean504";
++    /** The most that is ever removed, in stops. No known white needed more than 0.09. */
++    static final double CAP = 0.10;
++    /** Believed in full up to the first, not at all from the second (stops). */
++    static final double FADE_FROM = 0.20, FADE_NONE = 0.32;
++    /** Share of the brighter half of the frame that has to be near grey: none, and enough. */
++    static final double GREYS_NONE = 0.05, GREYS_FULL = 0.15;
++
++    private M9GreenLean504() {}
++
++    /** The live setting. Never throws: without readable settings the switch is off. */
++    static boolean enabled() {
++        try {
++            SettingsManager settings = PhotonCamera.getSettingsManagerStatic();
++            return settings != null && settings.getBoolean(SettingsManager.SCOPE_GLOBAL, SWITCH, false);
++        } catch (RuntimeException unavailable) {
++            return false;
++        }
++    }
++
++    /** The setting as it was at the press. */
++    public static boolean captured(ProfileCapture.Snapshot shutter) {
++        return shutter != null && shutter.bool(SWITCH, false);
++    }
++
++    /** What one photo or one viewfinder frame shows. */
++    static final class Lean {
++        /** Stops of green in the phone's white; negative when it leans pink. NaN when it cannot be read. */
++        final double green;
++        /** Trust from the size of the lean, the greys and the scene brightness, each 0 to 1. */
++        final double believable, greys, dim;
++        /** How much of the photo's white is the phone's. The other parts do not carry its lean. */
++        final double phoneShare;
++        /** Stops to take out of the photo's white, 0 when nothing should change. */
++        final double stops;
++        final String reason;
++        private Lean(double green, double believable, double greys, double dim, double phoneShare, double stops, String reason) {
++            this.green = green; this.believable = believable; this.greys = greys; this.dim = dim;
++            this.phoneShare = phoneShare; this.stops = stops; this.reason = reason;
++        }
++        private static Lean none(String reason) { return new Lean(Double.NaN, 0, 0, 0, 0, 0, reason); }
++    }
++
++    /**
++     * @param phone      the phone's white
++     * @param greys      the grey search on the same frame
++     * @param ev         scene brightness, EV100; NaN when unknown
++     * @param phoneShare how much of the final white is the phone's, 0 to 1
++     * @param flash      whether a flash lit the frame: the phone knows its own flash
++     */
++    static Lean read(float[] phone, M9LampWhite419.Estimate greys, double ev, double phoneShare, boolean flash) {
++        if (phone == null || phone.length < 3 || !(phone[0] > 0 && phone[1] > 0 && phone[2] > 0))
++            return Lean.none("phone_white_unavailable");
++        if (greys == null || !greys.valid() || !(greys.r > 0 && greys.b > 0))
++            return Lean.none(greys == null || greys.failure == null ? "no_reading" : greys.failure);
++        double r = log2(phone[0] / phone[1] / greys.r), b = log2(phone[2] / phone[1] / greys.b);
++        double green = 0.5 * (r + b);
++        double believable = 1 - ramp(green, FADE_FROM, FADE_NONE);
++        double share = ramp(greys.greyShare(), GREYS_NONE, GREYS_FULL);
++        double dim = M9LampWhite419.brightnessWeight(ev);
++        double part = Double.isFinite(phoneShare) ? Math.max(0, Math.min(1, phoneShare)) : 0;
++        String reason = null;
++        if (!Double.isFinite(green)) return Lean.none("no_reading");
++        if (flash) reason = "flash";
++        else if (green <= 0) reason = "no_green_lean";
++        else if (believable <= 0) reason = "too_green_to_be_the_light";
++        else if (Math.hypot(r, b) * Math.log(2) > M9LampWhite419.MAX_DISTANCE) reason = "far_from_phone_white";
++        else if (share <= 0) reason = "too_few_greys";
++        else if (dim <= 0) reason = "bright_scene";
++        else if (part <= 0) reason = "phone_white_not_used";
++        double stops = reason != null ? 0 : Math.min(CAP, green) * believable * share * dim * part;
++        return new Lean(green, believable, share, dim, part, stops, reason == null ? "green_lean" : reason);
++    }
++
++    /** The white with {@code stops} of green taken out of the photo; red against blue stays the same. */
++    static float[] remove(float[] white, double stops) {
++        if (!(stops > 0) || white == null) return white;
++        double k = Math.pow(2, -stops);
++        return new float[]{(float) (white[0] / white[1] * k), 1f, (float) (white[2] / white[1] * k)};
++    }
++
++    /** The sidecar's record. With the switch off it says what would have been taken out. */
++    static JSONObject record(Lean lean, boolean on) throws JSONException {
++        return new JSONObject().put("revision", REVISION).put("enabled", on).put("reason", lean.reason)
++                .put("phoneGreenStops", Double.isFinite(lean.green) ? lean.green : JSONObject.NULL)
++                .put("believable", lean.believable).put("greys", lean.greys).put("dim", lean.dim)
++                .put("phoneShare", lean.phoneShare)
++                .put("removedStops", on ? lean.stops : 0).put("wouldRemoveStops", lean.stops)
++                .put("limits", new JSONObject().put("cap", CAP).put("fadeFrom", FADE_FROM).put("fadeNone", FADE_NONE)
++                        .put("greysNone", GREYS_NONE).put("greysFull", GREYS_FULL));
++    }
++
++    private static double log2(double v) { return Math.log(v) / Math.log(2); }
++
++    /** 0 up to {@code from}, smoothly to 1 at {@code to}; 0 when unknown. */
++    private static double ramp(double v, double from, double to) {
++        double t = Math.max(0, Math.min(1, (v - from) / (to - from)));
++        return Double.isNaN(t) ? 0 : t * t * (3 - 2 * t);
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9LampWhite419.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9LampWhite419.java
+index 83376307c98a8aa4d15926b243b23fd6a77fc28b..c56e1937256b655de071bf84a7cddbd8861f7e89 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9LampWhite419.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9LampWhite419.java
+@@ -132,6 +132,8 @@ public final class M9LampWhite419 {
+             this.cluster = cluster; this.iterations = iterations; this.failure = failure; this.level = level;
+         }
+         public boolean valid() { return failure == null; }
++        /** M9GREENLEAN504: near-grey samples as a share of the brighter half; 0 when unknown. */
++        double greyShare() { return bright > 0 ? Math.min(1, (double) cluster / bright) : 0; }
+         Estimate withLevel(double frameLevel) {
+             return new Estimate(r, b, samples, bright, cluster, iterations, failure, frameLevel);
+         }
+@@ -417,7 +419,10 @@ public final class M9LampWhite419 {
+     static final class Outcome {
+         final Photo photo;
+         final Resolution res;   // null only when the audit itself failed
+-        Outcome(Photo photo, Resolution res) { this.photo = photo; this.res = res; }
++        final Estimate estimate;   // M9GREENLEAN504: the grey search behind it; null with res
++        Outcome(Photo photo, Resolution res, Estimate estimate) {
++            this.photo = photo; this.res = res; this.estimate = estimate;
++        }
+     }
+ 
+     /** As {@link #forPhoto}, also returning the resolution. Never throws. */
+@@ -427,6 +432,7 @@ public final class M9LampWhite419 {
+         JSONObject audit = new JSONObject();
+         M9WhiteBalance wb = M9WhiteBalance.AUTO;
+         Resolution resolved = null;
++        Estimate read = null;
+         try {
+             audit.put("revision", REVISION).put("enabled", true).put("source", "photo_RAW");
+             float[] phone = phoneWhite(result);
+@@ -440,6 +446,7 @@ public final class M9LampWhite419 {
+             double ev = e == null ? Double.NaN : sceneEv(camera, result, e.level);
+             Resolution res = resolve(camera, phone, e, ev);
+             resolved = res;
++            read = e;
+             if (res.neutral != null) wb = M9WhiteBalance.AUTO.withLampNeutral(res.neutral);
+             put(audit, e, res, phone);
+             Live live = liveSnapshot();
+@@ -452,10 +459,11 @@ public final class M9LampWhite419 {
+         } catch (JSONException | RuntimeException failure) {
+             wb = M9WhiteBalance.AUTO;
+             resolved = null;
++            read = null;
+             try { audit.put("reason", "audit_failed:" + failure.getClass().getSimpleName()); }
+             catch (JSONException ignored) { }
+         }
+-        return new Outcome(new Photo(wb, audit.toString()), resolved);
++        return new Outcome(new Photo(wb, audit.toString()), resolved, read);
+     }
+ 
+     private static void put(JSONObject audit, Estimate e, Resolution res, float[] phone) throws JSONException {
+@@ -550,9 +558,11 @@ public final class M9LampWhite419 {
+     private static final class Live {
+         final String cameraId;
+         final double r, b, level;
++        /** M9GREENLEAN504: smoothed near-grey share of the frame. */
++        final double greys;
+         final long updatedNs;
+-        Live(String id, double r, double b, double level, long t) {
+-            cameraId = id; this.r = r; this.b = b; this.level = level; updatedNs = t;
++        Live(String id, double r, double b, double level, double greys, long t) {
++            cameraId = id; this.r = r; this.b = b; this.level = level; this.greys = greys; updatedNs = t;
+         }
+     }
+     private static Live live;
+@@ -564,7 +574,7 @@ public final class M9LampWhite419 {
+         if (cameraId == null || e == null || !e.valid()) return;
+         Live previous = live;
+         if (previous == null || !previous.cameraId.equals(cameraId) || nowNs - previous.updatedNs > LIVE_FRESH_NS) {
+-            live = new Live(cameraId, e.r, e.b, e.level, nowNs);
++            live = new Live(cameraId, e.r, e.b, e.level, e.greyShare(), nowNs);
+             return;
+         }
+         double r = Math.exp((1 - LIVE_ALPHA) * Math.log(previous.r) + LIVE_ALPHA * Math.log(e.r));
+@@ -572,7 +582,8 @@ public final class M9LampWhite419 {
+         double level = previous.level > 0 && e.level > 0
+                 ? Math.exp((1 - LIVE_ALPHA) * Math.log(previous.level) + LIVE_ALPHA * Math.log(e.level))
+                 : e.level;
+-        live = new Live(cameraId, r, b, level, nowNs);
++        double greys = (1 - LIVE_ALPHA) * previous.greys + LIVE_ALPHA * e.greyShare();
++        live = new Live(cameraId, r, b, level, greys, nowNs);
+     }
+ 
+     public static synchronized void clearLive() { live = null; }
+@@ -585,6 +596,13 @@ public final class M9LampWhite419 {
+         return new double[]{l.r, l.b, l.level};
+     }
+ 
++    /** M9GREENLEAN504: the smoothed viewfinder reading as an estimate, or null when missing or stale. */
++    static synchronized Estimate liveReading(String cameraId, long nowNs) {
++        double[] l = liveEstimate(cameraId, nowNs);
++        if (l == null) return null;
++        return new Estimate(l[0], l[1], MIN_SAMPLES, MIN_SAMPLES, (int) Math.round(live.greys * MIN_SAMPLES), 1, null, l[2]);
++    }
++
+     /**
+      * Camera thread: the selection for the live colour source. Auto white with the switch on
+      * and a fresh live estimate for this camera gets the lamp white, quantized so the colour
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
+index d0aea8811d6954ba713fa03127d2665ef888a096..e467698930e7899f2a4445d64f7307b68d2fdb28 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
+@@ -396,7 +396,8 @@ public final class M9PrimaryRenderQueue {
+             final ProfileCapture.Snapshot shutter467 = ProfileCapture.forRequest(captureRequest);
+             // M9SETTINGSFIXED474: the lamp and yellow comparisons are gone; one JPEG per photo.
+             lampSettings467 = M9LampTest467.captured(shutter467);
+-            captureParameters = M9CaptureParameters.freeze(characteristics, M9WhiteBalance.captured(shutter467));
++            captureParameters = M9CaptureParameters.freeze(characteristics, M9WhiteBalance.captured(shutter467),
++                    M9GreenLean504.captured(shutter467));
+         } catch (RuntimeException failedSnapshot) {
+             saveTicket.reason(M9SaveStatus.PROCESSING, failedSnapshot).fail(M9SaveStatus.PROCESSING);
+             throw failedSnapshot; // DefaultSaver retains and closes the rejected RAW.
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9SceneWhite426.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9SceneWhite426.java
+index a53a3d8bb601ee6a1ec492c28e44687c057c9cdc..160ea10365057042fd52e8ad358d560f7a13a29c 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9SceneWhite426.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9SceneWhite426.java
+@@ -109,7 +109,7 @@ public final class M9SceneWhite426 {
+     /** Chooses the photo's white from its own RAW. Any failure keeps the phone's white; never throws. */
+     public static Photo forPhoto(ImageFrame frame, CameraCharacteristics camera, CaptureResult result,
+             int cfaOverride, boolean dynamicBlack, float blackOverride, boolean dynamicWhite, int whiteOverride,
+-            M9PhoneTint422.Model tint) {
++            M9PhoneTint422.Model tint, boolean greenLean504) {
+         long started = System.nanoTime();
+         // M9AHEAD500: both only read the RAW and neither needs the other, so they run at the same time.
+         final java.util.function.Supplier<M9AutoWhite424.Outcome> estimate = () -> M9AutoWhite424.photoOutcome(
+@@ -131,6 +131,11 @@ public final class M9SceneWhite426 {
+             double wLamp = lampWhite == null ? 0 : lamp.res.weight;
+             double wM9 = m9White == null ? 0 : share;
+             float[] n = combine(phone, lampWhite, m9White, wM9);
++            // M9GREENLEAN504: the phone's part of the white may lean green in dim scenes.
++            M9GreenLean504.Lean lean = M9GreenLean504.read(phone, lamp.estimate, ev, 1 - wLamp - wM9,
++                    M9LampTest467.flash(result));
++            audit.put("greenLean504", M9GreenLean504.record(lean, greenLean504));
++            if (greenLean504 && lean.stops > 0) n = M9GreenLean504.remove(n == null ? phone : n, lean.stops);
+             if (n != null) wb = M9WhiteBalance.AUTO.withLampNeutral(n);
+             audit.put("revision", REVISION)
+                     .put("sceneEv100", Double.isFinite(ev) ? ev : JSONObject.NULL)
+@@ -199,7 +204,15 @@ public final class M9SceneWhite426 {
+             M9LampWhite419.Resolution lamp = M9LampWhite419.liveResolution(camera, result, cameraId);
+             float[] m9 = M9AutoWhite424.liveNeutral(camera, result, cameraId, M9PhoneTint422.current());
+             double ev = sceneEv(lamp == null ? Double.NaN : lamp.ev, M9AutoWhite424.bv256(camera, result));
+-            float[] n = combine(phone, lamp == null ? null : lamp.neutral, m9, m9 == null ? 0 : m9Share(ev));
++            double wM9 = m9 == null ? 0 : m9Share(ev);
++            float[] n = combine(phone, lamp == null ? null : lamp.neutral, m9, wM9);
++            // M9GREENLEAN504: as the photo does, from the viewfinder's own reading.
++            if (M9GreenLean504.enabled()) {
++                double wLamp = lamp == null || lamp.neutral == null ? 0 : lamp.weight;
++                M9GreenLean504.Lean lean = M9GreenLean504.read(phone, M9LampWhite419.liveReading(cameraId, System.nanoTime()),
++                        ev, 1 - wLamp - wM9, M9LampTest467.flash(result));
++                if (lean.stops > 0) n = M9GreenLean504.remove(n == null ? phone : n, lean.stops);
++            }
+             if (n == null) return selected;
+             if (lamp != null && lamp.neutral != null)
+                 n = M9LampTest467.live(n, lamp.weight, result);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/render/M9CaptureParameters.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/render/M9CaptureParameters.java
+index a404060e342809beecf828c194f35477b98ec5d7..3c9b964d01b8112c2f22d406b4c68d33e595792d 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/render/M9CaptureParameters.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/render/M9CaptureParameters.java
+@@ -38,10 +38,13 @@ public final class M9CaptureParameters {
+     /** M9SCENEWHITE426: the learned phone tint, frozen here, and the scene white's sidecar audit. */
+     private final com.particlesdevs.photoncamera.m9.M9PhoneTint422.Model sceneTint426;
+     private final String sceneWhite426Audit;
++    /** M9GREENLEAN504: the test switch as it was at the press. */
++    private final boolean greenLean504;
+     public final M9LampTest467 lampTest467;
+ 
+-    private M9CaptureParameters(CameraCharacteristics characteristics, M9WhiteBalance wb) {
++    private M9CaptureParameters(CameraCharacteristics characteristics, M9WhiteBalance wb, boolean greenLean504) {
+         this.wb = wb;
++        this.greenLean504 = greenLean504;
+         dataSheetColour416 = com.particlesdevs.photoncamera.m9.render.M9DataSheetColour416.enabled();
+         goldenBrowns418 = com.particlesdevs.photoncamera.m9.render.M9GoldenBrowns418.enabled();
+         oranges423 = com.particlesdevs.photoncamera.m9.render.M9Oranges423.enabled();
+@@ -88,6 +91,7 @@ public final class M9CaptureParameters {
+         autoWhite424Audit = autoAudit;
+         sceneTint426 = base.sceneTint426;
+         sceneWhite426Audit = sceneAudit;
++        greenLean504 = base.greenLean504;
+         characteristics = base.characteristics;
+         cameraId = base.cameraId;
+         compressor = base.compressor;
+@@ -132,7 +136,7 @@ public final class M9CaptureParameters {
+         if (wb.mode != M9WhiteBalance.Mode.AUTO) return this;
+         com.particlesdevs.photoncamera.m9.render.M9SceneWhite426.Photo photo =
+                 com.particlesdevs.photoncamera.m9.render.M9SceneWhite426.forPhoto(frame, characteristics, result,
+-                        cfaPattern, dynamicBlack, blackOverride, dynamicWhite, whiteOverride, sceneTint426);
++                        cfaPattern, dynamicBlack, blackOverride, dynamicWhite, whiteOverride, sceneTint426, greenLean504);
+         M9LampTest467 test = M9LampTest467.resolve(settings, photo.whiteBalance, photo.lampWeight,
+                 jpeg, M9LampTest467.flash(result));
+         return new M9CaptureParameters(this, test.primary, photo.lampAudit, photo.autoAudit,
+@@ -162,7 +166,13 @@ public final class M9CaptureParameters {
+     }
+ 
+     public static M9CaptureParameters freeze(CameraCharacteristics characteristics, M9WhiteBalance wb) {
+-        return new M9CaptureParameters(characteristics, wb);
++        return freeze(characteristics, wb, false);
++    }
++
++    /** M9GREENLEAN504: with the test switch as it was at the press. */
++    public static M9CaptureParameters freeze(CameraCharacteristics characteristics, M9WhiteBalance wb,
++            boolean greenLean504) {
++        return new M9CaptureParameters(characteristics, wb, greenLean504);
+     }
+ 
+     /** M9PHONETINT422 sidecar audit of the active capture's white, or null when the correction is off. */
+diff --git a/app/src/main/res/values/strings_m9_green_lean504.xml b/app/src/main/res/values/strings_m9_green_lean504.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..f007e929f58814a77fc6e55ea67c448242df1b06
+--- /dev/null
++++ b/app/src/main/res/values/strings_m9_green_lean504.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <!-- M9GREENLEAN504 -->
++    <string name="m9_green_lean504_title">Take out a green cast (test)</string>
++    <string name="m9_green_lean504_summary">In dim light with Auto white balance, removes a slight green cast that the phone can leave. Photos stay as warm as before. Bright daylight and scenes full of leaves or grass aren\'t changed. Applies to JPEGs, RAWs and the viewfinder.</string>
++</resources>
+diff --git a/app/src/main/res/xml/preferences_m9.xml b/app/src/main/res/xml/preferences_m9.xml
+index bb0c5ab2a32d11300cab3ef33a6f4605a8b59a84..2b29bc9e46ede310796313c35115dba15a50b620 100644
+--- a/app/src/main/res/xml/preferences_m9.xml
++++ b/app/src/main/res/xml/preferences_m9.xml
+@@ -138,6 +138,7 @@
+     <PreferenceScreen android:key="pref_m9_advanced_screen" android:title="@string/m9_menu_advanced" android:summary="@string/m9_menu_advanced_summary" android:layout="@layout/preference_with_margin" android:icon="@drawable/ic_tune_black_24dp" android:orderingFromXml="true">
+         <PreferenceCategory android:key="pref_m9_diagnostics_category" android:title="@string/m9_menu_diagnostics" android:layout="@layout/preference_category_layout">
+             <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_save_diagnostic_files" android:title="@string/m9_save_diagnostic_files_title" android:summary="@string/m9_save_diagnostic_files_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
++            <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_green_lean504" android:title="@string/m9_green_lean504_title" android:summary="@string/m9_green_lean504_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
+             <ListPreference android:key="pref_m9_gpu_noise_test476" android:title="@string/m9_gpu_noise_test476_title" android:summary="@string/m9_gpu_noise_test476_summary" android:dialogTitle="@string/m9_gpu_noise_test476_title" android:entries="@array/m9_gpu_noise_test476_entries" android:entryValues="@array/m9_gpu_noise_test476_values" android:defaultValue="1" android:layout="@layout/preference_with_margin" />
+             <Preference android:key="pref_logical_raw_448d" android:title="@string/m9_logical_raw_test" android:summary="@string/m9_logical_raw_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+             <Preference android:key="pref_share_recent_logs" android:title="@string/m9_share_recent_logs" android:summary="@string/m9_share_recent_logs_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9Ahead500Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9Ahead500Test.java
+index c45cd13e1e9319a814a49d4b4bfddad3d91a0d50..1be8bc41af98aa634c2703f4e43152a22721bea9 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9Ahead500Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9Ahead500Test.java
+@@ -59,7 +59,7 @@ public class M9Ahead500Test {
+             float[] expected = M9SceneWhite426.combine(new float[] {(float) light[0], 1, (float) light[2]},
+                     lamp.res.neutral, m9.res.neutral, m9.res.neutral == null ? 0 : share);
+ 
+-            M9SceneWhite426.Photo photo = M9SceneWhite426.forPhoto(frame, camera, result, -1, false, -1, false, -1, null);
++            M9SceneWhite426.Photo photo = M9SceneWhite426.forPhoto(frame, camera, result, -1, false, -1, false, -1, null, false);
+             assertArrayEquals(photo.audit, expected, photo.whiteBalance.lampNeutral(), 0f);
+             assertEquals(settled(lamp.photo.audit), settled(photo.lampAudit));
+             assertEquals(settled(m9.photo.audit), settled(photo.autoAudit));
+@@ -93,10 +93,10 @@ public class M9Ahead500Test {
+         double[] light = LIGHTS[0];
+         ImageFrame frame = M9AutoWhite424Test.raw(light, 300, 9, false);
+         CaptureResult result = M9AutoWhite424Test.result(light, 1 / 30.0, 800, 1.8f);
+-        float[] expected = M9SceneWhite426.forPhoto(frame, camera, result, -1, false, -1, false, -1, null).whiteBalance.lampNeutral();
++        float[] expected = M9SceneWhite426.forPhoto(frame, camera, result, -1, false, -1, false, -1, null, false).whiteBalance.lampNeutral();
+         assertFalse(Thread.currentThread().isInterrupted());
+         Thread.currentThread().interrupt();
+-        M9SceneWhite426.Photo photo = M9SceneWhite426.forPhoto(frame, camera, result, -1, false, -1, false, -1, null);
++        M9SceneWhite426.Photo photo = M9SceneWhite426.forPhoto(frame, camera, result, -1, false, -1, false, -1, null, false);
+         assertTrue(Thread.interrupted());
+         assertArrayEquals(expected, photo.whiteBalance.lampNeutral(), 0f);
+     }
+@@ -104,7 +104,7 @@ public class M9Ahead500Test {
+     @Test
+     public void aMissingRawKeepsThePhonesWhite() throws Exception {
+         M9SceneWhite426.Photo photo = M9SceneWhite426.forPhoto(null, M9AutoWhite424Test.srgbCamera(),
+-                M9AutoWhite424Test.result(LIGHTS[0], 1 / 30.0, 800, 1.8f), -1, false, -1, false, -1, null);
++                M9AutoWhite424Test.result(LIGHTS[0], 1 / 30.0, 800, 1.8f), -1, false, -1, false, -1, null, false);
+         assertEquals("raw16_unavailable", new JSONObject(photo.autoAudit).getString("reason"));
+     }
+ 
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9GreenLean504Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9GreenLean504Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e50611f9667bcf19a1d653de8ae3808077a58c27
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9GreenLean504Test.java
+@@ -0,0 +1,326 @@
++package com.particlesdevs.photoncamera.m9.render;
++
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++import android.app.Application;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureResult;
++import com.particlesdevs.photoncamera.R;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.m9.M9WhiteBalance;
++import com.particlesdevs.photoncamera.processing.ImageFrame;
++import com.particlesdevs.photoncamera.renderprofile.ProfileCapture;
++import com.particlesdevs.photoncamera.renderprofile.RenderProfile;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.Paths;
++import java.util.Collections;
++import java.util.Map;
++import org.json.JSONObject;
++import org.junit.After;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.mockito.MockedStatic;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.annotation.Config;
++
++/** M9GREENLEAN504: a small green lean goes, warmth stays, and green scenes keep their green. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class M9GreenLean504Test {
++    /** Phone's white, the grey search, its near-grey and brighter samples, and the true white: RAWs of known surfaces. */
++    private static final double[][] KNOWN = {
++            {0.6777, 0.3438, 0.7876, 0.2863, 5396, 9478, 0.7450, 0.2850},     // lamp, bulb reflections
++            {0.6797, 0.3467, 0.7882, 0.2870, 5236, 9325, 0.7450, 0.2850},     // the same
++            {0.6113, 0.3359, 0.6590, 0.2936, 18490, 23726, 0.6631, 0.2932},   // lamp, paper
++            {0.6172, 0.3389, 0.6783, 0.2956, 13707, 24398, 0.6828, 0.2957},   // lamp, paper
++            {0.6279, 0.3643, 0.7395, 0.2836, 5502, 23149, 0.6373, 0.3164},    // lamp and window, radiator
++            {0.6035, 0.3525, 0.6739, 0.2956, 8072, 22595, 0.6567, 0.3025},    // lamp, bedding
++            {0.2832, 0.7227, 0.2781, 0.7344, 18433, 24576, 0.2777, 0.7433},   // daylight, paper
++            {0.3076, 0.6543, 0.2804, 0.7441, 13089, 23770, 0.2802, 0.7450},   // daylight, paper
++            {0.3076, 0.6553, 0.2805, 0.7437, 11953, 23387, 0.2806, 0.7458},   // daylight, paper
++            {0.3066, 0.6562, 0.2835, 0.7277, 10116, 23471, 0.2814, 0.7389},   // daylight, paper
++            {0.3906, 0.5371, 0.4595, 0.4168, 18387, 21544, 0.4531, 0.4337},   // low sun, paper
++            {0.3906, 0.5361, 0.4579, 0.4220, 20707, 22312, 0.4541, 0.4361},   // low sun, paper
++            {0.3916, 0.5352, 0.4547, 0.4287, 22202, 22514, 0.4517, 0.4386},   // low sun, paper
++            {0.3359, 0.6377, 0.3179, 0.6493, 6364, 18519, 0.3151, 0.6242},    // window light, white box
++            {0.4434, 0.5547, 0.4302, 0.5477, 2437, 23480, 0.4941, 0.4619},    // lamp and window, white box
++            {0.4355, 0.5508, 0.4857, 0.4764, 4068, 23251, 0.4920, 0.4671},    // lamp and window, white box
++    };
++    /** The window at night that came out green: the phone's white and the photo's own reading. */
++    private static final float[] WINDOW = {0.4551f, 1f, 0.4697f};
++    private static final double DIM = 3;
++
++    @After public void clear() { M9LampWhite419.clearLive(); }
++
++    private static float[] white(double r, double b) { return new float[] {(float) r, 1f, (float) b}; }
++    private static M9LampWhite419.Estimate greys(double r, double b, double share) {
++        return new M9LampWhite419.Estimate(r, b, 20000, 10000, (int) Math.round(share * 10000), 8, null, 0.05);
++    }
++    /** Green left in a photo of grey rendered with this white, in stops. */
++    private static double green(double r, double b, double trueR, double trueB) {
++        return 0.5 * (Math.log(r / trueR) + Math.log(b / trueB)) / Math.log(2);
++    }
++    private static M9GreenLean504.Lean lean(double green, double share, double ev, double phoneShare) {
++        double k = Math.pow(2, green);
++        return M9GreenLean504.read(white(0.45 * k, 0.5 * k), greys(0.45, 0.5, share), ev, phoneShare, false);
++    }
++
++    @Test public void knownWhitesComeOutLessGreen() {
++        double before = 0, after = 0;
++        for (double[] k : KNOWN) {
++            float[] phone = white(k[0], k[1]);
++            M9GreenLean504.Lean lean = M9GreenLean504.read(phone, new M9LampWhite419.Estimate(k[2], k[3], 24000,
++                    (int) k[5], (int) k[4], 8, null, 0.05), DIM, 1, false);
++            float[] fixed = M9GreenLean504.remove(phone, lean.stops);
++            double was = green(k[0], k[1], k[6], k[7]), is = green(fixed[0], fixed[2], k[6], k[7]);
++            before += Math.abs(was) / KNOWN.length;
++            after += Math.abs(is) / KNOWN.length;
++            assertTrue("no white is made worse: " + was + " to " + is, Math.abs(is) <= Math.abs(was) + 0.003);
++            assertTrue("none turns pink: " + is, is >= Math.min(was, 0) - 0.02);
++        }
++        assertEquals(0.044, before, 0.004);
++        assertTrue("left on average: " + after, after < 0.022);
++    }
++
++    @Test public void theWindowAtNightLosesTheMostThatIsEverRemoved() {
++        M9LampWhite419.Estimate own = new M9LampWhite419.Estimate(0.4116, 0.4074, 16000, 8023, 1634, 8, null, 0.004);
++        M9GreenLean504.Lean lean = M9GreenLean504.read(WINDOW, own, -5.6, 1, false);
++        assertEquals(0.175, lean.green, 0.002);
++        assertEquals("green_lean", lean.reason);
++        assertEquals(0.10, lean.stops, 1e-9);
++        float[] fixed = M9GreenLean504.remove(WINDOW, lean.stops);
++        assertEquals(0.4551 * Math.pow(2, -0.10), fixed[0], 1e-6);
++        assertEquals(0.4697 * Math.pow(2, -0.10), fixed[2], 1e-6);
++        assertEquals("as warm as before", WINDOW[0] / WINDOW[2], fixed[0] / fixed[2], 1e-6);
++        assertEquals(1f, fixed[1], 0f);
++    }
++
++    @Test public void leavesGrassAndTealGlassKeepTheirGreen() {
++        // The grey search on three real photos with half or more of the frame replaced by each, in stops of apparent green.
++        double[] seen = {0.329, 0.409, 0.393, 0.414, 0.518, 0.456, 0.394, 0.500, 0.459, 0.557};
++        for (double g : seen) {
++            M9GreenLean504.Lean lean = lean(g, 0.5, DIM, 1);
++            assertEquals(0, lean.stops, 0);
++            assertEquals("too_green_to_be_the_light", lean.reason);
++        }
++        // Paler leaves read as less green. Whatever the reading, never more than the cap.
++        for (double g = 0; g < 0.6; g += 0.001) assertTrue(lean(g, 1, DIM, 1).stops <= 0.10);
++        assertTrue(lean(0.28, 1, DIM, 1).stops < 0.03);
++    }
++
++    @Test public void aWhiteThatIsNotGreenIsLeftAlone() {
++        for (double g : new double[] {0, -0.01, -0.03, -0.2}) {
++            M9GreenLean504.Lean lean = lean(g, 1, DIM, 1);
++            assertEquals(0, lean.stops, 0);
++            assertEquals(g < -1e-6 ? "no_green_lean" : lean.reason, lean.reason);
++        }
++        float[] same = {0.5f, 1f, 0.4f};
++        assertSame(same, M9GreenLean504.remove(same, 0));
++        assertSame(same, M9GreenLean504.remove(same, Double.NaN));
++        assertNull(M9GreenLean504.remove(null, 0.1));
++        // Warmer or cooler alone is not green: red up, blue down by the same.
++        assertEquals(0, M9GreenLean504.read(white(0.5 * 1.2, 0.4 / 1.2), greys(0.5, 0.4, 1), DIM, 1, false).green, 1e-6);
++    }
++
++    @Test public void daylightOutdoorsFlashAndUnknownBrightnessAreLeftAlone() {
++        assertEquals(0.08, lean(0.08, 1, 8, 1).stops, 1e-6);
++        assertEquals(0.04, lean(0.08, 1, 9, 1).stops, 1e-6);
++        for (double ev : new double[] {10, 12, 15}) {
++            assertEquals(0, lean(0.08, 1, ev, 1).stops, 0);
++            assertEquals("bright_scene", lean(0.08, 1, ev, 1).reason);
++        }
++        assertEquals(0, lean(0.08, 1, Double.NaN, 1).stops, 0);
++        M9GreenLean504.Lean flash = M9GreenLean504.read(WINDOW, greys(0.43, 0.44, 1), DIM, 1, true);
++        assertEquals("flash", flash.reason);
++        assertEquals(0, flash.stops, 0);
++    }
++
++    @Test public void onlyThePhonesPartOfTheWhiteIsCorrected() {
++        assertEquals(0.08, lean(0.08, 1, DIM, 1).stops, 1e-6);
++        assertEquals(0.02, lean(0.08, 1, DIM, 0.25).stops, 1e-6);
++        assertEquals(0, lean(0.08, 1, DIM, 0).stops, 0);
++        assertEquals("phone_white_not_used", lean(0.08, 1, DIM, 0).reason);
++        assertEquals(0, lean(0.08, 1, DIM, Double.NaN).stops, 0);
++    }
++
++    @Test public void aReadingFromFewGreysOrFarAwayCountsForLittle() {
++        assertEquals(0, lean(0.08, 0.05, DIM, 1).stops, 0);
++        assertEquals("too_few_greys", lean(0.08, 0.05, DIM, 1).reason);
++        assertEquals(0.04, lean(0.08, 0.10, DIM, 1).stops, 1e-6);
++        assertEquals(0.08, lean(0.08, 0.15, DIM, 1).stops, 1e-6);
++        // As the lamp white: a reading far from the phone's in any direction is not used.
++        M9GreenLean504.Lean far = M9GreenLean504.read(white(0.45 * 1.06 * 1.5, 0.5 * 1.06 / 1.5), greys(0.45, 0.5, 1), DIM, 1, false);
++        assertEquals("far_from_phone_white", far.reason);
++        assertEquals(0, far.stops, 0);
++        for (M9GreenLean504.Lean l : new M9GreenLean504.Lean[] {
++                M9GreenLean504.read(null, greys(0.4, 0.4, 1), DIM, 1, false),
++                M9GreenLean504.read(new float[] {0, 1, 1}, greys(0.4, 0.4, 1), DIM, 1, false),
++                M9GreenLean504.read(WINDOW, null, DIM, 1, false),
++                M9GreenLean504.read(WINDOW, M9LampWhite419.Estimate.failed("no_grey_cluster", 9), DIM, 1, false)}) {
++            assertEquals(0, l.stops, 0);
++            assertTrue(Double.isNaN(l.green));
++        }
++    }
++
++    @Test public void nothingJumpsAsTheSceneChanges() {
++        double last = 0;
++        for (double g = -0.05; g < 0.5; g += 0.001) {
++            double now = lean(g, 0.12, DIM, 1).stops;
++            assertEquals("green " + g, last, now, 0.0016);
++            last = now;
++        }
++        last = lean(0.09, 0, DIM, 1).stops;
++        for (double s = 0; s < 0.3; s += 0.001) {
++            double now = lean(0.09, s, DIM, 1).stops;
++            assertEquals("greys " + s, last, now, 0.0016);
++            last = now;
++        }
++        last = lean(0.09, 1, 7, 1).stops;
++        for (double ev = 7; ev < 11; ev += 0.01) {
++            double now = lean(0.09, 1, ev, 1).stops;
++            assertEquals("EV " + ev, last, now, 0.0016);
++            last = now;
++        }
++    }
++
++    // ---------------------------------------------------------------- photo and viewfinder
++
++    private static final double[] LIGHT = {1, 1, 1};           // daylight colour, so the lamp white stands aside
++    private static final double[] PHONE = {Math.pow(2, 0.06), 1, Math.pow(2, 0.06)};
++
++    private static M9SceneWhite426.Photo photo(double seconds, int iso, boolean on, boolean flash) {
++        ImageFrame frame = M9AutoWhite424Test.raw(LIGHT, 300, 7, false);
++        CaptureResult result = M9AutoWhite424Test.result(PHONE, seconds, iso, 1.8f);
++        if (flash) when(result.get(CaptureResult.FLASH_STATE)).thenReturn(CaptureResult.FLASH_STATE_FIRED);
++        return M9SceneWhite426.forPhoto(frame, M9AutoWhite424Test.srgbCamera(), result, -1, false, -1, false, -1, null, on);
++    }
++
++    @Test public void aDimPhotoIsCorrectedOnlyWithTheSwitchOn() throws Exception {
++        M9SceneWhite426.Photo off = photo(1 / 30.0, 800, false, false), on = photo(1 / 30.0, 800, true, false);
++        assertSame("off, the photo keeps the phone's own white", M9WhiteBalance.AUTO, off.whiteBalance);
++        JSONObject record = new JSONObject(off.audit).getJSONObject("greenLean504");
++        assertFalse(record.getBoolean("enabled"));
++        assertEquals(0, record.getDouble("removedStops"), 0);
++        assertEquals(0.06, record.getDouble("wouldRemoveStops"), 0.004);
++        assertEquals("M9GREENLEAN504", record.getString("revision"));
++        assertEquals("green_lean", record.getString("reason"));
++
++        float[] n = on.whiteBalance.lampNeutral();
++        assertNotNull(n);
++        assertEquals("grey is grey", 0, green(n[0], n[2], 1, 1), 0.004);
++        assertEquals(PHONE[0] / PHONE[2], n[0] / n[2], 1e-5);
++        record = new JSONObject(on.audit).getJSONObject("greenLean504");
++        assertTrue(record.getBoolean("enabled"));
++        assertEquals(0.06, record.getDouble("removedStops"), 0.004);
++        assertEquals("the record shows the white the photo got", n[0],
++                new JSONObject(on.audit).getJSONArray("neutral").getDouble(0), 1e-6);
++        // The RAW saved beside it carries the same white.
++        android.util.Rational[] raw = on.whiteBalance.neutral(null, null);
++        assertEquals(n[0], raw[0].doubleValue(), 1e-6);
++        assertEquals(n[2], raw[2].doubleValue(), 1e-6);
++        assertEquals(0, on.lampWeight, 0);
++    }
++
++    @Test public void brightAndFlashPhotosAreTheSameWithTheSwitchOn() {
++        for (boolean flash : new boolean[] {false, true}) {
++            double seconds = flash ? 1 / 30.0 : 1 / 4000.0;
++            int iso = flash ? 800 : 50;
++            float[] off = photo(seconds, iso, false, flash).whiteBalance.lampNeutral();
++            float[] on = photo(seconds, iso, true, flash).whiteBalance.lampNeutral();
++            if (off == null) assertNull(on); else assertArrayEquals(off, on, 0f);
++        }
++    }
++
++    @Test public void theViewfinderIsCorrectedLikeThePhoto() {
++        CameraCharacteristics camera = M9AutoWhite424Test.srgbCamera();
++        CaptureResult result = M9AutoWhite424Test.result(PHONE, 1 / 30.0, 800, 1.8f);
++        M9LampWhite419.offerLive("0", greys(1, 1, 0.4), System.nanoTime());
++        assertSame(M9WhiteBalance.AUTO, live(false, camera, result));
++        float[] n = live(true, camera, result).lampNeutral();
++        assertNotNull(n);
++        assertEquals(0, green(n[0], n[2], 1, 1), 0.004);
++        // Stale or missing readings, and few greys, leave the phone's white.
++        M9LampWhite419.clearLive();
++        assertSame(M9WhiteBalance.AUTO, live(true, camera, result));
++        M9LampWhite419.offerLive("0", greys(1, 1, 0.05), System.nanoTime());
++        assertSame(M9WhiteBalance.AUTO, live(true, camera, result));
++    }
++
++    private static M9WhiteBalance live(boolean on, CameraCharacteristics camera, CaptureResult result) {
++        try (MockedStatic<PhotonCamera> p = mockStatic(PhotonCamera.class)) {
++            SettingsManager stored = mock(SettingsManager.class);
++            when(stored.getBoolean(SettingsManager.SCOPE_GLOBAL, M9GreenLean504.SWITCH, false)).thenReturn(on);
++            // The first use in a run also reads what the app learned about this phone: nothing yet.
++            when(stored.getDefaultPreferences()).thenReturn(
++                    RuntimeEnvironment.getApplication().getSharedPreferences("green504", 0));
++            p.when(PhotonCamera::getSettingsManagerStatic).thenReturn(stored);
++            return M9SceneWhite426.forLive(camera, result, "0", M9WhiteBalance.AUTO);
++        }
++    }
++
++    @Test public void theViewfindersGreysAreSmoothedAndExpire() {
++        long t = 1_000_000_000L;
++        assertNull(M9LampWhite419.liveReading("0", t));
++        M9LampWhite419.offerLive("0", greys(0.6, 0.3, 0.4), t);
++        assertEquals(0.4, M9LampWhite419.liveReading("0", t).greyShare(), 0.003);
++        M9LampWhite419.offerLive("0", greys(0.6, 0.3, 0.1), t + 500_000_000L);
++        assertEquals(0.65 * 0.4 + 0.35 * 0.1, M9LampWhite419.liveReading("0", t + 500_000_000L).greyShare(), 0.003);
++        assertEquals(0.6, M9LampWhite419.liveReading("0", t + 500_000_000L).r, 1e-9);
++        assertNull(M9LampWhite419.liveReading("1", t + 500_000_000L));
++        assertNull(M9LampWhite419.liveReading("0", t + 9_000_000_000L));
++        assertEquals(0, new M9LampWhite419.Estimate(1, 1, 500, 0, 100, 1, null, 0.1).greyShare(), 0);
++    }
++
++    // ---------------------------------------------------------------- the switch
++
++    @Test public void theSwitchIsFrozenAtThePressAndStartsOff() throws Exception {
++        assertFalse(M9GreenLean504.captured(null));
++        assertFalse(M9GreenLean504.captured(new ProfileCapture.Snapshot(RenderProfile.M9, Collections.emptyMap())));
++        assertTrue(M9GreenLean504.captured(new ProfileCapture.Snapshot(RenderProfile.M9, Map.of("pref_m9_green_lean504", "1"))));
++        assertFalse(M9GreenLean504.captured(new ProfileCapture.Snapshot(RenderProfile.M9, Map.of("pref_m9_green_lean504", "0"))));
++        try (MockedStatic<PhotonCamera> p = mockStatic(PhotonCamera.class)) {
++            p.when(PhotonCamera::getSettingsManagerStatic).thenReturn(null);
++            assertFalse(M9GreenLean504.enabled());
++            p.when(PhotonCamera::getSettingsManagerStatic).thenThrow(new IllegalStateException("no app"));
++            assertFalse(M9GreenLean504.enabled());
++        }
++        assertTrue(source("m9/render/M9PrimaryRenderQueue.java").replaceAll("\\s+", " ").contains(
++                "M9CaptureParameters.freeze(characteristics, M9WhiteBalance.captured(shutter467), M9GreenLean504.captured(shutter467));"));
++        String parameters = source("processing/render/M9CaptureParameters.java");
++        assertTrue(parameters.contains("dynamicWhite, whiteOverride, sceneTint426, greenLean504);"));
++        assertTrue(parameters.contains("greenLean504 = base.greenLean504;"));
++    }
++
++    @Test public void theSwitchIsOnTheM9ScreenAlone() throws Exception {
++        var resources = RuntimeEnvironment.getApplication().getResources();
++        String ns = "http://schemas.android.com/apk/res/android";
++        int[] screens = {R.xml.preferences_m9, R.xml.preferences_monochrom, R.xml.preferences_m10r};
++        for (int screen : screens) {
++            int found = 0;
++            try (var p = resources.getXml(screen)) {
++                for (int e = p.next(); e != android.content.res.XmlResourceParser.END_DOCUMENT; e = p.next()) {
++                    if (e != android.content.res.XmlResourceParser.START_TAG
++                            || !"pref_m9_green_lean504".equals(p.getAttributeValue(ns, "key"))) continue;
++                    found++;
++                    assertFalse(p.getAttributeBooleanValue(ns, "defaultValue", true));
++                    assertTrue(resources.getString(p.getAttributeResourceValue(ns, "title", 0)).contains("green cast"));
++                    assertTrue(resources.getString(p.getAttributeResourceValue(ns, "summary", 0)).contains("viewfinder"));
++                }
++            }
++            assertEquals(screen == screens[0] ? 1 : 0, found);
++        }
++    }
++
++    private static String source(String file) throws Exception {
++        for (String root : new String[] {"src/main/java/", "app/src/main/java/"}) {
++            Path path = Paths.get(root + "com/particlesdevs/photoncamera/" + file);
++            if (Files.isRegularFile(path)) return new String(Files.readAllBytes(path), StandardCharsets.UTF_8);
++        }
++        throw new AssertionError(file + " not found");
++    }
++}

@@ -510,6 +510,9 @@ if __name__ == "__main__":
     # MONOM9METER503, FRESHREADING503 and VIEWFINDERPAUSE503.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/monochrom/preview/MonoM9Meter503Test.java").is_file():
         SUITES.update(MonoM9Meter503Test=14, ViewfinderPause503Test=10, M10RFullResMeter484Test=12)
+    # M9GREENLEAN504: a small green cast taken out of M9's Auto white in dim light.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9GreenLean504Test.java").is_file():
+        SUITES.update(M9GreenLean504Test=14)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

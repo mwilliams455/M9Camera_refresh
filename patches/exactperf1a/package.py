@@ -675,6 +675,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # M9ONEPASS497: sharpening, colour preparation and colour of an M9 photo in one pass.
         for marker in (b'm9/render/M9SharpnessStage$Plan;', b'M9ONEPASS497', b'onePass497', b'renderWholeNative'):
             assert marker in dex, marker
+    if version_number(version) >= 504:
+        # M9GREENLEAN504: a small green lean taken out of M9's Auto white in dim light, a test switch.
+        for marker in (b'm9/render/M9GreenLean504;', b'M9GREENLEAN504', b'pref_m9_green_lean504', b'greenLean504', b'wouldRemoveStops'):
+            assert marker in dex, marker
     if version_number(version) >= 503:
         # MONOM9METER503: Monochrom on the M9's meter, a test switch. FRESHREADING503, VIEWFINDERPAUSE503: M10-R's reading, M9 and M10-R's shutter.
         for marker in (b'monochrom/exposure/MonoM9Meter503;', b'MONOM9METER503', b'pref_mono_m9_meter503', b'drawnWith503',
@@ -710,7 +714,8 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                    '4.93-raw-look-fix', '4.94-quicker-shutter', '4.95-quicker-raw-save',
                    '4.96-m10r-one-pass', '4.97-m9-one-pass', '4.98-monochrom-jpeg',
                    '4.99-m10r-raw-save', '5.00-m9-less-waiting', '5.01-dark-scene-exposure',
-                   '5.02-focus-and-noise', '5.03-meter-and-shutter'):
+                   '5.02-focus-and-noise', '5.03-meter-and-shutter',
+                   '5.04-green-cast'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',
