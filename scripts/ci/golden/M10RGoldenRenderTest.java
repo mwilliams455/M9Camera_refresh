@@ -227,6 +227,8 @@ public class M10RGoldenRenderTest {
             // M10RONEPASS496: a refused photo falls back to the bands and looks the same, so ask for the route.
             assertEquals(c.name + ": reconstruction and colour route", c.saturation.equals("standard") ? "applied" : "other_settings",
                     r.diagnostics.getJSONObject("onePass496").getString("status"));
+            // M10RTILES502: the noise step says which tiles it went through.
+            assertTrue(c.name + ": noise step in tiles", r.diagnostics.getJSONObject("detail4A").getInt("tiles502") > 0);
             if (c.name.startsWith("m10r/white-manual")) patchMeans.put(c.name, M9GoldenRenderTest.patchMeans(r.bitmap));
             r.bitmap.recycle();
             System.out.println(REVISION + " " + c.name + " " + sizes.get(c.name) + " " + actual.get(c.name)

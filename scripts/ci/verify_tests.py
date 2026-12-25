@@ -504,6 +504,9 @@ if __name__ == "__main__":
     # PHONEBOOST501 and JPEGDATE501: dark scenes in M10-R and Monochrom, and when an M10-R photo was taken.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/processing/parameters/PhoneBoost501Test.java").is_file():
         SUITES.update(PhoneBoost501Test=4, M10RPhoneBoost501Test=8, M10RPhotoDate501Test=2, MonoPlanObservationTest=38)
+    # FOCUSSTEADY502: when the shutter waits for the camera's focus answer.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/FocusSteady502Test.java").is_file():
+        SUITES.update(FocusSteady502Test=15, GyroTurn502Test=6, GyroSamples502Test=1)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

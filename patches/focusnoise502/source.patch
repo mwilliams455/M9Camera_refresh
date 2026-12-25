@@ -1,0 +1,1784 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 4c4b93bb9d7f1943a0e8d462ab028b8d3214b63b..258a472065d44fc29e246c2f0e0d36d3aed5d60d 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27514
++        versionCode 27515
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '5.01-dark-scene-exposure'
++        versionName '5.02-focus-and-noise'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_5.01_DarkSceneExposure-${variant.name}.apk"
++            outputFileName = "M9Cam_5.02_FocusAndNoise-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/cpp/m10r/m10rDetail4A.h b/app/src/main/cpp/m10r/m10rDetail4A.h
+index d5ee305cbfd4534c6c3792e51fed22339c8a5de7..2ec968cc8017e0c8166065bb2b9b61d8b31da72b 100644
+--- a/app/src/main/cpp/m10r/m10rDetail4A.h
++++ b/app/src/main/cpp/m10r/m10rDetail4A.h
+@@ -19,6 +19,7 @@
+ //
+ // Header-only so the identical code runs in the JNI wrapper and host tests.
+ #include <algorithm>
++#include <array>
+ #include <atomic>
+ #include <chrono>
+ #include <cmath>
+@@ -65,6 +66,7 @@ struct Stats {
+     int64_t affected = 0;
+     double nrMs = 0.0, edgeMs = 0.0;
+     int64_t scratchBytes = 0;
++    int tiles = 0, colourTiles = 0;   // M10RTILES502: all tiles, and those whose colour was filtered
+ };
+ 
+ // ---------------------------------------------------------------- helpers
+@@ -193,6 +195,7 @@ inline Ycc toYcc(const uint8_t* p) {
+ }
+ 
+ // --------------------------------------------------------- noise reduction
++// The definition. Photographs go through noiseReduceTiles502(), which is checked against this.
+ inline void noiseReduce(uint8_t* base, int w, int h, int stride, const Options& o, Stats& st) {
+     // Measurement completes before any band writes to the bitmap.
+     auto sample = [&](int x, int y) {
+@@ -349,6 +352,7 @@ inline void noiseReduce(uint8_t* base, int w, int h, int stride, const Options&
+ }
+ 
+ #include "m10rNoiseRuns490.h"
++#include "m10rNoiseTiles502.h"
+ 
+ // ---------------------------------------------------------------- edge pass
+ // DETAIL3D arithmetic (m10rRender.cpp nativeEdgePass) with a per-level core.
+@@ -447,7 +451,7 @@ inline int64_t run(uint8_t* base, int w, int h, int stride, int iso,
+     if (!base || !scaleTable || w < 5 || h < 5) return -2;
+     using clk = std::chrono::steady_clock;
+     const auto t0 = clk::now();
+-    if (o.noiseReduction) noiseReduceRuns490(base, w, h, stride, o, st);
++    if (o.noiseReduction) noiseReduceTiles502(base, w, h, stride, o, st);
+     const auto t1 = clk::now();
+     const int64_t affected = o.edgeGainWord == 0 ? 0 : edgePass(base, w, h, stride, iso, scaleTable, o, st);
+     const auto t2 = clk::now();
+diff --git a/app/src/main/cpp/m10r/m10rNoiseRuns490.h b/app/src/main/cpp/m10r/m10rNoiseRuns490.h
+index 95854fbcd1539f523acf1515c8624e34dc91314b..a908e4640e069bfb753dc5856a24c437990b3ec9 100644
+--- a/app/src/main/cpp/m10r/m10rNoiseRuns490.h
++++ b/app/src/main/cpp/m10r/m10rNoiseRuns490.h
+@@ -1,14 +1,8 @@
+-// M10RRUNS490 (4.90): noiseReduce() a few rows at a time. Included by m10rDetail4A.h, inside its
+-// namespace, after noiseReduce(), which stays as the reference and for unusual options.
++// M10RRUNS490 (4.90): the row filters of noiseReduce(). Included by m10rDetail4A.h, inside its
++// namespace, before m10rNoiseTiles502.h, which hands each row from one to the next.
+ //
+-// Every value is computed by the same operations in the same order as there: a band starts at the
+-// same row, each box filter keeps its running sums from that row and from column 0, and every plane
+-// is rounded to float where noiseReduce() stored it. Only the memory changes:
+-//  - noiseReduce() ran each stage over a whole band (13 or 9 planes of 98 rows, 42 MB at 50 MP), so
+-//    each stage read the previous one back from main memory, and only four workers fitted. Here a
+-//    stage hands each row to the next while it is still in the cache.
+-//  - noiseReduce() copied the whole picture first. Here a worker copies only the rows it reads from
+-//    the bands above and below, and no band overwrites rows a neighbour has yet to copy.
++// Each does the operations of noiseReduce() in the same order, and every plane is rounded to float
++// where noiseReduce() stored it.
+ 
+ // 256 pixels at a time, without branches, so that the compiler can vectorise.
+ constexpr int RUN490 = 256;
+@@ -36,22 +30,6 @@ inline void toYccRun490(const uint8_t* rgba, int n, double* y, double* cb, doubl
+     }
+ }
+ 
+-// lookup(sigma, level, 0, 256) for n levels: with the position held to [0, NB - 1] the
+-// interpolation gives the end bins' own values beyond the ends.
+-inline void lookupRun490(const double* sigma, const float* level, int n, double* out) {
+-    int32_t bin[RUN490];
+-    double part[RUN490], low[RUN490], high[RUN490];
+-    for (int i = 0; i < n; ++i) {
+-        const double x = static_cast<double>(level[i]) * 0.125 - 0.5;
+-        const double up = x > 0.0 ? x : 0.0, held = up < NB - 1.0 ? up : NB - 1.0;
+-        const int32_t whole = static_cast<int32_t>(held), at = whole < NB - 2 ? whole : NB - 2;
+-        bin[i] = at;
+-        part[i] = held - static_cast<double>(at);
+-    }
+-    for (int i = 0; i < n; ++i) { low[i] = sigma[bin[i]]; high[i] = sigma[bin[i] + 1]; }
+-    for (int i = 0; i < n; ++i) out[i] = low[i] * (1.0 - part[i]) + high[i] * part[i];
+-}
+-
+ // boxFilter() for two planes side by side (interleaved), one row at a time.
+ struct BoxPair490 {
+     int w = 0, r = 0, slots = 0, last = 0, pushed = 0;
+@@ -121,40 +99,6 @@ struct Rows490 {
+     float* row(int y) { return data.get() + static_cast<size_t>(y % slots) * w; }
+ };
+ 
+-// What one worker keeps. A band's rows are numbered from its first halo row, as in noiseReduce().
+-struct Worker490 {
+-    int w = 0, halo = 0, held = -1;                 // held: the band whose last rows wait in `kept`
+-    std::unique_ptr<uint8_t[]> above, below, kept;  // RGBA rows
+-    std::unique_ptr<float[]> pair, lines;           // interleaved rows between two stages
+-    BoxPair490 lumaMean, lumaLine, guide, colour[2], colourLine[2];
+-    Rows490 y, yn, cb, cr;
+-
+-    void allocate(int width, int haloRows, int belowRows, int r, int rc, bool luma, bool chroma) {
+-        w = width; halo = haloRows;
+-        const size_t row = static_cast<size_t>(w) * 4;
+-        above.reset(new uint8_t[row * halo]);
+-        below.reset(new uint8_t[row * std::max(1, belowRows)]);
+-        kept.reset(new uint8_t[row * halo]);
+-        pair.reset(new float[static_cast<size_t>(w) * 2]);
+-        const int reach = (luma ? 2 * r : 0) + (chroma ? 2 * rc : 0);
+-        y.allocate(w, reach + 2);
+-        yn.allocate(w, (chroma ? 2 * rc : 0) + 2);
+-        if (luma) { lumaMean.allocate(w, r); lumaLine.allocate(w, r); }
+-        if (chroma) {
+-            cb.allocate(w, reach + 2); cr.allocate(w, reach + 2);
+-            guide.allocate(w, rc);
+-            for (int c = 0; c < 2; ++c) { colour[c].allocate(w, rc); colourLine[c].allocate(w, rc); }
+-            lines.reset(new float[static_cast<size_t>(w) * 4]);
+-        }
+-    }
+-    int64_t bytes() const {
+-        int64_t total = static_cast<int64_t>(w) * (8 * halo + 8 + (lines ? 16 : 0)) + y.bytes() + yn.bytes() + cb.bytes() + cr.bytes()
+-                + lumaMean.bytes() + lumaLine.bytes() + guide.bytes();
+-        for (int c = 0; c < 2; ++c) total += colour[c].bytes() + colourLine[c].bytes();
+-        return total;
+-    }
+-};
+-
+ // The pair (v, v * u) for a whole row.
+ inline void productRow490(const float* v, const float* u, int w, float* pair) {
+     for (int i = 0; i < w; ++i) {
+@@ -163,52 +107,6 @@ inline void productRow490(const float* v, const float* u, int w, float* pair) {
+     }
+ }
+ 
+-// Luma guided filter, slope and offset per pixel of the current row.
+-inline void lumaLineRow490(const BoxPair490& mean, const double* sigma, double lumaK, int w, float* pair) {
+-    float m[RUN490], sq[RUN490];
+-    double noise[RUN490];
+-    for (int x = 0; x < w; x += RUN490) {
+-        const int n = std::min(RUN490, w - x);
+-        float* const out = pair + 2 * static_cast<size_t>(x);
+-        mean.read(x, n, m, sq);
+-        lookupRun490(sigma, m, n, noise);
+-        for (int i = 0; i < n; ++i) {
+-            const double mu = m[i], raw = sq[i] - mu * mu;
+-            const double var = raw > 0.0 ? raw : 0.0;
+-            const double s = lumaK * noise[i];
+-            const double a = var / (var + s * s + 1e-6);
+-            out[2 * i] = static_cast<float>(a);
+-            out[2 * i + 1] = static_cast<float>(mu - a * mu);
+-        }
+-    }
+-}
+-
+-// Chroma guided filter, slope and offset for both colour planes.
+-inline void chromaLineRows490(const BoxPair490& guide, const BoxPair490* colour, const double* sigma, double chromaK,
+-                              int w, int x, float* const* pair) {
+-    float g[RUN490], gg[RUN490], c[RUN490], gc[RUN490];
+-    double noise[RUN490], under[RUN490];
+-    const int n = std::min(RUN490, w - x);
+-    guide.read(x, n, g, gg);
+-    lookupRun490(sigma, g, n, noise);
+-    for (int i = 0; i < n; ++i) {
+-        const double mg = g[i], raw = gg[i] - mg * mg;
+-        const float var = static_cast<float>(raw > 0.0 ? raw : 0.0);
+-        const double s = chromaK * noise[i];
+-        under[i] = static_cast<double>(var) + s * s + 1e-6;
+-    }
+-    for (int k = 0; k < 2; ++k) {
+-        colour[k].read(x, n, c, gc);
+-        float* const out = pair[k];
+-        for (int i = 0; i < n; ++i) {
+-            const double mg = g[i], mc = c[i];
+-            const double a = (gc[i] - mg * mc) / under[i];
+-            out[2 * i] = static_cast<float>(a);
+-            out[2 * i + 1] = static_cast<float>(mc - a * mg);
+-        }
+-    }
+-}
+-
+ inline void round8Run490(const double* v, int n, int32_t* out) {
+     for (int i = 0; i < n; ++i) {
+         const double t = v[i] + 0.5, up = t > 0.0 ? t : 0.0;
+@@ -248,258 +146,3 @@ inline void writeRow490(const uint8_t* from, uint8_t* to, const float* yn, const
+         }
+     }
+ }
+-
+-// noiseReduce()'s first part: noise per luma level, from the 3x3 residual at even coordinates.
+-inline void measureNoise490(const uint8_t* base, int w, int h, int stride, int nt, Stats& st) {
+-    constexpr size_t SIZE = static_cast<size_t>(NB) * HIST;
+-    const double resScale = 1.0 / std::sqrt(8.0 / 9.0);
+-    const int rowsS = std::max(0, (h - 4 + 1) / 2);
+-    std::vector<std::unique_ptr<uint32_t[]>> part;
+-    for (int t = 0; t < nt; ++t) part.emplace_back(new uint32_t[SIZE * 3]());
+-    parallelFor(rowsS, nt, [&](int i, int t) {
+-        const int y = 2 + 2 * i;
+-        if (y > h - 3) return;
+-        uint32_t* const hist = part[static_cast<size_t>(t)].get();
+-        double v[3][3][RUN490 + 2];   // channel, row, column
+-        for (int x0 = 2; x0 <= w - 3; x0 += RUN490) {
+-            const int n = std::min(RUN490, w - 2 - x0), half = (n + 1) / 2;
+-            for (int k = 0; k < 3; ++k)
+-                toYccRun490(base + static_cast<size_t>(y - 1 + k) * stride + 4 * static_cast<size_t>(x0 - 1), n + 2,
+-                            v[0][k], v[1][k], v[2][k]);
+-            int32_t level[RUN490 / 2], step[3][RUN490 / 2];
+-            for (int k = 0; k < half; ++k) {
+-                const int32_t b = static_cast<int32_t>(v[0][1][2 * k + 1] * 0.125);
+-                level[k] = b < NB - 1 ? b : NB - 1;
+-            }
+-            for (int c = 0; c < 3; ++c) {
+-                const double *const a = v[c][0], *const m = v[c][1], *const z = v[c][2];
+-                const double gain = resScale * 16.0;
+-                for (int k = 0; k < half; ++k) {
+-                    const int j = 2 * k;
+-                    const double sum = a[j] + a[j + 1] + a[j + 2] + m[j] + m[j + 1] + m[j + 2] + z[j] + z[j + 1] + z[j + 2];
+-                    const double q = std::fabs(m[j + 1] - sum / 9.0) * gain;
+-                    step[c][k] = static_cast<int32_t>(q < HIST - 1.0 ? q : HIST - 1.0);
+-                }
+-            }
+-            for (int c = 0; c < 3; ++c)
+-                for (int k = 0; k < half; ++k) ++hist[(static_cast<size_t>(c) * NB + level[k]) * HIST + step[c][k]];
+-        }
+-    });
+-    std::vector<int64_t> hist(SIZE);
+-    double* const sigma[3] = {st.sigmaY, st.sigmaCb, st.sigmaCr};
+-    for (int c = 0; c < 3; ++c) {
+-        std::fill(hist.begin(), hist.end(), 0);
+-        for (const auto& p : part) for (size_t i = 0; i < SIZE; ++i) hist[i] += p[SIZE * c + i];
+-        sigmaFromHistograms(hist, 16.0, sigma[c], c == 0 ? st.samplesY : nullptr);
+-    }
+-}
+-
+-inline void noiseReduceRuns490(uint8_t* base, int w, int h, int stride, const Options& o, Stats& st) {
+-    const int r = std::max(1, o.lumaRadius), rc = std::max(1, o.chromaRadius);
+-    const int halo = 2 * r + 2 * rc + 1, bandRows = std::max(16, o.bandRows);
+-    if (halo > bandRows) { noiseReduce(base, w, h, stride, o, st); return; }
+-    const int nt = std::max(1, o.threads);
+-    measureNoise490(base, w, h, stride, nt, st);
+-    double maxY = 0.0, maxC = 0.0;
+-    for (int b = 0; b < NB; ++b) {
+-        maxY = std::max(maxY, st.sigmaY[b]);
+-        maxC = std::max(maxC, std::max(st.sigmaCb[b], st.sigmaCr[b]));
+-    }
+-    const bool luma = st.lumaNrApplied = maxY >= o.lumaGate;
+-    const bool chroma = st.chromaNrApplied = maxC > o.chromaKneeLo;
+-    if (!luma && !chroma) return;
+-
+-    const int bands = (h + bandRows - 1) / bandRows, workers = std::min(nt, bands);
+-    // Rows of the next band this one reads. The full halo below only matters as "not the band's end".
+-    const int belowRows = (luma ? 2 * r : 0) + (chroma ? 2 * rc : 0);
+-    std::vector<Worker490> team(static_cast<size_t>(workers));
+-    st.scratchBytes = 0;
+-    for (Worker490& one : team) {
+-        one.allocate(w, halo, belowRows, r, rc, luma, chroma);
+-        st.scratchBytes += one.bytes();
+-    }
+-    const size_t rowBytes = static_cast<size_t>(w) * 4;
+-    const auto row = [&](int y) { return base + static_cast<size_t>(y) * stride; };
+-
+-    // Bands are claimed in order. A worker copies its neighbours' rows at once, before any wait, so
+-    // "every band up to the last one claimed gets copied" always holds and nobody waits for ever:
+-    // the last rows of a band, which the next band reads, are only written after its worker has
+-    // claimed a later band.
+-    std::mutex lock;
+-    std::condition_variable copied;
+-    std::vector<uint8_t> hasCopied(static_cast<size_t>(bands) + 1, 0);
+-    hasCopied[static_cast<size_t>(bands)] = 1;
+-    const auto waitFor = [&](int band) {
+-        if (band < 0) return;
+-        std::unique_lock<std::mutex> l(lock);
+-        copied.wait(l, [&] { return hasCopied[static_cast<size_t>(band)] != 0; });
+-    };
+-    std::atomic<int> next{0};
+-
+-    const auto copyNeighbours = [&](Worker490& me, int band) {
+-        const int y0 = band * bandRows, y1 = std::min(h, y0 + bandRows);
+-        for (int y = std::max(0, y0 - halo); y < y0; ++y)
+-            std::memcpy(me.above.get() + static_cast<size_t>(y - (y0 - halo)) * rowBytes, row(y), rowBytes);
+-        for (int y = y1; y < std::min(h, y1 + belowRows); ++y)
+-            std::memcpy(me.below.get() + static_cast<size_t>(y - y1) * rowBytes, row(y), rowBytes);
+-        {
+-            std::lock_guard<std::mutex> l(lock);
+-            hasCopied[static_cast<size_t>(band)] = 1;
+-        }
+-        copied.notify_all();
+-    };
+-    const auto writeKept = [&](Worker490& me) {
+-        if (me.held < 0) return;
+-        waitFor(me.held + 1);
+-        const int y1 = std::min(h, (me.held + 1) * bandRows), y0 = std::max(me.held * bandRows, y1 - halo);
+-        for (int y = y0; y < y1; ++y)
+-            std::memcpy(row(y), me.kept.get() + static_cast<size_t>(y - (y1 - halo)) * rowBytes, rowBytes);
+-        me.held = -1;
+-    };
+-
+-    const auto filter = [&](Worker490& me, int band) {
+-        const int y0 = band * bandRows, y1 = std::min(h, y0 + bandRows);
+-        const int e0 = std::max(0, y0 - halo), e1 = std::min(h, y1 + halo), eh = e1 - e0;
+-        const auto source = [&](int j) -> const uint8_t* {
+-            const int y = e0 + j;
+-            if (y < y0) return me.above.get() + static_cast<size_t>(y - (y0 - halo)) * rowBytes;
+-            if (y >= y1) return me.below.get() + static_cast<size_t>(y - y1) * rowBytes;
+-            return row(y);
+-        };
+-        float* const pair = me.pair.get();
+-        int loaded = 0, smooth = 0;   // rows of Y (and Cb, Cr) and of Yn made so far
+-        const auto loadRow = [&]() {
+-            const uint8_t* const p = source(loaded);
+-            float *const Y = me.y.row(loaded), *const Cb = chroma ? me.cb.row(loaded) : nullptr,
+-                  *const Cr = chroma ? me.cr.row(loaded) : nullptr;
+-            double yd[RUN490], cbd[RUN490], crd[RUN490];
+-            for (int x = 0; x < w; x += RUN490) {
+-                const int n = std::min(RUN490, w - x);
+-                toYccRun490(p + 4 * static_cast<size_t>(x), n, yd, cbd, crd);
+-                for (int i = 0; i < n; ++i) Y[x + i] = static_cast<float>(yd[i]);
+-                if (chroma) for (int i = 0; i < n; ++i) {
+-                    Cb[x + i] = static_cast<float>(cbd[i]);
+-                    Cr[x + i] = static_cast<float>(crd[i]);
+-                }
+-            }
+-            ++loaded;
+-        };
+-        // Yn for the next row.
+-        const auto smoothRow = [&]() {
+-            const int j = smooth++;
+-            float* const Yn = me.yn.row(j);
+-            if (!luma) {
+-                loadRow();
+-                std::memcpy(Yn, me.y.row(j), static_cast<size_t>(w) * sizeof(float));
+-                return;
+-            }
+-            while (me.lumaLine.wants(j)) {
+-                const int q = me.lumaLine.pushed;
+-                while (me.lumaMean.wants(q)) {
+-                    const int in = me.lumaMean.pushed;
+-                    loadRow();
+-                    productRow490(me.y.row(in), me.y.row(in), w, pair);
+-                    me.lumaMean.push(pair);
+-                }
+-                me.lumaMean.advance(q);
+-                lumaLineRow490(me.lumaMean, st.sigmaY, o.lumaK, w, pair);
+-                me.lumaLine.push(pair);
+-            }
+-            me.lumaLine.advance(j);
+-            if (!chroma && e0 + j < y0) return;   // only the running sums are needed above the band
+-            const float* const Y = me.y.row(j);
+-            const double keep = o.lumaKeep;
+-            float a[RUN490], b[RUN490];
+-            for (int x = 0; x < w; x += RUN490) {
+-                const int n = std::min(RUN490, w - x);
+-                me.lumaLine.read(x, n, a, b);
+-                for (int i = 0; i < n; ++i) {
+-                    const double f = static_cast<double>(a[i]) * Y[x + i] + b[i];
+-                    Yn[x + i] = static_cast<float>(f + keep * (Y[x + i] - f));
+-                }
+-            }
+-        };
+-        if (luma) { me.lumaMean.start(eh); me.lumaLine.start(eh); }
+-        if (chroma) {
+-            me.guide.start(eh);
+-            for (int c = 0; c < 2; ++c) { me.colour[c].start(eh); me.colourLine[c].start(eh); }
+-        }
+-        const double span = std::max(1e-9, o.chromaKneeHi - o.chromaKneeLo);
+-        for (int j = 0; j <= y1 - 1 - e0; ++j) {
+-            const int y = e0 + j;
+-            if (!chroma) smoothRow();
+-            else {
+-                while (me.colourLine[0].wants(j)) {
+-                    const int q = me.colourLine[0].pushed;
+-                    while (me.guide.wants(q)) {
+-                        const int in = me.guide.pushed;
+-                        smoothRow();
+-                        const float* const Yn = me.yn.row(in);
+-                        productRow490(Yn, Yn, w, pair);
+-                        me.guide.push(pair);
+-                        for (int c = 0; c < 2; ++c) {
+-                            productRow490(c == 0 ? me.cb.row(in) : me.cr.row(in), Yn, w, pair);
+-                            me.colour[c].push(pair);
+-                        }
+-                    }
+-                    me.guide.advance(q);
+-                    for (int c = 0; c < 2; ++c) me.colour[c].advance(q);
+-                    // The slope and offset rows of both planes, made together because they share the
+-                    // guide's part, and filtered straight away.
+-                    float* const lines[2] = {me.lines.get(), me.lines.get() + 2 * static_cast<size_t>(w)};
+-                    for (int x = 0; x < w; x += RUN490) {
+-                        float* const at[2] = {lines[0] + 2 * static_cast<size_t>(x), lines[1] + 2 * static_cast<size_t>(x)};
+-                        chromaLineRows490(me.guide, me.colour, st.sigmaY, o.chromaK, w, x, at);
+-                    }
+-                    for (int c = 0; c < 2; ++c) me.colourLine[c].push(lines[c]);
+-                }
+-                for (int c = 0; c < 2; ++c) me.colourLine[c].advance(j);
+-            }
+-            if (y < y0) continue;
+-            float *Cb = nullptr, *Cr = nullptr;
+-            const float* const Yn = me.yn.row(j);
+-            if (chroma) {
+-                Cb = me.cb.row(j); Cr = me.cr.row(j);
+-                const float* const Y = me.y.row(j);
+-                float a[RUN490], b[RUN490];
+-                double noise[RUN490];
+-                for (int c = 0; c < 2; ++c) {
+-                    float* const C = c == 0 ? Cb : Cr;
+-                    for (int x = 0; x < w; x += RUN490) {
+-                        const int n = std::min(RUN490, w - x);
+-                        me.colourLine[c].read(x, n, a, b);
+-                        lookupRun490(c == 0 ? st.sigmaCb : st.sigmaCr, Y + x, n, noise);
+-                        for (int i = 0; i < n; ++i) {
+-                            const double f = static_cast<double>(a[i]) * Yn[x + i] + b[i];
+-                            const double raw = (noise[i] - o.chromaKneeLo) / span;
+-                            const double low = raw > 0.0 ? raw : 0.0, weight = low < 1.0 ? low : 1.0;
+-                            const double was = C[x + i];
+-                            C[x + i] = static_cast<float>(was + weight * (f - was));
+-                        }
+-                    }
+-                }
+-            }
+-            if (y == y0) waitFor(band - 1);
+-            const bool keepBack = y >= y1 - halo && band + 1 < bands;
+-            writeRow490(row(y), keepBack ? me.kept.get() + static_cast<size_t>(y - (y1 - halo)) * rowBytes : row(y),
+-                        Yn, Cb, Cr, w);
+-        }
+-        if (band + 1 < bands) me.held = band;
+-    };
+-
+-    const auto work = [&](int t) {
+-        Worker490& me = team[static_cast<size_t>(t)];
+-        for (;;) {
+-            const int band = next.fetch_add(1);
+-            if (band < bands) copyNeighbours(me, band);
+-            writeKept(me);
+-            if (band >= bands) return;
+-            filter(me, band);
+-        }
+-    };
+-    if (workers == 1) { work(0); return; }
+-    std::vector<std::thread> threads;
+-    threads.reserve(static_cast<size_t>(workers));
+-    for (int t = 0; t < workers; ++t) threads.emplace_back(work, t);
+-    for (auto& thread : threads) thread.join();
+-}
+diff --git a/app/src/main/cpp/m10r/m10rNoiseTiles502.h b/app/src/main/cpp/m10r/m10rNoiseTiles502.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..722465e3e5e4b83462317f8b79399c349f7b3c61
+--- /dev/null
++++ b/app/src/main/cpp/m10r/m10rNoiseTiles502.h
+@@ -0,0 +1,426 @@
++// M10RTILES502 (5.02): the noise step a tile at a time. Included by m10rDetail4A.h, inside its
++// namespace, after the row filters of 4.90, which it uses.
++//
++// 4.90 filtered bands of 64 rows across the whole picture. Each band also filtered the rows its
++// filters reach into above and below, 97 rows for 64, and with the colour filter on each worker kept
++// 7 MB of rows, 59 MB for eight at 50 MP: more than a phone's processor holds close by. A tile is
++// narrower and taller, so it repeats less and keeps about 0.7 MB. Two more savings:
++//  - A tile where no pixel is bright enough for the colour filter to act leaves that filter out. The
++//    filter's strength is zero there, so its result would have been thrown away.
++//  - The running sums along a row wait for each other. Three or two planes are summed side by side.
++//
++// Not every bit is certain any more, as it was in 4.90. A running sum of doubles now starts at its
++// tile's edge instead of its band's, and three divisions became multiplications, so a value can
++// differ in its last bit before it is rounded to a pixel. In patches/focusnoise502/host/exact502.cpp,
++// which sets the limit, about one colour value in a hundred million comes out one level of 255
++// higher or lower than from noiseReduce().
++
++constexpr int TILE_WIDTH502 = 512, TILE_ROWS502 = 512;
++
++inline Two490 load2_502(const double* p) { Two490 v; std::memcpy(&v, p, sizeof v); return v; }
++
++// lookup() for a run of pixels, reading the two neighbouring table entries of a pixel together.
++inline void lookupRun502(const double* sigma, const float* level, int n, double* out) {
++    int32_t bin[RUN490 + 1];
++    double part[RUN490 + 1];
++    for (int i = 0; i < n; ++i) {
++        const double x = static_cast<double>(level[i]) * 0.125 - 0.5;
++        const double up = x > 0.0 ? x : 0.0, held = up < NB - 1.0 ? up : NB - 1.0;
++        const int32_t whole = static_cast<int32_t>(held), at = whole < NB - 2 ? whole : NB - 2;
++        bin[i] = at;
++        part[i] = held - static_cast<double>(at);
++    }
++    int i = 0;
++    for (; i + 2 <= n; i += 2) {
++        const Two490 a = load2_502(sigma + bin[i]), b = load2_502(sigma + bin[i + 1]);
++        const Two490 low = __builtin_shufflevector(a, b, 0, 2), high = __builtin_shufflevector(a, b, 1, 3);
++        const Two490 p = load2_502(part + i), v = low * (1.0 - p) + high * p;
++        std::memcpy(out + i, &v, sizeof v);
++    }
++    for (; i < n; ++i) out[i] = sigma[bin[i]] * (1.0 - part[i]) + sigma[bin[i] + 1] * part[i];
++}
++
++// BoxPair490::push() for K filters of one size at once.
++template <int K>
++inline void pushTogether502(BoxPair490* const* box, const float* const* in) {
++    const int w = box[0]->w, r = box[0]->r;
++    const double norm = box[0]->norm;
++    float* t[K];
++    const float* p[K];
++    Two490 s[K];
++    for (int k = 0; k < K; ++k) { t[k] = box[k]->slot(box[k]->pushed++); p[k] = in[k]; s[k] = Two490{0.0, 0.0}; }
++    const auto at = [&](int k, int x) { return load490(p[k] + 2 * static_cast<size_t>(std::max(0, std::min(w - 1, x)))); };
++    for (int j = -r; j <= r; ++j) for (int k = 0; k < K; ++k) s[k] += at(k, j);
++    const int inner = std::max(0, std::min(w, w - r - 1));
++    const auto edge = [&](int x) {
++        for (int k = 0; k < K; ++k) { store490(t[k] + 2 * x, s[k] * norm); s[k] += at(k, x + r + 1) - at(k, x - r); }
++    };
++    int x = 0;
++    for (; x < std::min(r, inner); ++x) edge(x);
++    for (; x < inner; ++x)
++        for (int k = 0; k < K; ++k) {
++            store490(t[k] + 2 * x, s[k] * norm);
++            s[k] += load490(p[k] + 2 * (x + r + 1)) - load490(p[k] + 2 * (x - r));
++        }
++    for (; x < w; ++x) edge(x);
++}
++
++// Levels (whole numbers of luma) at which a colour plane's filter does anything.
++struct ColourLevels502 {
++    bool used[2][256];
++    ColourLevels502(const Stats& st, const Options& o) {
++        const double* const sigma[2] = {st.sigmaCb, st.sigmaCr};
++        // The noise curve is straight between whole levels, so its ends bound it.
++        for (int c = 0; c < 2; ++c)
++            for (int v = 0; v < 256; ++v)
++                used[c][v] = std::max(lookup(sigma[c], v, 0.0, 256.0), lookup(sigma[c], v + 1, 0.0, 256.0))
++                        > o.chromaKneeLo - 1e-6;
++    }
++    bool between(int c, int low, int high) const {
++        for (int v = std::max(0, low); v <= std::min(255, high); ++v) if (used[c][v]) return true;
++        return false;
++    }
++};
++
++// The colour curve's own steps in whole numbers: luma in thousandths, both colour differences in
++// 32-millionths. A 3x3 residual is then a whole number of 1/9 of that, whatever the pixels are.
++constexpr int32_t LUMA502[3] = {299, 587, 114}, CB502[3] = {-5273, -10352, 15625}, CR502[3] = {15625, -13084, -2541};
++inline double residualStep502(int c) { return (c == 0 ? 1e-3 : 3.2e-5) / 9.0 * (1.0 / std::sqrt(8.0 / 9.0)) * 16.0; }
++
++// measureNoise() with whole numbers: 9 x centre - sum of nine, first per colour channel. The
++// histogram step is the same because no residual lies within rounding of the next step (all of them
++// are checked in host/exact502.cpp).
++inline void measureNoise502(const uint8_t* base, int w, int h, int stride, int nt, Stats& st) {
++    constexpr size_t SIZE = static_cast<size_t>(NB) * HIST;
++    const double gain[3] = {residualStep502(0), residualStep502(1), residualStep502(2)};
++    const int rowsS = std::max(0, (h - 4 + 1) / 2);
++    std::vector<std::unique_ptr<uint32_t[]>> part;
++    for (int t = 0; t < nt; ++t) part.emplace_back(new uint32_t[SIZE * 3]());
++    parallelFor(rowsS, nt, [&](int i, int t) {
++        const int y = 2 + 2 * i;
++        if (y > h - 3) return;
++        uint32_t* const hist = part[static_cast<size_t>(t)].get();
++        constexpr int HALF = RUN490 / 2;
++        int16_t nine[3][RUN490 + 2];
++        int32_t residual[3][HALF], level[HALF], step[3][HALF];
++        double centre[3][HALF];
++        for (int x0 = 2; x0 <= w - 3; x0 += RUN490) {
++            const int n = std::min(RUN490, w - 2 - x0), half = (n + 1) / 2;
++            const uint8_t* const m = base + static_cast<size_t>(y) * stride + 4 * static_cast<size_t>(x0 - 1);
++            const uint8_t *const a = m - stride, *const z = m + stride;
++            for (int c = 0; c < 3; ++c) {
++                int16_t* const s = nine[c];
++                for (int j = 0; j < n + 2; ++j) s[j] = static_cast<int16_t>(a[4 * j + c] + m[4 * j + c] + z[4 * j + c]);
++                for (int k = 0; k < half; ++k) {
++                    const int v = m[4 * (2 * k + 1) + c];
++                    residual[c][k] = 9 * v - (s[2 * k] + s[2 * k + 1] + s[2 * k + 2]);
++                    centre[c][k] = static_cast<double>(v);
++                }
++            }
++            for (int k = 0; k < half; ++k) {
++                const double luma = 0.299 * centre[0][k] + 0.587 * centre[1][k] + 0.114 * centre[2][k];
++                const int32_t b = static_cast<int32_t>(luma * 0.125);
++                level[k] = b < NB - 1 ? b : NB - 1;
++            }
++            for (int c = 0; c < 3; ++c) {
++                const int32_t* const by = c == 0 ? LUMA502 : c == 1 ? CB502 : CR502;
++                const int32_t red = by[0], green = by[1], blue = by[2];
++                const double scale = gain[c];
++                for (int k = 0; k < half; ++k) {
++                    const int32_t v = red * residual[0][k] + green * residual[1][k] + blue * residual[2][k];
++                    const double q = static_cast<double>(v < 0 ? -v : v) * scale;
++                    step[c][k] = static_cast<int32_t>(q < HIST - 1.0 ? q : HIST - 1.0);
++                }
++            }
++            for (int c = 0; c < 3; ++c)
++                for (int k = 0; k < half; ++k) ++hist[(static_cast<size_t>(c) * NB + level[k]) * HIST + step[c][k]];
++        }
++    });
++    std::vector<int64_t> hist(SIZE);
++    double* const sigma[3] = {st.sigmaY, st.sigmaCb, st.sigmaCr};
++    for (int c = 0; c < 3; ++c) {
++        std::fill(hist.begin(), hist.end(), 0);
++        for (const auto& p : part) for (size_t i = 0; i < SIZE; ++i) hist[i] += p[SIZE * c + i];
++        sigmaFromHistograms(hist, 16.0, sigma[c], c == 0 ? st.samplesY : nullptr);
++    }
++}
++
++// One row of the brightness filter: how far each pixel keeps its own value, and the line it follows.
++inline void lumaLineRow502(const BoxPair490& mean, const double* sigma, double lumaK, int w, float* pair) {
++    float m[RUN490], sq[RUN490];
++    double noise[RUN490];
++    for (int x = 0; x < w; x += RUN490) {
++        const int n = std::min(RUN490, w - x);
++        float* const out = pair + 2 * static_cast<size_t>(x);
++        mean.read(x, n, m, sq);
++        lookupRun502(sigma, m, n, noise);
++        for (int i = 0; i < n; ++i) {
++            const double mu = m[i], raw = sq[i] - mu * mu;
++            const double var = raw > 0.0 ? raw : 0.0;
++            const double s = lumaK * noise[i];
++            const double a = var / (var + s * s + 1e-6);
++            out[2 * i] = static_cast<float>(a);
++            out[2 * i + 1] = static_cast<float>(mu - a * mu);
++        }
++    }
++}
++
++// What one worker keeps: the rows of its tile that later rows still need.
++struct TileWorker502 {
++    std::unique_ptr<uint8_t[]> line;    // one input row of the tile with its surroundings
++    std::unique_ptr<float[]> pairs;     // three interleaved rows on their way to the next filter
++    BoxPair490 lumaMean, lumaLine, guide, colour[2], colourLine[2];
++    Rows490 y, yn, cb, cr;
++    int64_t bytes = 0;
++
++    void allocate(int width, int r, int rc, bool luma, bool chroma) {
++        line.reset(new uint8_t[static_cast<size_t>(width) * 4]);
++        pairs.reset(new float[static_cast<size_t>(width) * 6]);
++        const int reach = (luma ? 2 * r : 0) + (chroma ? 2 * rc : 0);
++        y.allocate(width, reach + 2);
++        yn.allocate(width, (chroma ? 2 * rc : 0) + 2);
++        if (luma) { lumaMean.allocate(width, r); lumaLine.allocate(width, r); }
++        if (chroma) {
++            cb.allocate(width, reach + 2); cr.allocate(width, reach + 2);
++            guide.allocate(width, rc);
++            for (int c = 0; c < 2; ++c) { colour[c].allocate(width, rc); colourLine[c].allocate(width, rc); }
++        }
++        bytes = static_cast<int64_t>(width) * 28 + y.bytes() + yn.bytes() + cb.bytes() + cr.bytes();
++        for (const BoxPair490* box : boxes()) bytes += box->bytes();
++    }
++    std::array<BoxPair490*, 7> boxes() {
++        return {&lumaMean, &lumaLine, &guide, &colour[0], &colour[1], &colourLine[0], &colourLine[1]};
++    }
++    void width(int w) {
++        for (BoxPair490* box : boxes()) box->w = w;
++        y.w = yn.w = cb.w = cr.w = w;
++    }
++};
++
++inline void noiseReduceTiles502(uint8_t* base, int w, int h, int stride, const Options& o, Stats& st) {
++    const int r = std::max(1, o.lumaRadius), rc = std::max(1, o.chromaRadius);
++    const int nt = std::max(1, o.threads);
++    measureNoise502(base, w, h, stride, nt, st);
++    double maxY = 0.0, maxC = 0.0;
++    for (int b = 0; b < NB; ++b) {
++        maxY = std::max(maxY, st.sigmaY[b]);
++        maxC = std::max(maxC, std::max(st.sigmaCb[b], st.sigmaCr[b]));
++    }
++    const bool luma = st.lumaNrApplied = maxY >= o.lumaGate;
++    const bool chroma = st.chromaNrApplied = maxC > o.chromaKneeLo;
++    if (!luma && !chroma) return;
++
++    const int reach = (luma ? 2 * r : 0) + (chroma ? 2 * rc : 0);
++    const int across = std::max(1, (w + TILE_WIDTH502 / 2) / TILE_WIDTH502), down = std::max(1, (h + TILE_ROWS502 / 2) / TILE_ROWS502);
++    const auto left = [&](int i) { return static_cast<int>(static_cast<int64_t>(w) * i / across); };
++    const auto top = [&](int i) { return static_cast<int>(static_cast<int64_t>(h) * i / down); };
++    const size_t rowBytes = static_cast<size_t>(w) * 4, sideBytes = static_cast<size_t>(reach) * 8;
++    const auto row = [&](int y) { return base + static_cast<size_t>(y) * stride; };
++
++    // The pixels on both sides of every inner edge, as they were: a tile overwrites its own.
++    std::unique_ptr<uint8_t[]> edgeRows(new uint8_t[rowBytes * 2 * reach * std::max(1, down - 1)]);
++    std::unique_ptr<uint8_t[]> edgeColumns(new uint8_t[sideBytes * h * std::max(1, across - 1)]);
++    const auto savedRow = [&](int edge, int y) {   // edge i lies between tile rows i and i + 1
++        return edgeRows.get() + rowBytes * (static_cast<size_t>(edge) * 2 * reach + (y - (top(edge + 1) - reach)));
++    };
++    const auto savedSide = [&](int edge, int y) { return edgeColumns.get() + sideBytes * (static_cast<size_t>(y) * (across - 1) + edge); };
++    parallelFor(down, nt, [&](int i, int) {
++        for (int y = top(i); y < top(i + 1); ++y) {
++            const uint8_t* const p = row(y);
++            for (int e = 0; e + 1 < across; ++e)
++                std::memcpy(savedSide(e, y), p + 4 * static_cast<size_t>(left(e + 1) - reach), sideBytes);
++            if (i > 0 && y < top(i) + reach) std::memcpy(savedRow(i - 1, y), p, rowBytes);
++            if (i + 1 < down && y >= top(i + 1) - reach) std::memcpy(savedRow(i, y), p, rowBytes);
++        }
++    });
++
++    const ColourLevels502 levels(st, o);
++    int widest = 0;
++    for (int i = 0; i < across; ++i)
++        widest = std::max(widest, std::min(w, left(i + 1) + reach) - std::max(0, left(i) - reach));
++    const int tiles = across * down, workers = std::min(nt, tiles);
++    std::vector<TileWorker502> team(static_cast<size_t>(workers));
++    st.scratchBytes = static_cast<int64_t>(rowBytes * 2 * reach * std::max(1, down - 1) + sideBytes * h * std::max(1, across - 1));
++    for (TileWorker502& one : team) {
++        one.allocate(widest, r, rc, luma, chroma);
++        st.scratchBytes += one.bytes;
++    }
++
++    std::atomic<int> coloured{0};
++    const auto filter = [&](TileWorker502& me, int tile) {
++        const int column = tile % across, line = tile / across;
++        const int x0 = left(column), x1 = left(column + 1), y0 = top(line), y1 = top(line + 1);
++        // Whether the colour filter does anything in this tile.
++        bool plane[2] = {false, false};
++        if (chroma) {
++            int low = 1 << 30, high = 0;
++            for (int y = y0; y < y1 && !(plane[0] && plane[1]); ++y) {
++                const uint8_t* const p = row(y) + 4 * static_cast<size_t>(x0);
++                for (int x = 0; x < x1 - x0; ++x) {
++                    const int v = 299 * p[4 * x] + 587 * p[4 * x + 1] + 114 * p[4 * x + 2];
++                    low = v < low ? v : low;
++                    high = v > high ? v : high;
++                }
++                for (int c = 0; c < 2; ++c) plane[c] = levels.between(c, low / 1000 - 1, high / 1000 + 1);
++            }
++        }
++        const bool colour = plane[0] || plane[1];
++        if (colour) coloured.fetch_add(1);
++        else if (!luma) return;
++        const int around = (luma ? 2 * r : 0) + (colour ? 2 * rc : 0);
++        const int ex0 = std::max(0, x0 - around), ex1 = std::min(w, x1 + around), tw = ex1 - ex0;
++        const int e0 = std::max(0, y0 - around), e1 = std::min(h, y1 + around), eh = e1 - e0;
++        const int inset = x0 - ex0;
++
++        const auto source = [&](int j) -> const uint8_t* {
++            const int y = e0 + j;
++            if (y < y0) return savedRow(line - 1, y) + 4 * static_cast<size_t>(ex0);
++            if (y >= y1) return savedRow(line, y) + 4 * static_cast<size_t>(ex0);
++            uint8_t* const out = me.line.get();
++            if (ex0 < x0) std::memcpy(out, savedSide(column - 1, y) + 4 * static_cast<size_t>(reach - inset), 4 * static_cast<size_t>(inset));
++            std::memcpy(out + 4 * static_cast<size_t>(inset), row(y) + 4 * static_cast<size_t>(x0), 4 * static_cast<size_t>(x1 - x0));
++            if (ex1 > x1) std::memcpy(out + 4 * static_cast<size_t>(x1 - ex0), savedSide(column, y) + 4 * static_cast<size_t>(reach), 4 * static_cast<size_t>(ex1 - x1));
++            return out;
++        };
++        me.width(tw);
++        float* const pair = me.pairs.get();
++        int loaded = 0, smooth = 0;
++        const auto loadRow = [&]() {
++            const uint8_t* const p = source(loaded);
++            float *const Y = me.y.row(loaded), *const Cb = colour ? me.cb.row(loaded) : nullptr, *const Cr = colour ? me.cr.row(loaded) : nullptr;
++            double yd[RUN490], cbd[RUN490], crd[RUN490];
++            for (int x = 0; x < tw; x += RUN490) {
++                const int n = std::min(RUN490, tw - x);
++                toYccRun490(p + 4 * static_cast<size_t>(x), n, yd, cbd, crd);
++                for (int i = 0; i < n; ++i) Y[x + i] = static_cast<float>(yd[i]);
++                if (colour) for (int i = 0; i < n; ++i) {
++                    Cb[x + i] = static_cast<float>(cbd[i]);
++                    Cr[x + i] = static_cast<float>(crd[i]);
++                }
++            }
++            ++loaded;
++        };
++        const auto smoothRow = [&]() {
++            const int j = smooth++;
++            float* const Yn = me.yn.row(j);
++            if (!luma) {
++                loadRow();
++                std::memcpy(Yn, me.y.row(j), static_cast<size_t>(tw) * sizeof(float));
++                return;
++            }
++            while (me.lumaLine.wants(j)) {
++                const int q = me.lumaLine.pushed;
++                while (me.lumaMean.wants(q)) {
++                    const int in = me.lumaMean.pushed;
++                    loadRow();
++                    productRow490(me.y.row(in), me.y.row(in), tw, pair);
++                    me.lumaMean.push(pair);
++                }
++                me.lumaMean.advance(q);
++                lumaLineRow502(me.lumaMean, st.sigmaY, o.lumaK, tw, pair);
++                me.lumaLine.push(pair);
++            }
++            me.lumaLine.advance(j);
++            if (!colour && e0 + j < y0) return;
++            const float* const Y = me.y.row(j);
++            const double keep = o.lumaKeep;
++            float a[RUN490], b[RUN490];
++            for (int x = 0; x < tw; x += RUN490) {
++                const int n = std::min(RUN490, tw - x);
++                me.lumaLine.read(x, n, a, b);
++                for (int i = 0; i < n; ++i) {
++                    const double f = static_cast<double>(a[i]) * Y[x + i] + b[i];
++                    Yn[x + i] = static_cast<float>(f + keep * (Y[x + i] - f));
++                }
++            }
++        };
++        if (luma) { me.lumaMean.start(eh); me.lumaLine.start(eh); }
++        // The colour planes in use, in order.
++        int planes = 0, which[2] = {0, 0};
++        for (int c = 0; c < 2; ++c) if (plane[c]) which[planes++] = c;
++        if (colour) {
++            me.guide.start(eh);
++            for (int k = 0; k < planes; ++k) { me.colour[k].start(eh); me.colourLine[k].start(eh); }
++        }
++        float* const lines[3] = {pair, pair + 2 * static_cast<size_t>(tw), pair + 4 * static_cast<size_t>(tw)};
++        BoxPair490* const means[3] = {&me.guide, &me.colour[0], &me.colour[1]};
++        BoxPair490* const slopes[2] = {&me.colourLine[0], &me.colourLine[1]};
++        const double perSpan = 1.0 / std::max(1e-9, o.chromaKneeHi - o.chromaKneeLo), knee = o.chromaKneeLo;
++        for (int j = 0; j <= y1 - 1 - e0; ++j) {
++            const int y = e0 + j;
++            if (!colour) smoothRow();
++            else {
++                while (me.colourLine[0].wants(j)) {
++                    const int q = me.colourLine[0].pushed;
++                    while (me.guide.wants(q)) {
++                        const int in = me.guide.pushed;
++                        smoothRow();
++                        const float* const Yn = me.yn.row(in);
++                        productRow490(Yn, Yn, tw, lines[0]);
++                        for (int k = 0; k < planes; ++k)
++                            productRow490(which[k] == 0 ? me.cb.row(in) : me.cr.row(in), Yn, tw, lines[1 + k]);
++                        if (planes == 2) pushTogether502<3>(means, lines); else pushTogether502<2>(means, lines);
++                    }
++                    me.guide.advance(q);
++                    for (int k = 0; k < planes; ++k) me.colour[k].advance(q);
++                    for (int x = 0; x < tw; x += RUN490) {
++                        float g[RUN490], gg[RUN490], c[RUN490], gc[RUN490];
++                        double noise[RUN490], over[RUN490];
++                        const int n = std::min(RUN490, tw - x);
++                        me.guide.read(x, n, g, gg);
++                        lookupRun502(st.sigmaY, g, n, noise);
++                        const double chromaK = o.chromaK;
++                        for (int i = 0; i < n; ++i) {
++                            const double mg = g[i], raw = gg[i] - mg * mg;
++                            const float var = static_cast<float>(raw > 0.0 ? raw : 0.0);
++                            const double s = chromaK * noise[i];
++                            over[i] = 1.0 / (static_cast<double>(var) + s * s + 1e-6);
++                        }
++                        for (int k = 0; k < planes; ++k) {
++                            me.colour[k].read(x, n, c, gc);
++                            float* const out = lines[k] + 2 * static_cast<size_t>(x);
++                            for (int i = 0; i < n; ++i) {
++                                const double mg = g[i], mc = c[i];
++                                const double a = (gc[i] - mg * mc) * over[i];
++                                out[2 * i] = static_cast<float>(a);
++                                out[2 * i + 1] = static_cast<float>(mc - a * mg);
++                            }
++                        }
++                    }
++                    if (planes == 2) pushTogether502<2>(slopes, lines); else pushTogether502<1>(slopes, lines);
++                }
++                for (int k = 0; k < planes; ++k) me.colourLine[k].advance(j);
++            }
++            if (y < y0) continue;
++            const float* const Yn = me.yn.row(j);
++            float *Cb = nullptr, *Cr = nullptr;
++            if (colour) {
++                Cb = me.cb.row(j); Cr = me.cr.row(j);
++                const float* const Y = me.y.row(j);
++                float a[RUN490], b[RUN490];
++                double noise[RUN490];
++                for (int k = 0; k < planes; ++k) {
++                    float* const C = which[k] == 0 ? Cb : Cr;
++                    for (int x = inset; x < x1 - ex0; x += RUN490) {
++                        const int n = std::min(RUN490, x1 - ex0 - x);
++                        me.colourLine[k].read(x, n, a, b);
++                        lookupRun502(which[k] == 0 ? st.sigmaCb : st.sigmaCr, Y + x, n, noise);
++                        for (int i = 0; i < n; ++i) {
++                            const double f = static_cast<double>(a[i]) * Yn[x + i] + b[i];
++                            const double raw = (noise[i] - knee) * perSpan;
++                            const double low = raw > 0.0 ? raw : 0.0, weight = low < 1.0 ? low : 1.0;
++                            const double was = C[x + i];
++                            C[x + i] = static_cast<float>(was + weight * (f - was));
++                        }
++                    }
++                }
++                Cb += inset; Cr += inset;
++            }
++            uint8_t* const out = row(y) + 4 * static_cast<size_t>(x0);
++            writeRow490(out, out, Yn + inset, Cb, Cr, x1 - x0);
++        }
++    };
++    parallelFor(tiles, workers, [&](int tile, int t) { filter(team[static_cast<size_t>(t)], tile); });
++    st.tiles = tiles;
++    st.colourTiles = coloured.load();
++}
+diff --git a/app/src/main/cpp/m10r/m10rRender.cpp b/app/src/main/cpp/m10r/m10rRender.cpp
+index d72c6d05740549dad358b5d1a786ddc4c147b568..50823a25ffb7c5d78774d5590f75e7028e3395d8 100644
+--- a/app/src/main/cpp/m10r/m10rRender.cpp
++++ b/app/src/main/cpp/m10r/m10rRender.cpp
+@@ -915,6 +915,8 @@ static jlong detailPass4A(JNIEnv* env, jobject bitmap, jint iso, jint gainWord,
+     out[6] = st.nrMs;
+     out[7] = st.edgeMs;
+     out[8] = static_cast<double>(st.scratchBytes);
++    out[9] = st.tiles;
++    out[10] = st.colourTiles;
+     for (int b = 0; b < NB; ++b) {
+         out[STATS_HEADER + b] = st.sigmaY[b];
+         out[STATS_HEADER + NB + b] = st.sigmaCb[b];
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index ac6ac9fdcb7065e4b3879edf8922d7cbc9bc8fbc..94462b697c71e51924e3a34667d1bb73f40ef566 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -1090,6 +1090,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             mFlashed = state != null && (state == CaptureResult.FLASH_STATE_PARTIAL || state == CaptureResult.FLASH_STATE_FIRED);
+             mPreviewCaptureResult = result;
+             mPreviewCaptureRequest = request;
++            focusSteady502.frame(session, request, result);
+             // Throttle immutable AF-state receipts; only report HAL feedback
+             // from the still-current preview session and selected camera.
+             long focusNow1A=SystemClock.elapsedRealtime();
+@@ -2001,6 +2002,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             Log.w(TAG, "rebuildPreviewBuilderOneShot: skipped during high-speed recording");
+             return;
+         }
++        Integer trigger502 = preview.get(CaptureRequest.CONTROL_AF_TRIGGER);
++        if (trigger502 != null && trigger502 != CaptureRequest.CONTROL_AF_TRIGGER_IDLE) focusCommanded502();
+         try {
+             Log.d(TAG, "rebuildPreviewBuilderOneShot: " + mCaptureSession + " " + mPreviewRequestBuilder + " " + mCaptureCallback + " " + mBackgroundHandler);
+             submitWhilePreviewLive(session, () -> session.capture(preview.build(), mCaptureCallback, mBackgroundHandler));
+@@ -3396,6 +3399,26 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         }
+     }
+ 
++    /** FOCUSSTEADY502: what the viewfinder's frames say about the lens. */
++    private final FocusSteady502 focusSteady502 = new FocusSteady502();
++
++    private void focusCommanded502() { focusSteady502.commanded(SystemClock.elapsedRealtimeNanos()); }
++
++    /** Whether this photograph needs no wait for the camera's focus answer. */
++    private boolean focusSteady502(StillCaptureAttempt attempt) {
++        if (isDualSession) return false;
++        try {
++            org.json.JSONObject seen = new org.json.JSONObject().put("revision", FocusSteady502.REVISION);
++            String answer = focusSteady502.judge(mCaptureSession, mPreviewRequestBuilder,
++                    PhotonCamera.getGyro(), attempt.dispatchedElapsedNs, seen);
++            attempt.steps494.note("focusSteady502", seen.put("answer", answer));
++            return FocusSteady502.STEADY.equals(answer);
++        } catch (org.json.JSONException | RuntimeException unclear) {
++            Log.w(TAG, "FOCUSSTEADY502 not judged", unclear);
++            return false;
++        }
++    }
++
+     /**
+      * Lock the focus as the first step for a still image capture.
+      */
+@@ -3418,6 +3441,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 captureStillPicture();
+                 return;
+             }
++            final boolean steady502 = attempt != null && focusSteady502(attempt);
++            if (attempt != null) attempt.focusSteady502 = steady502;
+             mState = STATE_WAITING_LOCK;
+             try {
+                 m9AutoAfPrimed2B = true;
+@@ -3428,12 +3453,18 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 mCaptureSession.setRepeatingRequest(mPreviewInputRequest, mCaptureCallback, mBackgroundHandler);
+                 if (attempt != null) {
+                     attempt.steps494.step("focusRequested");
+-                    prepareWhileFocusing494(attempt);
++                    if (!steady502) prepareWhileFocusing494(attempt);
+                 }
+             } catch (Exception e) {
+                 if (attempt != null) failStillCapture(attempt, "Camera could not begin autofocus.");
+                 else mState = STATE_PREVIEW;
+                 Log.e(TAG, "M9LIVEGL2B focus trigger failed", e);
++                return;
++            }
++            if (steady502) {
++                focusWait494("notNeeded502");
++                mState = STATE_PICTURE_TAKEN;
++                captureStillPicture();
+             }
+             return;
+         }
+@@ -5684,6 +5715,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+         if (!M9FocusContinuity2B.canTrigger(mode, minimum)) return;
+         m9AutoAfPrimed2B = true;
++        focusCommanded502();
+         try {
+             M9FocusContinuity2B.triggerOnce(mPreviewRequestBuilder, mCaptureSession,
+                     mCaptureCallback, mBackgroundHandler, CameraMetadata.CONTROL_AF_TRIGGER_START);
+@@ -5719,6 +5751,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             long started = timing == null ? 0 : SystemClock.elapsedRealtime();
+             try {
+                 submitWhilePreviewLive(session, () -> {
++                    focusCommanded502();
+                     long entered = timing == null ? 0 : SystemClock.elapsedRealtime();
+                     if (timing != null) timing.beforeTriggerMs = entered - started;
+                     try {
+@@ -7322,6 +7355,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                                 if (mTouchFocus != null) mTouchFocus.retireForTracking();
+                                 started = true;
+                                 // Release an earlier tap lock once. Movement never sends START or CANCEL.
++                                focusCommanded502();
+                                 submitWhilePreviewLive(session, () -> M9FocusContinuity2B.triggerOnce(
+                                         builder, session, mCaptureCallback, handler, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL));
+                             }
+@@ -8910,6 +8944,10 @@ private void captureStillPictureMono() {
+             //MonoIsoExpoSelector.HDR = (PhotonCamera.getSettings().alignAlgorithm == 1);
+             Log.d(TAG, "HDR:" + MonoIsoExpoSelector.HDR);
+             prepareStillFocus(captureBuilder);
++            // FOCUSSTEADY502: this mode clears the viewfinder's requests before the photograph, and the
++            // one that holds the focus may be among them. The photograph then holds it itself.
++            if (attempt != null && attempt.focusSteady502)
++                captureBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
+             //captureBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_EDOF);
+             //if ((!(focus == 0.0 && Build.BRAND.equalsIgnoreCase("samsung")))) {
+                 MeteringRectangle rectaf = new MeteringRectangle(0, 0, 0, 0, 0);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/FocusSteady502.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/FocusSteady502.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..015421ab4f77dae59f068b8f0576515b0ac586e1
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/FocusSteady502.java
+@@ -0,0 +1,125 @@
++package com.particlesdevs.photoncamera.capture;
++
++import android.hardware.camera2.CaptureRequest;
++import android.hardware.camera2.CaptureResult;
++import android.hardware.camera2.params.MeteringRectangle;
++import com.particlesdevs.photoncamera.control.Gyro;
++import java.util.ArrayList;
++import java.util.List;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/**
++ * FOCUSSTEADY502: whether a photograph may be requested without waiting for the camera to confirm
++ * its focus. The confirmation takes 70 to 130 ms on the test phone, and at 50 MP the limit of
++ * 100 ms mostly ends the wait before it arrives.
++ *
++ * The camera is still asked to hold its focus, ahead of the photograph. Only the wait for its answer
++ * is left out, and only when nothing says that the lens will move: it was in focus and stood still
++ * in every recent viewfinder frame, nothing has told it to focus since, and the phone has not
++ * turned. What the camera reports about a frame arrives 0.3 to 0.5 s after that frame, so the last
++ * two cover the time since. In any doubt the shutter waits as before.
++ *
++ * Used on the camera thread only, except {@link #commanded}.
++ */
++final class FocusSteady502 {
++    static final String REVISION = "FOCUSSTEADY502";
++    static final String STEADY = "steady";
++    static final int KEEP = 48, MIN_FRAMES = 3;
++    /** How long the lens must have been seen standing still, and how old the last sight of it may be. */
++    static final long MIN_SPAN_NS = 300_000_000L, MAX_AGE_NS = 700_000_000L;
++    /** A focus command shows in the frames no later than this. */
++    static final long COMMAND_NS = 250_000_000L;
++    /** In dioptres. The main lens keeps a point sharp to about 0.07. */
++    static final float LENS_TOLERANCE = 0.02f;
++    static final double MAX_TURN_DEGREES = 2.0;
++
++    private final long[] sensorNs = new long[KEEP];
++    private final int[] focus = new int[KEEP], mode = new int[KEEP], lens = new int[KEEP];
++    private final float[] distance = new float[KEEP];
++    private int count, next;
++    private Object session;
++    private Integer exposure;
++    private MeteringRectangle[] regions;
++    private volatile long commandNs = Long.MIN_VALUE;
++
++    /** The camera is being told to focus or to let go of its focus. */
++    void commanded(long elapsedNs) { commandNs = elapsedNs; }
++
++    /** One finished viewfinder frame. */
++    void frame(Object session, CaptureRequest request, CaptureResult result) {
++        if (session != this.session) { this.session = session; count = next = 0; }
++        Long time = result.get(CaptureResult.SENSOR_TIMESTAMP);
++        if (time == null) return;
++        Integer trigger = request == null ? null : request.get(CaptureRequest.CONTROL_AF_TRIGGER);
++        Float at = result.get(CaptureResult.LENS_FOCUS_DISTANCE);
++        sensorNs[next] = time;
++        // A frame that carried a focus command says nothing about a lens left alone.
++        focus[next] = trigger != null && trigger != CaptureRequest.CONTROL_AF_TRIGGER_IDLE ? -1
++                : or(result.get(CaptureResult.CONTROL_AF_STATE));
++        mode[next] = or(result.get(CaptureResult.CONTROL_AF_MODE));
++        lens[next] = or(result.get(CaptureResult.LENS_STATE));
++        distance[next] = at == null ? Float.NaN : at;
++        next = (next + 1) % KEEP;
++        if (count < KEEP) count++;
++        exposure = result.get(CaptureResult.CONTROL_AE_STATE);
++        regions = request == null ? null : request.get(CaptureRequest.CONTROL_AF_REGIONS);
++    }
++
++    private static int or(Integer value) { return value == null ? -1 : value; }
++
++    /** {@link #STEADY}, or the first reason to wait. {@code record} takes what was seen. */
++    String judge(Object session, CaptureRequest.Builder preview, Gyro gyro, long pressNs, JSONObject record) throws JSONException {
++        Integer wanted = preview.get(CaptureRequest.CONTROL_AF_MODE);
++        if (wanted == null || wanted != CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) return "otherFocusMode";
++        if (session != this.session || count == 0) return "noFrames";
++        final int newest = Math.floorMod(next - 1, KEEP);
++        final long seen = sensorNs[newest], age = pressNs - seen;
++        record.put("newestFrameAgeMs", age / 1e6);
++        // A sensor that keeps another clock than the press is hours away, and fails here as well.
++        if (age < 0 || age > MAX_AGE_NS) return "framesTooOld";
++        // Back through the frames for as long as they show the same steady lens.
++        int frames = 0;
++        long first = seen;
++        String stopped = null;
++        for (int i = 0; i < count && stopped == null; i++) {
++            final int at = Math.floorMod(next - 1 - i, KEEP);
++            stopped = mode[at] != wanted ? "otherFocusMode"
++                    : focus[at] != CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED
++                            && focus[at] != CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ? "notInFocus"
++                    : lens[at] != CaptureResult.LENS_STATE_STATIONARY
++                            || !(Math.abs(distance[at] - distance[newest]) <= LENS_TOLERANCE) ? "lensMoved"
++                    : sensorNs[at] > first ? "framesOutOfOrder" : null;
++            if (stopped == null) { frames++; first = sensorNs[at]; }
++            if (frames >= MIN_FRAMES && seen - first >= MIN_SPAN_NS) break;
++        }
++        record.put("steadyFrames", frames).put("steadyMs", (seen - first) / 1e6);
++        if (frames < MIN_FRAMES || seen - first < MIN_SPAN_NS) return stopped == null ? "tooFewFrames" : stopped;
++        final long command = commandNs;
++        if (command != Long.MIN_VALUE && first < command + COMMAND_NS) return "focusCommandSince";
++        if (!sameSubject(regions, preview.get(CaptureRequest.CONTROL_AF_REGIONS))) return "subjectMoved";
++        // The camera may want its own exposure sequence first, as after any focus answer.
++        if (exposure != null && exposure != CaptureResult.CONTROL_AE_STATE_CONVERGED) return "exposureNotSettled";
++        final double turned = gyro == null ? Double.NaN : gyro.turned502(seen, pressNs);
++        if (Double.isNaN(turned)) return "noGyro";
++        record.put("turnedDegrees", turned);
++        return turned <= MAX_TURN_DEGREES ? STEADY : "phoneTurned";
++    }
++
++    /** The area to focus on is where it was, or a tracked subject has moved by less than half of itself. */
++    static boolean sameSubject(MeteringRectangle[] then, MeteringRectangle[] now) {
++        List<MeteringRectangle> before = areas(then), after = areas(now);
++        if (before.size() != 1 || after.size() != 1) return before.equals(after);
++        final MeteringRectangle a = before.get(0), b = after.get(0);
++        return Math.abs(2 * a.getX() + a.getWidth() - 2 * b.getX() - b.getWidth()) < Math.min(a.getWidth(), b.getWidth())
++                && Math.abs(2 * a.getY() + a.getHeight() - 2 * b.getY() - b.getHeight()) < Math.min(a.getHeight(), b.getHeight());
++    }
++
++    /** The areas that count: an empty rectangle is how an area is cleared. */
++    private static List<MeteringRectangle> areas(MeteringRectangle[] all) {
++        List<MeteringRectangle> found = new ArrayList<>();
++        if (all != null) for (MeteringRectangle one : all)
++            if (one != null && one.getWidth() > 0 && one.getHeight() > 0 && one.getMeteringWeight() > 0) found.add(one);
++        return found;
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/StillCaptureAttempt.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/StillCaptureAttempt.java
+index 25b6bc145e370de5f7fc21f47489f47d7a44ca23..22d993ee064c2cd72b2329bb6fc74d753688102c 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/StillCaptureAttempt.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/StillCaptureAttempt.java
+@@ -28,6 +28,8 @@ final class StillCaptureAttempt {
+     /** SHUTTER494: when each step finished, and the request prepared during the focus wait. Camera thread. */
+     final ShutterTiming494 steps494 = new ShutterTiming494();
+     StillPrep494 prepared494;
++    /** FOCUSSTEADY502: taken without waiting for the camera's focus answer. Camera thread. */
++    boolean focusSteady502;
+     Runnable deadline;
+     // MONOPLANWAIT1A: one bounded readiness wait per shutter, before RAW submission.
+     long exposurePlanDeadlineMs = -1L;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/control/Gyro.java b/app/src/main/java/com/particlesdevs/photoncamera/control/Gyro.java
+index 564f2a3504ca040c1d3d76ad128b59b9ccfc535c..2550125e91d1edfe3de7f2fd481a942c64dd6017 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/control/Gyro.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/control/Gyro.java
+@@ -171,6 +171,7 @@ public class Gyro {
+                 circleCount++;
+             }
+             prevStamp = sensorEvent.timestamp;
++            turn502.add(sensorEvent.timestamp, anglex, angley, anglez);
+         }
+ 
+         @Override
+@@ -288,6 +289,11 @@ public class Gyro {
+         }
+     }
+ 
++    private final GyroTurn502 turn502 = new GyroTurn502();
++
++    /** FOCUSSTEADY502: how far the phone has turned since {@code fromNs}, in degrees; NaN when not known up to {@code toNs}. */
++    public double turned502(long fromNs, long toNs) { return turn502.since(fromNs, toNs); }
++
+     public void CompleteSequence() {
+         integrate = false;
+         gyroburst = false;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/control/GyroTurn502.java b/app/src/main/java/com/particlesdevs/photoncamera/control/GyroTurn502.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d5829a7e609b468d6f90bd5f09f629c1cb2b29e8
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/control/GyroTurn502.java
+@@ -0,0 +1,55 @@
++package com.particlesdevs.photoncamera.control;
++
++/**
++ * FOCUSSTEADY502: how far the phone has turned lately. The gyro may report anything from 50 to 2000
++ * times a second; one entry per 4 ms remembers the last two seconds at any of these rates.
++ */
++final class GyroTurn502 {
++    static final int KEEP = 512;
++    static final long EVERY_NS = 4_000_000L, GAP_NS = 60_000_000L;
++    private final long[] time = new long[KEEP];
++    private final double[][] angle = new double[KEEP][3];
++    private final double[] now = new double[3];
++    private long newestNs;
++    private int count, next;
++
++    /** One gyro sample: its time, and the angles turned since the one before, in radians. */
++    synchronized void add(long timeNs, float x, float y, float z) {
++        now[0] += x; now[1] += y; now[2] += z;
++        // Across a break in the samples nobody knows how far the phone turned.
++        if (count > 0 && (timeNs <= newestNs || timeNs - newestNs > GAP_NS)) count = 0;
++        newestNs = timeNs;
++        if (count > 0 && timeNs - time[Math.floorMod(next - 1, KEEP)] < EVERY_NS) return;
++        time[next] = timeNs;
++        System.arraycopy(now, 0, angle[next], 0, 3);
++        next = (next + 1) % KEEP;
++        if (count < KEEP) count++;
++    }
++
++    /**
++     * The largest angle in degrees between how the phone was held at {@code fromNs} and at any time
++     * since; NaN when the samples do not reach from there to {@code toNs}.
++     */
++    synchronized double since(long fromNs, long toNs) {
++        if (count == 0 || toNs - newestNs > GAP_NS) return Double.NaN;
++        double[] start = null;
++        for (int back = 1; back <= count && start == null; back++) {
++            final int at = Math.floorMod(next - back, KEEP);
++            if (time[at] <= fromNs) start = angle[at];
++        }
++        if (start == null) return Double.NaN;
++        double most = square(now, start);
++        for (int back = 1; back <= count; back++) {
++            final int at = Math.floorMod(next - back, KEEP);
++            if (time[at] <= fromNs) break;
++            most = Math.max(most, square(angle[at], start));
++        }
++        return Math.toDegrees(Math.sqrt(most));
++    }
++
++    private static double square(double[] a, double[] b) {
++        double sum = 0;
++        for (int i = 0; i < 3; i++) sum += (a[i] - b[i]) * (a[i] - b[i]);
++        return sum;
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDetail4A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDetail4A.java
+index 0cde6ce712dc9803f5d794d1d0b444f8c86c7242..a02851d1ee983b514228dab1783028b88defa56c 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDetail4A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDetail4A.java
+@@ -89,8 +89,7 @@ final class M10RDetail4A {
+                     .put("chromaKneeLo", options[OPT_CHROMA_KNEE_LO])
+                     .put("chromaKneeHi", options[OPT_CHROMA_KNEE_HI])
+                     .put("coringK", options[OPT_CORING_K])
+-                    .put("threads", (int) options[OPT_THREADS])
+-                    .put("bandRows", (int) options[OPT_BAND_ROWS]));
++                    .put("threads", (int) options[OPT_THREADS]));
+         }
+         if (!executed || stats == null || stats.length < STATS_LENGTH || stats[0] != 1.0) {
+             return d.put("statsAvailable", false);
+@@ -104,6 +103,8 @@ final class M10RDetail4A {
+                 .put("noiseReductionMs", stats[6])
+                 .put("edgeMs", stats[7])
+                 .put("scratchBytes", (long) stats[8])
++                .put("tiles502", (int) stats[9])
++                .put("tilesWithColourFiltered502", (int) stats[10])
+                 .put("sigmaBinsCoordinate", "luma_8bit_sRGB_coded_0_256_in_32_bins")
+                 .put("sigmaY8", bins(stats, 0))
+                 .put("sigmaCb8", bins(stats, 1))
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/FocusSteady502Test.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/FocusSteady502Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa56305525b5757899a66f7f224bfa2b635142e0
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/FocusSteady502Test.java
+@@ -0,0 +1,291 @@
++package com.particlesdevs.photoncamera.capture;
++
++import android.app.Application;
++import android.graphics.Rect;
++import android.hardware.camera2.CaptureRequest;
++import android.hardware.camera2.CaptureResult;
++import android.hardware.camera2.TotalCaptureResult;
++import android.hardware.camera2.params.MeteringRectangle;
++import android.os.SystemClock;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.renderprofile.RenderProfile;
++import java.util.List;
++import org.json.JSONObject;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++import org.robolectric.util.ReflectionHelpers;
++import static org.junit.Assert.*;
++import static org.mockito.ArgumentMatchers.*;
++import static org.mockito.Mockito.*;
++
++/** FOCUSSTEADY502: the shutter waits for focus unless every sign says the lens stands still. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class FocusSteady502Test {
++    private static final RenderProfile[] MODES = {RenderProfile.M9, RenderProfile.M10R, RenderProfile.MONOCHROM};
++    private static final long MS = 1_000_000L;
++    private static final String START = "1";
++
++    /** One viewfinder frame of a camera that is in focus and stands still, unless a test says otherwise. */
++    private static final class Frame {
++        Integer focus = 2, mode = 4, lens = 0, exposure = 2, trigger;
++        Float distance = 0.75949365f;
++        MeteringRectangle[] regions;
++        long ageMs;
++        Frame(long ageMs) { this.ageMs = ageMs; }
++    }
++    interface Change { void apply(Frame frame); }
++    interface Setting { void apply(ShutterHarness494 h) throws Exception; }
++
++    private static void arrives(ShutterHarness494 h, Frame f) {
++        TotalCaptureResult result = mock(TotalCaptureResult.class);
++        when(result.get(CaptureResult.SENSOR_TIMESTAMP)).thenReturn(SystemClock.elapsedRealtimeNanos() - f.ageMs * MS);
++        when(result.get(CaptureResult.CONTROL_AF_STATE)).thenReturn(f.focus);
++        when(result.get(CaptureResult.CONTROL_AF_MODE)).thenReturn(f.mode);
++        when(result.get(CaptureResult.LENS_STATE)).thenReturn(f.lens);
++        when(result.get(CaptureResult.LENS_FOCUS_DISTANCE)).thenReturn(f.distance);
++        when(result.get(CaptureResult.CONTROL_AE_STATE)).thenReturn(f.exposure);
++        CaptureRequest request = mock(CaptureRequest.class);
++        when(request.get(CaptureRequest.CONTROL_AF_TRIGGER)).thenReturn(f.trigger);
++        when(request.get(CaptureRequest.CONTROL_AF_REGIONS)).thenReturn(f.regions);
++        ReflectionHelpers.<FocusSteady502>getField(h.controller, "focusSteady502").frame(h.session, request, result);
++    }
++
++    /** Ten frames, the oldest first, 50 ms apart; the newest was exposed 400 ms ago, as at 50 MP. */
++    private static void frames(ShutterHarness494 h, int changedFrame, Change change) {
++        for (int i = 9; i >= 0; i--) {
++            Frame f = new Frame(400 + 50L * i);
++            if (change != null && (changedFrame < 0 || changedFrame == i)) change.apply(f);
++            arrives(h, f);
++        }
++    }
++    private static ShutterHarness494 harness(RenderProfile mode) throws Exception {
++        ShutterHarness494 h = new ShutterHarness494(mode);
++        h.idle(100_000);
++        when(h.gyro.turned502(anyLong(), anyLong())).thenReturn(0.4);
++        return h;
++    }
++    private static String answer(ShutterHarness494 h) throws Exception {
++        return h.record().getJSONObject("focusSteady502").getString("answer");
++    }
++
++    @Test public void aSteadyLensNeedsNoWaitInAnyMode() throws Exception {
++        for (RenderProfile mode : MODES) try (ShutterHarness494 h = harness(mode)) {
++            frames(h, -1, null);
++            h.press();
++            assertEquals(mode.toString(), List.of("build", "photograph", "gyro"), h.order);
++            assertEquals(1, h.sent.size()); assertTrue(h.attempt.submitted); assertFalse(h.waitingForFocus());
++            JSONObject record = h.record(), seen = record.getJSONObject("focusSteady502");
++            assertEquals("steady", seen.getString("answer"));
++            assertEquals("notNeeded502", record.getString("focusWaitEnded"));
++            assertEquals("builtAtShutter", record.getString("requestUsed"));
++            assertEquals(7, seen.getInt("steadyFrames")); assertEquals(300, seen.getDouble("steadyMs"), 0.01);
++            assertEquals(400, seen.getDouble("newestFrameAgeMs"), 1); assertEquals(0.4, seen.getDouble("turnedDegrees"), 0);
++            // Late answers to the focus request, and the wait's time limit, take no second photograph.
++            h.viewfinder(4); h.idle(150); h.viewfinder(4);
++            assertEquals(1, h.sent.size());
++            verify(h.events, never()).onProcessingError(any());
++        }
++    }
++
++    /** The camera is told to hold its focus before the photograph is requested, in every mode. */
++    @Test public void focusIsStillHeldForThePhotograph() throws Exception {
++        for (RenderProfile mode : MODES) try (ShutterHarness494 h = harness(mode)) {
++            doAnswer(i -> { h.order.add("focus " + ShutterHarness494.settings(h.preview).get("android.control.afTrigger")); return 3; })
++                    .when(h.session).capture(any(), any(), any());
++            frames(h, -1, null);
++            h.press();
++            assertEquals(mode.toString(), List.of("focus " + START, "build", "photograph", "gyro"), h.order);
++            // Only Monochrom clears the viewfinder's requests, so only its photograph repeats the command.
++            assertEquals(mode.toString(), mode == RenderProfile.MONOCHROM ? START : "0",
++                    h.sentSettings.get("android.control.afTrigger"));
++            assertEquals("4", h.sentSettings.get("android.control.afMode"));
++        }
++    }
++
++    @Test public void nothingElseInThePhotographChanges() throws Exception {
++        for (RenderProfile mode : MODES) {
++            java.util.SortedMap<String, String> waited, direct;
++            try (ShutterHarness494 h = harness(mode)) { h.press(); h.viewfinder(4); waited = h.sentSettings; }
++            try (ShutterHarness494 h = harness(mode)) { frames(h, -1, null); h.press(); direct = h.sentSettings; }
++            if (mode == RenderProfile.MONOCHROM) { waited.remove("android.control.afTrigger"); direct.remove("android.control.afTrigger"); }
++            assertEquals(mode.toString(), waited, direct);
++        }
++    }
++
++    /** Whatever leaves room for doubt, the shutter waits for the camera exactly as before. */
++    private void waits(String why, Setting setting) throws Exception {
++        for (RenderProfile mode : MODES) try (ShutterHarness494 h = harness(mode)) {
++            setting.apply(h);
++            h.press();
++            assertEquals(mode.toString(), why, answer(h));
++            assertTrue(why + " " + mode, h.waitingForFocus());
++            assertEquals(why, List.of("build"), h.order);
++            h.viewfinder(4);
++            assertEquals(why + " " + mode, 1, h.sent.size());
++            assertEquals("focusHeld", h.record().getString("focusWaitEnded"));
++            assertEquals("preparedWhileFocusing", h.record().getString("requestUsed"));
++            assertEquals("0", h.sentSettings.get("android.control.afTrigger"));
++        }
++    }
++    @Test public void aLensThatMovesOrSearchesIsWaitedFor() throws Exception {
++        for (int state : new int[]{0, 1, 3, 5, 6}) for (int at : new int[]{0, 3, 6})
++            if (at == 3 || state == 1) waits("notInFocus", h -> frames(h, at, f -> f.focus = state));
++        waits("notInFocus", h -> frames(h, 6, f -> f.focus = null));
++        for (int at : new int[]{0, 6}) {
++            waits("lensMoved", h -> frames(h, at, f -> f.lens = 1));
++            waits("lensMoved", h -> frames(h, at, f -> f.lens = null));
++        }
++        waits("lensMoved", h -> frames(h, 6, f -> f.distance += 0.03f));
++        waits("lensMoved", h -> frames(h, 6, f -> f.distance = null));
++        waits("lensMoved", h -> frames(h, -1, f -> f.distance = null));
++        waits("notInFocus", h -> frames(h, 4, f -> f.trigger = CaptureRequest.CONTROL_AF_TRIGGER_CANCEL));
++    }
++    @Test public void aLockedFocusOrATinyLensMovementIsSteady() throws Exception {
++        for (Change c : new Change[]{f -> f.focus = 4, f -> f.distance += 0.01f, f -> f.trigger = 0, f -> f.exposure = null})
++            try (ShutterHarness494 h = harness(RenderProfile.M9)) {
++                frames(h, 2, c); h.press(); assertEquals("steady", answer(h));
++            }
++        // What happened before the last 0.3 s no longer matters.
++        try (ShutterHarness494 h = harness(RenderProfile.M9)) {
++            frames(h, 7, f -> f.focus = 1); h.press(); assertEquals("steady", answer(h));
++        }
++    }
++    @Test public void tooLittleOrTooOldEvidenceIsNotEnough() throws Exception {
++        waits("noFrames", h -> { });
++        waits("tooFewFrames", h -> { for (int i = 5; i >= 0; i--) arrives(h, new Frame(400 + 50L * i)); });
++        waits("tooFewFrames", h -> { arrives(h, new Frame(900)); arrives(h, new Frame(400)); });
++        waits("framesTooOld", h -> { frames(h, -1, null); h.idle(301); });
++        // A sensor with another clock than the press.
++        waits("framesTooOld", h -> { for (int i = 9; i >= 0; i--) arrives(h, new Frame(90_000 + 50L * i)); });
++        waits("framesTooOld", h -> { for (int i = 9; i >= 0; i--) arrives(h, new Frame(-90_000 + 50L * i)); });
++        waits("framesOutOfOrder", h -> { frames(h, -1, null); arrives(h, new Frame(420)); });
++        waits("noFrames", h -> { frames(h, -1, null);
++            ReflectionHelpers.setField(ReflectionHelpers.getField(h.controller, "focusSteady502"), "session", new Object()); });
++    }
++    @Test public void aNewSessionStartsWithNoEvidence() throws Exception {
++        try (ShutterHarness494 h = harness(RenderProfile.M9)) {
++            FocusSteady502 rule = ReflectionHelpers.getField(h.controller, "focusSteady502");
++            frames(h, -1, null);
++            TotalCaptureResult other = mock(TotalCaptureResult.class);
++            when(other.get(CaptureResult.SENSOR_TIMESTAMP)).thenReturn(SystemClock.elapsedRealtimeNanos());
++            rule.frame(new Object(), mock(CaptureRequest.class), other);
++            arrives(h, new Frame(400));
++            h.press();
++            assertEquals("tooFewFrames", answer(h));
++        }
++    }
++    @Test public void aFocusCommandThatTheFramesMayNotShowYetIsWaitedFor() throws Exception {
++        waits("focusCommandSince", h -> { frames(h, -1, null); command(h, 0); });
++        // Steady for 0.3 s up to 400 ms ago: a command 450 ms before that start is behind it, 951 ms ago is needed.
++        waits("focusCommandSince", h -> { frames(h, -1, null); command(h, 949); });
++        try (ShutterHarness494 h = harness(RenderProfile.M10R)) {
++            frames(h, -1, null); command(h, 951); h.press(); assertEquals("steady", answer(h));
++        }
++    }
++    private static void command(ShutterHarness494 h, long ago) {
++        ReflectionHelpers.<FocusSteady502>getField(h.controller, "focusSteady502")
++                .commanded(SystemClock.elapsedRealtimeNanos() - ago * MS);
++    }
++    @Test public void exposureThatIsNotSettledIsWaitedFor() throws Exception {
++        for (int state : new int[]{0, 1, 3, 4, 5}) {
++            waits("exposureNotSettled", h -> frames(h, 0, f -> f.exposure = state));
++        }
++    }
++    @Test public void turningThePhoneIsWaitedFor() throws Exception {
++        waits("phoneTurned", h -> { frames(h, -1, null); when(h.gyro.turned502(anyLong(), anyLong())).thenReturn(2.01); });
++        waits("noGyro", h -> { frames(h, -1, null); when(h.gyro.turned502(anyLong(), anyLong())).thenReturn(Double.NaN); });
++        try (ShutterHarness494 h = harness(RenderProfile.M9)) {
++            frames(h, -1, null);
++            long press = SystemClock.elapsedRealtimeNanos();
++            h.press();
++            verify(h.gyro).turned502(press - 400 * MS, press); // from the newest frame to the press
++        }
++    }
++    @Test public void aRuleThatFailsMeansWaiting() throws Exception {
++        for (RenderProfile mode : MODES) try (ShutterHarness494 h = harness(mode)) {
++            frames(h, -1, null);
++            when(h.gyro.turned502(anyLong(), anyLong())).thenThrow(new IllegalStateException("test"));
++            h.press();
++            assertTrue(h.waitingForFocus());
++            h.viewfinder(4);
++            assertEquals(1, h.sent.size());
++        }
++    }
++    @Test public void otherFocusModesAndTwoCamerasKeepWaiting() throws Exception {
++        waits("otherFocusMode", h -> { frames(h, -1, null); h.preview.set(CaptureRequest.CONTROL_AF_MODE, 1); });
++        waits("otherFocusMode", h -> frames(h, 3, f -> f.mode = 1));
++        waits("otherFocusMode", h -> { frames(h, -1, f -> { f.mode = 1; f.focus = 4; }); h.preview.set(CaptureRequest.CONTROL_AF_MODE, 1); });
++        try (ShutterHarness494 h = harness(RenderProfile.M9)) {
++            frames(h, -1, null);
++            StillCaptureAttempt attempt = h.controller.beginStillCapture();
++            attempt.dispatchedElapsedNs = SystemClock.elapsedRealtimeNanos();
++            for (boolean two : new boolean[]{false, true}) {
++                h.controller.isDualSession = two;
++                assertEquals(!two, ReflectionHelpers.<Boolean>callInstanceMethod(h.controller, "focusSteady502",
++                        ReflectionHelpers.ClassParameter.from(StillCaptureAttempt.class, attempt)));
++            }
++        }
++    }
++
++    private static MeteringRectangle[] at(int x, int y, int size) {
++        return new MeteringRectangle[]{new MeteringRectangle(new Rect(x, y, x + size, y + size), 1000)};
++    }
++    @Test public void aNewSubjectIsWaitedForAndASlowOneIsNot() throws Exception {
++        waits("subjectMoved", h -> { frames(h, -1, f -> f.regions = at(1000, 1000, 400));
++            h.preview.set(CaptureRequest.CONTROL_AF_REGIONS, at(1200, 1000, 400)); });
++        waits("subjectMoved", h -> { frames(h, -1, null); h.preview.set(CaptureRequest.CONTROL_AF_REGIONS, at(1200, 1000, 400)); });
++        waits("subjectMoved", h -> { frames(h, -1, f -> f.regions = at(1000, 1000, 400));
++            h.preview.set(CaptureRequest.CONTROL_AF_REGIONS, new MeteringRectangle[]{new MeteringRectangle(0, 0, 0, 0, 0)}); });
++        try (ShutterHarness494 h = harness(RenderProfile.M10R)) {
++            frames(h, -1, f -> f.regions = at(1000, 1000, 400));
++            h.preview.set(CaptureRequest.CONTROL_AF_REGIONS, at(1199, 801, 400));
++            h.press(); assertEquals("steady", answer(h));
++        }
++        MeteringRectangle[] none = {new MeteringRectangle(0, 0, 0, 0, 0)};
++        assertTrue(FocusSteady502.sameSubject(null, none)); assertTrue(FocusSteady502.sameSubject(none, null));
++        assertFalse(FocusSteady502.sameSubject(at(1000, 1000, 400), at(1000, 1200, 400)));
++        assertFalse("a much smaller area", FocusSteady502.sameSubject(at(1000, 1000, 400), at(1300, 1300, 100)));
++        MeteringRectangle[] two = {at(1, 1, 50)[0], at(500, 1, 50)[0]};
++        assertTrue(FocusSteady502.sameSubject(two, two.clone())); assertFalse(FocusSteady502.sameSubject(two, at(1, 1, 50)));
++    }
++
++    /** The commands the app sends elsewhere are noticed: taps, the release after a photograph, and tracking. */
++    @Test public void theAppsOwnFocusCommandsAreNoticed() throws Exception {
++        try (ShutterHarness494 h = harness(RenderProfile.M9)) {
++            frames(h, -1, null);
++            h.controller.unlockFocus();
++            h.press();
++            assertEquals("focusCommandSince", answer(h));
++        }
++        try (ShutterHarness494 h = harness(RenderProfile.M9)) {
++            frames(h, -1, null);
++            h.preview.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
++            h.controller.rebuildPreviewBuilderOneShot();
++            h.press();
++            assertEquals("focusCommandSince", answer(h));
++        }
++        try (ShutterHarness494 h = harness(RenderProfile.M9)) {
++            frames(h, -1, null);
++            h.controller.rebuildPreviewBuilderOneShot(); // no focus command in this one
++            h.press();
++            assertEquals("steady", answer(h));
++        }
++    }
++
++    /** The rule is fed by the viewfinder's own finished frames. */
++    @Test public void finishedViewfinderFramesReachTheRule() throws Exception {
++        try (ShutterHarness494 h = harness(RenderProfile.M9)) {
++            TotalCaptureResult result = mock(TotalCaptureResult.class);
++            when(result.get(CaptureResult.SENSOR_TIMESTAMP)).thenReturn(SystemClock.elapsedRealtimeNanos() - 400 * MS);
++            try {
++                ReflectionHelpers.<android.hardware.camera2.CameraCaptureSession.CaptureCallback>getField(h.controller, "mCaptureCallback")
++                        .onCaptureCompleted(h.session, mock(CaptureRequest.class), result);
++            } catch (RuntimeException laterWorkNeedsMoreOfThePhone) { /* after the rule has seen the frame */ }
++            h.press();
++            assertEquals("the frame has arrived, with nothing in it", "otherFocusMode", answer(h));
++        }
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/FocusTrackingAfTest.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/FocusTrackingAfTest.java
+index 4cae512cdd59f8ddb83b3b0ae1fc5ac0c419d05d..31416c51e2dedfa637ab8b96b217c3af03052f03 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/capture/FocusTrackingAfTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/FocusTrackingAfTest.java
+@@ -33,6 +33,7 @@ public class FocusTrackingAfTest {
+     private MockedStatic<PreferenceKeys> preferences;
+     private MockedStatic<com.particlesdevs.photoncamera.app.PhotonCamera> photon;
+     private TrackingGeometry geometry;
++    private final FocusSteady502 steady502 = new FocusSteady502();
+     @Before public void setup() throws Exception {
+         Application context = org.robolectric.RuntimeEnvironment.getApplication();
+         photon = mockStatic(com.particlesdevs.photoncamera.app.PhotonCamera.class);
+@@ -74,6 +75,7 @@ public class FocusTrackingAfTest {
+         controller.mTouchFocus = mock(TouchFocus.class);
+         session = mock(CameraCaptureSession.class);
+         ReflectionHelpers.setField(controller, "mCaptureSession", session);
++        ReflectionHelpers.setField(controller, "focusSteady502", steady502);
+         CameraCharacteristics characteristics = mock(CameraCharacteristics.class);
+         when(characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF)).thenReturn(1);
+         when(characteristics.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)).thenReturn(10f);
+@@ -107,7 +109,11 @@ public class FocusTrackingAfTest {
+         }).when(session).setRepeatingRequest(any(), any(), any());
+         CaptureController.TrackingFocus focus = controller.newTrackingFocus();
+         assertTrue(focus.valid());
++        long before502 = android.os.SystemClock.elapsedRealtimeNanos();
++        assertTrue(ReflectionHelpers.<Long>getField(steady502, "commandNs") < before502);
+         update(focus, .5f, .5f);
++        // FOCUSSTEADY502: letting go of an earlier tap's focus is a focus command.
++        assertTrue(ReflectionHelpers.<Long>getField(steady502, "commandNs") >= before502);
+         assertEquals(270, ((MeteringRectangle[])builder.get(CONTROL_AF_REGIONS))[0].getWidth());
+         update(focus, .7f, .6f); update(focus, .8f, .7f);
+         for (CaptureRequest.Key<?> key : original.keySet()) if (key != CONTROL_AF_REGIONS)
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/TouchFocusHandoverTest.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/TouchFocusHandoverTest.java
+index 23ef1053912ace7f6304eac785bf77df39493ec2..598bd08feb9705129a61d4727b8b27ef5eada369 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/capture/TouchFocusHandoverTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/TouchFocusHandoverTest.java
+@@ -97,6 +97,7 @@ public class TouchFocusHandoverTest {
+         doAnswer(i -> { commands.add(preview.get(CONTROL_AF_TRIGGER)); return 1; }).when(session).capture(any(),any(),any());
+         doAnswer(i -> { repeats.add(preview.get(CONTROL_AF_TRIGGER)); return 1; }).when(session).setRepeatingRequest(any(),any(),any());
+         controller = mock(CaptureController.class);
++        steady502 = new FocusSteady502();
+         doCallRealMethod().when(controller).acceptsPreviewResult(any());
+         doCallRealMethod().when(controller).acceptsSessionConfiguration(anyInt(),anyInt(),any(),any());
+         doCallRealMethod().when(controller).newTouchFocusOwner();
+@@ -114,6 +115,7 @@ public class TouchFocusHandoverTest {
+         generation = new AtomicInteger(12);
+         set("previewSessionGeneration",generation); set("openToken",new AtomicInteger(7));
+         set("focusCommandGeneration",new AtomicInteger());
++        set("focusSteady502",steady502);
+         set("configuredSessionGeneration",12); set("configuredOpenToken",7); set("isCameraResumed",true);
+         set("mCameraDevice",device); set("mCaptureSession",session); set("rawCaptureLock",new Object());
+         // Mockito skips field initializers; the real Monochrom preview path reads this map.
+@@ -129,6 +131,7 @@ public class TouchFocusHandoverTest {
+         when(circle.animate()).thenReturn(mock(ViewPropertyAnimator.class,RETURNS_SELF));
+         return new TouchFocus(controller,circle,null,mock(View.class));
+     }
++    private FocusSteady502 steady502;
+     private void set(String name,Object value) { ReflectionHelpers.setField(controller,name,value); }
+     private void tap() { tap(focus); }
+     private void tap(TouchFocus target) {
+@@ -164,7 +167,10 @@ public class TouchFocusHandoverTest {
+         assertTrue(commands.isEmpty());assertTrue(repeats.isEmpty());
+     }
+     @Test public void tapKeepsContinuousModeAndRepeatsIdleWithRegion() {
++        assertEquals(Long.MIN_VALUE,(long)ReflectionHelpers.<Long>getField(steady502,"commandNs"));
+         tap();onlyCancel();assertEquals(Collections.singletonList(CONTROL_AF_TRIGGER_IDLE),repeats);
++        // FOCUSSTEADY502: after a tap the next photograph does not count on frames from before it.
++        assertEquals(android.os.SystemClock.elapsedRealtimeNanos(),(long)ReflectionHelpers.<Long>getField(steady502,"commandNs"));
+         assertEquals(Integer.valueOf(CONTROL_AF_MODE_CONTINUOUS_PICTURE),preview.get(CONTROL_AF_MODE));
+         assertEquals(region,preview.get(CONTROL_AF_REGIONS)[0]);
+     }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/control/GyroSamples502Test.java b/app/src/test/java/com/particlesdevs/photoncamera/control/GyroSamples502Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ebcbeedad1b97c89639a04840edd7a1315d6d3ee
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/control/GyroSamples502Test.java
+@@ -0,0 +1,41 @@
++package com.particlesdevs.photoncamera.control;
++
++import android.app.Application;
++import android.hardware.Sensor;
++import android.hardware.SensorEvent;
++import android.hardware.SensorManager;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.annotation.Config;
++import org.robolectric.shadows.ShadowSensor;
++import org.robolectric.shadows.ShadowSensorManager;
++import static org.junit.Assert.*;
++import static org.robolectric.Shadows.shadowOf;
++
++/** FOCUSSTEADY502: the phone's gyro samples reach the rule, also while a photograph records its own. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class GyroSamples502Test {
++    private static final long MS = 1_000_000L;
++
++    @Test public void theGyrosOwnSamplesSayHowFarThePhoneTurned() {
++        SensorManager manager = (SensorManager) RuntimeEnvironment.getApplication().getSystemService(android.content.Context.SENSOR_SERVICE);
++        ShadowSensorManager shadow = shadowOf(manager);
++        shadow.addSensor(ShadowSensor.newInstance(Sensor.TYPE_GYROSCOPE));
++        Gyro gyro = new Gyro(manager);
++        gyro.register();
++        assertTrue(Double.isNaN(gyro.turned502(0, 0)));
++        long at = 70_000 * MS;
++        for (int i = 0; i < 200; i++) {
++            if (i == 100) { gyro.PrepareGyroBurst(new long[]{10 * MS}, new java.util.ArrayList<>()); gyro.CaptureGyroBurst(); }
++            SensorEvent event = ShadowSensorManager.createSensorEvent(3, Sensor.TYPE_GYROSCOPE);
++            event.values[1] = (float) Math.toRadians(10); // 10 degrees a second
++            event.timestamp = at += 5 * MS;
++            shadow.sendSensorEventToListeners(event);
++        }
++        assertEquals("before and during the photograph", 8, gyro.turned502(at - 800 * MS, at), 0.06);
++        assertEquals(1, gyro.turned502(at - 100 * MS, at), 0.06);
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/control/GyroTurn502Test.java b/app/src/test/java/com/particlesdevs/photoncamera/control/GyroTurn502Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3755819ac4d9f9d9b45864da39f4bf4889cf65e0
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/control/GyroTurn502Test.java
+@@ -0,0 +1,79 @@
++package com.particlesdevs.photoncamera.control;
++
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++/** FOCUSSTEADY502: how far the phone turned is known, or said not to be. */
++public class GyroTurn502Test {
++    private static final long MS = 1_000_000L;
++    private final GyroTurn502 turn = new GyroTurn502();
++    private long at = 5_000_000_000L;
++
++    /** The phone turns this many degrees about one axis, evenly. */
++    private void turns(int axis, double degrees, long ms, double perSecond) {
++        int samples = (int) Math.max(1, Math.round(ms * perSecond / 1000));
++        float each = (float) Math.toRadians(degrees / samples);
++        long from = at;
++        for (int i = 1; i <= samples; i++) {
++            at = from + ms * MS * i / samples;
++            turn.add(at, axis == 0 ? each : 0, axis == 1 ? each : 0, axis == 2 ? each : 0);
++        }
++    }
++
++    @Test public void theAngleIsRightAtEveryRateOfTheGyro() {
++        for (double rate : new double[]{50, 200, 416, 1600, 2000}) for (int axis = 0; axis < 3; axis++) {
++            turns(axis, 40, 600, rate);
++            long from = at;
++            turns(axis, 3, 650, rate);
++            // The start is the entry before it, so up to 4 ms of the faster turn before it (67 degrees a second) count too.
++            double seen = turn.since(from, at + 20 * MS);
++            assertTrue(rate + " " + axis + " " + seen, seen > 2.99 && seen < 3.28);
++        }
++    }
++
++    @Test public void turningAwayAndBackCountsAsTurned() {
++        turns(0, 0, 100, 400);
++        long from = at;
++        turns(1, 5, 200, 400); turns(1, -5, 200, 400);
++        assertEquals(5, turn.since(from, at), 0.11);
++    }
++
++    @Test public void axesAddUpAsOneAngle() {
++        turns(0, 0, 100, 400);
++        long from = at;
++        turns(0, 3, 100, 400); turns(2, 4, 100, 400);
++        assertEquals(5, turn.since(from, at), 0.05);
++    }
++
++    @Test public void theNewestSampleCountsEvenBetweenEntries() {
++        turns(0, 0, 100, 400);
++        long from = at;
++        turn.add(at += MS, (float) Math.toRadians(7), 0, 0);
++        assertEquals(7, turn.since(from, at), 0.01);
++    }
++
++    @Test public void whatIsNotCoveredIsNotKnown() {
++        assertTrue(Double.isNaN(turn.since(at, at)));
++        long start = at;
++        turns(0, 0, 100, 400);
++        assertTrue("from before the first sample", Double.isNaN(turn.since(start - MS, at)));
++        assertFalse(Double.isNaN(turn.since(at - 50 * MS, at + 60 * MS)));
++        assertTrue("samples stopped before the press", Double.isNaN(turn.since(at - 50 * MS, at + 61 * MS)));
++        long before = at;
++        at += 61 * MS;
++        turns(0, 0, 100, 400);
++        assertTrue("a break in the samples", Double.isNaN(turn.since(before - 10 * MS, at)));
++        assertFalse(Double.isNaN(turn.since(at - 50 * MS, at)));
++        turns(0, 0, 3000, 2000);
++        assertTrue("longer ago than is kept", Double.isNaN(turn.since(before, at)));
++        assertEquals(0, turn.since(at - 1500 * MS, at), 0);
++    }
++
++    @Test public void aClockThatStepsBackStartsAgain() {
++        turns(0, 0, 100, 400);
++        long before = at;
++        at -= 1000 * MS;
++        turns(0, 0, 40, 400);
++        assertTrue(Double.isNaN(turn.since(before, before)));
++    }
++}
