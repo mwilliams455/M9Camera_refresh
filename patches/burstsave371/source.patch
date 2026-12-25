@@ -1,0 +1,472 @@
+diff --git a/app/build.gradle b/app/build.gradle
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,13 +43,13 @@
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27370
++        versionCode 27371
+         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+         ndk {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '3.70-camregistry'
++        versionName '3.71-burstsave'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -106,7 +106,7 @@
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_3.70_CAMREGISTRY-${variant.name}.apk"
++            outputFileName = "M9Cam_3.71_BURSTSAVE-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PhotonBoundary2Q.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PhotonBoundary2Q.java
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PhotonBoundary2Q.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PhotonBoundary2Q.java
+@@ -2,6 +2,7 @@
+ 
+ import android.hardware.camera2.CaptureResult;
+ import android.media.Image;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
+ import com.particlesdevs.photoncamera.processing.ImageFrame;
+ import org.json.JSONObject;
+ import java.nio.ByteBuffer;
+@@ -15,6 +16,8 @@
+     private M9PhotonBoundary2Q() {}
+ 
+     public static final class Trace {
++        // Freeze the audit choice at acquisition for all handoffs of this frame.
++        final boolean hashRawBuffers;
+         final JSONObject acquisition = new JSONObject();
+         final Map<String, JSONObject> stages = new LinkedHashMap<>();
+         final Map<String, String> hashes = new LinkedHashMap<>();
+@@ -27,6 +30,14 @@
+         boolean raw16Copy;
+         boolean failed;
+         long elapsedNs;
++
++        public Trace() {
++            this(M9RenderDiagnostics.rawBoundaryHashesEnabled(PhotonCamera.getSettingsManagerStatic()));
++        }
++
++        Trace(boolean hashRawBuffers) {
++            this.hashRawBuffers = hashRawBuffers;
++        }
+ 
+         synchronized void error(Throwable error) {
+             failed = true;
+@@ -113,10 +124,14 @@
+             put(item, "thread", Thread.currentThread().getName());
+             put(item, "captureResultPresent", result != null);
+             try {
+-                String hash = hashWindow(buffer, offset, length);
+-                trace.hashes.put(stage, hash);
+-                put(item, "sha256", hash);
+-                put(item, "hashComplete", true);
++                if (trace.hashRawBuffers) {
++                    String hash = hashWindow(buffer, offset, length);
++                    trace.hashes.put(stage, hash);
++                    put(item, "sha256", hash);
++                } else {
++                    put(item, "sha256", null);
++                }
++                put(item, "hashComplete", trace.hashRawBuffers);
+                 if (result != null) {
+                     Long sensorTimestamp = result.get(CaptureResult.SENSOR_TIMESTAMP);
+                     put(item, "sensorTimestampNs", sensorTimestamp);
+@@ -206,9 +221,11 @@
+                 put(out,"thresholdPolicy", "phone_variance_not_Leica_ISO_LUT");
+                 put(out,"noiseReductionAppliedTag", "omitted_default_unknown_0_over_0");
+                 put(out,"writerUsesSeparateBuffer", stage.buffer != frame.buffer);
+-                String hash=hashWindow(stage.buffer,0,Math.multiplyExact(Math.multiplyExact(frame.width,frame.height),2));
++                String hash = trace.hashRawBuffers ? hashWindow(stage.buffer, 0,
++                        Math.multiplyExact(Math.multiplyExact(frame.width, frame.height), 2)) : null;
+                 put(out,afterWriter ? "writerReturnSha256" : "writerInputSha256",hash);
+-                if (afterWriter) put(out,"writerBufferUnchanged",hash.equals(out.optString("writerInputSha256")));
++                if (afterWriter) put(out,"writerBufferUnchanged",
++                        hash == null ? null : hash.equals(out.optString("writerInputSha256")));
+             } catch (Exception error) { put(trace.dngNoiseStage,"diagnosticError",error.toString()); }
+             finally { trace.elapsedNs+=System.nanoTime()-started; }
+         }
+@@ -304,17 +321,22 @@
+                 identitiesMatch &= item != null && item.optBoolean("imageTimestampMatchesFrame", false)
+                         && item.optBoolean("imageTimestampMatchesResult", false);
+             }
++            put(out, "rawBufferHashesEnabled", trace.hashRawBuffers);
+             put(out, "allRequiredHashesPresent", complete);
+             put(out, "allRawBytesEqual", complete && trace.raw16Copy ? same : null);
+             put(out, "allResultTimestampsPresent", identitiesComplete);
+             put(out, "allImageResultTimestampsEqual", identitiesComplete ? identitiesMatch : null);
+             put(out, "diagnosticElapsedMs", trace.elapsedNs / 1_000_000.0);
+             put(out, "savedDngDecodedPixelsCompared", false);
+-            put(out, "status", !complete || !identitiesComplete || !dngSaved ? "incomplete"
+-                    : !trace.raw16Copy ? "unsupported_copy_layout"
+-                    : !same ? "raw_bytes_changed"
+-                    : !identitiesMatch ? "frame_result_timestamp_mismatch"
+-                    : "buffer_handoffs_match_saved_DNG_decode_pending");
++            String status;
++            if (trace.failed || !identitiesComplete || !dngSaved || (trace.hashRawBuffers && !complete))
++                status = "incomplete";
++            else if (trace.hashRawBuffers && !trace.raw16Copy) status = "unsupported_copy_layout";
++            else if (trace.hashRawBuffers && !same) status = "raw_bytes_changed";
++            else if (!identitiesMatch) status = "frame_result_timestamp_mismatch";
++            else status = trace.hashRawBuffers ? "buffer_handoffs_match_saved_DNG_decode_pending"
++                    : "timestamps_match_raw_hashes_not_requested";
++            put(out, "status", status);
+             put(out, "scope", "original_source_handoffs_only; actual_writer_buffer_in_dngNoiseStage; saved_DNG_decode_is_separate");
+             return out;
+         }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
+@@ -761,8 +761,8 @@
+             // after it completes do capture metadata and PRIMARY timing persistence get queued.
+             boolean captureMetadataPersistScheduled =
+                     M9DeferredMetadataStore.persistAsyncForDng(job.dngPath);
+-            final long dngWorkerElapsedMs =
+-                    (System.nanoTime() - dngWorkerStartedNs) / 1_000_000L;
++            final long dngWorkerEndNs = System.nanoTime();
++            final long dngWorkerElapsedMs = (dngWorkerEndNs - dngWorkerStartedNs) / 1_000_000L;
+             long renderWorkerElapsedMs;
+             if (dngAsyncAccepted) {
+                 renderWorkerElapsedMs = job.renderWorkerReleaseElapsedMs >= 0L
+@@ -793,6 +793,13 @@
+                         .put("unfilteredDngRequested", job.output.unfilteredDng)
+                         .put("selectionBoundary", "RAW_enqueue"));
+                 if (dngProfileReport != null) rendererDiagnostics.put("dngProfile1A", dngProfileReport);
++                // One monotonic clock across frames, including the synchronous fallback.
++                rendererDiagnostics.put("burstTiming371", new JSONObject()
++                        .put("clock", "System.nanoTime")
++                        .put("renderWorkerStartNs", job.renderWorkerStartedNs)
++                        .put("dngQueuedNs", job.dngQueuedAtNs)
++                        .put("dngWorkerStartNs", dngWorkerStartedNs)
++                        .put("dngWorkerEndNs", dngWorkerEndNs));
+                 if (dngCropReport368 != null) rendererDiagnostics.put("dngCrop368", dngCropReport368);
+                 rendererDiagnostics.put("photonBoundary2Q", M9PhotonBoundary2Q.finish(job.ownedFrame, dngSaved));
+                 rendererDiagnostics.put("photonUpstream2R", new JSONObject()
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9RenderDiagnostics.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9RenderDiagnostics.java
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9RenderDiagnostics.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9RenderDiagnostics.java
+@@ -1,6 +1,8 @@
+ package com.particlesdevs.photoncamera.m9.render;
+ 
+ import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.m9.M9OutputSettings;
++import com.particlesdevs.photoncamera.m9.capture.M9CaptureRequestAudit1A;
+ import com.particlesdevs.photoncamera.settings.SettingsManager;
+ 
+ /** Optional expensive research work; never selects photographic processing. */
+@@ -15,10 +17,20 @@
+     }
+ 
+     static boolean fullFrameSatAuditEnabled(SettingsManager settings) {
++        return enabled(settings, SAT_AUDIT_KEY);
++    }
++
++    static boolean rawBoundaryHashesEnabled(SettingsManager settings) {
++        return fullFrameSatAuditEnabled(settings)
++                || enabled(settings, M9OutputSettings.UNFILTERED_DNG_KEY)
++                || enabled(settings, M9CaptureRequestAudit1A.OMIT_KEY);
++    }
++
++    private static boolean enabled(SettingsManager settings, String key) {
+         if (settings == null) return false;
+         try {
+-            return settings.getBoolean(SettingsManager.SCOPE_GLOBAL, SAT_AUDIT_KEY, false);
+-        } catch (NumberFormatException malformedPreference) {
++            return settings.getBoolean(SettingsManager.SCOPE_GLOBAL, key, false);
++        } catch (NumberFormatException | ClassCastException malformedPreference) {
+             // A damaged optional diagnostic preference must not prevent a photograph.
+             return false;
+         }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfile.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfile.java
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfile.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/M9DngProfile.java
+@@ -57,10 +57,11 @@
+             throw new IllegalArgumentException("Unexpected M9 firmware curve");
+         matrix=multiply(commonSceneToM9,PCS); gain=renderGain; curve=firmwareCurve.clone();
+         double[] x=new double[N], wanted=new double[N];
+-        double[] rgb=new double[3];
+         for (int i=0;i<N;i++) {
+-            x[i]=decode((double)i/(N-1)); reference(x[i],x[i],x[i],rgb);
+-            wanted[i]=(decode(rgb[0])+decode(rgb[1])+decode(rgb[2]))/3;
++            x[i]=decode((double)i/(N-1));
++            int rgb = referenceRgb8(x[i], x[i], x[i]);
++            wanted[i] = (decode((rgb >>> 16) / 255.0) + decode(((rgb >>> 8) & 255) / 255.0)
++                    + decode((rgb & 255) / 255.0)) / 3;
+         }
+         wanted[0]=0; wanted[N-1]=1;
+         double[] y=fitTone(x,wanted);
+@@ -79,9 +80,8 @@
+             if (value<previous-1e-7) throw new IllegalStateException("Nonmonotone DNG tone curve");
+             inverseY[i]=Math.max(previous,value); previous=inverseY[i];
+         }
++        LookColours colours = new LookColours(new ToneInverse(inverseX, inverseY));
+         ByteBuffer data=le(H*S*V*12);
+-        double[] encoded=new double[256];
+-        for (int i=0;i<256;i++) encoded[i]=decode(i/255.0);
+         for (int v=0;v<V;v++) {
+             double vv=(double)Math.max(1,v)/(V-1), value=decode(vv);
+             for (int h=0;h<H;h++) {
+@@ -90,25 +90,12 @@
+                 for (int s=0;s<S;s++) {
+                     if (s==0) { data.putFloat(0).putFloat(1).putFloat(1); continue; }
+                     double sat=(double)s/(S-1);
+-                    reference(value*(1-sat+sat*wr),value*(1-sat+sat*wg),value*(1-sat+sat*wb),rgb);
+-                    double r=encoded[(int)Math.rint(rgb[0]*255)],g=encoded[(int)Math.rint(rgb[1]*255)],b=encoded[(int)Math.rint(rgb[2]*255)];
+-                    double pr=clip(SRGB_PP[0]*r+SRGB_PP[1]*g+SRGB_PP[2]*b);
+-                    double pg=clip(SRGB_PP[3]*r+SRGB_PP[4]*g+SRGB_PP[5]*b);
+-                    double pb=clip(SRGB_PP[6]*r+SRGB_PP[7]*g+SRGB_PP[8]*b);
+-                    double lo=Math.min(pr,Math.min(pg,pb)),hi=Math.max(pr,Math.max(pg,pb));
+-                    double a=inverse(lo,inverseY,inverseX),z=inverse(hi,inverseY,inverseX);
+-                    double scale=hi-lo>1e-14?(z-a)/(hi-lo):0;
+-                    pr=a+(pr-lo)*scale;pg=a+(pg-lo)*scale;pb=a+(pb-lo)*scale;
+-                    lo=Math.min(pr,Math.min(pg,pb));hi=Math.max(pr,Math.max(pg,pb));
+-                    double delta=hi-lo,hs=hi>1e-14?delta/hi:0,hh=0;
+-                    if (delta>1e-14) {
+-                        if (pr==hi) hh=(pg-pb)/delta;
+-                        else if (pg==hi) hh=2+(pb-pr)/delta;
+-                        else hh=4+(pr-pg)/delta;
+-                        hh=mod6(hh);
+-                    }
+-                    double shift=hs<1e-9?0:mod6(hh-hue+3)-3;
+-                    float dh=(float)(shift*60),ds=(float)(hs/sat),dv=(float)(encode(hi)/vv);
++                    int rgb = referenceRgb8(value*(1-sat+sat*wr),value*(1-sat+sat*wg),value*(1-sat+sat*wb));
++                    int slot = colours.resolve(rgb);
++                    double saturation = colours.saturation[slot];
++                    double shift = saturation < 1e-9 ? 0 : mod6(colours.hue[slot] - hue + 3) - 3;
++                    float dh = (float) (shift * 60), ds = (float) (saturation / sat);
++                    float dv = (float) (colours.value[slot] / vv);
+                     if (!Float.isFinite(dh)||!Float.isFinite(ds)||!Float.isFinite(dv))
+                         throw new IllegalStateException("Nonfinite look table");
+                     data.putFloat(dh).putFloat(ds).putFloat(dv);
+@@ -118,15 +105,17 @@
+         look=data.array(); elapsedMs=(System.nanoTime()-start)/1_000_000L;
+     }
+ 
+-    private void reference(double r,double g,double b,double[] out) {
++    private int referenceRgb8(double r,double g,double b) {
+         int qr=quant(matrix[0]*r+matrix[1]*g+matrix[2]*b);
+         int qg=quant(matrix[3]*r+matrix[4]*g+matrix[5]*b);
+         int qb=quant(matrix[6]*r+matrix[7]*g+matrix[8]*b);
+         long[] m=qr>=qg?even:odd;
++        int rgb = 0;
+         for (int c=0;c<3;c++) {
+             int index=Math.max(0,Math.min(2047,(int)((m[c*3]*qr+m[c*3+1]*qg+m[c*3+2]*qb)>>16)));
+-            out[c]=(curve[index]&255)/255.0;
+-        }
++            rgb = (rgb << 8) | (curve[index] & 255);
++        }
++        return rgb;
+     }
+     private int quant(double x) { return (int)Math.max(0,Math.min(16383,Math.rint(x*gain*16383))); }
+     static double clip(double x) { return Math.max(0,Math.min(1,x)); }
+@@ -149,12 +138,81 @@
+         for(int r=0;r<3;r++) for(int c=0;c<3;c++) for(int k=0;k<3;k++) out[r*3+c]+=a[r*3+k]*b[k*3+c];
+         return out;
+     }
+-    private static double inverse(double value,double[] y,double[] x) {
+-        int l=0,r=y.length-1;
+-        while(l<r) { int mid=(l+r)>>>1;if(y[mid]<value) l=mid+1;else r=mid; }
+-        if(l==0) return x[0];
+-        double dy=y[l]-y[l-1];
+-        return dy>0?x[l-1]+(x[l]-x[l-1])*(value-y[l-1])/dy:x[l];
++    /** Multiple grid entries map to the same 8-bit firmware output. Its conversion depends
++     * on this capture's tone curve. The grid-relative hue, saturation and value are applied
++     * by the caller for every entry. Collisions replace the slot and never approximate a colour. */
++    private static final class LookColours {
++        private static final int BITS = 11;
++        private static final int SIZE = 1 << BITS;
++        private final int[] keys = new int[SIZE];
++        private final double[] hue = new double[SIZE], saturation = new double[SIZE], value = new double[SIZE];
++        private final double[] linear = new double[256];
++        private final ToneInverse inverse;
++
++        LookColours(ToneInverse inverse) {
++            this.inverse = inverse;
++            for (int i = 0; i < linear.length; i++) linear[i] = decode(i / 255.0);
++        }
++
++        int resolve(int rgb) {
++            int slot = (rgb * 0x9e3779b9) >>> (32 - BITS);
++            if (keys[slot] == rgb + 1) return slot;
++            double r = linear[rgb >>> 16], g = linear[(rgb >>> 8) & 255], b = linear[rgb & 255];
++            double pr = clip(SRGB_PP[0]*r + SRGB_PP[1]*g + SRGB_PP[2]*b);
++            double pg = clip(SRGB_PP[3]*r + SRGB_PP[4]*g + SRGB_PP[5]*b);
++            double pb = clip(SRGB_PP[6]*r + SRGB_PP[7]*g + SRGB_PP[8]*b);
++            double lo = Math.min(pr, Math.min(pg, pb)), hi = Math.max(pr, Math.max(pg, pb));
++            double a = inverse.at(lo), z = inverse.at(hi);
++            double scale = hi - lo > 1e-14 ? (z - a) / (hi - lo) : 0;
++            pr = a + (pr - lo)*scale;
++            pg = a + (pg - lo)*scale;
++            pb = a + (pb - lo)*scale;
++            lo = Math.min(pr, Math.min(pg, pb));
++            hi = Math.max(pr, Math.max(pg, pb));
++            double delta = hi - lo, hh = 0;
++            if (delta > 1e-14) {
++                if (pr == hi) hh = (pg - pb) / delta;
++                else if (pg == hi) hh = 2 + (pb - pr) / delta;
++                else hh = 4 + (pr - pg) / delta;
++                hh = mod6(hh);
++            }
++            hue[slot] = hh;
++            saturation[slot] = hi > 1e-14 ? delta / hi : 0;
++            value[slot] = encode(hi);
++            keys[slot] = rgb + 1;
++            return slot;
++        }
++    }
++
++    /** Bound the original lower-bound search by exact, evenly spaced output values. */
++    private static final class ToneInverse {
++        private static final int BINS = 16384;
++        private final int[] first = new int[BINS + 1];
++        private final double[] x, y;
++
++        ToneInverse(double[] x, double[] y) {
++            this.x = x;
++            this.y = y;
++            int index = 0;
++            for (int bin = 0; bin <= BINS; bin++) {
++                double threshold = (double) bin / BINS;
++                while (index < y.length - 1 && y[index] < threshold) index++;
++                first[bin] = index;
++            }
++        }
++
++        double at(double value) {
++            int bin = Math.min((int) (value * BINS), BINS - 1);
++            int lo = first[bin], hi = first[bin + 1];
++            while (lo < hi) {
++                int mid = (lo + hi) >>> 1;
++                if (y[mid] < value) lo = mid + 1;
++                else hi = mid;
++            }
++            if (lo == 0) return x[0];
++            double dy = y[lo] - y[lo - 1];
++            return dy > 0 ? x[lo - 1] + (x[lo] - x[lo - 1]) * (value - y[lo - 1]) / dy : x[lo];
++        }
+     }
+ 
+     /** Weighted projection onto nonnegative Bernstein derivative controls.
+diff --git a/app/src/main/res/values/m9_diagnostics.xml b/app/src/main/res/values/m9_diagnostics.xml
+--- a/app/src/main/res/values/m9_diagnostics.xml
++++ b/app/src/main/res/values/m9_diagnostics.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+     <string name="m9_full_frame_sat_audit_title">Extended M9 colour diagnostics</string>
+-    <string name="m9_full_frame_sat_audit_summary">Collect detailed colour, shading and clipping measurements for troubleshooting. Adds processing time per photo; image quality is unchanged. Leave off for normal shooting.</string>
++    <string name="m9_full_frame_sat_audit_summary">Record detailed colour, shading and clipping measurements and verify RAW buffer checksums. Adds processing time per photo.</string>
+     <string name="m9_capture_test_title">RAW capture comparison B</string>
+     <string name="m9_capture_test_summary">Off: existing capture (A). On: omit automatic remosaic requests (B). For the fringe comparison; leave off for normal shooting. Each photo records its setting.</string>
+ </resources>
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9BurstBoundaryTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9BurstBoundaryTest.java
+new file mode 100644
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9BurstBoundaryTest.java
+@@ -0,0 +1,98 @@
++package com.particlesdevs.photoncamera.m9.render;
++
++import android.app.Application;
++import android.hardware.camera2.CaptureResult;
++
++import com.particlesdevs.photoncamera.m9.M9OutputSettings;
++import com.particlesdevs.photoncamera.m9.capture.M9CaptureRequestAudit1A;
++import com.particlesdevs.photoncamera.processing.ImageFrame;
++import com.particlesdevs.photoncamera.processing.M9DngNoiseStage;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++
++import java.nio.ByteBuffer;
++import org.json.JSONObject;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 28, manifest = Config.NONE, application = Application.class)
++public class M9BurstBoundaryTest {
++    private static final String[] HANDOFFS = {"cameraPlaneBeforeCopy", "photonOwnedAfterCopy",
++            "rendererEntry", "dngSourceBeforeExport", "dngSourceAfterExport"};
++
++    private static JSONObject record(boolean hashes, boolean changeSource, boolean changeWriter,
++                                     long sensorTimestamp) {
++        ImageFrame frame = mock(ImageFrame.class);
++        frame.width = 8;
++        frame.height = 6;
++        frame.buffer = ByteBuffer.allocateDirect(96);
++        frame.timestamp = 1234L;
++        M9PhotonBoundary2Q.Trace trace = new M9PhotonBoundary2Q.Trace(hashes);
++        frame.m9PhotonBoundary2Q = trace;
++        trace.imageTimestamp = frame.timestamp;
++        trace.raw16Copy = true;
++        CaptureResult result = mock(CaptureResult.class);
++        when(result.get(CaptureResult.SENSOR_TIMESTAMP)).thenReturn(sensorTimestamp);
++        for (int i = 0; i < HANDOFFS.length; i++) {
++            if (i == 4 && changeSource) frame.buffer.put(0, (byte) 1);
++            M9PhotonBoundary2Q.frame(frame, HANDOFFS[i], i < 2 ? null : result, "0");
++        }
++        ByteBuffer writer = ByteBuffer.allocateDirect(96);
++        M9DngNoiseStage.Result stage = M9DngNoiseStage.bypass(writer, "test");
++        M9PhotonBoundary2Q.dngNoiseStage(frame, stage, 640, 1023, false);
++        if (changeWriter) writer.put(0, (byte) 1);
++        M9PhotonBoundary2Q.dngNoiseStage(frame, stage, 640, 1023, true);
++        return M9PhotonBoundary2Q.finish(frame, true);
++    }
++
++    @Test public void timingOnlyKeepsTimestampsAndLeavesAllSevenHashesUnmeasured() throws Exception {
++        JSONObject report = record(false, false, false, 1234L);
++        assertFalse(report.getBoolean("rawBufferHashesEnabled"));
++        assertFalse(report.getBoolean("allRequiredHashesPresent"));
++        assertTrue(report.isNull("allRawBytesEqual"));
++        assertTrue(report.getBoolean("allImageResultTimestampsEqual"));
++        assertEquals("timestamps_match_raw_hashes_not_requested", report.getString("status"));
++        for (String stage : HANDOFFS) {
++            JSONObject item = report.getJSONObject("stages").getJSONObject(stage);
++            assertFalse(item.getBoolean("hashComplete"));
++            assertTrue(item.isNull("sha256"));
++        }
++        JSONObject writer = report.getJSONObject("dngNoiseStage");
++        assertTrue(writer.isNull("writerInputSha256"));
++        assertTrue(writer.isNull("writerReturnSha256"));
++        assertTrue(writer.isNull("writerBufferUnchanged"));
++        assertTrue(writer.has("elapsedMs"));
++    }
++
++    @Test public void timestampMismatchStillReportsWhenHashingIsOff() throws Exception {
++        JSONObject report = record(false, false, false, 1235L);
++        assertFalse(report.getBoolean("allImageResultTimestampsEqual"));
++        assertEquals("frame_result_timestamp_mismatch", report.getString("status"));
++    }
++
++    @Test public void fullAuditDetectsSeparateSourceAndWriterMutations() throws Exception {
++        JSONObject exact = record(true, false, false, 1234L);
++        assertTrue(exact.getBoolean("allRequiredHashesPresent"));
++        assertTrue(exact.getBoolean("allRawBytesEqual"));
++        assertTrue(exact.getJSONObject("dngNoiseStage").getBoolean("writerBufferUnchanged"));
++        JSONObject changed = record(true, true, true, 1234L);
++        assertEquals("raw_bytes_changed", changed.getString("status"));
++        assertFalse(changed.getJSONObject("dngNoiseStage").getBoolean("writerBufferUnchanged"));
++    }
++
++    @Test public void extendedAndComparisonPreferencesEachEnableTheAudit() {
++        assertFalse(M9RenderDiagnostics.rawBoundaryHashesEnabled(null));
++        for (String key : new String[]{M9RenderDiagnostics.SAT_AUDIT_KEY,
++                M9OutputSettings.UNFILTERED_DNG_KEY, M9CaptureRequestAudit1A.OMIT_KEY}) {
++            SettingsManager prefs = mock(SettingsManager.class);
++            assertFalse(M9RenderDiagnostics.rawBoundaryHashesEnabled(prefs));
++            when(prefs.getBoolean(SettingsManager.SCOPE_GLOBAL, key, false)).thenReturn(true);
++            assertTrue(M9RenderDiagnostics.rawBoundaryHashesEnabled(prefs));
++        }
++    }
++}
