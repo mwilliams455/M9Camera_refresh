@@ -60,6 +60,10 @@ The test also checks the harness itself:
   every patch is within 1 code value of the chart delivered as requested, and without it the
   chart is clearly darker. These renders are not pinned.
 
+From 5.11 the chart is also rendered in Monochrom through each colour filter, and the clipped sun through red
+(`patches/monofilter511/README.md`). Besides the pins, every filter must darken the blue patch, reds must go lighter from yellow to
+red, greys must stay within 1 code value of the unfiltered chart, and the sun must stay white.
+
 ### Where the M9 colour and Monochrom pins come from
 
 - **Monochrom:** 4.33. It makes the grey from weights fitted on two real M Monochrom
@@ -67,7 +71,7 @@ The test also checks the harness itself:
   `patches/monogrey433/README.md`). The golden scenes are lit at about daylight, so all 7
   Monochrom cases change on purpose; neutral greys and output sizes are unchanged. Lamp-lit
   scenes (3500 K and below) would render as before. Up to 4.32 these pins came from 3.68, and
-  the 50 MP case from 3.82.
+  the 50 MP case from 3.82. The four `monochrom/filter-*` cases come from 5.11.
 - **M9 colour:** 4.74. It makes the 4.72 yellow fix every M9 colour photo's colour
   (M9SETTINGSFIXED474, `patches/settingsfixed474/README.md`). The golden scenes are lit at about
   daylight, where the fix is the yellow lift, so 20 of the 23 M9 colour cases change on purpose

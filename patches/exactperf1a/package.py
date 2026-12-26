@@ -302,10 +302,14 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                        '20aef985323eea03015506fef1f48ace444b2b2a60f34626340f05490fbbc43a'
                        if version_number(version) >= 415 else '40f0123d6cf5a00df07ef4c06154cdd0429d639d43b09286148c298c0dd79231')
         assert expected[preview_shader] == shader_hash
+    # 5.11 adds the colour filter (uMonoFilterShift511) to the Monochrom viewfinder's stand-in grey.
+    mono_shader = 'assets/shaders/preview/monochrom_fs.glsl'
+    if version_number(version) >= 511:
+        assert expected[mono_shader] == 'fbd49ee637087f018a72124db28205077f736679dc99a01a84636c5d8dc0fd73'
     for name, digest in manifest.items():
         if name in rebuilt:
             assert expected.get(name) not in (None, digest), f'Rebuilt library unchanged: {name}'
-        elif not (integrated and name == preview_shader):
+        elif not (integrated and name == preview_shader or version_number(version) >= 511 and name == mono_shader):
             assert expected.get(name) == digest, f'Accepted APK payload changed: {name}'
     dex = b''.join(new.read(n) for n in new_names if n.endswith('.dex'))
     if integrated:
@@ -696,6 +700,11 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'm10r/M10RWhiteBalance510;', b'M10R_WHITE510_FIRMWARE_PRESETS', b'pref_m10r_white_balance',
                        b'leicaWhite510', b'LEICA_WHITE_510', b'FLUORESCENT_COOL', b'UNAVAILABLE_USED_AUTO'):
             assert marker in dex, marker
+    if version_number(version) >= 511:
+        # MONOFILTER511: colour filters in Monochrom mode, in place of the white balance dial.
+        for marker in (b'monochrom/render/MonoFilter511;', b'MONOFILTER511', b'pref_mono_colour_filter', b'colourFilter511',
+                       b'glassPassesFromNm'):
+            assert marker in dex, marker
     if version_number(version) >= 506:
         # M10RSKINLOOK506: skin, reds and greens as a real M10-R's sensor records them, with a switch.
         for marker in (b'm10r/M10RSkinLook506;', b'm10r/M10RSkinTable506;', b'M10RSKINLOOK506', b'pref_m10r_skin_look506',
@@ -746,7 +755,8 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                    '4.99-m10r-raw-save', '5.00-m9-less-waiting', '5.01-dark-scene-exposure',
                    '5.02-focus-and-noise', '5.03-meter-and-shutter',
                    '5.04-green-cast', '5.05-green-in-the-dark', '5.06-m10r-skin',
-                   '5.07-green-in-noise', '5.08-dark-viewfinder', '5.09-m9-side-by-side', '5.10-m10r-white-presets'):
+                   '5.07-green-in-noise', '5.08-dark-viewfinder', '5.09-m9-side-by-side', '5.10-m10r-white-presets',
+                   '5.11-mono-colour-filters'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',

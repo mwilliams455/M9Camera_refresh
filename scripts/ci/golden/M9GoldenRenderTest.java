@@ -111,6 +111,9 @@ public class M9GoldenRenderTest {
             this.rotation = rotation; this.zoom = zoom; this.plan = plan;
             this.width = width; this.height = height;
         }
+        /** MONOFILTER511: the colour filter a Monochrom photo is taken with, frozen with the photo's settings. */
+        String filter;
+        Case filter(String name) { filter = name; return this; }
     }
 
     static final String COLOUR = "com.particlesdevs.photoncamera.m9.render.M9R35Renderer";
@@ -132,6 +135,11 @@ public class M9GoldenRenderTest {
         // LARGERAW382: the 50 MP readout through the same production cores.
         out.add(new Case("m9/patches-50mp", COLOUR, "patches", 0, 1.0, false, W50, H50));
         out.add(new Case("monochrom/patches-50mp", MONO, "patches", 0, 1.0, false, W50, H50));
+        if (colourFilters511()) {
+            for (String filter : FILTERS_511)
+                out.add(new Case("monochrom/filter-" + filter.toLowerCase(java.util.Locale.ROOT), MONO, "patches", 0, 1.0).filter(filter));
+            out.add(new Case("monochrom/filter-red-sun", MONO, "highcontrast", 0, 1.0).filter("RED"));
+        }
         return out;
     }
 
@@ -183,6 +191,7 @@ public class M9GoldenRenderTest {
         Map<String, String> actual = new TreeMap<>();
         Map<String, String> sizes = new TreeMap<>();
         Map<String, double[][]> patchMeans = new TreeMap<>();
+        Map<String, Integer> sun = new TreeMap<>();
         for (Case c : cases()) {
             ByteBuffer raw = scene(c.scene, -1, c.width, c.height);
             long started = System.nanoTime();
@@ -193,11 +202,15 @@ public class M9GoldenRenderTest {
             assertPlausible(c.name, bitmap);
             sizes.put(c.name, bitmap.getWidth() + "x" + bitmap.getHeight());
             if (c.scene.equals("patches") && c.rotation == 0 && c.zoom == 1.0) patchMeans.put(c.name, patchMeans(bitmap));
+            if (c.scene.equals("highcontrast") && c.renderer.equals(MONO))
+                sun.put(c.name, bitmap.getPixel((int) (0.72 * bitmap.getWidth()), (int) (0.18 * bitmap.getHeight())) & 255);
             if (c.renderer.equals(MONO)) greyJpeg498(c, bitmap);
             bitmap.recycle();
             System.out.println(REVISION + " " + c.name + " " + sizes.get(c.name) + " " + actual.get(c.name)
                     + " (" + c.width + "x" + c.height + " RAW, " + renderMs + " ms)");
         }
+
+        if (colourFilters511()) colourFilters511(patchMeans, sun);
 
         // The 50 MP readout renders the chart with the same colour and tone as 12.5 MP.
         for (String camera : new String[] {"m9", "monochrom"}) {
@@ -412,8 +425,18 @@ public class M9GoldenRenderTest {
             }
         } else {
             Method m = method(renderer, "renderNativeSourceProduction1P", 12);
-            core = m.invoke(null, raw, c.width, c.height, black, WHITE, NEUTRAL.clone(), c.rotation, 0.0,
-                    chars, result, RGGB, c.zoom);
+            try (AutoCloseable settings = c.filter == null ? () -> { } : new com.particlesdevs.photoncamera.renderprofile
+                    .ProfileCapture.Snapshot(com.particlesdevs.photoncamera.renderprofile.RenderProfile.MONOCHROM,
+                    java.util.Collections.singletonMap("pref_mono_colour_filter", c.filter)).open()) {
+                core = m.invoke(null, raw, c.width, c.height, black, WHITE, NEUTRAL.clone(), c.rotation, 0.0,
+                        chars, result, RGGB, c.zoom);
+            }
+            if (c.filter != null) {
+                Field notes = core.getClass().getDeclaredField("diagnostics");
+                notes.setAccessible(true);
+                assertTrue(c.name + ": the photo's record does not name its filter",
+                        notes.get(core).toString().contains("\"filter\":\"" + c.filter + "\""));
+            }
             // MONORUNS491: the separate steps can render the photo too, so a one-pass render that
             // always declines would go unnoticed.
             if (onePass491()) {
@@ -426,6 +449,38 @@ public class M9GoldenRenderTest {
         Field f = core.getClass().getDeclaredField("bitmap");
         f.setAccessible(true);
         return (Bitmap) f.get(core);
+    }
+
+    static final String[] FILTERS_511 = {"YELLOW", "ORANGE", "RED"};
+
+    /** 5.11 and later: colour filters for Monochrom photos (patches/monofilter511). */
+    private static boolean colourFilters511() {
+        try {
+            Class.forName("com.particlesdevs.photoncamera.monochrom.render.MonoFilter511");
+            return true;
+        } catch (ClassNotFoundException before511) {
+            return false;
+        }
+    }
+
+    /** Every filter darkens blue, and red patches go lighter from yellow to red. Greys keep their value and a clipped sun stays white. */
+    private static void colourFilters511(Map<String, double[][]> means, Map<String, Integer> sun) {
+        double[][] before = means.get("monochrom/patches"), plain = before;
+        for (String filter : FILTERS_511) {
+            double[][] now = means.get("monochrom/filter-" + filter.toLowerCase(java.util.Locale.ROOT));
+            double grey = 0;
+            for (int p = 19; p < 24; p++) grey = Math.max(grey, Math.abs(now[p][0] - plain[p][0]));
+            System.out.println(REVISION + " monochrom " + filter + String.format(java.util.Locale.ROOT,
+                    ": blue patch %.1f to %.1f, red patch %.1f to %.1f, greys within %.2f", plain[12][0], now[12][0],
+                    plain[14][0], now[14][0], grey));
+            assertTrue(filter + " moved a grey by " + grey, grey <= 1.0);
+            assertTrue(filter + " did not darken blue", now[12][0] < plain[12][0] - 40);
+            assertTrue(filter + " did not lighten red", now[14][0] > before[14][0] + 2);
+            before = now;
+        }
+        System.out.println(REVISION + " monochrom clipped sun " + sun.get("monochrom/highcontrast") + ", through RED "
+                + sun.get("monochrom/filter-red-sun"));
+        assertEquals("a clipped sun through red", sun.get("monochrom/highcontrast"), sun.get("monochrom/filter-red-sun"), 1);
     }
 
     private static String ahead500;

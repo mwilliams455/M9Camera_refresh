@@ -1,0 +1,1055 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 4aeaf8f8f4ab8f2bf26ea683b9e7d51b5aaa4bd4..5f6011aa864f6fe240204d6ea4847b1e34b5658c 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27523
++        versionCode 27524
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '5.10-m10r-white-presets'
++        versionName '5.11-mono-colour-filters'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_5.10_M10RWhitePresets-${variant.name}.apk"
++            outputFileName = "M9Cam_5.11_MonoFilters-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/assets/shaders/preview/monochrom_fs.glsl b/app/src/main/assets/shaders/preview/monochrom_fs.glsl
+index a43b941238d5a1f1d1a4a6ec8f7eeced95e9a333..4c184ea8b9ed3cb18a7890f43f418f77f8eeed3a 100644
+--- a/app/src/main/assets/shaders/preview/monochrom_fs.glsl
++++ b/app/src/main/assets/shaders/preview/monochrom_fs.glsl
+@@ -9,6 +9,7 @@ uniform bool uMonoSourceReady2A;
+ uniform bool uMonoProbe2A;
+ uniform mat3 uMonoInputToSensor2A;
+ uniform vec3 uMonoSourceY2A;
++uniform vec3 uMonoFilterShift511;
+ uniform float uMonoExposureScale1A;
+ uniform float uMonoToningCr1A;
+ uniform float uMonoToningCb1A;
+@@ -40,7 +41,7 @@ float monochrome(vec3 oes) {
+     if (!uMonoSourceReady2A) {
+         // Explicit approximate fallback; never apply sensor transforms to unchecked OES.
+         return clamp(srgbCode(dot(srgbLinear(clamp(oes,0.0,1.0))*uMonoExposureScale1A,
+-                vec3(0.2126,0.7152,0.0722))),0.0,1.0);
++                vec3(0.2126,0.7152,0.0722)+uMonoFilterShift511)),0.0,1.0);
+     }
+     vec3 linearRgb=vec3(inverseChannel(oes.r,0),inverseChannel(oes.g,1),inverseChannel(oes.b,2));
+     vec3 sensor=uMonoInputToSensor2A*linearRgb;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/control/TouchFocus.java b/app/src/main/java/com/particlesdevs/photoncamera/control/TouchFocus.java
+index 1a374096534f00faf912af992f7242b4df1381fe..7394b83ed2bf338eb64f181863028a13e0f43495 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/control/TouchFocus.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/control/TouchFocus.java
+@@ -197,6 +197,7 @@ public class TouchFocus {
+      */
+     public void processSpotWb(float fx, float fy) {
+         if (viewfinderFrame == null || captureController == null) return;
++        if (RenderProfile.isMonochrom()) return; // MONOFILTER511: nothing there would use the measured white.
+         if (isInsideSpotWbIndicator(fx, fy)) {
+             cancelSpotWb();
+             return;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/manual/ParamController.java b/app/src/main/java/com/particlesdevs/photoncamera/manual/ParamController.java
+index 1a4a1604f42a8de8df37da659efa1da0ea291121..4769930192e6acf238124c6e1e853f7587b0d952 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/manual/ParamController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/manual/ParamController.java
+@@ -171,8 +171,13 @@ public class ParamController implements Observer {
+         return LeicaEv.read(settings == null ? null : settings.getDefaultPreferences());
+     }
+ 
++    private static boolean noWhiteBalance511() {
++        return com.particlesdevs.photoncamera.renderprofile.RenderProfile.isMonochrom();
++    }
++
+     public void setWB(int wbVal) {
+-        if (wbVal == (int) ManualParamModel.WB_AUTO || wbVal == 0) {
++        // MONOFILTER511: Monochrom mode has no white balance control, so one left from another mode never applies.
++        if (wbVal == (int) ManualParamModel.WB_AUTO || wbVal == 0 || noWhiteBalance511()) {
+             this.isSpotWb = false;
+             this.spotTintStr = "";
+             this.spotGains = null;
+@@ -236,6 +241,10 @@ public class ParamController implements Observer {
+      */
+     public void setSpotWB(int wbVal, String tintStr, RggbChannelVector measuredGains,
+             ColorSpaceTransform measuredTransform) {
++        if (noWhiteBalance511()) {
++            setWB(0);
++            return;
++        }
+         CaptureRequest.Builder builder = captureController.mPreviewRequestBuilder;
+         if (builder == null)
+             return;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/preview/MonoGpuPreview2A.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/preview/MonoGpuPreview2A.java
+index 5a5457affa1ed9bfd6afed87eec8c7fbfabc3c83..ffe4cb8609d49d4c1cce4e4394cd7ffc120922f8 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/preview/MonoGpuPreview2A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/preview/MonoGpuPreview2A.java
+@@ -133,7 +133,10 @@ public final class MonoGpuPreview2A {
+         Integer maxPoints=chars.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS);
+         if(requestTone==null || maxPoints==null || maxPoints<16)
+             return Context.fallback("controlled_curve_request_unavailable");
+-        String key=System.identityHashCode(chars)+"|"+maxPoints+"|"+requestTone+"|"+tone+"|"+transform+"|"+gains+"|"+Arrays.toString(neutral)+"|"+boost;
++        // MONOFILTER511: a colour filter is part of the photo's grey weights.
++        com.particlesdevs.photoncamera.monochrom.render.MonoFilter511 filter=
++                com.particlesdevs.photoncamera.monochrom.render.MonoFilter511.selected();
++        String key=filter+"|"+System.identityHashCode(chars)+"|"+maxPoints+"|"+requestTone+"|"+tone+"|"+transform+"|"+gains+"|"+Arrays.toString(neutral)+"|"+boost;
+         if (key.equals(cachedKey) && cachedContext!=null) return cachedContext;
+         float[][] curves=new float[3][];
+         for(int c=0;c<3;c++) {
+@@ -162,9 +165,9 @@ public final class MonoGpuPreview2A {
+         double[] wb={gains.getRed(),(gains.getGreenEven()+gains.getGreenOdd())*0.5,gains.getBlue()};
+         float[] undo=MonoPreviewMath2A.undoColor(ccm,wb,boost);
+         // The photo's grey weights (MONOGREY433). No M9 target colour, HSM, or Cobalt profile.
+-        float[] y=M9R35Renderer.exportMonoPreviewY2A(chars,result);
++        float[] y=M9R35Renderer.exportMonoPreviewY2A(chars,result,filter);
+         for(float v:y) if(!Float.isFinite(v)) return Context.fallback("invalid_source1d_y");
+-        Context out=new Context(undo,y,MonoPreviewMath2A.inverseTexture(curves),curves,ccm,wb,boost);
++        Context out=new Context(undo,y,MonoPreviewMath2A.inverseTexture(curves),curves,ccm,wb,boost,filter);
+         out.curveEvidence=curveEvidence(requestedCurves,curves,error,requestError);
+         cachedKey=key; cachedContext=out; return out;
+     }
+@@ -514,14 +517,18 @@ public final class MonoGpuPreview2A {
+         private final float[][] curves;
+         private final double[] ccm,wb;
+         private final int boost;
++        public final com.particlesdevs.photoncamera.monochrom.render.MonoFilter511 filter;
+         // Serialized once before publication; consumers receive a freshly parsed object.
+         private String curveEvidence;
+         private Context(String reason) {
+-            ready=false; this.reason=reason; undo=new float[]{1,0,0,0,1,0,0,0,1}; y=new float[]{0.2126f,0.7152f,0.0722f};
++            ready=false; this.reason=reason; filter=com.particlesdevs.photoncamera.monochrom.render.MonoFilter511.selected();
++            undo=new float[]{1,0,0,0,1,0,0,0,1}; y=new float[]{0.2126f,0.7152f,0.0722f};
++            float[] shift=filter.displayShift(); for(int i=0;i<3;i++) y[i]+=shift[i];
+             inverse=new byte[0]; curves=new float[0][]; ccm=new double[0]; wb=new double[0]; boost=0;
+         }
+-        private Context(float[] undo,float[] y,byte[] inverse,float[][] curves,double[] ccm,double[] wb,int boost) {
+-            ready=true; reason="controlled_curve_agrees_not_device_pixel_validated";
++        private Context(float[] undo,float[] y,byte[] inverse,float[][] curves,double[] ccm,double[] wb,int boost,
++                com.particlesdevs.photoncamera.monochrom.render.MonoFilter511 filter) {
++            this.filter=filter; ready=true; reason="controlled_curve_agrees_not_device_pixel_validated";
+             this.undo=undo.clone(); this.y=y.clone(); this.inverse=inverse.clone();
+             this.curves=new float[curves.length][];
+             for(int i=0;i<curves.length;i++) this.curves[i]=curves[i].clone();
+@@ -536,6 +543,7 @@ public final class MonoGpuPreview2A {
+             o.put("ready",ready).put("reason",reason).put("fittedResidualApplied",false);
+             o.put("curveContract2B",curveEvidence==null?JSONObject.NULL:new JSONObject(curveEvidence));
+             o.put("source",ready?"SOURCE1D_NATIVE_DNG_XYZ_Y":"exposure_only_monochrome_OES_fallback");
++            o.put("colourFilter511",filter.name());
+             o.put("firmwareCurveEligible",ready).put("curve02Sha256",CURVE_SHA);
+             o.put("leicaContrastEnum",selectedContrast);
+             o.put("leicaContrastLabel",com.particlesdevs.photoncamera.monochrom.render.MonoContrastCurves1A.LABELS[selectedContrast]);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java
+index b52b0199a4b3deee0462226ece3983c5bdeed0d3..ade9128cc6b75484ca6bdfc32b9cb78397d9eeb9 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java
+@@ -2585,8 +2585,10 @@ public final class M9R35Renderer {
+                 nativeCharacteristics, nativeCaptureResult);
+         // MONOGREY433: real M Monochrom grey weights in daylight, fading to the Y row
+         // (eye brightness, as up to 4.32) between 5000 K and 3500 K.
++        // MONOFILTER511: through the colour filter chosen when the photo was taken.
++        final MonoFilter511 filter511 = MonoFilter511.selected();
+         final MonoGrey433.Weights source1dGrey433 = MonoGrey433.forScene(
+-                source1dNative.sensorToXyzD50, source1dNative.ctx.cct);
++                source1dNative.sensorToXyzD50, source1dNative.ctx.cct, filter511);
+         final float source1dWeightR = source1dGrey433.rgb[0];
+         final float source1dWeightG = source1dGrey433.rgb[1];
+         final float source1dWeightB = source1dGrey433.rgb[2];
+@@ -2910,7 +2912,7 @@ public final class M9R35Renderer {
+                             nativeCharacteristics, nativeCaptureResult);
+                     // MONOGREY433: the DNG export takes the same grey weights as the photo.
+                     monoDngPending1A = MonoDngExport1A.capture(cam16,width,height,cameraRotation,
+-                            MonoGrey433.forScene(monoDngSource1A.sensorToXyzD50, monoDngSource1A.ctx.cct).rgb,
++                            MonoGrey433.forScene(monoDngSource1A.sensorToXyzD50, monoDngSource1A.ctx.cct, filter511).rgb,
+                             applyNativeShading && nativeShading.applied ? nativeShading.representationScale : 1.0,
+                             tail.uq99,tail.uq995,tail.uq998,tail.clipFraction);
+                 } catch (Throwable exportCopyError) {
+@@ -5043,10 +5045,11 @@ public final class M9R35Renderer {
+     }
+ 
+     // MONOLIVEGL2A_Y_EXPORT_BEGIN
+-    public static float[] exportMonoPreviewY2A(CameraCharacteristics chars, CaptureResult result) throws Exception {
+-        // MONOGREY433: the live view takes the photo's grey weights for the same scene white.
++    public static float[] exportMonoPreviewY2A(CameraCharacteristics chars, CaptureResult result,
++            MonoFilter511 filter) throws Exception {
++        // MONOGREY433: the live view takes the photo's grey weights for the same scene white and colour filter.
+         NativeProspectiveSource source=buildNativeProspectiveSource(chars,result);
+-        return MonoGrey433.forScene(source.sensorToXyzD50, source.ctx.cct).rgb;
++        return MonoGrey433.forScene(source.sensorToXyzD50, source.ctx.cct, filter).rgb;
+     }
+     // MONOLIVEGL2A_Y_EXPORT_END
+ 
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoFilter511.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoFilter511.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c36c938bdb8bc4ef686d502572130be73246fc5
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoFilter511.java
+@@ -0,0 +1,95 @@
++package com.particlesdevs.photoncamera.monochrom.render;
++
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.renderprofile.ProfileCapture;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/**
++ * MONOFILTER511: the colour filters photographers screw onto the lens of an M Monochrom.
++ *
++ * <p>The real camera has no colour filters on its sensor, so it has no white balance to set; what
++ * changes how light each colour prints is coloured glass over the lens. A phone still has its colours
++ * when it makes the grey, so the glass can be applied there: each filter is another set of the weights
++ * {@link MonoGrey433} puts on the phone's white-balanced X, Y and Z.
++ *
++ * <p>The weights are fitted, not chosen by eye. The glass is the usual long-pass kind, named by where
++ * it starts to let light through: yellow 495 nm, orange 550 nm, red 590 nm. In daylight it sits in
++ * front of the sensor response MONOGREY433 was fitted to, at 5000 K and at 6500 K. Under lamps that
++ * grey is eye brightness, so there the weights are eye brightness plus the change the glass makes in
++ * tungsten light. Between 5000 K and 3500 K they fade as the unfiltered grey does.
++ *
++ * <p>Every set sends the scene's white to 1, as an exposure metered through the glass does: whites and
++ * greys keep their value and only colours move. {@link #NONE} is the grey of every earlier version.
++ */
++public enum MonoFilter511 {
++    NONE(0, null, null, null),
++    YELLOW(495, new double[] {0.2304, 0.79088, -0.0158}, new double[] {0.2809, 0.75844, -0.0355},
++            new double[] {0.0166, 1.00858, -0.0298}),
++    ORANGE(550, new double[] {1.1857, 0.04367, -0.2266}, new double[] {1.1466, 0.07172, -0.2149},
++            new double[] {0.5235, 0.60347, -0.1312}),
++    RED(590, new double[] {1.9373, -0.64572, -0.2694}, new double[] {1.8657, -0.57429, -0.2723},
++            new double[] {1.4706, -0.28168, -0.1652});
++
++    public static final String REVISION = "MONOFILTER511";
++    public static final String KEY = "pref_mono_colour_filter";
++
++    /** Where the glass passes half the light, in nm; 0 without a filter. */
++    final int cutNm;
++    private final double[] d65, d50, lamp;
++
++    MonoFilter511(int cutNm, double[] d65, double[] d50, double[] lamp) {
++        this.cutNm = cutNm; this.d65 = d65; this.d50 = d50; this.lamp = lamp;
++    }
++
++    /** Anything unreadable is no filter. */
++    public static MonoFilter511 decode(String saved) {
++        for (MonoFilter511 filter : values()) if (filter.name().equals(saved)) return filter;
++        return NONE;
++    }
++
++    /** The photo's own filter while a photo is rendered, otherwise the current setting. */
++    public static MonoFilter511 selected() {
++        try {
++            ProfileCapture.Snapshot shutter = ProfileCapture.current();
++            if (shutter != null) return decode(shutter.string(KEY, NONE.name()));
++            return decode(PhotonCamera.getSettingsManagerStatic().getDefaultPreferences().getString(KEY, NONE.name()));
++        } catch (RuntimeException unavailable) {
++            return NONE;
++        }
++    }
++
++    public void save() {
++        PhotonCamera.getSettingsManagerStatic().getDefaultPreferences().edit().putString(KEY, name()).apply();
++    }
++
++    /** Weights on white-balanced X, Y, Z (D50) in this light, sending the white to 1. An unknown light counts as a lamp. */
++    double[] xyzWeights(double kelvin) {
++        if (this == NONE) return MonoGrey433.xyzWeights(kelvin);
++        double s = MonoGrey433.daylightStrength(kelvin), t = s <= 0.0 ? 1.0 : MonoGrey433.d50Share(kelvin);
++        double[] out = new double[3];
++        for (int i = 0; i < 3; i++) out[i] = s * (d65[i] + t * (d50[i] - d65[i])) + (1.0 - s) * lamp[i];
++        return out;
++    }
++
++    /**
++     * The viewfinder's stand-in for the moments when it cannot trace a frame back to the sensor: what
++     * to add to its fixed weights on linear sRGB. Zero without a filter.
++     */
++    public float[] displayShift() {
++        if (this == NONE) return new float[3];
++        double[] w = xyzWeights(5500.0);
++        float[] out = new float[3];
++        for (int c = 0; c < 3; c++) out[c] = (float) (w[0] * SRGB_TO_XYZ_D50[0][c] + w[1] * SRGB_TO_XYZ_D50[1][c]
++                + w[2] * SRGB_TO_XYZ_D50[2][c] - DISPLAY[c]);
++        return out;
++    }
++    private static final double[] DISPLAY = {0.2126, 0.7152, 0.0722};
++    private static final double[][] SRGB_TO_XYZ_D50 = {{0.4360747, 0.3850649, 0.1430804},
++            {0.2225045, 0.7168786, 0.0606169}, {0.0139322, 0.0971045, 0.7141733}};
++
++    JSONObject audit() throws JSONException {
++        return new JSONObject().put("revision", REVISION).put("filter", name())
++                .put("glassPassesFromNm", this == NONE ? JSONObject.NULL : cutNm);
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoGrey433.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoGrey433.java
+index 66d4ab350608059f8db6c4ed264363c7c94b0ba5..d7ee63487230a64d9f85bea28c7ea2b75d8989e9 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoGrey433.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoGrey433.java
+@@ -50,10 +50,16 @@ public final class MonoGrey433 {
+         /** 1 = full daylight weights, 0 = eye brightness (4.32). */
+         public final double daylight;
+         public final String reason;
++        /** The colour filter these weights carry (MONOFILTER511). */
++        public final MonoFilter511 filter;
+ 
+         Weights(float[] rgb, float[] eyeRgb, double[] xyz, double kelvin, double daylight, String reason) {
++            this(rgb, eyeRgb, xyz, kelvin, daylight, reason, MonoFilter511.NONE);
++        }
++        Weights(float[] rgb, float[] eyeRgb, double[] xyz, double kelvin, double daylight, String reason,
++                MonoFilter511 filter) {
+             this.rgb = rgb; this.eyeRgb = eyeRgb; this.xyz = xyz;
+-            this.kelvin = kelvin; this.daylight = daylight; this.reason = reason;
++            this.kelvin = kelvin; this.daylight = daylight; this.reason = reason; this.filter = filter;
+         }
+ 
+         public JSONObject audit() throws JSONException {
+@@ -66,6 +72,7 @@ public final class MonoGrey433 {
+             o.put("rgbWeights", array(rgb));
+             o.put("eyeBrightnessRgbWeights", array(eyeRgb));
+             o.put("fit", "two real M Monochrom ColorChecker photos in daylight-type light, joint fit");
++            o.put("colourFilter511", filter.audit());
+             o.put("fade", "full at 5000 K and above, eye brightness at 3500 K and below, linear in mired");
+             return o;
+         }
+@@ -80,13 +87,18 @@ public final class MonoGrey433 {
+         return (MIRED_LAMP - mired) / (MIRED_LAMP - MIRED_D50);
+     }
+ 
++    /** How far the daylight is from D65 towards D50, in mired: 0 at 6500 K and above, 1 at 5000 K and below. */
++    static double d50Share(double kelvin) {
++        double mired = 1.0e6 / kelvin;
++        return mired <= MIRED_D65 ? 0.0 : mired >= MIRED_D50 ? 1.0
++                : (mired - MIRED_D65) / (MIRED_D50 - MIRED_D65);
++    }
++
+     /** Weights on white-balanced X, Y, Z for this light, summing to 1. */
+     public static double[] xyzWeights(double kelvin) {
+         double s = daylightStrength(kelvin);
+         if (s <= 0.0) return EYE.clone();
+-        double mired = 1.0e6 / kelvin;
+-        double t = mired <= MIRED_D65 ? 0.0 : mired >= MIRED_D50 ? 1.0
+-                : (mired - MIRED_D65) / (MIRED_D50 - MIRED_D65);
++        double t = d50Share(kelvin);
+         double[] out = new double[3];
+         for (int i = 0; i < 3; i++) {
+             double day = DAYLIGHT_D65[i] + t * (DAYLIGHT_D50[i] - DAYLIGHT_D65[i]);
+@@ -100,13 +112,19 @@ public final class MonoGrey433 {
+      * matrix that already owns the white balance, so the scene white maps to the D50 white.
+      */
+     public static Weights forScene(float[] sensorToXyzD50, double kelvin) {
++        return forScene(sensorToXyzD50, kelvin, MonoFilter511.NONE);
++    }
++
++    /** The same through a colour filter on the lens (MONOFILTER511). */
++    public static Weights forScene(float[] sensorToXyzD50, double kelvin, MonoFilter511 filter) {
+         if (sensorToXyzD50 == null || sensorToXyzD50.length < 9)
+             throw new IllegalArgumentException("MONOGREY433 needs a 3x3 camera-to-XYZ D50 matrix");
+         float[] eye = {sensorToXyzD50[3], sensorToXyzD50[4], sensorToXyzD50[5]};
+         boolean known = Double.isFinite(kelvin) && kelvin > 0.0;
+-        double[] w = known ? xyzWeights(kelvin) : EYE.clone();
++        boolean filtered = filter != MonoFilter511.NONE;
++        double[] w = filtered ? filter.xyzWeights(known ? kelvin : Double.NaN) : known ? xyzWeights(kelvin) : EYE.clone();
+         double s = known ? daylightStrength(kelvin) : 0.0;
+-        if (s <= 0.0) {
++        if (s <= 0.0 && !filtered) {
+             return new Weights(eye.clone(), eye, EYE.clone(), kelvin, 0.0,
+                     known ? "lamp_light_eye_brightness" : "light_unknown_eye_brightness");
+         }
+@@ -120,7 +138,8 @@ public final class MonoGrey433 {
+                 return new Weights(eye.clone(), eye, EYE.clone(), kelvin, 0.0, "invalid_matrix_eye_brightness");
+             }
+         }
+-        return new Weights(rgb, eye, w, kelvin, s, s >= 1.0 ? "daylight" : "fading_towards_lamp_light");
++        return new Weights(rgb, eye, w, kelvin, s, s >= 1.0 ? "daylight" : s > 0.0 ? "fading_towards_lamp_light"
++                : known ? "lamp_light" : "light_unknown_as_lamp_light", filter);
+     }
+ 
+     private static JSONArray array(double[] v) throws JSONException {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayController.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayController.java
+index 31fa8dcf8aa65ee07c1f12056de0bd36cf450d9c..dfb7ed3cd8a29f9e767cee71c3b05a53f8c431d6 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M9OverlayController.java
+@@ -2,6 +2,7 @@ package com.particlesdevs.photoncamera.ui.camera;
+ 
+ import com.particlesdevs.photoncamera.m9.M9WhiteBalance;
+ import com.particlesdevs.photoncamera.m10r.M10RWhiteBalance510;
++import com.particlesdevs.photoncamera.monochrom.render.MonoFilter511;
+ import com.particlesdevs.photoncamera.renderprofile.RenderProfile;
+ import com.particlesdevs.photoncamera.control.SpotWhiteBalanceHelper;
+ import android.app.Dialog;
+@@ -106,11 +107,13 @@ final class M9OverlayController implements AutoCloseable {
+             controls[i].setOnClickListener(v -> {
+                 if (isM9WhiteBalance(index)) showWhiteBalance();
+                 else if (isM10RWhiteBalance(index)) showM10RWhiteBalance();
++                else if (isMonoFilter(index)) showMonoFilters();
+                 else openManual(source[index], false);
+             });
+             controls[i].setOnLongClickListener(v -> {
+                 if (isM9WhiteBalance(index)) selectWhiteBalance(M9WhiteBalance.AUTO);
+                 else if (isM10RWhiteBalance(index)) selectM10RWhiteBalance(M10RWhiteBalance510.AUTO);
++                else if (isMonoFilter(index)) selectMonoFilter(MonoFilter511.NONE);
+                 else openManual(source[index], true);
+                 return true;
+             });
+@@ -331,7 +334,7 @@ final class M9OverlayController implements AutoCloseable {
+     private void mirror(int i) {
+         String value = source[i].getText().toString();
+         if (value.isEmpty()) value = "—";
+-        String live = rail.automaticValue(i, value);
++        String live = rail.automaticValue(i, value), name = labels[i];
+         if (isM9WhiteBalance(i)) {
+             M9WhiteBalance wb = M9WhiteBalance.selected();
+             if (wb.mode != M9WhiteBalance.Mode.AUTO) {
+@@ -350,9 +353,13 @@ final class M9OverlayController implements AutoCloseable {
+                         : context.getResources().getStringArray(R.array.m10r_wb_short)[wb.mode.ordinal()];
+                 live = null;
+             }
++        } else if (isMonoFilter(i)) {
++            name = context.getString(R.string.mono_filter);
++            value = context.getResources().getStringArray(R.array.mono_filter_names)[MonoFilter511.selected().ordinal()];
++            live = null;
+         }
+         if (live != null) value += " " + live;
+-        String title = labels[i].toUpperCase(java.util.Locale.ROOT);
++        String title = name.toUpperCase(java.util.Locale.ROOT);
+         String text = title + "\n" + value;
+         if (!text.contentEquals(controls[i].getText())) {
+             SpannableString caption = new SpannableString(text);
+@@ -366,7 +373,7 @@ final class M9OverlayController implements AutoCloseable {
+         }
+         controls[i].setSelected(source[i].isSelected());
+         controls[i].setRotation(source[i].getRotation());
+-        controls[i].setContentDescription(labels[i] + ", " + (live == null ? value
++        controls[i].setContentDescription(name + ", " + (live == null ? value
+                 : context.getString(R.string.m9_auto_readout, live)));
+     }
+ 
+@@ -477,6 +484,31 @@ final class M9OverlayController implements AutoCloseable {
+         settingsDialog.show();
+     }
+ 
++    /** MONOFILTER511: a camera without colour has no white balance; it has the filter on its lens. */
++    private boolean isMonoFilter(int index) {
++        return index == 4 && RenderProfile.selected() == RenderProfile.MONOCHROM;
++    }
++
++    private void selectMonoFilter(MonoFilter511 filter) {
++        if (!allowAction()) return;
++        filter.save(); // The next viewfinder frame, and its meter reading, take it from there.
++        mirror(4);
++    }
++
++    private void showMonoFilters() {
++        if (!allowAction()) return;
++        dismissSurfaces();
++        for (TextView original : source) {
++            if (original.isSelected()) { original.performClick(); break; }
++        }
++        settingsDialog = new MaterialAlertDialogBuilder(context).setTitle(R.string.mono_filter_title)
++                .setSingleChoiceItems(R.array.mono_filter_choices, MonoFilter511.selected().ordinal(), (dialog, i) -> {
++                    dialog.dismiss();
++                    selectMonoFilter(MonoFilter511.values()[i]);
++                }).setNegativeButton(android.R.string.cancel, null).create();
++        settingsDialog.show();
++    }
++
+     private void measureCentreSpot() {
+         View frame = fragment.cameraFragmentBinding.layoutViewfinder.viewfinderFrame;
+         if (fragment.getTouchFocus() == null) return;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MonoRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MonoRenderer.java
+index 20bbfa6a9092b3207591ec055f30559090b55fe0..90eaaa1825d90639a1aa35e6a024a11b9d6ce5c4 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MonoRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MonoRenderer.java
+@@ -518,18 +518,21 @@ public class MonoRenderer extends MainRenderer implements GLSurfaceView.Renderer
+     private String probeError2A;
+     private long probeCostNs2A;
+ 
++    private int monoFilterShift511;
++    private com.particlesdevs.photoncamera.monochrom.render.MonoFilter511 boundFilter511;
+     private void initMonoTextures2A(int program) {
+         monoProgram2A=program;
+         monoReady2A=GLES20.glGetUniformLocation(program,"uMonoSourceReady2A");
+         monoUndo2A=GLES20.glGetUniformLocation(program,"uMonoInputToSensor2A");
+         monoY2A=GLES20.glGetUniformLocation(program,"uMonoSourceY2A");
++        monoFilterShift511=GLES20.glGetUniformLocation(program,"uMonoFilterShift511");
+         monoProbeUniform2A=GLES20.glGetUniformLocation(program,"uMonoProbe2A");
+         monoToningCrUniform1A=GLES20.glGetUniformLocation(program,"uMonoToningCr1A");
+         monoToningCbUniform1A=GLES20.glGetUniformLocation(program,"uMonoToningCb1A");
+         GLES20.glUniform1i(GLES20.glGetUniformLocation(program,"sTexture"),0);
+         GLES20.glUniform1i(GLES20.glGetUniformLocation(program,"uMonoInverse2A"),1);
+         GLES20.glUniform1i(GLES20.glGetUniformLocation(program,"uMonoCurve2A"),2);
+-        boundContext2A=null; monoCurveLoaded2A=false; nextProbeNs2A=0;
++        boundContext2A=null; boundFilter511=null; monoCurveLoaded2A=false; nextProbeNs2A=0;
+         probeFbo2A=0; probeTex2A=0; probeBuffer2A=null; probeError2A=null;
+         int[] ids=new int[2]; GLES20.glGenTextures(2,ids,0);
+         monoInverseTex2A=ids[0]; monoCurveTex2A=ids[1];
+@@ -566,6 +569,11 @@ public class MonoRenderer extends MainRenderer implements GLSurfaceView.Renderer
+     }
+     private void bindMono2A(com.particlesdevs.photoncamera.monochrom.preview.MonoGpuPreview2A.Context c) {
+         boundSourceReady2A=false;
++        if(c.filter!=boundFilter511) {
++            // The meter reads the grey through the filter, so a new filter is measured on its first frame.
++            boundFilter511=c.filter; nextProbeNs2A=0;
++            GLES20.glUniform3fv(monoFilterShift511,1,c.filter.displayShift(),0);
++        }
+         GLES20.glActiveTexture(GLES20.GL_TEXTURE1);
+         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D,monoInverseTex2A);
+         if(c.ready && c!=boundContext2A) {
+diff --git a/app/src/main/res/values/mono_filter.xml b/app/src/main/res/values/mono_filter.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..674d357dac64b2ddae060f90b67bfd400b420397
+--- /dev/null
++++ b/app/src/main/res/values/mono_filter.xml
+@@ -0,0 +1,15 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <!-- MONOFILTER511: in MonoFilter511's order. -->
++    <string name="mono_filter">Filter</string>
++    <string name="mono_filter_title">Colour filter</string>
++    <string-array name="mono_filter_names">
++        <item>None</item><item>Yellow</item><item>Orange</item><item>Red</item>
++    </string-array>
++    <string-array name="mono_filter_choices">
++        <item>None</item>
++        <item>Yellow · slightly darker blue sky</item>
++        <item>Orange · darker sky, lighter skin</item>
++        <item>Red · strongest: dark sky, pale skin and reds, more grain</item>
++    </string-array>
++</resources>
+diff --git a/app/src/main/res/xml/preferences_monochrom.xml b/app/src/main/res/xml/preferences_monochrom.xml
+index 7db2b1c2247954b29605f63bdd8bb70a6eea177a..2c89df4ae56b9162daedf1b638c862996e3f51df 100644
+--- a/app/src/main/res/xml/preferences_monochrom.xml
++++ b/app/src/main/res/xml/preferences_monochrom.xml
+@@ -90,7 +90,6 @@
+     <Preference android:key="m9_ae_lock_timer_info" android:title="@string/m9_ae_lock_title" android:summary="@string/m9_ae_lock_timer_info" android:layout="@layout/preference_m9_profile" android:selectable="false" android:persistent="false" />
+     <ListPreference android:layout="@layout/preference_with_margin" android:key="@string/pref_af_mode_key" android:title="@string/af_mode" app:useSimpleSummaryProvider="true" android:icon="@drawable/ic_focus" android:entries="@array/af_mode_entries" android:entryValues="@array/af_mode_entryvalues" android:defaultValue="@string/pref_af_mode_default_value" />
+     <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="@string/pref_zoom_lock_key" android:defaultValue="@bool/pref_zoom_lock_default" android:layout="@layout/preference_with_margin" android:title="@string/m9_shooting_lens_lock" android:summary="@string/m9_lens_lock_summary" android:icon="@drawable/ic_focus" />
+-    <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="@string/pref_preserve_manual_wb_key" android:defaultValue="false" android:layout="@layout/preference_with_margin" android:title="@string/preserve_manual_wb" android:summary="" android:icon="@drawable/ic_multi_lens" />
+     <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="@string/pref_camera_sounds_key" android:defaultValue="@bool/pref_camera_sounds_default" android:layout="@layout/preference_with_margin" android:title="@string/camera_sounds" android:summary="" android:icon="@drawable/ic_camera_sounds" />
+   </PreferenceScreen>
+   <PreferenceScreen android:key="pref_m9_output_screen" android:title="@string/m9_menu_output" android:summary="JPEG, linear Monochrom DNG, or both" android:layout="@layout/preference_with_margin" android:icon="@drawable/ic_save" android:orderingFromXml="true">
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/MonoExposureReadinessTest.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/MonoExposureReadinessTest.java
+index 90f1b5211852e55eaeb69364da92307be39ef9b5..5ba2df9d011870d3c16921f1e3a13deebe368eea 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/capture/MonoExposureReadinessTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/MonoExposureReadinessTest.java
+@@ -387,7 +387,31 @@ public class MonoExposureReadinessTest {
+         verify(controller, never()).requestStillRecovery();
+     }
+ 
++    /** MONOFILTER511: Monochrom mode has no white balance control, so nothing may leave one behind. */
++    @Test public void monochromNeverAsksForAFixedWhite() {
++        ParamController controls = new ParamController(controller);
++        var gains = new RggbChannelVector(1.4f, 1f, 1f, 2.1f);
++        render.when(RenderProfile::isMonochrom).thenReturn(false);
++        controls.setWB(4000);
++        assertEquals(4000, controls.WB);
++        assertEquals(Integer.valueOf(CaptureRequest.CONTROL_AWB_MODE_OFF), preview.get(CaptureRequest.CONTROL_AWB_MODE));
++        render.when(RenderProfile::isMonochrom).thenReturn(true);
++        controls.setWB(4000);
++        assertEquals(0, controls.WB);
++        assertEquals(Integer.valueOf(CaptureRequest.CONTROL_AWB_MODE_AUTO), preview.get(CaptureRequest.CONTROL_AWB_MODE));
++        render.when(RenderProfile::isMonochrom).thenReturn(false);
++        controls.setSpotWB(3327, "M+8.9", gains, null);
++        assertTrue(controls.isSpotWb);
++        render.when(RenderProfile::isMonochrom).thenReturn(true);
++        controls.setSpotWB(3327, "M+8.9", gains, null);
++        assertEquals(0, controls.WB);
++        assertFalse(controls.isSpotWb);
++        assertNull(controls.spotGains);
++        assertEquals(Integer.valueOf(CaptureRequest.CONTROL_AWB_MODE_AUTO), preview.get(CaptureRequest.CONTROL_AWB_MODE));
++    }
++
+     @Test public void sameSensorRefreshRetainsMeasuredSpotGainsAndTint() {
++        render.when(RenderProfile::isMonochrom).thenReturn(false); // Monochrom takes no fixed white
+         ParamController controls = new ParamController(controller);
+         var gains = new RggbChannelVector(1.4f, 1f, 1f, 2.1f);
+         var matrix = new ColorSpaceTransform(new int[]{
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/TouchFocusHandoverTest.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/TouchFocusHandoverTest.java
+index 598bd08feb9705129a61d4727b8b27ef5eada369..da8f0c49693e90e6ac3d8357907fe513cc17211e 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/capture/TouchFocusHandoverTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/TouchFocusHandoverTest.java
+@@ -163,6 +163,20 @@ public class TouchFocusHandoverTest {
+         CaptureController.mCameraCharacteristics=null;CaptureController.burst=false;
+     }
+ 
++    /** MONOFILTER511: a long press measures a white where a white is used, so not in Monochrom mode. */
++    @Test public void aLongPressMeasuresAWhiteOnlyInTheColourModes() {
++        View frame=mock(View.class);
++        TouchFocus target=new TouchFocus(controller,mock(FocusCircleView.class),null,frame);
++        try(MockedStatic<com.particlesdevs.photoncamera.control.SpotWhiteBalanceHelper> spot=
++                mockStatic(com.particlesdevs.photoncamera.control.SpotWhiteBalanceHelper.class)) {
++            target.processSpotWb(300,400);
++            int times=profile==RenderProfile.MONOCHROM?0:1;
++            verify(frame,times(times)).performHapticFeedback(anyInt());
++            spot.verify(() -> com.particlesdevs.photoncamera.control.SpotWhiteBalanceHelper.measureSpotWbRaw(
++                    any(),any(),anyFloat(),anyFloat(),any()),times(times));
++        } finally { target.close(); }
++    }
++
+     @Test public void constructionDoesNotSubmitCameraCommands() {
+         assertTrue(commands.isEmpty());assertTrue(repeats.isEmpty());
+     }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/monochrom/render/MonoExif498Test.java b/app/src/test/java/com/particlesdevs/photoncamera/monochrom/render/MonoExif498Test.java
+index a492f75216b106518810cacfbad49a73a73f0b0b..ec09434455acb785e2c0f7f1e00f60adb668ce88 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/monochrom/render/MonoExif498Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/monochrom/render/MonoExif498Test.java
+@@ -67,6 +67,15 @@ public class MonoExif498Test {
+         return names == null ? 0 : names.length;
+     }
+ 
++    /** A thread still counts as busy for a moment after its photo is reported done, and the record says how many were. */
++    private static void idle() throws Exception {
++        java.util.concurrent.ThreadPoolExecutor queue = org.robolectric.util.ReflectionHelpers.getStaticField(M9JpegFinalizeQueue.class, "EXECUTOR");
++        for (int i = 0; queue.getActiveCount() > 0; i++) {
++            assertTrue("the queue is still busy", i < 5000);
++            Thread.sleep(1);
++        }
++    }
++
+     @Test public void theFileIsTheOneAddingItLaterGives() throws Exception {
+         long before = leftBehind();
+         byte[] jpeg = jpeg();
+@@ -75,6 +84,7 @@ public class MonoExif498Test {
+             for (String name : new String[]{"IMG_20261224_091011_1798072800451_Monochrom.jpg", "other.jpg"}) {
+                 Path later = folder.newFolder().toPath().resolve(name), with = folder.newFolder().toPath().resolve(name);
+                 Files.write(later, jpeg);
++                idle();
+                 M9JpegFinalizeQueue.Ticket old = M9JpegFinalizeQueue.submit(later, exif(full), null);
+                 old.awaitCompletion();
+                 assertTrue(old.isSuccess());
+@@ -89,6 +99,7 @@ public class MonoExif498Test {
+                 assertArrayEquals(Files.readAllBytes(later), written);
+                 assertEquals("640", new ExifInterface(with.toFile()).getAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY));
+ 
++                idle();
+                 M9JpegFinalizeQueue.Ticket ticket = M9JpegFinalizeQueue.submit(with, exif(full), details[0], null);
+                 ticket.awaitCompletion();
+                 assertTrue(ticket.isSuccess());
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/monochrom/render/MonoFilter511Test.java b/app/src/test/java/com/particlesdevs/photoncamera/monochrom/render/MonoFilter511Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0101b4aff9299435dc24934abb707ad02cc13b7a
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/monochrom/render/MonoFilter511Test.java
+@@ -0,0 +1,351 @@
++package com.particlesdevs.photoncamera.monochrom.render;
++
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++import android.app.Application;
++import android.content.Context;
++import android.content.SharedPreferences;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CameraMetadata;
++import android.hardware.camera2.CaptureRequest;
++import android.hardware.camera2.CaptureResult;
++import android.hardware.camera2.TotalCaptureResult;
++import android.hardware.camera2.params.ColorSpaceTransform;
++import android.hardware.camera2.params.RggbChannelVector;
++import android.hardware.camera2.params.TonemapCurve;
++import android.util.Rational;
++import com.particlesdevs.photoncamera.R;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.monochrom.preview.MonoGpuPreview2A;
++import com.particlesdevs.photoncamera.monochrom.preview.MonoPreviewMath2A;
++import com.particlesdevs.photoncamera.renderprofile.ProfileCapture;
++import com.particlesdevs.photoncamera.renderprofile.RenderProfile;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import java.util.Arrays;
++import java.util.Collections;
++import org.json.JSONObject;
++import org.junit.*;
++import org.junit.runner.RunWith;
++import org.mockito.MockedStatic;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.annotation.Config;
++
++/** MONOFILTER511: the colour filters of Monochrom mode, against measured surfaces seen through real glass. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class MonoFilter511Test {
++    private static final double[] WHITE = {0.9642, 1.0, 0.8249};
++    /**
++     * Surfaces as X, Y, Z in the light, adapted to D50, then the grey a sensor gives them without a filter and
++     * behind yellow, orange and red glass. From their reflectance curves (ColorChecker, and blue sky as 14000 K
++     * daylight), the sensor response behind MONOGREY433 and glass passing from 495, 550 and 590 nm.
++     */
++    private static final double[][] D50 = {
++            {0.1181, 0.1033, 0.0516, 0.0973, 0.1102, 0.1324, 0.1520}, // dark skin, 5000 K
++            {0.3942, 0.3524, 0.1937, 0.3442, 0.3824, 0.4335, 0.5211}, // light skin, 5000 K
++            {0.1698, 0.1846, 0.2602, 0.2131, 0.1807, 0.1506, 0.1432}, // blue sky, 5000 K
++            {0.1096, 0.1334, 0.0532, 0.1110, 0.1287, 0.1211, 0.1094}, // foliage, 5000 K
++            {0.4048, 0.3117, 0.0485, 0.2693, 0.3467, 0.4843, 0.5795}, // orange, 5000 K
++            {0.0697, 0.0580, 0.2138, 0.1007, 0.0540, 0.0394, 0.0398}, // blue, 5000 K
++            {0.1500, 0.2308, 0.0779, 0.1888, 0.2209, 0.1679, 0.1218}, // green, 5000 K
++            {0.2196, 0.1270, 0.0381, 0.1316, 0.1630, 0.2369, 0.3723}, // red, 5000 K
++            {0.6031, 0.6081, 0.0738, 0.4775, 0.6190, 0.7196, 0.7425}, // yellow, 5000 K
++            {0.1349, 0.1904, 0.3014, 0.2317, 0.1841, 0.0999, 0.0792}, // cyan, 5000 K
++            {0.1831, 0.1912, 0.1583, 0.1897, 0.1906, 0.1898, 0.1878}, // neutral 5, 5000 K
++            {0.2543, 0.2634, 0.4468, 0.3388, 0.2538, 0.2136, 0.1937}, // clear sky, 5000 K
++    };
++    private static final double[][] D65 = {
++            {0.1157, 0.1019, 0.0516, 0.0921, 0.1071, 0.1307, 0.1512}, // dark skin, 6500 K
++            {0.3850, 0.3491, 0.1915, 0.3274, 0.3741, 0.4265, 0.5178}, // light skin, 6500 K
++            {0.1719, 0.1859, 0.2605, 0.2229, 0.1842, 0.1511, 0.1432}, // blue sky, 6500 K
++            {0.1106, 0.1340, 0.0532, 0.1069, 0.1292, 0.1220, 0.1094}, // foliage, 6500 K
++            {0.3931, 0.3038, 0.0487, 0.2387, 0.3294, 0.4772, 0.5784}, // orange, 6500 K
++            {0.0709, 0.0581, 0.2134, 0.1122, 0.0559, 0.0394, 0.0397}, // blue, 6500 K
++            {0.1539, 0.2349, 0.0763, 0.1835, 0.2273, 0.1715, 0.1230}, // green, 6500 K
++            {0.2052, 0.1208, 0.0378, 0.1147, 0.1489, 0.2242, 0.3620}, // red, 6500 K
++            {0.5963, 0.6036, 0.0734, 0.4328, 0.6059, 0.7176, 0.7416}, // yellow, 6500 K
++            {0.1382, 0.1953, 0.2973, 0.2461, 0.1942, 0.1016, 0.0795}, // cyan, 6500 K
++            {0.1833, 0.1912, 0.1582, 0.1891, 0.1908, 0.1900, 0.1880}, // neutral 5, 6500 K
++            {0.2486, 0.2593, 0.3356, 0.3117, 0.2564, 0.2290, 0.2169}, // clear sky, 6500 K
++    };
++    private static final double[][] TUNGSTEN = {
++            {0.1248, 0.1080, 0.0518, 0.1122, 0.1136, 0.1276, 0.1509}, // dark skin, tungsten
++            {0.4206, 0.3640, 0.1996, 0.3769, 0.3795, 0.4140, 0.5180}, // light skin, tungsten
++            {0.1653, 0.1792, 0.2597, 0.1732, 0.1698, 0.1522, 0.1431}, // blue sky, tungsten
++            {0.1058, 0.1312, 0.0523, 0.1313, 0.1331, 0.1235, 0.1090}, // foliage, tungsten
++            {0.4373, 0.3402, 0.0484, 0.3639, 0.3726, 0.4600, 0.5774}, // orange, tungsten
++            {0.0677, 0.0560, 0.2126, 0.0501, 0.0456, 0.0392, 0.0394}, // blue, tungsten
++            {0.1362, 0.2185, 0.0805, 0.2141, 0.2157, 0.1774, 0.1214}, // green, tungsten
++            {0.2630, 0.1451, 0.0413, 0.1635, 0.1669, 0.2143, 0.3700}, // red, tungsten
++            {0.6170, 0.6261, 0.0725, 0.6479, 0.6623, 0.7146, 0.7415}, // yellow, tungsten
++            {0.1256, 0.1736, 0.3091, 0.1610, 0.1536, 0.1042, 0.0791}, // cyan, tungsten
++            {0.1825, 0.1910, 0.1583, 0.1907, 0.1907, 0.1902, 0.1881}, // neutral 5, tungsten
++    };
++    /**
++     * The largest miss allowed for yellow, orange and red, in L*. Three weights cannot follow glass exactly; the worst
++     * of these surfaces miss by 1.5 (cyan), 3.1 (red under a lamp) and 4.3 (cyan).
++     */
++    private static final double[] ALLOWED = {0, 1.7, 3.3, 4.6};
++
++    private MockedStatic<PhotonCamera> photon;
++    private SharedPreferences saved;
++
++    @Before public void setUp() {
++        saved = RuntimeEnvironment.getApplication().getSharedPreferences("filter511", Context.MODE_PRIVATE);
++        saved.edit().clear().commit();
++        SettingsManager manager = mock(SettingsManager.class);
++        when(manager.getDefaultPreferences()).thenReturn(saved);
++        photon = mockStatic(PhotonCamera.class);
++        photon.when(PhotonCamera::getSettingsManagerStatic).thenReturn(manager);
++    }
++    @After public void tearDown() {
++        MonoGpuPreview2A.configure(null, null, "", "", true);
++        photon.close();
++    }
++
++    private static double lightness(double y) { return y > 216.0 / 24389 ? 116 * Math.cbrt(y) - 16 : y * 24389 / 27; }
++    private static double dot(double[] w, double[] xyz) { return w[0] * xyz[0] + w[1] * xyz[1] + w[2] * xyz[2]; }
++
++    @Test public void eachFilterPrintsMeasuredColoursAsTheGlassDoes() {
++        for (MonoFilter511 filter : MonoFilter511.values()) {
++            if (filter == MonoFilter511.NONE) continue;
++            int column = 3 + filter.ordinal();
++            for (double kelvin : new double[] {5000, 6500}) for (double[] s : kelvin == 5000 ? D50 : D65)
++                assertEquals(filter + " " + kelvin + " " + Arrays.toString(s), lightness(s[column]),
++                        lightness(dot(filter.xyzWeights(kelvin), s)), ALLOWED[filter.ordinal()]);
++            // Under lamps the unfiltered grey is the app's own eye brightness; the glass has to move it as far as it really would.
++            for (double[] s : TUNGSTEN)
++                assertEquals(filter + " lamp " + Arrays.toString(s), lightness(s[column]) - lightness(s[3]),
++                        lightness(dot(filter.xyzWeights(2850), s)) - lightness(s[1]), ALLOWED[filter.ordinal()]);
++        }
++    }
++
++    @Test public void skiesDarkenAndRedsLightenFromYellowToRed() {
++        for (double kelvin : new double[] {5000, 5600, 6500, 8000}) {
++            double[] sky = D50[11], red = D50[7];
++            for (int i = 1; i < 4; i++) {
++                double[] w = MonoFilter511.values()[i].xyzWeights(kelvin), before = MonoFilter511.values()[i - 1].xyzWeights(kelvin);
++                double scale = 1 / dot(before, WHITE);
++                assertTrue(kelvin + " sky " + i, dot(w, sky) < scale * dot(before, sky));
++                assertTrue(kelvin + " red " + i, dot(w, red) > scale * dot(before, red));
++            }
++        }
++    }
++
++    /** A made-up phone: linear sRGB primaries, as-shot neutral 0.5 / 1 / 0.6. */
++    private static final float[] NEUTRAL = {0.5f, 1.0f, 0.6f};
++    private static float[] sensorToXyzD50() {
++        double[][] m = {{0.4360747, 0.3850649, 0.1430804}, {0.2225045, 0.7168786, 0.0606169}, {0.0139322, 0.0971045, 0.7141733}};
++        float[] out = new float[9];
++        for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++)
++            out[r * 3 + c] = (float) (m[r][c] / (m[r][0] + m[r][1] + m[r][2]) * WHITE[r] / NEUTRAL[c]);
++        return out;
++    }
++    private static double grey(float[] w, double r, double g, double b) {
++        return w[0] * r * NEUTRAL[0] + w[1] * g * NEUTRAL[1] + w[2] * b * NEUTRAL[2];
++    }
++
++    @Test public void whitesAndGreysKeepTheirValueInEveryLight() {
++        for (MonoFilter511 filter : MonoFilter511.values()) for (double kelvin : new double[] {0, 2000, 2850, 3500, 3900, 4500, 5000, 5700, 6500, 12000, Double.NaN}) {
++            MonoGrey433.Weights w = MonoGrey433.forScene(sensorToXyzD50(), kelvin, filter);
++            assertEquals(filter + " " + kelvin, 0.18, grey(w.rgb, 0.18, 0.18, 0.18), 2e-6);
++            assertEquals(1.0, grey(w.rgb, 1, 1, 1), 1e-5);
++            assertSame(filter, w.filter);
++        }
++    }
++
++    @Test public void withoutAFilterNothingChanges() throws Exception {
++        for (double kelvin : new double[] {0, 2850, 3500, 3900, 4500, 5000, 5700, 6500, 12000, Double.NaN}) {
++            MonoGrey433.Weights was = MonoGrey433.forScene(sensorToXyzD50(), kelvin);
++            MonoGrey433.Weights is = MonoGrey433.forScene(sensorToXyzD50(), kelvin, MonoFilter511.NONE);
++            assertArrayEquals(was.rgb, is.rgb, 0f);
++            assertEquals(was.reason, is.reason);
++        }
++        assertArrayEquals(new float[3], MonoFilter511.NONE.displayShift(), 0f);
++        JSONObject record = MonoGrey433.forScene(sensorToXyzD50(), 5600, MonoFilter511.NONE).audit().getJSONObject("colourFilter511");
++        assertEquals("NONE", record.getString("filter"));
++        assertTrue(record.isNull("glassPassesFromNm"));
++    }
++
++    /** The filter fades between daylight and lamps with the grey it sits on, without a step at either end. */
++    @Test public void theFadeHasNoSteps() {
++        for (MonoFilter511 filter : MonoFilter511.values()) {
++            double[] last = null;
++            for (double kelvin = 2500; kelvin < 8000; kelvin += 5) {
++                double[] w = filter.xyzWeights(kelvin);
++                if (last != null) for (int i = 0; i < 3; i++) assertEquals(filter + " " + kelvin, last[i], w[i], .006);
++                last = w;
++            }
++            assertArrayEquals(filter.xyzWeights(2000), filter.xyzWeights(3500), 1e-12);
++            assertArrayEquals(filter.xyzWeights(6500), filter.xyzWeights(9000), 1e-12);
++            assertNotEquals(filter.xyzWeights(3500)[0], filter.xyzWeights(4200)[0], 1e-3);
++            assertNotEquals(filter.xyzWeights(4999)[0], filter.xyzWeights(6500)[0], 1e-3);
++        }
++    }
++
++    @Test public void yellowGlassDoesAlmostNothingUnderALamp() {
++        for (double[] s : TUNGSTEN)
++            assertEquals(lightness(s[1]), lightness(dot(MonoFilter511.YELLOW.xyzWeights(2850), s)), 2.0);
++        assertTrue(lightness(dot(MonoFilter511.RED.xyzWeights(2850), TUNGSTEN[7])) > lightness(TUNGSTEN[7][1]) + 15);
++    }
++
++    @Test public void theSettingIsRememberedAndAnythingUnreadableIsNoFilter() {
++        assertSame(MonoFilter511.NONE, MonoFilter511.selected());
++        for (MonoFilter511 filter : MonoFilter511.values()) {
++            filter.save();
++            assertSame(filter, MonoFilter511.selected());
++            assertSame(filter, MonoFilter511.decode(filter.name()));
++        }
++        for (String odd : new String[] {null, "", "red", "BLUE", "RED:1"}) assertSame(MonoFilter511.NONE, MonoFilter511.decode(odd));
++        saved.edit().putInt(MonoFilter511.KEY, 3).commit();
++        assertSame(MonoFilter511.NONE, MonoFilter511.selected());
++        photon.when(PhotonCamera::getSettingsManagerStatic).thenReturn(null);
++        assertSame(MonoFilter511.NONE, MonoFilter511.selected());
++    }
++
++    /** A photo still being saved keeps the filter it was taken with. */
++    @Test public void aPhotoKeepsTheFilterItWasTakenWith() {
++        MonoFilter511.RED.save();
++        ProfileCapture.Snapshot shutter = new ProfileCapture.Snapshot(RenderProfile.MONOCHROM, saved.getAll());
++        MonoFilter511.YELLOW.save();
++        try (ProfileCapture.Scope photo = shutter.open()) { assertSame(MonoFilter511.RED, MonoFilter511.selected()); }
++        assertSame(MonoFilter511.YELLOW, MonoFilter511.selected());
++        try (ProfileCapture.Scope old = new ProfileCapture.Snapshot(RenderProfile.MONOCHROM, Collections.emptyMap()).open()) {
++            assertSame(MonoFilter511.NONE, MonoFilter511.selected());
++        }
++    }
++
++    /** The approximate viewfinder: the same colours move the same way, and white stays white. */
++    @Test public void theStandInViewfinderCarriesTheFilterToo() {
++        for (MonoFilter511 filter : MonoFilter511.values()) {
++            float[] shift = filter.displayShift();
++            assertEquals(filter.name(), 0, shift[0] + shift[1] + shift[2], 2e-3);
++            if (filter == MonoFilter511.NONE) continue;
++            float[] exact = MonoGrey433.forScene(sensorToXyzD50(), 5500, filter).rgb;
++            float[] base = {.2126f, .7152f, .0722f};
++            for (int c = 0; c < 3; c++) assertEquals(filter + " " + c, exact[c] * NEUTRAL[c], base[c] + shift[c], 3e-3);
++        }
++    }
++
++    private static final int[] IDENTITY = {1, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0, 1, 0, 1, 1, 1};
++    private static ColorSpaceTransform matrix(double[] m) {
++        Rational[] r = new Rational[9];
++        for (int i = 0; i < 9; i++) r[i] = new Rational((int) Math.round(m[i] * 10000), 10000);
++        return new ColorSpaceTransform(r);
++    }
++    private static CameraCharacteristics phone() {
++        CameraCharacteristics chars = mock(CameraCharacteristics.class);
++        ColorSpaceTransform identity = new ColorSpaceTransform(IDENTITY);
++        when(chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1)).thenReturn(21);
++        when(chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2)).thenReturn((byte) 17);
++        when(chars.get(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM1)).thenReturn(identity);
++        when(chars.get(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM2)).thenReturn(identity);
++        ColorSpaceTransform day = matrix(new double[] {.8359, -.1719, -.1328, -.4688, 1.3984, .0469, -.0859, .3359, .4062});
++        ColorSpaceTransform lamp = matrix(new double[] {1.2812, -.4844, -.2266, -.5859, 1.5938, .1406, -.0469, .1797, .7031});
++        ColorSpaceTransform forward = matrix(new double[] {.6328, .1094, .2188, .2188, .7578, .0234, -.0391, -.4531, 1.3203});
++        when(chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1)).thenReturn(day);
++        when(chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2)).thenReturn(lamp);
++        when(chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1)).thenReturn(forward);
++        when(chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX2)).thenReturn(forward);
++        when(chars.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS)).thenReturn(64);
++        MonoGpuPreview2A.configure(null, chars, "0", "4", true);
++        return chars;
++    }
++    private static final double[] AS_SHOT = {.5, 1, .62};
++    private long time = 100;
++    private MonoGpuPreview2A.Context frame(CameraCharacteristics chars, boolean curve) {
++        float[] points = MonoPreviewMath2A.srgbCurve(64);
++        TonemapCurve tone = new TonemapCurve(points, points, points);
++        CaptureRequest request = mock(CaptureRequest.class);
++        when(request.get(CaptureRequest.TONEMAP_MODE)).thenReturn(CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE);
++        when(request.get(CaptureRequest.TONEMAP_CURVE)).thenReturn(tone);
++        CaptureResult physical = mock(CaptureResult.class);
++        when(physical.get(CaptureResult.TONEMAP_MODE)).thenReturn(CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE);
++        when(physical.get(CaptureResult.TONEMAP_CURVE)).thenReturn(curve ? tone : null);
++        when(physical.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)).thenReturn(new ColorSpaceTransform(IDENTITY));
++        when(physical.get(CaptureResult.COLOR_CORRECTION_GAINS)).thenReturn(new RggbChannelVector(2f, 1f, 1f, 1.6f));
++        Rational[] neutral = new Rational[3];
++        for (int i = 0; i < 3; i++) neutral[i] = new Rational((int) Math.round(AS_SHOT[i] * 10000), 10000);
++        when(physical.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)).thenReturn(neutral);
++        when(physical.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)).thenReturn(100);
++        TotalCaptureResult total = mock(TotalCaptureResult.class);
++        when(total.getPhysicalCameraResults()).thenReturn(Collections.singletonMap("4", physical));
++        when(total.get(CaptureResult.SENSOR_TIMESTAMP)).thenReturn(++time);
++        MonoGpuPreview2A.observe(chars, request, total, "0", "4");
++        return MonoGpuPreview2A.bind(time).context;
++    }
++
++    /** The viewfinder and its meter take the photo's weights, from the first frame after the filter changes. */
++    @Test public void theViewfinderFollowsTheFilterAtOnce() throws Exception {
++        CameraCharacteristics chars = phone();
++        float[] none = null;
++        for (MonoFilter511 filter : new MonoFilter511[] {MonoFilter511.NONE, MonoFilter511.RED, MonoFilter511.YELLOW, MonoFilter511.ORANGE, MonoFilter511.NONE}) {
++            filter.save();
++            MonoGpuPreview2A.Context seen = frame(chars, true);
++            assertTrue(seen.reason, seen.ready);
++            assertSame(filter, seen.filter);
++            CaptureResult still = mock(CaptureResult.class);
++            Rational[] neutral = new Rational[3];
++            for (int i = 0; i < 3; i++) neutral[i] = new Rational((int) Math.round(AS_SHOT[i] * 10000), 10000);
++            when(still.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)).thenReturn(neutral);
++            float[] w = M9R35Renderer.exportMonoPreviewY2A(chars, still, filter);
++            assertArrayEquals(filter.name(), w, seen.y(), 0f);
++            assertEquals("white", 1, w[0] * AS_SHOT[0] + w[1] * AS_SHOT[1] + w[2] * AS_SHOT[2], 1e-3);
++            if (filter == MonoFilter511.NONE) { if (none == null) none = w; else assertArrayEquals(none, w, 0f); }
++            else assertTrue(filter.name(), w[0] > none[0] * 1.2 && w[2] < none[2] * .3);
++        }
++        assertSame("the same frame twice is not worked out twice", frame(chars, true), frame(chars, true));
++    }
++
++    @Test public void aFrameThatCannotBeTracedStillShowsTheFilter() {
++        CameraCharacteristics chars = phone();
++        assertArrayEquals(new float[] {.2126f, .7152f, .0722f}, frame(chars, false).y(), 0f);
++        MonoFilter511.RED.save();
++        MonoGpuPreview2A.Context seen = frame(chars, false);
++        assertFalse(seen.ready);
++        assertSame(MonoFilter511.RED, seen.filter);
++        float[] shift = MonoFilter511.RED.displayShift();
++        assertArrayEquals(new float[] {.2126f + shift[0], .7152f + shift[1], .0722f + shift[2]}, seen.y(), 1e-6f);
++        assertTrue(seen.y()[0] > .6f);
++    }
++
++    /** The saved record names the glass and the light. */
++    @Test public void theRecordNamesTheFilter() throws Exception {
++        JSONObject o = MonoGrey433.forScene(sensorToXyzD50(), 5600, MonoFilter511.ORANGE).audit();
++        assertEquals("ORANGE", o.getJSONObject("colourFilter511").getString("filter"));
++        assertEquals(550, o.getJSONObject("colourFilter511").getInt("glassPassesFromNm"));
++        assertEquals("MONOFILTER511", o.getJSONObject("colourFilter511").getString("revision"));
++        assertEquals("daylight", o.getString("reason"));
++        assertEquals("lamp_light", MonoGrey433.forScene(sensorToXyzD50(), 3000, MonoFilter511.ORANGE).reason);
++        assertEquals("light_unknown_as_lamp_light", MonoGrey433.forScene(sensorToXyzD50(), Double.NaN, MonoFilter511.ORANGE).reason);
++        for (MonoFilter511 filter : MonoFilter511.values()) for (double unknown : new double[] {Double.NaN, 0, -1, Double.POSITIVE_INFINITY})
++            assertArrayEquals(filter + " " + unknown, MonoGrey433.forScene(sensorToXyzD50(), 2850, filter).rgb,
++                    MonoGrey433.forScene(sensorToXyzD50(), unknown, filter).rgb, 0f);
++        assertEquals("fading_towards_lamp_light", MonoGrey433.forScene(sensorToXyzD50(), 4200, MonoFilter511.ORANGE).reason);
++    }
++
++    /** The list names the filters in the order they are stored, and Monochrom's settings no longer offer a white balance. */
++    @Test public void theListAndTheSettingsPageMatch() throws Exception {
++        var resources = RuntimeEnvironment.getApplication().getResources();
++        String[] names = resources.getStringArray(R.array.mono_filter_names), choices = resources.getStringArray(R.array.mono_filter_choices);
++        assertEquals(MonoFilter511.values().length, names.length);
++        assertEquals(names.length, choices.length);
++        for (int i = 0; i < names.length; i++) {
++            assertTrue(MonoFilter511.values()[i].name().equalsIgnoreCase(names[i]));
++            assertTrue(choices[i], choices[i].startsWith(names[i]));
++        }
++        String ns = "http://schemas.android.com/apk/res/android", key = resources.getString(R.string.pref_preserve_manual_wb_key);
++        int[] screens = {R.xml.preferences_monochrom, R.xml.preferences_m9, R.xml.preferences_m10r};
++        for (int screen : screens) {
++            int found = 0;
++            try (var p = resources.getXml(screen)) {
++                for (int e = p.next(); e != android.content.res.XmlResourceParser.END_DOCUMENT; e = p.next())
++                    if (e == android.content.res.XmlResourceParser.START_TAG
++                            && p.getAttributeResourceValue(ns, "key", 0) == R.string.pref_preserve_manual_wb_key) found++;
++            }
++            assertEquals(key, screen == screens[0] ? 0 : 1, found);
++        }
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/RendererSwitchLifecycleTest.java b/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/RendererSwitchLifecycleTest.java
+index 536e0fd5818eb92e1fc30800f0f1ac44931c4902..f4e95f3cdef2c3fb022fb9f03cf3eef99fa89111 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/RendererSwitchLifecycleTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/ui/camera/RendererSwitchLifecycleTest.java
+@@ -139,6 +139,7 @@ public class RendererSwitchLifecycleTest {
+         exercise(false, false, true, false, this::checkManualRail,
+                 RenderProfile.MONOCHROM, RenderProfile.M10R, RenderProfile.M9);
+         assertTrue("the M10-R's white balance list was not opened", m10rListChecked);
++        assertTrue("Monochrom's filter list was not opened", monoFiltersChecked);
+     }
+ 
+     @Test public void compactExposureAndSheetUseTheSameCameraAndShutter() throws Exception {
+@@ -272,7 +273,7 @@ public class RendererSwitchLifecycleTest {
+                 R.id.m9_overlay_shutter, R.id.m9_overlay_wb}) {
+             View control = root.findViewById(id);
+             assertTrue(control.isEnabled());
+-            if (id == R.id.m9_overlay_wb && RenderProfile.selected() != RenderProfile.MONOCHROM) continue; // a list instead
++            if (id == R.id.m9_overlay_wb) continue; // a list instead
+             assertTrue(control.performClick());
+             settle(root);
+             assertEquals(View.VISIBLE, ruler.getVisibility());
+@@ -302,6 +303,7 @@ public class RendererSwitchLifecycleTest {
+             assertEquals(com.particlesdevs.photoncamera.m9.M9WhiteBalance.Mode.TUNGSTEN,
+                     com.particlesdevs.photoncamera.m9.M9WhiteBalance.selected().mode);
+         } else if (RenderProfile.selected() == RenderProfile.M10R) checkM10RWhiteBalance(root);
++        else checkMonoFilters(root);
+         settle(root);
+         assertEquals(View.GONE, ruler.getVisibility());
+ 
+@@ -319,6 +321,31 @@ public class RendererSwitchLifecycleTest {
+         root.findViewById(R.id.m9_fold_controls).performClick();
+     }
+ 
++    /** MONOFILTER511: Monochrom has filters where the colour cameras have a white balance; a long press takes the glass off. */
++    private static boolean monoFiltersChecked;
++    private static void checkMonoFilters(View root) {
++        assertEquals(RenderProfile.MONOCHROM, RenderProfile.selected());
++        android.widget.TextView control = root.findViewById(R.id.m9_overlay_wb);
++        assertEquals("FILTER\nNone", control.getText().toString());
++        assertEquals("Filter, None", control.getContentDescription().toString());
++        var filters = com.particlesdevs.photoncamera.monochrom.render.MonoFilter511.values();
++        for (int i = 0; i < filters.length; i++) {
++            var dialog = (androidx.appcompat.app.AlertDialog) org.robolectric.shadows.ShadowDialog.getLatestDialog();
++            assertTrue(dialog.isShowing());
++            assertEquals(4, dialog.getListView().getCount());
++            assertEquals(Math.max(0, i - 1), dialog.getListView().getCheckedItemPosition());
++            dialog.getListView().performItemClick(null, i, i);
++            assertFalse(dialog.isShowing());
++            assertSame(filters[i], com.particlesdevs.photoncamera.monochrom.render.MonoFilter511.selected());
++            assertTrue(control.getText().toString().toUpperCase(java.util.Locale.ROOT).endsWith("\n" + filters[i].name()));
++            if (i < filters.length - 1) control.performClick();
++        }
++        assertTrue(control.performLongClick());
++        assertSame(filters[0], com.particlesdevs.photoncamera.monochrom.render.MonoFilter511.selected());
++        assertEquals("FILTER\nNone", control.getText().toString());
++        monoFiltersChecked = true;
++    }
++
+     /** WHITE510: the M10-R's own list, its temperature list, the readout, and a long press back to Auto. */
+     private static boolean m10rListChecked;
+     private static void checkM10RWhiteBalance(View root) {

@@ -531,6 +531,9 @@ if __name__ == "__main__":
     # WHITE510: the M10-R's own white balance presets.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWhiteBalance510Test.java").is_file():
         SUITES.update(M10RWhiteBalance510Test=16, M10RPhotoDate501Test=3)
+    # MONOFILTER511: colour filters in Monochrom mode.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/monochrom/render/MonoFilter511Test.java").is_file():
+        SUITES.update(MonoFilter511Test=13, MonoExposureReadinessTest=32, TouchFocusHandoverTest=42)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

@@ -48,6 +48,8 @@ int main(int n, char** a) {
         const bool wild = pick(0, 9) == 0;
         for (float& v : s.weights) v = static_cast<float>(real(wild ? -0.6 : -0.05, wild ? 2.5 : 0.9));
         s.weights[1] = std::max(s.weights[1], 0.1f);
+        // MONOFILTER511: through a colour filter red counts up to four times and green or blue can count against it.
+        if (pick(0, 3) == 0) { s.weights[0] = static_cast<float>(real(0.4, 4.0)); s.weights[1] = static_cast<float>(real(-0.2, 0.8)); s.weights[2] = static_cast<float>(real(-0.15, 0.3)); }
         s.selector = pick(-1, 5); s.iso = pick(0, 5) ? 1 << pick(5, 14) : pick(-3, 20000); s.dng = pick(0, 3) != 0;
         if (pick(0, 1)) { s.cr = pick(0, 255); s.cb = pick(0, 255); }
         if (pick(0, 2)) for (int i = 0; i < 2048; ++i) s.curve.push_back(static_cast<jbyte>(shape & 1 ? i / 8 : pick(0, 255)));
