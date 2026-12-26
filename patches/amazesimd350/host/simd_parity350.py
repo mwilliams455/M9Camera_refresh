@@ -48,8 +48,8 @@ def build_clang_arm(src, out, work):
          '-I' + str(ct / 'upstream/include'), str(HERE / 'amaze_simd_parity.cpp'),
          str(HERE.parents[1] / 'prepperf1b/host.cpp'), *[str(ct / f) for f in
          ('reconstruct.cpp', 'phase_noise.cpp', 'chroma.cpp', 'upstream/border.cc')],
-         # GPUNOISE476: referenced by the JNI file; built without its EGL path off Android.
-         *[str(f) for f in [ct / 'phase_noise_gpu.cpp'] if f.is_file()], str(obj), '-o', str(out)])
+         # GPUNOISE476: referenced by the JNI file; built without its EGL path off Android. M9BESIDE509: the quiet-chroma step too.
+         *[str(f) for f in [ct / 'phase_noise_gpu.cpp', cpp / 'm9noisecancel1b.cpp'] if f.is_file()], str(obj), '-o', str(out)])
     return subprocess.check_output(['bash', '-c', f'aarch64-linux-gnu-objdump -d --no-show-raw-insn {obj} | '
                                     "grep -cE '\\s(fmul|fadd|fsub|fdiv)\\s+v[0-9]+\\.4s' || true; "
                                     f"aarch64-linux-gnu-objdump -d {obj} | grep -cE 'fmla|fmadd|fmls|fmsub' || true"],
