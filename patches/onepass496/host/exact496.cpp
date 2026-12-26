@@ -2,6 +2,7 @@
 //   exact496 colour N SEED   pixels in single precision (m10rColourFast496.h) against m10r_runs490::run()
 //   exact496 photo  N SEED   whole photos through nativeDevelop496 against the bands: demosaic, run(), write()
 // Prints what it compared. Fails at the first difference.
+// With -DM10R_SKIN506, for 5.06 and later: most photos also take M10RSKINLOOK506's step, on both sides.
 #include <android/bitmap.h>
 #include <jni.h>
 #include <algorithm>
@@ -22,6 +23,12 @@
 extern "C" jint Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeDevelop496(JNIEnv*, jclass, jlong, jshortArray,
         jshortArray, jshortArray, jdouble, jdoubleArray, jintArray, jdoubleArray, jdoubleArray, jintArray, jintArray, jobject,
         jint, jlongArray);
+#ifdef M10R_SKIN506
+#include "m10rSkinLook506.h"
+extern "C" jint Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeDevelop506(JNIEnv*, jclass, jlong, jshortArray,
+        jshortArray, jshortArray, jdouble, jdoubleArray, jintArray, jdoubleArray, jdoubleArray, jintArray, jintArray, jobject,
+        jint, jlongArray, jfloatArray);
+#endif
 
 struct Picture { AndroidBitmapInfo info; std::vector<uint8_t> bytes; int held; };
 extern "C" int AndroidBitmap_getInfo(JNIEnv*, jobject b, AndroidBitmapInfo* i) { *i = reinterpret_cast<Picture*>(b)->info; return 0; }
@@ -65,6 +72,7 @@ struct Jni {
         t.GetPrimitiveArrayCritical = [](JNIEnv*, jarray a, jboolean*) { return at(a).data; };
         t.ReleasePrimitiveArrayCritical = [](JNIEnv*, jarray, void*, jint) {};
         t.GetShortArrayRegion = get<jshort, jshortArray>; t.GetIntArrayRegion = get<jint, jintArray>;
+        t.GetFloatArrayRegion = get<jfloat, jfloatArray>;
         t.GetDoubleArrayRegion = get<jdouble, jdoubleArray>; t.GetLongArrayRegion = get<jlong, jlongArray>;
         t.SetLongArrayRegion = [](JNIEnv*, jlongArray a, jsize from, jsize n, const jlong* v) {
             if (from < 0 || n < 0 || from > at(a).count - n) failed("write outside a Java array", 0);
@@ -182,12 +190,30 @@ int photoCases(long count, uint64_t seed) {
         const std::vector<jlong> before = counts;
         Held a(top); Held b(bottom); Held c(sides); Held m(s.src); Held g(s.gain); Held k(s.work); Held o(s.out);
         Held t(s.tone); Held d(s.dg); Held n(counts);
-        const jint status = Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeDevelop496(&jni.env, nullptr,
+#ifdef M10R_SKIN506
+        // A matrix like a photo's, and changes that move most pixels, to both sides and into the ends.
+        std::vector<jfloat> skin(m10r_skin506::SIZE);
+        for (int e = 0; e < 9; ++e) skin[size_t(e)] = float((e % 4 == 0 ? r.between(.8, 2.2) : r.between(-.3, .3)) * s.inverse / 65535);
+        const double most = r.of({3000., 30000.});
+        for (size_t e = m10r_skin506::HEAD; e < skin.size(); ++e) skin[e] = e % 4 == 3 ? 0 : float(r.between(-most, most));
+        if (wrong == 0 && i % 7 == 3) skin.pop_back();
+        Held sk(skin);
+        const bool plain = i % 5 == 1, unfit = wrong == 0 && i % 7 == 3 && !plain;
+        const jint status = !plain ? Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeDevelop506(&jni.env, nullptr,
+                reinterpret_cast<jlong>(&native), a.as<jshortArray>(), b.as<jshortArray>(), c.as<jshortArray>(), s.inverse,
+                m.as<jdoubleArray>(), g.as<jintArray>(), k.as<jdoubleArray>(), o.as<jdoubleArray>(), t.as<jintArray>(),
+                d.as<jintArray>(), reinterpret_cast<jobject>(&now), wrong == 7 ? 45 : rotation, n.as<jlongArray>(),
+                unfit && i % 2 ? nullptr : sk.as<jfloatArray>()) :
+#else
+        constexpr bool unfit = false;
+        const jint status =
+#endif
+                Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeDevelop496(&jni.env, nullptr,
                 reinterpret_cast<jlong>(&native), a.as<jshortArray>(), b.as<jshortArray>(), c.as<jshortArray>(), s.inverse,
                 m.as<jdoubleArray>(), g.as<jintArray>(), k.as<jdoubleArray>(), o.as<jdoubleArray>(), t.as<jintArray>(),
                 d.as<jintArray>(), reinterpret_cast<jobject>(&now), wrong == 7 ? 45 : rotation, n.as<jlongArray>());
         if (now.held != 0) failed("the bitmap stayed locked", i);
-        if (wrong) {
+        if (wrong || unfit) {
             if (status == 0) failed("a case for the bands was drawn", i);
             if (counts != before) failed("counted although refused", i);
             if (wrong != 2 && now.bytes != was) failed("drew although refused", i);
@@ -213,6 +239,9 @@ int photoCases(long count, uint64_t seed) {
                     std::memcpy(row + size_t(w - 16) * 3, &sides[size_t(y) * 96 + 48], 96);
                 }
             }
+#ifdef M10R_SKIN506
+            if (!plain) m10r_skin506::Look(skin.data()).triplets(rgb.data(), int64_t(w) * rows);
+#endif
             for (int p = 0; p < w * rows; p += 256)
                 if (!m10r_runs490::run(&rgb[size_t(p) * 3], std::min(256, w * rows - p), s.inverse, s.src.data(), s.gain.data(), s.work.data(),
                                        s.out.data(), tables.luma.data(), tables.dg.data(), &argb[size_t(p)], clips)) failed("reference refused", i);

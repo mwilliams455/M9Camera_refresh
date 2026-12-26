@@ -89,6 +89,10 @@ import java.util.TreeSet;
  * meter's pins date from 4.10 and must not move unless exposure decisions are meant to change; the
  * live view's date from 4.11 (TONEINPUT411) and move with the photo look. It writes what it produced
  * to actual-meter.json next to {@code M10R_GOLDEN_RECORD}.
+ *
+ * <p>The pins older than 5.06 are taken with M10RSKINLOOK506 switched off, so they still say that nothing else moved.
+ * The cases named skin506 leave the switch alone, as a new installation does, which has it on, and "liveViewSkin506"
+ * pins the live view that way. The meter is rendered both ways against one pin: the look must not reach it.
  */
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 35, application = Application.class)
@@ -120,6 +124,8 @@ public class M10RGoldenRenderTest {
         boolean auto449, flatLight453, identified485;
         float[] reportedNeutral;
         String contrast = "standard", saturation = "standard", sharpness = "1";
+        /** M10RSKINLOOK506's setting with the photo, or null for none, as when it was never touched. */
+        String skin506;
 
         Case(String name) { this.name = "m10r/" + name; }
         Case scene(String s) { scene = s; return this; }
@@ -131,6 +137,7 @@ public class M10RGoldenRenderTest {
         Case contrast(String c) { contrast = c; return this; }
         Case saturation(String s) { saturation = s; return this; }
         Case sharpness(String s) { sharpness = s; return this; }
+        Case skin506(String s) { skin506 = s; return this; }
     }
 
     static List<Case> cases() {
@@ -162,10 +169,33 @@ public class M10RGoldenRenderTest {
         c.add(new Case("rotate270").rotation(270));
         c.add(new Case("patches-50mp").size(W50, H50));
         c.add(new Case("white-manual-50mp").white(White.MANUAL).size(W50, H50));
+        for (Case before506 : c) before506.skin506("0");
+        // M10RSKINLOOK506, by both ways a photo is developed (one pass, and the bands for other saturations).
+        c.add(new Case("skin506-patches"));
+        c.add(new Case("skin506-switched-on").skin506("1"));
+        c.add(new Case("skin506-ramp").scene("ramp"));
+        c.add(new Case("skin506-highcontrast").scene("highcontrast").iso(100, 2_000_000L));
+        c.add(new Case("skin506-saturation-high").saturation("high"));
+        c.add(new Case("skin506-rotate270").rotation(270));
+        c.add(new Case("skin506-tungsten").tungsten());
+        c.add(new Case("skin506-tungsten-lowlight").scene("lowlight").tungsten().iso(3200, 33_000_000L));
+        c.add(new Case("skin506-patches-50mp").size(W50, H50));
         return c;
     }
 
     private Object previousApp, previousKeys;
+    private SettingsManager settings506;
+    private PhotonCamera theApp;
+
+    /** The live switch, which the viewfinder follows; null leaves it untouched. */
+    private void liveSkin506(String value) throws Exception {
+        Field f = PhotonCamera.class.getDeclaredField("mSettingsManager");
+        f.setAccessible(true);
+        f.set(theApp, settings506);
+        var edit = settings506.getDefaultPreferences().edit().remove("pref_m10r_skin_look506");
+        if (value != null) edit.putString("pref_m10r_skin_look506", value);
+        assertTrue(edit.commit());
+    }
 
     /** The renderer reads its tables and the white-balance profiles through PhotonCamera's assets. */
     @Before
@@ -181,11 +211,13 @@ public class M10RGoldenRenderTest {
         loader.setAccessible(true);
         loader.set(app, new AssetLoader(RuntimeEnvironment.getApplication()));
         f.set(null, app);
+        theApp = app;
         // Settings at their first-run state; the M10-R settings come with each capture instead.
         Field keys = PreferenceKeys.class.getDeclaredField("preferenceKeys");
         keys.setAccessible(true);
         previousKeys = keys.get(null);
         SettingsManager manager = new SettingsManager(RuntimeEnvironment.getApplication());
+        settings506 = manager;
         PreferenceKeys.initialise(manager);
         manager.getDefaultPreferences().edit().clear().commit();
     }
@@ -227,6 +259,9 @@ public class M10RGoldenRenderTest {
             // M10RONEPASS496: a refused photo falls back to the bands and looks the same, so ask for the route.
             assertEquals(c.name + ": reconstruction and colour route", c.saturation.equals("standard") ? "applied" : "other_settings",
                     r.diagnostics.getJSONObject("onePass496").getString("status"));
+            // M10RSKINLOOK506: on unless switched off.
+            assertEquals(c.name + ": skin look", !"0".equals(c.skin506),
+                    r.diagnostics.getJSONObject("skinLook506").getBoolean("applied"));
             // M10RTILES502: the noise step says which tiles it went through.
             assertTrue(c.name + ": noise step in tiles", r.diagnostics.getJSONObject("detail4A").getInt("tiles502") > 0);
             if (c.name.startsWith("m10r/white-manual")) patchMeans.put(c.name, M9GoldenRenderTest.patchMeans(r.bitmap));
@@ -259,7 +294,13 @@ public class M10RGoldenRenderTest {
 
         // Each setting and condition reaches the picture.
         String base = actual.get("m10r/patches");
+        assertEquals("the skin look's default is on", actual.get("m10r/skin506-switched-on"), actual.get("m10r/skin506-patches"));
         for (Case c : cases()) {
+            if (c.name.startsWith("m10r/skin506-") && !c.name.endsWith("switched-on")) {
+                String without = c.name.replace("skin506-", "");
+                assertNotEquals(c.name + ": the skin look had no effect", actual.get(without), actual.get(c.name));
+                assertEquals(c.name + ": the skin look changed the white balance", whites.get(without), whites.get(c.name));
+            }
             if (!c.name.equals("m10r/patches") && c.scene.equals("patches") && c.width == W) {
                 assertNotEquals(c.name + " renders the same as m10r/patches: its setting had no effect", base, actual.get(c.name));
             }
@@ -359,8 +400,9 @@ public class M10RGoldenRenderTest {
                 CameraCharacteristics.class, CaptureResult.class, String.class, levelClass);
         meter.setAccessible(true);
         preview.setAccessible(true);
-        Map<String, String> meterHashes = new TreeMap<>(), liveHashes = new TreeMap<>();
-        for (String contrast : new String[] {"LOW", "STANDARD", "HIGH"}) {
+        Map<String, String> meterHashes = new TreeMap<>(), liveHashes = new TreeMap<>(), skinHashes = new TreeMap<>();
+        for (boolean skin506 : new boolean[] {false, true}) for (String contrast : new String[] {"LOW", "STANDARD", "HIGH"}) {
+            liveSkin506(skin506 ? null : "0");
             @SuppressWarnings({"unchecked", "rawtypes"})
             Object level = Enum.valueOf((Class) levelClass, contrast);
             for (Method m : new Method[] {meter, preview}) {
@@ -376,19 +418,24 @@ public class M10RGoldenRenderTest {
                     long sum = 0;
                     for (int x : out) sum += ((x >> 16) & 255) + ((x >> 8) & 255) + (x & 255);
                     String key = contrast.toLowerCase(Locale.ROOT) + "-contrast/" + sat.name().toLowerCase(Locale.ROOT) + "-saturation";
-                    (m == meter ? meterHashes : liveHashes).put(key, hex.toString());
-                    System.out.println(REVISION + " " + (m == meter ? "meter" : "live view") + " " + key + " " + hex
+                    String before = (m == meter ? meterHashes : skin506 ? skinHashes : liveHashes).put(key, hex.toString());
+                    if (m == meter && skin506) assertEquals("the skin look reached the exposure meter " + key, before, hex.toString());
+                    System.out.println(REVISION + " " + (m == meter ? "meter" : "live view") + (skin506 ? " skin506 " : " ") + key + " " + hex
                             + String.format(Locale.ROOT, " mean code %.3f", sum / (3.0 * out.length)));
                 }
             }
         }
         assertNotEquals("the meter and the live view render alike; the check would not tell them apart",
                 meterHashes.get("standard-contrast/standard-saturation"), liveHashes.get("standard-contrast/standard-saturation"));
+        for (String key : liveHashes.keySet())
+            assertNotEquals("the skin look did not reach the live view " + key, liveHashes.get(key), skinHashes.get(key));
+        System.out.println(REVISION + " skin look by every route: "
+                + com.particlesdevs.photoncamera.m10r.M10RSkinRoutes506.check(chars, result, request));
 
         String recordPath = System.getenv("M10R_GOLDEN_RECORD");
         if (recordPath != null) {
             JSONObject record = new JSONObject().put("revision", REVISION).put("meter", new JSONObject(meterHashes))
-                    .put("liveView", new JSONObject(liveHashes));
+                    .put("liveView", new JSONObject(liveHashes)).put("liveViewSkin506", new JSONObject(skinHashes));
             File out = new File(new File(recordPath).getAbsoluteFile().getParentFile(), "actual-meter.json");
             Files.write(out.toPath(), (record.toString(2) + "\n").getBytes(StandardCharsets.UTF_8));
         }
@@ -398,6 +445,7 @@ public class M10RGoldenRenderTest {
             List<String> problems = new ArrayList<>();
             compare(pinned.getJSONObject("meter"), meterHashes, "exposure meter ", problems);
             compare(pinned.getJSONObject("liveView"), liveHashes, "live view ", problems);
+            compare(pinned.getJSONObject("liveViewSkin506"), skinHashes, "live view with the skin look ", problems);
             assertTrue("M10-R exposure meter or live view changed:\n" + String.join("\n", problems), problems.isEmpty());
         }
     }
@@ -632,6 +680,7 @@ public class M10RGoldenRenderTest {
         settings.put("pref_m10r_saturation", c.saturation);
         settings.put("pref_m10r_jpg_sharpness", c.sharpness);
         settings.put("pref_m10r_perspective", "off");
+        if (c.skin506 != null) settings.put("pref_m10r_skin_look506", c.skin506);
         ProfileCapture.Snapshot snapshot = new ProfileCapture.Snapshot(RenderProfile.M10R, settings);
         if (c.auto449) {
             snapshot = com.particlesdevs.photoncamera.m10r.M10RAutoWhite449.freeze(snapshot,session,owner,"0");
@@ -642,6 +691,7 @@ public class M10RGoldenRenderTest {
         M10RNativeRenderer.Result r = M10RNativeRenderer.render(frame, chars, result, request, c.rotation);
         assertTrue(c.name + ": no picture", r.bitmap != null);
         sharedLook499(c, r.dngLook);
+        rawOnly506(c, frame, chars, result, request, r.bitmap);
         // M10RRUNS490: Java can write the rows too, so a native write that never runs would go unnoticed.
         JSONObject writes = r.diagnostics.getJSONObject("nativeRuns490");
         assertTrue(c.name + ": rows not written natively " + writes,
@@ -673,6 +723,34 @@ public class M10RGoldenRenderTest {
         }
         System.out.println(REVISION + " " + c.name + " RAW profile: "
                 + check.getMethod("check", look.getClass()).invoke(null, look));
+    }
+
+    private static final Map<String, double[][]> PATCHES506 = new TreeMap<>();
+
+    /**
+     * M10RSKINLOOK506: a RAW saved without a JPEG carries a small preview, drawn by itself. It is a rougher picture
+     * than the photo, but the look has to change its colours by as much.
+     */
+    private static void rawOnly506(Case c, ImageFrame frame, CameraCharacteristics chars, CaptureResult result,
+            CaptureRequest request, Bitmap photo) throws Exception {
+        boolean on = c.name.equals("m10r/skin506-patches");
+        if (!on && !c.name.equals("m10r/patches") || PATCHES506.containsKey("photo " + on)) return;
+        PATCHES506.put("photo " + on, M9GoldenRenderTest.patchMeans(photo));
+        Bitmap small = com.particlesdevs.photoncamera.m10r.M10RSkinRoutes506.rawOnlyPreview(frame, chars, result, request, on);
+        PATCHES506.put("preview " + on, M9GoldenRenderTest.patchMeans(small));
+        small.recycle();
+        if (!on) return;
+        double most = 0, apart = 0;
+        for (int p = 0; p < 24; p++) for (int k = 0; k < 3; k++) {
+            double inPhoto = PATCHES506.get("photo true")[p][k] - PATCHES506.get("photo false")[p][k];
+            double inPreview = PATCHES506.get("preview true")[p][k] - PATCHES506.get("preview false")[p][k];
+            most = Math.max(most, Math.abs(inPhoto));
+            apart = Math.max(apart, Math.abs(inPhoto - inPreview));
+        }
+        System.out.println(REVISION + String.format(Locale.ROOT,
+                " the skin look changes a patch by up to %.2f in the photo; the RAW-only preview's change is within %.2f", most, apart));
+        assertTrue("the look hardly shows: " + most, most > 5);
+        assertTrue("RAW-only preview: the look's change is off by " + apart, apart < most / 5);
     }
 
     static Rational rational(float x) {

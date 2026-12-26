@@ -1,0 +1,1217 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index b0de6538bd2ad48b90da162d753b8deab60a5a19..2dc396258c2a7d305b7382e93ea12c346fa09344 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27518
++        versionCode 27519
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '5.05-green-in-the-dark'
++        versionName '5.06-m10r-skin'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_5.05_GreenInTheDark-${variant.name}.apk"
++            outputFileName = "M9Cam_5.06_M10RSkin-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/cpp/m10r/CMakeLists.txt b/app/src/main/cpp/m10r/CMakeLists.txt
+index 4ac30b8fb13a7b77673b8a66d03861c72b9162b9..4341e227374d951344891293491e2fb76cfc287d 100644
+--- a/app/src/main/cpp/m10r/CMakeLists.txt
++++ b/app/src/main/cpp/m10r/CMakeLists.txt
+@@ -1,5 +1,5 @@
+ # The M10-R has its own JNI targets alongside the M9 and Monochrom kernels.
+-add_library(m10rjpeg170 SHARED m10rRender.cpp m10rExposure1B.cpp)
++add_library(m10rjpeg170 SHARED m10rRender.cpp m10rExposure1B.cpp m10rSkinLook506.cpp)
+ target_link_libraries(m10rjpeg170 PRIVATE jnigraphics)
+ add_library(m10rcolour3h SHARED m10rColour3H.cpp)
+ add_library(m10rcolour3i SHARED m10rColour3I.cpp)
+diff --git a/app/src/main/cpp/m10r/amaze1a/develop496.h b/app/src/main/cpp/m10r/amaze1a/develop496.h
+index f14ee4c3bf2705069782bbb58c833622bab0b576..28159350672a6612de12cbb4d3bb260e61575f62 100644
+--- a/app/src/main/cpp/m10r/amaze1a/develop496.h
++++ b/app/src/main/cpp/m10r/amaze1a/develop496.h
+@@ -13,6 +13,7 @@
+ #include "../m10rBandWrite490.h"
+ #include "../m10rColourFast496.h"
+ #include "../m10rColourTables496.h"
++#include "../m10rSkinLook506.h"
+ #include <array>
+ #include <memory>
+ #include <mutex>
+@@ -29,6 +30,8 @@ struct Look {
+     std::vector<double> luma;
+     std::array<uint8_t, m10r_tables496::INPUT_MAX + 1> dg{};
+     std::unique_ptr<const m10r_fast496::Colour> fast;
++    // M10RSKINLOOK506: first of all, on the RAW codes. Null when the photo is drawn without it.
++    std::unique_ptr<const m10r_skin506::Look> skin;
+ 
+     // False when the DG table is not the photo's usual kind, which only the band route draws.
+     bool prepare(const jint* tone, const jint* table) {
+@@ -138,6 +141,7 @@ inline void place(const uint32_t* argb, int n, int m, int x, int y, int width, i
+ inline void develop(const Session& s, const uint16_t* raw, const Edges& edges, const Look& look, int rotation,
+                     uint8_t* picture, size_t stride, int workers, int64_t* counts) {
+     constexpr int RUN = m10r_runs490::RUN, MOST = 128 + 2 * Border;
++    static_assert(RUN <= m10r_skin506::RUN, "a run of colour fits one of the skin look");
+     const int width = s.width, height = s.height;
+     static constexpr unsigned patterns[4][2][2] = {{{0, 1}, {1, 2}}, {{1, 0}, {2, 1}}, {{1, 2}, {0, 1}}, {{2, 1}, {1, 0}}};
+     const Source source(s, raw);
+@@ -163,6 +167,7 @@ inline void develop(const Session& s, const uint16_t* raw, const Edges& edges, c
+         m10r_runs490::Clips clips;
+         int waiting = 0, drawn = 0;
+         const auto colour = [&](int count) {
++            if (look.skin) look.skin->run(plane[0], plane[1], plane[2], count);
+             if (!look.colour(plane, count, reinterpret_cast<int32_t*>(argb) + drawn, clips))
+                 throw std::runtime_error("M10RONEPASS496 nonfinite colour");
+             drawn += count;
+diff --git a/app/src/main/cpp/m10r/amaze1a/develop496_jni.cpp b/app/src/main/cpp/m10r/amaze1a/develop496_jni.cpp
+index 7c49d8d719c76456e057d69b2df5387537ddb8ea..3a41515341a98b9e88d1258273321e8b0ab9b213 100644
+--- a/app/src/main/cpp/m10r/amaze1a/develop496_jni.cpp
++++ b/app/src/main/cpp/m10r/amaze1a/develop496_jni.cpp
+@@ -10,11 +10,11 @@ using m10r_amaze1a::ptr;
+ 
+ // M10RONEPASS496: the whole photo at once (develop496.h). 0: drawn. Anything else: not, or not to the
+ // end; the band route then draws the picture from the start.
+-extern "C" JNIEXPORT jint JNICALL
+-Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeDevelop496(
+- JNIEnv* env,jclass,jlong handle,jshortArray top,jshortArray bottom,jshortArray sides,jdouble inverseStorageScale,
++// skin: M10RSKINLOOK506's table, or null for a photo without it.
++static jint develop(
++ JNIEnv* env,jlong handle,jshortArray top,jshortArray bottom,jshortArray sides,jdouble inverseStorageScale,
+  jdoubleArray source,jintArray gains,jdoubleArray working,jdoubleArray output,jintArray tone,jintArray dg,
+- jobject bitmap,jint rotation,jlongArray counts) {
++ jobject bitmap,jint rotation,jlongArray counts,jfloatArray skin) {
+     using namespace m10r_tables496;
+     Native* n=ptr(handle);
+     if(!n || !top || !bottom || !sides || !source || !gains || !working || !output || !tone || !dg || !bitmap || !counts) return -1;
+@@ -23,7 +23,7 @@ Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeDevelop496(
+     if(env->GetArrayLength(top)!=strip || env->GetArrayLength(bottom)!=strip || env->GetArrayLength(sides)!=columns
+             || env->GetArrayLength(source)<9 || env->GetArrayLength(working)<9 || env->GetArrayLength(output)<9
+             || env->GetArrayLength(gains)<3 || env->GetArrayLength(tone)<TONE_ENTRIES || env->GetArrayLength(dg)<=DG_INDEX_MAX
+-            || env->GetArrayLength(counts)<10
++            || env->GetArrayLength(counts)<10 || (skin && env->GetArrayLength(skin)!=m10r_skin506::SIZE)
+             || (rotation!=0 && rotation!=90 && rotation!=180 && rotation!=270)) return -1;
+     const bool turned=rotation==90 || rotation==270;
+     AndroidBitmapInfo info{};
+@@ -50,6 +50,12 @@ Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeDevelop496(
+         env->GetLongArrayRegion(counts,0,10,total);
+         if(env->ExceptionCheck()) return -1;
+         if(!look.prepare(toneTable.data(),dgTable.data())) return -5;
++        if(skin) {
++            std::vector<jfloat> table(m10r_skin506::SIZE);
++            env->GetFloatArrayRegion(skin,0,jsize(table.size()),table.data());
++            if(env->ExceptionCheck()) return -1;
++            look.skin.reset(new m10r_skin506::Look(table.data()));
++        }
+         void* pixels=nullptr;
+         if(AndroidBitmap_lockPixels(env,bitmap,&pixels)!=ANDROID_BITMAP_RESULT_SUCCESS || !pixels) return -4;
+         struct Unlock { JNIEnv* env; jobject bitmap; ~Unlock() { AndroidBitmap_unlockPixels(env,bitmap); } } unlock{env,bitmap};
+@@ -67,3 +73,22 @@ Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeDevelop496(
+     }catch(const std::bad_alloc&) { return -6; }
+     catch(...) { return -7; }
+ }
++
++extern "C" JNIEXPORT jint JNICALL
++Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeDevelop496(
++ JNIEnv* env,jclass,jlong handle,jshortArray top,jshortArray bottom,jshortArray sides,jdouble inverseStorageScale,
++ jdoubleArray source,jintArray gains,jdoubleArray working,jdoubleArray output,jintArray tone,jintArray dg,
++ jobject bitmap,jint rotation,jlongArray counts) {
++    return develop(env,handle,top,bottom,sides,inverseStorageScale,source,gains,working,output,tone,dg,bitmap,rotation,
++            counts,nullptr);
++}
++
++extern "C" JNIEXPORT jint JNICALL
++Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeDevelop506(
++ JNIEnv* env,jclass,jlong handle,jshortArray top,jshortArray bottom,jshortArray sides,jdouble inverseStorageScale,
++ jdoubleArray source,jintArray gains,jdoubleArray working,jdoubleArray output,jintArray tone,jintArray dg,
++ jobject bitmap,jint rotation,jlongArray counts,jfloatArray skin) {
++    if(!skin) return -1;
++    return develop(env,handle,top,bottom,sides,inverseStorageScale,source,gains,working,output,tone,dg,bitmap,rotation,
++            counts,skin);
++}
+diff --git a/app/src/main/cpp/m10r/m10rSkinLook506.cpp b/app/src/main/cpp/m10r/m10rSkinLook506.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..1bb9ea4181283e0193aa1b38b61df6305cdfa52a
+--- /dev/null
++++ b/app/src/main/cpp/m10r/m10rSkinLook506.cpp
+@@ -0,0 +1,38 @@
++#include "m10rSkinLook506.h"
++#include <atomic>
++#include <jni.h>
++#include <new>
++#include <system_error>
++#include <thread>
++#include <vector>
++
++// M10RSKINLOOK506: the step on RGB triplets, in place, for everything but the one-pass photo: the band
++// route, the viewfinder's table, the RAW's look and its preview. False when nothing was changed.
++extern "C" JNIEXPORT jboolean JNICALL
++Java_com_particlesdevs_photoncamera_m10r_M10RSkinLook506_nativeApply(JNIEnv* env, jclass, jshortArray rgb, jint pixels, jfloatArray pack) {
++    using namespace m10r_skin506;
++    if (!rgb || !pack || pixels <= 0 || env->GetArrayLength(rgb) / 3 < pixels || env->GetArrayLength(pack) != SIZE) return JNI_FALSE;
++    constexpr jint BLOCK = 1 << 16;
++    try {
++        std::vector<jfloat> own(SIZE);
++        env->GetFloatArrayRegion(pack, 0, SIZE, own.data());
++        if (env->ExceptionCheck()) return JNI_FALSE;
++        const Look look(own.data());
++        const int most = static_cast<int>(std::min<int64_t>(std::min(8u, std::max(1u, std::thread::hardware_concurrency())),
++                                                            (static_cast<int64_t>(pixels) + BLOCK - 1) / BLOCK));
++        std::vector<std::thread> helpers;
++        helpers.reserve(static_cast<size_t>(most));
++        auto* const data = static_cast<uint16_t*>(env->GetPrimitiveArrayCritical(rgb, nullptr));
++        if (!data) return JNI_FALSE;
++        std::atomic<int64_t> next{0};
++        const auto work = [&] {
++            for (int64_t at; (at = next.fetch_add(BLOCK)) < pixels;) look.triplets(data + 3 * at, std::min<int64_t>(BLOCK, pixels - at));
++        };
++        try { while (static_cast<int>(helpers.size()) < most - 1) helpers.emplace_back(work); }
++        catch (const std::system_error&) { /* The blocks are shared out as they are taken. */ }
++        work();
++        for (std::thread& one : helpers) one.join();
++        env->ReleasePrimitiveArrayCritical(rgb, data, 0);
++        return JNI_TRUE;
++    } catch (const std::bad_alloc&) { return JNI_FALSE; }
++}
+diff --git a/app/src/main/cpp/m10r/m10rSkinLook506.h b/app/src/main/cpp/m10r/m10rSkinLook506.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..570a4f67e60585aa5bbd511639f252ed05d459b5
+--- /dev/null
++++ b/app/src/main/cpp/m10r/m10rSkinLook506.h
+@@ -0,0 +1,98 @@
++// M10RSKINLOOK506: how a real M10-R's sensor departs from its own colour matrix, in skin, reds and greens.
++// M10RSkinLook506.java builds the table for a photo's white and says where the numbers come from.
++//
++// A pixel is a demosaiced RAW triplet of whole codes. Its share of red and of blue, as the white-balanced
++// M10-R sensor would record them, picks a place in the table; what stands there, times the pixel's sum, is
++// added to the RAW codes. Greys lie exactly on an entry of zeros. The step ends towards white and black.
++//
++// Everything is single precision +, -, x, / and rounding, one pixel at a time, so every route and every
++// processor gives the same codes.
++#pragma once
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++
++namespace m10r_skin506 {
++constexpr int N = 67;                      // entries for a share of 0 to 1
++constexpr int HEAD = 12;                   // floats before the table: nine of the matrix, three spare
++constexpr int SIZE = HEAD + N * N * 4;     // four floats an entry: what to add to R, G and B, and nothing
++constexpr int RUN = 256;
++constexpr float FADE_FROM = .80f, FADE_TO = .97f;    // green, where 1 is the brightest grey the RAW holds
++constexpr float DARK_TO = .0005f, DARK_FROM = .003f;
++
++class Look {
++    typedef float Four __attribute__((vector_size(16)));
++    float head[HEAD];
++    std::unique_ptr<Four[]> table;
++
++    static float smooth(float t) {
++        t = t < 0.f ? 0.f : t;
++        t = t > 1.f ? 1.f : t;
++        return t * t * (3.f - 2.f * t);
++    }
++    static int32_t code(float v) {
++        v = v < 0.f ? 0.f : v;
++        v = v > 65535.f ? 65535.f : v;
++        return static_cast<int32_t>(v + .5f);
++    }
++public:
++    // pack: SIZE floats.
++    explicit Look(const float* pack) : table(new Four[N * N]) {
++        std::memcpy(head, pack, sizeof head);
++        std::memcpy(table.get(), pack + HEAD, sizeof(Four) * N * N);
++    }
++    // n pixels, at most RUN, in place. Codes are 0 to 65535.
++    void run(int32_t* r, int32_t* g, int32_t* b, int n) const {
++        float across[RUN], down[RUN], amount[RUN];
++        const float m0 = head[0], m1 = head[1], m2 = head[2], m3 = head[3], m4 = head[4], m5 = head[5],
++                m6 = head[6], m7 = head[7], m8 = head[8];
++        for (int i = 0; i < n; ++i) {
++            const float x = static_cast<float>(r[i]), y = static_cast<float>(g[i]), z = static_cast<float>(b[i]);
++            float red = m0 * x + m1 * y + m2 * z, green = m3 * x + m4 * y + m5 * z, blue = m6 * x + m7 * y + m8 * z;
++            red = red > 0.f ? red : 0.f;
++            green = green > 0.f ? green : 0.f;
++            blue = blue > 0.f ? blue : 0.f;
++            const float sum = red + green + blue, some = sum > 1e-12f ? sum : 1e-12f;
++            across[i] = red / some * static_cast<float>(N - 1);
++            down[i] = blue / some * static_cast<float>(N - 1);
++            amount[i] = sum * (1.f - smooth((green - FADE_FROM) / (FADE_TO - FADE_FROM)))
++                    * smooth((green - DARK_TO) / (DARK_FROM - DARK_TO));
++        }
++        int32_t entry[RUN];
++        for (int i = 0; i < n; ++i) {
++            int32_t c = static_cast<int32_t>(across[i]), d = static_cast<int32_t>(down[i]);
++            c = c < N - 2 ? c : N - 2;
++            d = d < N - 2 ? d : N - 2;
++            entry[i] = d * N + c;
++            across[i] -= static_cast<float>(c);
++            down[i] -= static_cast<float>(d);
++        }
++        float more[RUN][4];
++        for (int i = 0; i < n; ++i) {
++            const Four* const at = table.get() + entry[i];
++            const Four upper = at[0] + (at[1] - at[0]) * across[i], lower = at[N] + (at[N + 1] - at[N]) * across[i];
++            const Four change = (upper + (lower - upper) * down[i]) * amount[i];
++            std::memcpy(more[i], &change, sizeof change);
++        }
++        for (int i = 0; i < n; ++i) {
++            r[i] = code(static_cast<float>(r[i]) + more[i][0]);
++            g[i] = code(static_cast<float>(g[i]) + more[i][1]);
++            b[i] = code(static_cast<float>(b[i]) + more[i][2]);
++        }
++    }
++    // The same for RGB triplets, any number of them.
++    void triplets(uint16_t* rgb, int64_t pixels) const {
++        int32_t plane[3][RUN];
++        for (int64_t at = 0; at < pixels; at += RUN) {
++            const int n = static_cast<int>(std::min<int64_t>(RUN, pixels - at));
++            uint16_t* const own = rgb + 3 * at;
++            for (int i = 0; i < n; ++i)
++                for (int c = 0; c < 3; ++c) plane[c][i] = own[3 * i + c];
++            run(plane[0], plane[1], plane[2], n);
++            for (int i = 0; i < n; ++i)
++                for (int c = 0; c < 3; ++c) own[3 * i + c] = static_cast<uint16_t>(plane[c][i]);
++        }
++    }
++};
++}  // namespace m10r_skin506
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmaze1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmaze1A.java
+index d1b0ebb2eed516fdaaa6005db25c930f06cb2b38..2fd7ee2a38dd97f778c3cb8c76eeaf6252939d17 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmaze1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmaze1A.java
+@@ -15,6 +15,9 @@ public final class M10RAmaze1A implements AutoCloseable {
+     private static native int nativeDevelop496(long handle,short[] top,short[] bottom,short[] sides,
+             double inverseStorageScale,double[] source,int[] gains,double[] working,double[] output,
+             int[] tone,int[] dg,android.graphics.Bitmap bitmap,int rotation,long[] counts);
++    private static native int nativeDevelop506(long handle,short[] top,short[] bottom,short[] sides,
++            double inverseStorageScale,double[] source,int[] gains,double[] working,double[] output,int[] tone,int[] dg,
++            android.graphics.Bitmap bitmap,int rotation,long[] counts,float[] skin);
+     private static native void nativeClose(long handle);
+     /** M10RVECTOR486: which AMaZE path the library was compiled with. */
+     private static native String nativePath486();
+@@ -93,13 +96,18 @@ public final class M10RAmaze1A implements AutoCloseable {
+      * M10RONEPASS496: the whole photo in one go, from the scaled RAW to the turned bitmap: demosaic, Standard
+      * colour and tone, and the EA edges. Returns "applied" and adds to counts, or why it did not: counts are
+      * then unchanged, and the bitmap must be drawn band by band.
++     * skin: M10RSKINLOOK506's step, or null for a photo without it.
+      */
+     synchronized String develop(M10RAmazeBorders.Edges edges,double inverseStorageScale,double[] source,int[] gains,
+-            double[] working,double[] output,int[] tone,int[] dg,android.graphics.Bitmap bitmap,int rotation,long[] counts) {
++            double[] working,double[] output,int[] tone,int[] dg,android.graphics.Bitmap bitmap,int rotation,long[] counts,
++            M10RSkinLook506 skin) {
+         if(handle==0) throw new IllegalStateException("AMAZE1A session closed");
+         try {
+-            int refused=nativeDevelop496(handle,edges.top,edges.bottom,edges.sides,inverseStorageScale,source,gains,
+-                    working,output,tone,dg,bitmap,rotation,counts);
++            int refused=skin==null
++                    ? nativeDevelop496(handle,edges.top,edges.bottom,edges.sides,inverseStorageScale,source,gains,
++                            working,output,tone,dg,bitmap,rotation,counts)
++                    : nativeDevelop506(handle,edges.top,edges.bottom,edges.sides,inverseStorageScale,source,gains,
++                            working,output,tone,dg,bitmap,rotation,counts,skin.pack(inverseStorageScale));
+             return refused==0?"applied":"refused_"+refused;
+         } catch(UnsatisfiedLinkError old) { return "library_without_it"; }
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureNative1B.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureNative1B.java
+index 49b1609acc4d541b00fbcbc8bdeb9097d01a79c6..92d40c5876f040cc92795c50b7bafde1877e0b8a 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureNative1B.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureNative1B.java
+@@ -17,6 +17,8 @@ public final class M10RExposureNative1B {
+         /** TONEINPUT411: only the exposure meter's probes keep the empirical TONECAL1A curve. */
+         private final boolean meterToneCal1A;
+         private final String matrixRevision;
++        /** M10RSKINLOOK506: only what is shown has it, and only while the setting is on. The meter's probes never do. */
++        private final M10RSkinLook506 skinLook506;
+         public final M10RContrast4B.Level contrast4B;
+         final M10RSourceWhite3N sourceWhite;
+         public final String revision, cameraKey;
+@@ -32,12 +34,14 @@ public final class M10RExposureNative1B {
+         Context(double[] sourceToTarget, int[] ca9, double[] targetToWorking, double[] workingToOutput,
+                 String cameraKey, long frameTimestampNs, M10RSourceWhite3N sourceWhite, boolean meterToneCal1A) {
+             this(sourceToTarget,ca9,targetToWorking,workingToOutput,cameraKey,frameTimestampNs,TARGET_REVISION,false,sourceWhite,
+-                    M10RContrast4B.Level.STANDARD,meterToneCal1A);
++                    M10RContrast4B.Level.STANDARD,meterToneCal1A,null);
+         }
+         private Context(double[] sourceToTarget, int[] ca9, double[] targetToWorking, double[] workingToOutput,
+                 String cameraKey, long frameTimestampNs,String matrixRevision,boolean cc1BeforeDg,
+-                M10RSourceWhite3N sourceWhite, M10RContrast4B.Level contrast4B, boolean meterToneCal1A) {
++                M10RSourceWhite3N sourceWhite, M10RContrast4B.Level contrast4B, boolean meterToneCal1A,
++                M10RSkinLook506 skinLook506) {
+             this.meterToneCal1A = meterToneCal1A;
++            this.skinLook506 = skinLook506;
+             if(cameraKey==null||cameraKey.isEmpty()||frameTimestampNs<=0)throw new IllegalArgumentException("frame colour binding");
+             this.cameraKey=cameraKey;this.frameTimestampNs=frameTimestampNs;
+             this.sourceToTarget = matrix(sourceToTarget);
+@@ -61,12 +65,17 @@ public final class M10RExposureNative1B {
+             String name=r.applied ? M10RRenderedColor1A.REVISION : TARGET_REVISION;
+             if(orderApplied) name += ":M10R_COLORORDER1A_CC1_BEFORE_DG";
+             return new Context(sourceToTarget,ca9,r.targetToWorking,r.workingToOutput,cameraKey,
+-                    frameTimestampNs,name,orderApplied,sourceWhite,contrast4B,meterToneCal1A);
++                    frameTimestampNs,name,orderApplied,sourceWhite,contrast4B,meterToneCal1A,skinLook506);
+         }
+         Context withContrast(M10RContrast4B.Level level) {
+             if (M10RContrast4B.normalized(level) == contrast4B) return this;
+             return new Context(sourceToTarget,ca9,targetToWorking,workingToOutput,cameraKey,
+-                    frameTimestampNs,matrixRevision,cc1BeforeDg,sourceWhite,level,meterToneCal1A);
++                    frameTimestampNs,matrixRevision,cc1BeforeDg,sourceWhite,level,meterToneCal1A,skinLook506);
++        }
++        Context withSkinLook506(M10RSkinLook506 look) {
++            if (look != null && meterToneCal1A) throw new IllegalArgumentException("the exposure meter has no look");
++            return new Context(sourceToTarget,ca9,targetToWorking,workingToOutput,cameraKey,
++                    frameTimestampNs,matrixRevision,cc1BeforeDg,sourceWhite,contrast4B,meterToneCal1A,look);
+         }
+         public int[] render(short[] normalizedRgb, double inverseScale) {
+             return render(normalizedRgb, inverseScale, M10RSaturation.STANDARD);
+@@ -78,6 +87,10 @@ public final class M10RExposureNative1B {
+             int pixels = normalizedRgb.length / 3;
+             int[] out = new int[pixels];
+             long[] counts = new long[24];
++            if (skinLook506 != null) {
++                normalizedRgb = normalizedRgb.clone(); // Callers keep and reuse theirs.
++                skinLook506.apply(normalizedRgb, pixels, inverseScale);
++            }
+             if (saturation == M10RSaturation.STANDARD) {
+                 nativeRender(normalizedRgb, pixels, inverseScale, sourceToTarget, ca9, targetToWorking,
+                         workingToOutput, M10RContrast4B.nativeToneTable(contrast4B), M10RToneDg1A.nativeDgTable(), out, counts, cc1BeforeDg,
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RHostPreview.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RHostPreview.java
+index 20e0303407d7112cc03b5c88ba0b3b62aa9658df..18be2f0d72b5f8d6455b89d469206bd703754000 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RHostPreview.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RHostPreview.java
+@@ -31,7 +31,8 @@ public final class M10RHostPreview {
+         boolean manual = fixedTime > 0 && fixedIso > 0;
+         String controls = contrast.name() + "/" + meter.key() + auto.controlKey()
+                 + "/" + fixedIso + "/" + fixedTime + "/" + userEv
+-                + M10RChartColour417.controlKey(M10RChartColour417.enabled());
++                + M10RChartColour417.controlKey(M10RChartColour417.enabled())
++                + M10RSkinLook506.controlKey(M10RSkinLook506.current());
+         Integer comp = result.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION);
+         Rational step = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
+         double appliedEv = comp != null && step != null ? comp * step.doubleValue() : 0;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+index 465d13a334c95641ef2521ad674ae596f8d16301..82b58189fd04410fae291ea49cd79d12e2468a65 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -244,6 +244,14 @@ public final class M10RNativeRenderer {
+             return M10RChartColour417.corrected(matrix, targetAsn, chartColour417);
+         }
+         boolean chartColour417() { return chartColour417; }
++        /** M10RSKINLOOK506: the look's step on the source RAW, or null when it is off. Rendered looks only. */
++        M10RSkinLook506 skinLook506(boolean on) {
++            return on ? skinLook506(copyDisplaySourceToTargetCamera()) : null;
++        }
++        /** The same for a source that sourceToTarget, with the display's scale, turns into M10-R sensor values. */
++        M10RSkinLook506 skinLook506(double[] sourceToTarget) {
++            return M10RSkinLook506.of(sourceToTarget, targetAsn, targetGreenAtUnitLuminance * displayInputScale());
++        }
+         double[] copyTargetToWorking() { return targetToWorking.clone(); }
+         double[] copyWorkingToOutput() { return workingToOutput.clone(); }
+     }
+@@ -341,8 +349,10 @@ public final class M10RNativeRenderer {
+         PreparedColour colour = preparePhotographColour(frame, characteristics, captureResult, captureRequest, d, timing, shading);
+         d.put("dngPreparationTiming", timing.finish().json("physical_RAW_and_source_white"));
+         d.put("status", "dng_profile_prepared");
++        final boolean skinLook506 = M10RSkinLook506.fromRequest(captureRequest);
++        d.put("skinLook506", M10RSkinLook506.record(skinLook506));
+         return new Result(null, d, colour.source.dngProfile, dngLook(colour,
+-                M10RContrast4B.fromRequest(captureRequest), M10RJpegSettings.fromRequest(captureRequest)), shading);
++                M10RContrast4B.fromRequest(captureRequest), M10RJpegSettings.fromRequest(captureRequest), skinLook506), shading);
+     }
+ 
+     public static Result render(ImageFrame frame,
+@@ -456,6 +466,8 @@ public final class M10RNativeRenderer {
+         double[] targetAsn = colour.copyTargetAsn();
+         int[] ca9 = colour.copyCa9();
+         double[] srcToTargetCamera = colour.copyDisplaySourceToTargetCamera();
++        final M10RSkinLook506 skin506 = colour.skinLook506(M10RSkinLook506.fromRequest(captureRequest));
++        d.put("skinLook506", M10RSkinLook506.record(skin506 != null));
+         d.put("targetNeutralScale", new JSONObject()
+                 .put("applied", BuildConfig.M10R_UNIT_GREEN_RENDER)
+                 .put("targetGreenAtUnitLuminance", colour.targetGreenAtUnitLuminance)
+@@ -629,7 +641,8 @@ public final class M10RNativeRenderer {
+                 timing3E.next("onePassReconstructionColourAndWrite");
+                 long onePassStartNs = System.nanoTime();
+                 onePass496 = edges == null ? "too_narrow" : amaze.develop(edges, inverseStorageScale, srcToTargetCamera, ca9,
+-                        targetToWorking, workingToSrgb, nativeToneTable, nativeDgTable, bitmap, rotation, nativeExactCounts);
++                        targetToWorking, workingToSrgb, nativeToneTable, nativeDgTable, bitmap, rotation, nativeExactCounts,
++                        skin506);
+                 onePassNs496 = System.nanoTime() - onePassStartNs;
+             }
+             final boolean drawn496 = "applied".equals(onePass496);
+@@ -658,6 +671,7 @@ public final class M10RNativeRenderer {
+                 timing3E.next("nativeColourAndTone");
+ // AMAZE1A_INSERT_END
+                 int pixels = frame.width * rows;
++                if (skin506 != null) skin506.apply(bgr, pixels, inverseStorageScale);
+                 final long[] gamutBefore = nativeExactCounts.clone();
+                 if (!colour3I.process(bgr, pixels, inverseStorageScale,
+                         srcToTargetCamera, ca9, targetToWorking, workingToSrgb,
+@@ -1338,7 +1352,7 @@ public final class M10RNativeRenderer {
+                     .put("excludes", "JPEG_DNG_save_sidecar_IO_and_finally_cleanup"));
+             d.put("renderElapsedMs", (System.nanoTime() - startNs) / 1_000_000.0);
+             d.put("rendererTimingPublicationMs", d.getDouble("renderElapsedMs") - renderTiming3E.elapsedNs / 1_000_000.0);
+-            return new Result(bitmap, d, source.dngProfile, dngLook(colour,contrast4B,jpeg), shading);
++            return new Result(bitmap, d, source.dngProfile, dngLook(colour,contrast4B,jpeg,skin506!=null), shading);
+         } catch (Throwable t) {
+             if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
+             if (t instanceof Exception) throw (Exception)t;
+@@ -2952,7 +2966,7 @@ public final class M10RNativeRenderer {
+             .7976749,.1351917,.0313534, .2880402,.7118741,.0000857, 0,0,.8252100};
+ 
+     private static M10RDngLook dngLook(PreparedColour colour, M10RContrast4B.Level contrast,
+-            M10RJpegSettings settings) {
++            M10RJpegSettings settings, boolean skinLook) {
+         if (settings.fileFormat == M10RFileFormat.JPG) return null;
+         // DNG readers already applied the physical profile and as-shot WB to reach D50.
+         // Remove that transform from the JPEG input matrix before sampling the same kernel.
+@@ -2961,10 +2975,18 @@ public final class M10RNativeRenderer {
+         M10RRenderedColor1A.Result display=perspectiveColour(colour);
+         int[] ca9=colour.copyCa9();
+         M10RSaturation saturation=settings.effectiveSaturation();
+-        return new M10RDngLook(contrast.displayName+" "+saturation.preferenceValue, (rgb,argb) ->
+-                renderReferenceTile(rgb,argb.length,1,fromProPhoto,ca9,display.targetToWorking,
+-                        display.workingToOutput,M10RContrast4B.nativeToneTable(contrast),M10RToneDg1A.nativeDgTable(),
+-                        argb,new long[32],BuildConfig.M10R_COLOR_ORDER1A && display.applied,saturation));
++        // M10RSKINLOOK506: the JPEG's step, on this renderer's own source values.
++        M10RSkinLook506 skin=skinLook ? colour.skinLook506(fromProPhoto) : null;
++        return new M10RDngLook(contrast.displayName+" "+saturation.preferenceValue+(skin==null ? "" : " skin"), (rgb,argb) -> {
++            short[] source=rgb;
++            if (skin!=null) {
++                source=rgb.clone();
++                skin.apply(source,argb.length,1);
++            }
++            renderReferenceTile(source,argb.length,1,fromProPhoto,ca9,display.targetToWorking,
++                    display.workingToOutput,M10RContrast4B.nativeToneTable(contrast),M10RToneDg1A.nativeDgTable(),
++                    argb,new long[32],BuildConfig.M10R_COLOR_ORDER1A && display.applied,saturation);
++        });
+     }
+ 
+     static M10RRenderedColor1A.Result perspectiveColour(PreparedColour colour) {
+@@ -3296,10 +3318,17 @@ public final class M10RNativeRenderer {
+     }
+ 
+     private static M10RExposureNative1B.Context displayContext449(M10RPreviewState1A.Observation o, PreparedColour colour) {
++        return displayContext506(colour, o.key, o.timestamp, o.contrast4B);
++    }
++
++    /** What the viewfinder is drawn with, whichever way its white was found. */
++    private static M10RExposureNative1B.Context displayContext506(PreparedColour colour, String cameraKey, long timestampNs,
++            M10RContrast4B.Level contrast) {
+         return new M10RExposureNative1B.Context(colour.copyDisplaySourceToTargetCamera(), colour.copyCa9(),
+-                colour.copyTargetToWorking(), colour.copyWorkingToOutput(), o.key, o.timestamp, colour.sourceWhite())
++                colour.copyTargetToWorking(), colour.copyWorkingToOutput(), cameraKey, timestampNs, colour.sourceWhite())
++                .withSkinLook506(colour.skinLook506(M10RSkinLook506.current()))
+                 .withRenderedColor(RENDERED_COLOR, BuildConfig.M10R_RENDERED_COLOR1A, BuildConfig.M10R_COLOR_ORDER1A)
+-                .withContrast(o.contrast4B);
++                .withContrast(contrast);
+     }
+ 
+     static M10RExposureNative1B.Context measuredPreviewContext161(ImageFrame frame, CameraCharacteristics c,
+@@ -3315,10 +3344,7 @@ public final class M10RNativeRenderer {
+         PreparedColour colour=preparePhotoColour(BuildConfig.M10R_PEER_PHOTO_WB,c,physical,request,d);
+         colour=steadyWhite485(frame,c,physical,request,d,null,colour);
+         if (!colour.sourceWhite().isPeer()) return null;
+-        return new M10RExposureNative1B.Context(colour.copyDisplaySourceToTargetCamera(),colour.copyCa9(),
+-                colour.copyTargetToWorking(),colour.copyWorkingToOutput(),cameraKey,frame.timestamp,colour.sourceWhite())
+-                .withRenderedColor(RENDERED_COLOR,BuildConfig.M10R_RENDERED_COLOR1A,BuildConfig.M10R_COLOR_ORDER1A)
+-                .withContrast(contrast);
++        return displayContext506(colour,cameraKey,frame.timestamp,contrast);
+     }
+ 
+     private static void appendRenderedColor(JSONObject d,M10RRenderedColor1A.Result r) throws Exception {
+@@ -3379,7 +3405,7 @@ public final class M10RNativeRenderer {
+         double[] matrix = forDisplay ? colour.copyDisplaySourceToTargetCamera() : colour.copySourceToTargetCamera();
+         return new M10RExposureNative1B.Context(matrix,colour.copyCa9(),
+                 colour.copyTargetToWorking(),colour.copyWorkingToOutput(),cameraKey,frameTimestamp,colour.sourceWhite(),
+-                !forDisplay);
++                !forDisplay).withSkinLook506(forDisplay ? colour.skinLook506(M10RSkinLook506.current()) : null);
+     }
+     static double[] exposureBlack1B(CameraCharacteristics c,CaptureResult r){return resolveBlack(c,r);}
+     static int exposureWhite1B(CameraCharacteristics c,CaptureResult r){return resolveWhite(c,r);}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPerspectiveDng.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPerspectiveDng.java
+index ad26b9d7035afef9105ec22790fe8c84ac8b947b..8feb18e375978f1815ba05a65acee374b8ab2cdb 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPerspectiveDng.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPerspectiveDng.java
+@@ -121,6 +121,7 @@ public final class M10RPerspectiveDng {
+         double maxGain=shading.maxGain;
+         int[] ca9=colour.copyCa9();
+         double[] source=colour.copyDisplaySourceToTargetCamera();
++        M10RSkinLook506 skin=colour.skinLook506(M10RSkinLook506.fromRequest(request));
+         var display=M10RNativeRenderer.perspectiveColour(colour);
+         int[] tone=M10RContrast4B.nativeToneTable(M10RContrast4B.fromRequest(request)), dg=M10RToneDg1A.nativeDgTable();
+         M10RJpegSettings jpeg=M10RJpegSettings.fromRequest(request);
+@@ -152,6 +153,7 @@ public final class M10RPerspectiveDng {
+                 int rows=Math.min(band,h-y0);
+                 sampler.band(w,h,y0,rows,rgb);
+                 int pixels=w*rows;
++                if (skin!=null) skin.apply(rgb,pixels,maxGain);
+                 M10RNativeRenderer.renderReferenceTile(rgb,pixels,maxGain,source,ca9,display.targetToWorking,
+                         display.workingToOutput,tone,dg,argb,counts,BuildConfig.M10R_COLOR_ORDER1A && display.applied,
+                         jpeg.effectiveSaturation());
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
+index a66f6ff5b425e49231c9f87c5d1b2567304b5fab..f1b493e526b2cdaec15809551deff881675d174d 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
+@@ -27,7 +27,8 @@ public final class M10RPreviewState1A {
+                 || !a.whiteBalanceKey.equals(b.whiteBalanceKey) || a.contrast4B!=b.contrast4B
+                 || a.saturation!=b.saturation || b.timestamp<=a.timestamp) return false;
+         return M10RDisplay455.onlyEv(a.controls,a.userEv,b.controls,b.userEv,"")
+-                || M10RDisplay455.onlyEv(a.controls,a.userEv,b.controls,b.userEv,M10RChartColour417.controlKey(true));
++                || M10RDisplay455.onlyEv(a.controls,a.userEv,b.controls,b.userEv,M10RChartColour417.controlKey(true))
++                || M10RDisplay455.onlyEv(a.controls,a.userEv,b.controls,b.userEv,M10RSkinLook506.controlKey(true));
+     }
+     private static volatile M10RPreviewPlan1A plan;
+     // Display-only pairing tolerates a result arriving just after its texture. It is
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RSkinLook506.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RSkinLook506.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..74ba964d61f32e8f0a7ec15521852d51f73a0da0
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RSkinLook506.java
+@@ -0,0 +1,122 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.hardware.camera2.CaptureRequest;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.renderprofile.ProfileCapture;
++import com.particlesdevs.photoncamera.renderprofile.RenderProfile;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/**
++ * M10RSKINLOOK506: skin, reds and greens as a real M10-R's sensor records them. On by default; {@link #SWITCH} compares.
++ *
++ * <p>M10-R mode turns the phone's RAW into the values an M10-R's sensor would give, through Leica's own colour matrix,
++ * and develops those as the camera does. But a sensor does not follow its matrix exactly, and the difference is part of
++ * the camera's colour. Two real M10-R photos of colour charts, one in sunlight and one in LED light, measured against
++ * the charts' true colours, show it: skin about 3 degrees redder than the matrix says and a little quieter, greens
++ * quieter by a tenth to a sixth, reds nearly right, and no reliable difference in blues and yellows.
++ *
++ * <p>{@link M10RSkinTable506} holds that difference: for a colour's shares of red and blue, in white-balanced M10-R
++ * sensor values, how far the camera's red, green and blue lie from the matrix's. Greys do not move. It is the camera's
++ * difference, not the phone's, so it is the same for every phone and lens. The numbers are measurements; no camera
++ * profile was used. patches/skinlook506 has the measurements and the checks.
++ *
++ * <p>The exposure meter does not see it.
++ */
++public final class M10RSkinLook506 {
++    public static final String SWITCH = "pref_m10r_skin_look506";
++    public static final String REVISION = "M10RSKINLOOK506";
++    static final boolean DEFAULT = true;
++
++    /** As m10rSkinLook506.h. */
++    static final int N = 67, HEAD = 12, SIZE = HEAD + N * N * 4;
++
++    /** Source values to white-balanced M10-R sensor values, where 1 is the brightest grey the source holds. */
++    private final double[] balanced;
++
++    private M10RSkinLook506(double[] balanced) { this.balanced = balanced; }
++
++    /**
++     * @param sourceToTarget source values, 1 = full, to M10-R sensor values, as the picture is drawn with
++     * @param targetNeutral the M10-R's sensor values for this white, green = 1
++     * @param white the M10-R's green for the brightest grey, through that matrix
++     */
++    static M10RSkinLook506 of(double[] sourceToTarget, double[] targetNeutral, double white) {
++        double[] m = new double[9];
++        for (int r = 0; r < 3; r++)
++            for (int c = 0; c < 3; c++) m[3 * r + c] = sourceToTarget[3 * r + c] / (targetNeutral[r] * white);
++        for (double v : m) if (!Double.isFinite(v)) throw new IllegalArgumentException("skin look: matrix");
++        return new M10RSkinLook506(m);
++    }
++
++    /** The setting now, for the viewfinder. */
++    static boolean current() {
++        try {
++            SettingsManager settings = PhotonCamera.getSettingsManagerStatic();
++            return settings == null ? DEFAULT : settings.getBoolean(SettingsManager.SCOPE_GLOBAL, SWITCH, DEFAULT);
++        } catch (RuntimeException unavailable) {
++            return DEFAULT;
++        }
++    }
++
++    /** The setting when the photo was taken. */
++    static boolean fromRequest(CaptureRequest request) {
++        ProfileCapture.Snapshot shutter = ProfileCapture.bound(request);
++        return shutter != null && shutter.profile == RenderProfile.M10R ? shutter.bool(SWITCH, DEFAULT) : current();
++    }
++
++    /** Part of the viewfinder's settings key, so that a table drawn the other way is not used again. */
++    static String controlKey(boolean on) { return on ? "/" + REVISION : ""; }
++
++    static JSONObject record(boolean applied) throws JSONException {
++        return new JSONObject().put("revision", REVISION).put("applied", applied)
++                .put("table", M10RSkinTable506.SHA256.substring(0, 12));
++    }
++
++    /** The native step's input for RAW codes that hold inverseScale at 65535. */
++    float[] pack(double inverseScale) {
++        if (!Double.isFinite(inverseScale) || inverseScale <= 0) throw new IllegalArgumentException("skin look: scale");
++        double[] m = balanced.clone();
++        for (int i = 0; i < 9; i++) m[i] *= inverseScale / 65535.0;
++        double[] back = M10RWbShadow3Y.inverse3(balanced);
++        for (int i = 0; i < 9; i++) back[i] *= 65535.0 / inverseScale;
++        float[] out = new float[SIZE];
++        for (int i = 0; i < 9; i++) out[i] = (float) m[i];
++        final short[] table = Table.CHANGE;
++        for (int blue = 0; blue < N; blue++) for (int red = 0; red < N; red++) {
++            int at = (blue * N + red) * 3;
++            // What the camera's values gain for a pixel whose three add up to one, then the same in RAW codes.
++            double r = red / (N - 1.0) * table[at] / 32768.0;
++            double g = (N - 1 - red - blue) / (N - 1.0) * table[at + 1] / 32768.0;
++            double b = blue / (N - 1.0) * table[at + 2] / 32768.0;
++            for (int c = 0; c < 3; c++)
++                out[HEAD + (blue * N + red) * 4 + c] = (float) (back[3 * c] * r + back[3 * c + 1] * g + back[3 * c + 2] * b);
++        }
++        for (float v : out) if (!Float.isFinite(v)) throw new IllegalArgumentException("skin look: table");
++        return out;
++    }
++
++    /** RGB triplets, changed in place. */
++    void apply(short[] rgb, int pixels, double inverseScale) {
++        Library.load();
++        if (!nativeApply(rgb, pixels, pack(inverseScale))) throw new IllegalStateException("skin look not applied");
++    }
++
++    private static native boolean nativeApply(short[] rgb, int pixels, float[] pack);
++
++    private static final class Library {
++        static { System.loadLibrary("m10rjpeg170"); }
++        static void load() {}
++    }
++
++    private static final class Table {
++        static final short[] CHANGE = read();
++        private static short[] read() {
++            int[] stored = M10RToneDg1A.decode16(M10RSkinTable506.B64, N * N * 3);
++            short[] out = new short[stored.length];
++            for (int i = 0; i < out.length; i++) out[i] = (short) stored[i];
++            return out;
++        }
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RSkinTable506.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RSkinTable506.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e468f1f035ae585f8f1fa5b48c5275be420c43c6
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RSkinTable506.java
+@@ -0,0 +1,72 @@
++package com.particlesdevs.photoncamera.m10r;
++
++/**
++ * The table of {@link M10RSkinLook506}, which says where the numbers come from. Generated; do not edit.
++ *
++ * <p>67 x 67 x 3 int16, little-endian, gzip, base64. Row: share of blue, 0 to 66 sixty-sixths. Column: share of red.
++ * Value: change of the M10-R's red, green and blue, in 32768ths of the value itself. Entry (22, 22), grey, is zero.
++ * SHA-256 of the bytes: 10126feb05fa4088ed4b16baadd78c0be97844eaf7817d90f51b0da2dc5cd5fc.
++ */
++final class M10RSkinTable506 {
++    private M10RSkinTable506() {}
++    static final String SHA256 =
++            "10126feb05fa4088ed4b16baadd78c0be97844eaf7817d90f51b0da2dc5cd5fc";
++    static final String[] B64 = {
++            "H4sIAAAAAAAC/+1bB3RVVdbe5/bkpbxUQkJCD4EQCAENhCaCMChVLGDAAogiwYZ0kCYIiCCClKEIyjAYIZQgvZMI0odQRaQomBA6BJK8e/aenQ",
++            "f/jP4u14wzjjjj/dbKXvfdeu7+9v72PueuADi4txCg/M06+GkQ/d0ilWxJEmyLSeHfhaSCpFukg4e3DbYWGHxmCp8RDtmQR89AZSWDaoo0vSo1",
++            "URf7NcR3zJjIGbKfa2bF5njAolKLaZ2I00q4UH/HHkavlVTyq9hrC6gElwnZfst/SId5r4e2kQa3KJ384DJNpkg4TSOpBuynKdQEtvP5bWAn7Y",
++            "I/8JnzlVCYDU8ak6maMtz/fRyufxpp27td9Wo968kNafFwW09weHqLqvK2f6PYljRNHW4VUQV45HfKQonPbUKv5222uVTE9hAVsF1DV9lOoXy2",
++            "L1Aun1WH8jjigY9eoGMYDAfoEDaCJRRDafA+8zUJJlBb8R5soxNqexgIbazFVFk5HTgSB+opZXLsFNehGiM8RlDzBumeTUEt72snJ7r6RsfTMj",
++            "XFukbNYMLvXnUKycP2G7rJdjN7W4FxdIJjvyl9wSpzDVeRP/wRF1EgtMQ/kwlBuIlZcmMB7aS+mAJz6VEaACNoPsxkLpYpw+E6Fej+oIsQVyw1",
++            "VE8E75aB5uDo1XaW7/sVM+3BrsZlc+R1s3NwEzqgbNJvUk3o9KtVox9aon/G/l036Ef2l+WiuCTW4SizIGAq5TALSbSSXLAW32Odvw97UXlYIx",
++            "+lOOgkH6cYqC/Hcg5NlV/SHuqINWAGtaI+0Ic+hKkwiKYqA1i13tRVKIRsn0oUrT4V2Ajf1ocHX5HDjGXuoXhSa+/bj7JES1WSLwT9iv4nUrxW",
++            "hRLF1bxW91Y9g639Pevx2mLv0SLvmYXeqwr5DkS3vVWy0MtFkdd67ir8v8vRnbsep7P8hMG0mUeRj5MoCOpjR1bvMbIy1YF8O4AawEw7mWLhtD",
++            "2erxgmv6X1FMYa1ZeycSLzt562g5uqiCxoRs3U3lANyhkbaK2oasVTrlJo1qSJSiN9BeXDdPHrdmYluMOC7vW/xVFuc71D9rabPVhIIazUBVSK",
++            "7Q0qzZ695rWXKYJtPkekhzU6mI9+SwFsz5APX/U1303SSfYa8nbJfc96a2ue1167W3l/7mhLWL1wl4tMVqHN2IfC4LhMpHjQpB81gnl2WeZim/",
++            "08RUEjuZLH9K7041qyWb4McVQsD8FS7IaJojlWoMdEU+wFuZBA10UdeB0+V76gW1BLOct91Lx70iWXQPVWR8sb+YHswyLuOjysy5U5si9TEtxm",
++            "bzeEm+znFnCDNbo1K+1hagvXaB9vX6Md1Jz3bGIv3GDVSOQz0zlSC2gehfK1M/jORfQBleTSTP7z0AJmWNIqfg7Sfn5mCUd3qvM/VirJYwHWqB",
++            "XM9np8g7k4K1tQdXhJNqHG0Eum0f2wXS7kfLksL9Bu2isbQyqNkktgE9aRtQVKVS4VqTJRThGfyVZ4DvJwGWdUAfXi55fiLLl3M5Y7XJS8p683",
++            "IyJ4RLf53QrpktfzZ+gFuMTq/DZ8R1m0AM6yD9fD1/QJ94MnaDbthy9pEm9/ScNoHXxFafQRH32c3uIzG1A3OEfluYfMJR9m5yLdRguu0DW8Rd",
++            "fJg/mcb+HenqcpP81Db/JvpA0kvT3qT435Oh/ZwvxrEERzmO0pOI5qwXT8gMebj2s4aspwLgbDVxgK66gZvgiVaZDMhdY43x4rHpWXPatFVdnH",
++            "ri0qoEf2hpfoDda7O13avceduaOPV6OieFSF/D4FrD+vsveO0HKuceuoCHLY8w+Kz9nno8R66k6rRCa1piMig5LpjFjMPj8slpBJK8VyOocjxC",
++            "paiw+KjTQaPdzPP4wrYBcFYG/uML+USXCYPpMKs5kuz9Jp2iIP0HnWkH3MSUc8ymp4EC8yO4O8HrpJ/1+p8ugb5mISHeQM/ogj5UFoBKfoaVgN",
++            "+fQ4TOLsqcT8x8Eq+gaHQTH+SQaKK7KD/ZroKH3s6uKGbCEHwX2kMQu3vZ3xbwuaVwPC+T1sfrdbdIUm8/scJlUcok9pothA/ShWmU8NaZ0yli",
++            "zuAvvQV/iR2p19flpNpTl4Q+1EI/GE2pmewTm8PwEbqS/Td3KHMpDGy6bKWxQl14uJNM+uK6ZTrL0VPqT1ns6wkF7xBMBSet3zNW2leDuHjtIT",
++            "8gxHw1zOoGKO/h8rVUkH4cdRVAWOgT90hRDFF0bCi4qAQZAvNHgQrkJVzp+pNBq+wWJ5A3wxx74ESdhFpkEyXUT1bmf221xhKYGvt3YkscKzxn",
++            "srZUOxn5bxXGgRPU8p6iBm4RmtJX2C/fVoegJ7GIUYgZHmabwuR5uH8KRcYObgXjnAPIGZ0s/Mw2EyzSjGKnKR7qI/2fu1KPJ4rqpxVMdzQ6lP",
++            "HxeTeIyGFCeL1+hA8UKeiy3wPAIr6aQdxbmTwpp2lVK9PcCVH/jNl/P4JagI9Tmtq8N4yFLDIR2yVQEfg6+KrI6HRAU4yDXkDfDgBJwOqzEc28",
++            "FT5OZ+T5LnN8rCjxkJh5J+J43rRQHVEUe4wr6pLGA9v097hvM6wXBTH6xpbcFcafoOxsFyrKsFNpRT/eKwlozyj8GHZYx/LPaTC/wa4B/lFldn",
++            "/EgO8h2BI+RF61NsIB8z/4In7H36TRxq99RKUQu7llqfnrWrK93oa7uLmETr5HZYT9uwI9edeVxTS3ro78PNWTENakF7KFASYTlYuhv2wjKtmD",
++            "vWvWoxvQlDlHJc43ZBK+hEbak2vEvPeTnF/wIWvo87K17VvZ1NDivVDWqqrKGNNFJ7gR6hjqbEBfi87zuYLxv4V8I2cnDgUXnbPuleyrZH0CJW",
++            "4ypBm+Re+ZD7O9kTLwZEYTG28n8Uu9Mk12icRUd8VuB8qmcdwzGUZRTx/jf00tSRErXGNJxQeZnrQb74iKNbZ4VcC0+zZs7mTACIvjtCf+biXa",
++            "gBPWC2Wh52wTzdgNMQqRfTQaiq6Zwpx5VKfNUpKAfZrHn/t5Ly34o7kdia9UqBVPEV91dvqTO5d003alET6uCbiVPxgn8ynpN57hyZJouCp8g2",
++            "sihkqJwpb4e8Ixth+ZDPZAytCrosg+BGYAJeAf+AF3GOqOY3G4OU7r47sLWSbV3Cbko7M5B6K4pRm0Yru7VUWqW8rk6mo0q4sos+VS6xVy+LRK",
++            "5pn94dmwkWpLKf+8IF1Q8OwEe6AifB1P1hJ0RrsdAbhikxXOdfAQH/zRz8ED7e9Y5+7A0TbHGA+5cCbQgdIjcfeJYm+vfBrTgv6KZMxE9CZ8g8",
++            "2SW8l3TjhvA0uQSV8MlyEY0K3SOPwtRgN/opg93tsazaM2A83lQH+K3DUdpy37N4UAvyMalAe9+sQYoeb6RSoH5Ce5eq6d3VL8ij7RY8B1HHQT",
++            "CcFyp7N4irtgpRnBtD4LRqsy5V0wNgK4zRUnietkitDbFQWSh/y/D/LQR4V0kyuIIEwn5lG0VDltGFVLjmOoDp1DioASbQ/LCtci/2jugvd+Cg",
++            "0l1lfRKlh8hY6FvqM9lDtAnzyF3K1eAmWF6b634Tm+gDA5ZimDHW7xhON7b4IuYYYT5V6IQxwHySleucPpnmGl21A/SGcVBxQ55eTtTk6hzNtW",
++            "Lj3VHdpoEwXi2gj+FJLQEmwFL1CWgIucJgvtz/4+ulYd4VqyKer0XBSTWTmkGx1YjaQ7vAhVgZOoUF4SnaU3qB3EquMq9LFeLLDJCbYUXkJ/Kc",
++            "aBNxRbZSp4TVxU3a+eD+6GsMdH+CfmaHgP34mdnN7zrq1iTfKHJZ263WdNy8aUygkWa8nkMh5hA1CiYbZ0QHmKI/C3Whyd3PaeepNxQrRdQHWq",
++            "idmIX+Sqi3zv1+EAMl64apIp/n5zX0BTQUPnSVp20QFzISj0F26QJ5HOzouVITqWXHyXfEYzHpcqiyKypfblbnRtyHlfTXw/phX2Nm8EIcY8a6",
++            "d+IDlhpwHv9o+fj50FwrxDeFUq0gawidNU1jNz1ourVIGGV0UJ6GDP0w14hwTXA1q8Tz/KfgIcWEZCjNnW0Rdf+dflOIh5KVxOPiPD0EXxgf0G",
++            "5YFWBSqnil1Iu4XfSIyZdhilVhqRyr1KuwWjZTc8telq20x8rcj8P1kREDcbnhF7YIl5mVgrPwWWtV4DHMtCb4X8cl1muuaOpsNfV5hvaZYK6g",
++            "IDNLc0ENY4vyJFTX48QoCNNCeTY3QpygB2CYiORatsf5tMy6gORibThDPWClNYYSRaPg6xiphJbphKeViIrX5Ch1Z+VDMlGbUKlAavq35epikd",
++            "61zBC8YkRELMYN5puh27GZNSNoDw6wqgYexaesc3638Jb5vm8SdTJjrLE0yfhYz6M5+pNqYxirDRavQUf1YUiDCOUcVYC1Dgk/QAeeyQZBPfUr",
++            "eg8KfPvTpyIp/DRKRZbrgBW0zCoG+ulhVTU8rjeJrYdzjHblh2I707/MMjxmDiyVjTHWsZBtWNoqdG/AvWb/gC+wpUmuQpxldPd5mPboK4zl9J",
++            "VWTguG3apHtIUZygTutVsLx/M/NVt/zbvqXEk7Qlnwrv9L1EAZG5mDRapv7OPYXzerV8DJxq74etjJbFulH54y65bPwPJWWtTnWMpaE74Bt5tl",
++            "QxZgkpninomDjMn+mbhUP+RbhMe0G+ZzdEMtp++jW0qGEglHxG2oCB84jv8HjExjRspBff0AKWKouwudUhLK7kRND4rvjNnGdzWbYL65J+EFHG",
++            "FlVpmHs6yMcluwpTUpcjXONk+ETcZMo1VwGi7T2wf2xBVamt8s3KH28LExX3nKeJVcymx1H7nFZHGBLpHj83+GkSye81bj3mcX/UFsDWlLE1Sr",
++            "0kbuY8/W7IqXzfK1O+FNS6v5Fsb59KmyBJdbW8ouwbXm8NIj8VXj69AWGKi3D6qEn6s1Au7HFYrhGoN/EXtND/qLHVovagLNlY/pCYeLn/FNBK",
++            "GYkkGa22iaaF+qMaVot+KW4S2jRZ2ueNCacF83HO3TvebbmOgzLXYahlgDY17HgcaDEfGYqa0PyZMutaL7iMwUe/0sXAuv+ryBGtQ0ruILVEd5",
++            "i+IcLn42I01FIfe9i33WUK6IiYrnKrwvYRZ3s1bdx7Gdj5LcEUf55NboheOsuMqdcIfxTZlQTNcOhW+Us5QewaNkHmwImCTXUH3XOYm42+yGY/",
++            "C0GE31HC7+pVVfAdPFLXoC3nUtpnpKeNkgel5/OmkolrUupyRja5+eyUn4tTUlIQHrmckVi+UlzYiaK0coSWHNZU845a4i87Ci/1PSHyf67JeL",
++            "5EQxmTo6XPyL0LyMFIub9CJ86D+bRivRFa9gtp52fzusbmU30HC9lXn/FTnN7BO/X6bqh8qNlKuUvIgY2RieCzluP4fVAr+xW8ilvr2kS7YS86",
++            "ivw8W/vQ4v4GXlKg2GE4FvU7YSXGUbXtA31wvBHWaPhuvlVPN0nalymz47rrMsowbFCNkVpocvsuOwZ9A4e4td2dVc7rSjxBKa4HDxC8D0MlKg",
++            "XKSJkBKcRteUPdXG4k69TIMsmWusadBF5upKUqwcp9aofMZeB1bUBLseVgztYA+zu7gekZ/bHlhNcx0ufjH4eKv7RPUcfQgZoS0J1KgaD2AHvW",
++            "3D5+X7+oqUa3aOen+NFXZF0ab8a/ZgPFwq2R5qf+LqJS/ZF2AzpTtc/MLw8zKSop2kDKhcKoYuKvsTL8oxWlLDIvuw+nzyCHukWFy1pX0Ai8vE",
++            "2X+2U/2myiryAmTRcoeL/wjc3n6rSDtIq2F86TxcoqxMekd2VzPqj7cPiIKkKDuBFlQsZZ+3d/mvkqmS4HNa6XDxH8Sdb1U79WxaC9uiFuMDyq",
++            "zalWSRyK5bzk6nJvHkqS0burfKwbK2cPLi10AkM6LBAmMlrYCM6B44XzxTe4PdERYm+tsb5byQz+R7cobYSAsdLn4llPcyMs78kOZCQtkoPAzP",
++            "JfzJ3oB/Cc+QO2UzJYOmOFz8qqjm/Z77ijWGhgJEo/yOzoZfki9gHXUWDXe4uAeo42XkZWsAPQSd3enYjVRtEo12uLhnSAHJqjVAn00mLFUX0h",
++            "qHi3uMBGZEgTniFN1yuPhNIPjuf286cODAgQMHDhw4cODAgQMHDhw4cODAgQMHDhw4cODAgQMHDhw4cODAgQMHvxf8FUnCYSM2aQAA"
++    };
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+index 469122283b8a5b61de03ad7eb05355158e3ce22b..261b8593ba86b689ba5b347f88f6d58e702b927e 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+@@ -84,6 +84,7 @@ public class PreferenceKeys {
+         COMMON_KEYS.add(com.particlesdevs.photoncamera.m9.M9Zoom1A.WHEEL_LABELS_KEY);
+         COMMON_KEYS.add(com.particlesdevs.photoncamera.m10r.M10RBacklight483.SWITCH);
+         COMMON_KEYS.add(com.particlesdevs.photoncamera.m10r.M10RLatePair484.SWITCH);
++        COMMON_KEYS.add(com.particlesdevs.photoncamera.m10r.M10RSkinLook506.SWITCH);
+         COMMON_KEYS.add(Key.KEY_AUTO_ZOOM_SWITCH.mValue);
+         // Video settings are global: per-lens copies would resurrect another
+         // lens's resolution/bitrate/codec when switching lenses.
+@@ -253,7 +254,8 @@ public class PreferenceKeys {
+                     || com.particlesdevs.photoncamera.m9.M9AutoIsoSettings.SLOWEST_KEY.equals(key)) continue;
+             if (Key.KEY_COUNTDOWN_TIMER.mValue.equals(key)) continue;
+             if (com.particlesdevs.photoncamera.m10r.M10RBacklight483.SWITCH.equals(key)
+-                    || com.particlesdevs.photoncamera.m10r.M10RLatePair484.SWITCH.equals(key)) continue;
++                    || com.particlesdevs.photoncamera.m10r.M10RLatePair484.SWITCH.equals(key)
++                    || com.particlesdevs.photoncamera.m10r.M10RSkinLook506.SWITCH.equals(key)) continue;
+             // A camera change must not restore the previous lens's private zoom range or units.
+             if (Key.KEY_ZOOM_LOCK.mValue.equals(key) || Key.KEY_AUTO_ZOOM_SWITCH.mValue.equals(key)
+                     || com.particlesdevs.photoncamera.m9.M9Zoom1A.KEY.equals(key)
+diff --git a/app/src/main/res/values/m10r_skin_look506.xml b/app/src/main/res/values/m10r_skin_look506.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..c9cd0af2cc7b79ab6dc3f08dd10f9eab1b82cfe3
+--- /dev/null
++++ b/app/src/main/res/values/m10r_skin_look506.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <!-- M10RSKINLOOK506 -->
++    <string name="m10r_skin_look506_title">Skin and greens like a real M10-R</string>
++    <string name="m10r_skin_look506_summary">Skin gets slightly redder and calmer, and greens quieter, as measured on two photos of colour charts taken with a real M10-R. Applies to JPEGs, RAWs and the viewfinder. Greys, blues and yellows stay as they are. Turn it off to compare.</string>
++</resources>
+diff --git a/app/src/main/res/xml/preferences_m10r.xml b/app/src/main/res/xml/preferences_m10r.xml
+index 3a2b44b1a653c68cf1e5b59ac98fb1811fdfa165..1520d48479c5f516c0196d4f9175dccbd1a46c3a 100644
+--- a/app/src/main/res/xml/preferences_m10r.xml
++++ b/app/src/main/res/xml/preferences_m10r.xml
+@@ -55,6 +55,7 @@
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_save_diagnostic_files" android:title="@string/m9_save_diagnostic_files_title" android:summary="@string/m9_save_diagnostic_files_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m10r_backlight483" android:title="@string/m10r_backlight483_title" android:summary="@string/m10r_backlight483_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m10r_fullres_meter484" android:title="@string/m10r_fullres_meter484_title" android:summary="@string/m10r_fullres_meter484_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
++      <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m10r_skin_look506" android:title="@string/m10r_skin_look506_title" android:summary="@string/m10r_skin_look506_summary" android:defaultValue="true" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_m10r_save_benchmark" android:title="@string/m10r_save_benchmark" android:summary="@string/m10r_benchmark_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_m10r_jpeg_benchmark" android:title="@string/m10r_jpeg_benchmark" android:summary="@string/m10r_jpeg_benchmark_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_m10r_preview_benchmark" android:title="@string/m10r_preview_benchmark" android:summary="@string/m10r_preview_benchmark_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RSkinLook506Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RSkinLook506Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c98a99defbc53cdda478b374115e10c8d27da3a4
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RSkinLook506Test.java
+@@ -0,0 +1,235 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.app.Application;
++import android.content.res.XmlResourceParser;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureRequest;
++import android.hardware.camera2.CaptureResult;
++import com.particlesdevs.photoncamera.R;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.renderprofile.ProfileCapture;
++import com.particlesdevs.photoncamera.renderprofile.RenderProfile;
++import com.particlesdevs.photoncamera.settings.PreferenceKeys;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import java.lang.reflect.Method;
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.security.MessageDigest;
++import java.util.Collections;
++import java.util.HashMap;
++import java.util.Map;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.mockito.MockedStatic;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.annotation.Config;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++/**
++ * M10RSKINLOOK506: the table, what it is for each photo, and its setting. The native step that uses it is compared
++ * with its definition by patches/skinlook506/host, and the photo, viewfinder and RAW with each other by
++ * {@link M10RSkinRoutes506} in the golden render.
++ */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class M10RSkinLook506Test {
++    private static final double[] SAME = {1, 0, 0, 0, 1, 0, 0, 0, 1};
++    /** Like a photo: RAW values to M10-R values, and the M10-R's white. */
++    private static final double[] SOURCE = {.91, .19, -.04, -.13, 1.22, -.17, .02, -.31, 1.05}, NEUTRAL = {.47, 1, .63};
++
++    /** The native step's definition: one pixel of whole codes. */
++    static double[] step(float[] pack, double... in) {
++        double[] v = new double[3], out = in.clone();
++        for (int k = 0; k < 3; k++)
++            v[k] = Math.max(0, pack[3 * k] * in[0] + pack[3 * k + 1] * in[1] + pack[3 * k + 2] * in[2]);
++        double sum = v[0] + v[1] + v[2];
++        double weight = sum <= 0 ? 0 : (1 - smooth((v[1] - .80) / .17)) * smooth((v[1] - .0005) / .0025);
++        if (weight <= 0) return out;
++        double x = v[0] / sum * 66, y = v[2] / sum * 66;
++        int c = Math.min((int) x, 65), d = Math.min((int) y, 65);
++        double fx = x - c, fy = y - d;
++        for (int k = 0; k < 3; k++)
++            out[k] += weight * sum * ((1 - fy) * ((1 - fx) * at(pack, d, c, k) + fx * at(pack, d, c + 1, k))
++                    + fy * ((1 - fx) * at(pack, d + 1, c, k) + fx * at(pack, d + 1, c + 1, k)));
++        return out;
++    }
++    private static double at(float[] pack, int blue, int red, int k) {
++        return pack[M10RSkinLook506.HEAD + (blue * M10RSkinLook506.N + red) * 4 + k];
++    }
++    private static double smooth(double t) { t = Math.max(0, Math.min(1, t)); return t * t * (3 - 2 * t); }
++    private static double[] numbers(String s) {
++        return java.util.Arrays.stream(s.split(" ")).mapToDouble(Double::parseDouble).toArray();
++    }
++
++    @Test public void theTableIsTheMeasuredOne() throws Exception {
++        int[] stored = M10RToneDg1A.decode16(M10RSkinTable506.B64, 67 * 67 * 3);
++        ByteBuffer bytes = ByteBuffer.allocate(stored.length * 2).order(ByteOrder.LITTLE_ENDIAN);
++        for (int v : stored) bytes.putShort((short) v);
++        StringBuilder hex = new StringBuilder();
++        for (byte b : MessageDigest.getInstance("SHA-256").digest(bytes.array())) hex.append(String.format("%02x", b));
++        assertEquals(M10RSkinTable506.SHA256, hex.toString());
++    }
++
++    /**
++     * White-balanced M10-R values by the matrix, and as the measured camera records them, from the fit itself. The fit
++     * interpolates each value's relative change, the app the change, which differs by up to .00005 here.
++     */
++    @Test public void chartColoursMoveAsMeasured() {
++        String[][] measured = {
++                {"light skin", "0.27597 0.18000 0.15107", "0.27635 0.18075 0.15509"},
++                {"mid skin", "0.29529 0.18000 0.13854", "0.29538 0.18113 0.14334"},
++                {"deep skin", "0.29957 0.18000 0.14029", "0.29968 0.18112 0.14497"},
++                {"leaf green", "0.11700 0.18000 0.10471", "0.12491 0.17891 0.11046"},
++                {"teal", "0.08957 0.18000 0.18815", "0.09996 0.17652 0.18756"},
++                {"red", "0.88313 0.18000 0.13413", "0.88506 0.18006 0.13583"},
++                {"yellow", "0.25533 0.18000 0.08400", "0.25528 0.18008 0.08413"},
++                {"sky", "0.12438 0.18000 0.24824", "0.12444 0.17997 0.24819"},
++                {"grey", "0.18 0.18 0.18", "0.18 0.18 0.18"}};
++        float[] pack = M10RSkinLook506.of(SAME, new double[]{1, 1, 1}, 1).pack(1);
++        for (String[] m : measured) {
++            double[] in = numbers(m[1]), want = numbers(m[2]);
++            for (int k = 0; k < 3; k++) in[k] *= 65535;
++            double[] got = step(pack, in);
++            for (int k = 0; k < 3; k++) assertEquals(m[0] + " " + k, want[k], got[k] / 65535, 1e-4);
++        }
++    }
++
++    @Test public void thePhonesOwnValuesMoveByTheSameAmount() {
++        // The step on RAW codes, seen through the photo's matrix, is the step on the camera's own values.
++        // The last two are bright enough that the step is fading, which depends on what the brightest grey is.
++        double white = .83, scale = 2.6;
++        M10RSkinLook506 look = M10RSkinLook506.of(SOURCE, NEUTRAL, white);
++        float[] raw = look.pack(scale), own = M10RSkinLook506.of(SAME, new double[]{1, 1, 1}, 1).pack(1);
++        for (double[] rgb : new double[][]{{2330, 3747, 2957}, {1920, 10440, 7000}, {1100, 10806, 10250}, {5056, 7494, 5606},
++                {11650, 18735, 14785}, {3162, 17191, 11525}}) {
++            double[] sensor = through(SOURCE, NEUTRAL, white, scale, rgb), after = through(SOURCE, NEUTRAL, white, scale, step(raw, rgb));
++            double[] wanted = step(own, sensor);
++            for (int k = 0; k < 3; k++) assertEquals(wanted[k], after[k], .05);
++            assertTrue("the colour has to move for this to say anything", Math.abs(after[0] - sensor[0]) + Math.abs(after[2] - sensor[2]) > 20);
++        }
++        // The same scene in a RAW stored at another scale.
++        double[] half = step(look.pack(2 * scale), 960, 5220, 3500), full = step(raw, 1920, 10440, 7000);
++        for (int k = 0; k < 3; k++) assertEquals(full[k], 2 * half[k], .02);
++    }
++    private static double[] through(double[] m, double[] neutral, double white, double scale, double[] rgb) {
++        double[] out = new double[3];
++        for (int k = 0; k < 3; k++)
++            out[k] = (m[3 * k] * rgb[0] + m[3 * k + 1] * rgb[1] + m[3 * k + 2] * rgb[2]) * scale / (neutral[k] * white);
++        return out;
++    }
++
++    @Test public void greysWhiteAndBlackStay() {
++        double[] back = M10RWbShadow3Y.inverse3(SOURCE);
++        float[] pack = M10RSkinLook506.of(SOURCE, NEUTRAL, 1).pack(1);
++        for (double level : new double[]{.0001, .002, .01, .18, .5, .85, 1}) {
++            double[] grey = new double[3];
++            for (int k = 0; k < 3; k++)
++                grey[k] = 65535 * level * (back[3 * k] * NEUTRAL[0] + back[3 * k + 1] * NEUTRAL[1] + back[3 * k + 2] * NEUTRAL[2]);
++            double[] out = step(pack, grey);
++            for (int k = 0; k < 3; k++) assertEquals(grey[k], out[k], .02);
++        }
++        // A colour whose green is at the brightest grey the RAW holds, or gone in the dark.
++        float[] own = M10RSkinLook506.of(SAME, new double[]{1, 1, 1}, 1).pack(1);
++        assertArrayEquals(new double[]{65535, 64000, 40000}, step(own, 65535, 64000, 40000), 0);
++        assertArrayEquals(new double[]{60, 30, 25}, step(own, 60, 30, 25), 0);
++        assertTrue(Math.abs(step(own, 30000, 20000, 15000)[2] - 15000) > 200);
++    }
++
++    @Test public void anUnusableMatrixIsRefused() {
++        assertThrows(IllegalArgumentException.class, () -> M10RSkinLook506.of(SOURCE, new double[]{0, 1, 1}, 1));
++        assertThrows(IllegalArgumentException.class, () -> M10RSkinLook506.of(new double[9], NEUTRAL, 1).pack(1));
++        assertThrows(IllegalArgumentException.class, () -> M10RSkinLook506.of(SOURCE, NEUTRAL, 1).pack(0));
++        assertThrows(IllegalArgumentException.class, () -> M10RSkinLook506.of(SOURCE, NEUTRAL, 1).pack(Double.NaN));
++        // Numbers the native step could not hold.
++        assertThrows(IllegalArgumentException.class, () -> M10RSkinLook506.of(SOURCE, NEUTRAL, 1).pack(1e-39));
++    }
++
++    @Test public void onUnlessSwitchedOffAndFrozenWithThePhoto() throws Exception {
++        SettingsManager settings = mock(SettingsManager.class);
++        Map<String, Boolean> live = new HashMap<>();
++        when(settings.getBoolean(eq(SettingsManager.SCOPE_GLOBAL), eq(M10RSkinLook506.SWITCH), anyBoolean()))
++                .thenAnswer(i -> live.getOrDefault(M10RSkinLook506.SWITCH, i.getArgument(2)));
++        try (MockedStatic<PhotonCamera> app = mockStatic(PhotonCamera.class)) {
++            app.when(PhotonCamera::getSettingsManagerStatic).thenReturn(settings);
++            assertTrue("on by default", M10RSkinLook506.current());
++            live.put(M10RSkinLook506.SWITCH, false);
++            assertFalse(M10RSkinLook506.current());
++            // A photo keeps the setting of its shutter press.
++            assertTrue(M10RSkinLook506.fromRequest(photo(RenderProfile.M10R, Collections.emptyMap())));
++            assertTrue(M10RSkinLook506.fromRequest(photo(RenderProfile.M10R, Collections.singletonMap(M10RSkinLook506.SWITCH, "1"))));
++            live.put(M10RSkinLook506.SWITCH, true);
++            assertFalse(M10RSkinLook506.fromRequest(photo(RenderProfile.M10R, Collections.singletonMap(M10RSkinLook506.SWITCH, "0"))));
++            assertTrue("without a record of the press, the setting now", M10RSkinLook506.fromRequest(mock(CaptureRequest.class)));
++        }
++        assertEquals("M10RSKINLOOK506", M10RSkinLook506.record(true).getString("revision"));
++        assertTrue(M10RSkinLook506.record(true).getBoolean("applied"));
++        assertFalse(M10RSkinLook506.record(false).getBoolean("applied"));
++    }
++    private static CaptureRequest photo(RenderProfile profile, Map<String, ?> settings) {
++        return ProfileCapture.bind(mock(CaptureRequest.class), new ProfileCapture.Snapshot(profile, settings));
++    }
++
++    @Test public void theSettingsScreenHasTheSwitchOn() throws Exception {
++        final String android = "http://schemas.android.com/apk/res/android";
++        int found = 0;
++        try (XmlResourceParser p = RuntimeEnvironment.getApplication().getResources().getXml(R.xml.preferences_m10r)) {
++            for (int e = p.next(); e != XmlResourceParser.END_DOCUMENT; e = p.next()) {
++                if (e != XmlResourceParser.START_TAG || !M10RSkinLook506.SWITCH.equals(p.getAttributeValue(android, "key"))) continue;
++                found++;
++                assertEquals(M10RSkinLook506.DEFAULT, p.getAttributeBooleanValue(android, "defaultValue", false));
++            }
++        }
++        assertEquals(1, found);
++    }
++
++    @Test public void oneSettingForEveryLensStoredAsTheSwitchStoresIt() throws Exception {
++        Application context = RuntimeEnvironment.getApplication();
++        try (MockedStatic<PhotonCamera> app = mockStatic(PhotonCamera.class)) {
++            app.when(PhotonCamera::getResourcesStatic).thenReturn(context.getResources());
++            app.when(PhotonCamera::getAppContext).thenReturn(context);
++            app.when(() -> PhotonCamera.getStringStatic(anyInt())).thenAnswer(c -> context.getString(c.getArgument(0)));
++            SettingsManager manager = new SettingsManager(context);
++            manager.getDefaultPreferences().edit().clear().commit();
++            app.when(PhotonCamera::getSettingsManagerStatic).thenReturn(manager);
++            PhotonCamera instance = mock(PhotonCamera.class);
++            when(instance.getSettingsManager()).thenReturn(manager);
++            app.when(() -> PhotonCamera.getInstance(any(android.content.Context.class))).thenReturn(instance);
++            assertTrue("never touched", M10RSkinLook506.current());
++            for (boolean on : new boolean[]{false, true, false}) {
++                var control = new com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference(context) {
++                    @Override public boolean persistBoolean(boolean value) { return super.persistBoolean(value); }
++                };
++                control.setKey(M10RSkinLook506.SWITCH);
++                assertTrue(control.persistBoolean(on));
++                assertEquals(on, M10RSkinLook506.current());
++            }
++            var common = PreferenceKeys.class.getDeclaredField("COMMON_KEYS");
++            common.setAccessible(true);
++            assertTrue(((java.util.Set<?>) common.get(null)).contains(M10RSkinLook506.SWITCH));
++            manager.getDefaultPreferences().edit().clear().commit();
++        }
++    }
++
++    @Test public void theViewfinderIsDrawnAgainWhenTheSwitchChanges() throws Exception {
++        assertEquals("", M10RSkinLook506.controlKey(false));
++        String on = M10RSkinLook506.controlKey(true);
++        assertNotEquals("", on);
++        Method evOnly = M10RPreviewState1A.class.getDeclaredMethod("evOnly455", M10RPreviewState1A.Observation.class,
++                M10RPreviewState1A.Observation.class);
++        evOnly.setAccessible(true);
++        var first = seen("S/auto/0/0/0.0" + on, 0, 1000);
++        assertEquals("compensation keeps the white", true, evOnly.invoke(null, first, seen("S/auto/0/0/-0.5" + on, -.5, 1033)));
++        assertEquals("the look does not", false, evOnly.invoke(null, first, seen("S/auto/0/0/0.0", 0, 1033)));
++        assertEquals(false, evOnly.invoke(null, first, seen("S/auto/0/0/-0.5", -.5, 1033)));
++    }
++    private M10RPreviewState1A.Observation seen(String controls, double ev, long ms) {
++        CaptureResult r = mock(CaptureResult.class);
++        when(r.get(CaptureResult.SENSOR_TIMESTAMP)).thenReturn(ms * 1_000_000L);
++        when(r.get(CaptureResult.SENSOR_EXPOSURE_TIME)).thenReturn(10_000_000L);
++        when(r.get(CaptureResult.SENSOR_SENSITIVITY)).thenReturn(100);
++        return new M10RPreviewState1A.Observation(this, "0", controls, CHARS, r, ms * 1_000_000L, ev, 0, true, true);
++    }
++    private static final CameraCharacteristics CHARS = mock(CameraCharacteristics.class);
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RSkinRoutes506.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RSkinRoutes506.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4809baa9ee20bff090597b47d71b21fa6f3a20f3
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RSkinRoutes506.java
+@@ -0,0 +1,141 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureRequest;
++import android.hardware.camera2.CaptureResult;
++import com.particlesdevs.photoncamera.processing.M10RDngLook;
++import java.lang.reflect.Method;
++import java.util.Arrays;
++import org.json.JSONArray;
++import org.json.JSONObject;
++import static org.junit.Assert.*;
++
++/**
++ * M10RSKINLOOK506: the photo, the viewfinder and the RAW's look give a colour the same way, with the look and without,
++ * and the exposure meter never has it. For the golden render, which has the native libraries.
++ */
++public final class M10RSkinRoutes506 {
++    private M10RSkinRoutes506() {}
++    private static final double[] PROPHOTO_TO_XYZ = {.7976749, .1351917, .0313534, .2880402, .7118741, .0000857, 0, 0, .8252100};
++
++    /** The setting is at its default, which is on, except where a request says otherwise. */
++    public static String check(CameraCharacteristics c, CaptureResult result, CaptureRequest request) throws Exception {
++        assertTrue(M10RSkinLook506.current());
++        JSONObject d = new JSONObject();
++        var colour = M10RNativeRenderer.prepareColourForFrame(c, result, request, d);
++        double[] sensorToXyz = matrix(d.getJSONArray("sourceSensorToXYZD50"));
++        double[] toProPhoto = times(M10RWbShadow3Y.inverse3(PROPHOTO_TO_XYZ), sensorToXyz);
++
++        // Colours a RAW can hold, and what a RAW reader hands to the look for them.
++        final int levels = 24;
++        short[] raw = new short[levels * levels * levels * 3], pro = new short[raw.length];
++        boolean[] held = new boolean[raw.length / 3];
++        for (int i = 0, r = 0; r < levels; r++) for (int g = 0; g < levels; g++) for (int b = 0; b < levels; b++, i++) {
++            double[] v = {value(r, levels), value(g, levels), value(b, levels)};
++            held[i] = true;
++            for (int k = 0; k < 3; k++) {
++                raw[3 * i + k] = (short) Math.round(65535 * v[k]);
++                double p = toProPhoto[3 * k] * v[0] + toProPhoto[3 * k + 1] * v[1] + toProPhoto[3 * k + 2] * v[2];
++                held[i] &= p > .003 && p < 1; // Darker, 16 bits are too coarse to compare.
++                pro[3 * i + k] = (short) Math.round(65535 * Math.max(0, Math.min(1, p)));
++            }
++        }
++        int n = held.length, compared = 0;
++        for (boolean one : held) compared += one ? 1 : 0;
++        assertTrue("too few colours to compare: " + compared, compared > 1500);
++
++        int[] plain = photo(colour, raw, false), skin = photo(colour, raw, true);
++        assertTrue("the look hardly shows", share(plain, skin, held, 2) > .1);
++        // The viewfinder: the same code on the same values.
++        assertArrayEquals("viewfinder", skin, M10RNativeRenderer.previewContext1A(c, result, "0").render(raw, 1));
++        // The same once the viewfinder has a white of its own, here the photo's.
++        android.util.Rational[] neutral = result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
++        var steady = M10RNativeRenderer.stablePreview450(new M10RPreviewState1A.Observation(new Object(), "0", "auto", c, result,
++                System.nanoTime(), 0, 0), new float[]{neutral[0].floatValue(), 1, neutral[2].floatValue()});
++        assertEquals("steady viewfinder", 0, share(skin, steady.render(raw, 1), held, 1), 0);
++        // The meter's own picture, whichever way the setting is.
++        var meter = M10RNativeRenderer.exposureContext1B(c, result, "0");
++        assertThrows(IllegalArgumentException.class, () -> meter.withSkinLook506(colour.skinLook506(true)));
++        // The RAW's look starts from other values, and rounds them.
++        Method maker = M10RNativeRenderer.class.getDeclaredMethod("dngLook", M10RNativeRenderer.PreparedColour.class,
++                M10RContrast4B.Level.class, M10RJpegSettings.class, boolean.class);
++        maker.setAccessible(true);
++        var both = new M10RJpegSettings(M10RJpegSettings.Sharpness.STANDARD, false, M10RSaturation.STANDARD,
++                M10RFileFormat.DNG_JPG, M10RJpegSettings.Perspective.OFF);
++        StringBuilder said = new StringBuilder();
++        for (boolean on : new boolean[]{false, true}) {
++            int[] seen = new int[n];
++            short[] input = pro.clone();
++            renderer((M10RDngLook) maker.invoke(null, colour, M10RContrast4B.Level.STANDARD, both, on)).render(input, seen);
++            assertArrayEquals("the look changed its caller's values", pro, input);
++            int worst = 0;
++            for (int i = 0; i < n; i++) if (held[i]) worst = Math.max(worst, apart(seen[i], (on ? skin : plain)[i]));
++            assertTrue("RAW look " + (on ? "with" : "without") + ": " + worst + " codes from the photo", worst <= 3);
++            assertTrue("RAW look like the other photo", share(seen, on ? plain : skin, held, 3) > .05);
++            said.append(on ? ", with it " : "RAW against photo: at most, without the look ").append(worst);
++        }
++        return said + " codes apart; viewfinder identical; " + compared + " colours";
++    }
++
++    /** The preview inside a RAW that is saved without a JPEG. */
++    public static android.graphics.Bitmap rawOnlyPreview(com.particlesdevs.photoncamera.processing.ImageFrame frame,
++            CameraCharacteristics c, CaptureResult result, CaptureRequest request, boolean on) throws Exception {
++        var before = frame.perspectiveDng;
++        try {
++            frame.perspectiveDng = new M10RPerspectiveDng(0);
++            var prepared = M10RNativeRenderer.prepareDng(frame, c, result, request);
++            assertEquals(on, prepared.diagnostics.getJSONObject("skinLook506").getBoolean("applied"));
++            frame.perspectiveDng.preparePreview();
++            var field = M10RPerspectiveDng.class.getDeclaredField("preview");
++            field.setAccessible(true);
++            var preview = (PerspectiveDngFile.Preview) field.get(frame.perspectiveDng);
++            assertNotNull(frame.perspectiveDng.diagnostic(true).toString(), preview);
++            var out = android.graphics.BitmapFactory.decodeByteArray(preview.jpeg(), 0, preview.jpeg().length);
++            assertEquals(960, out.getWidth());
++            return out;
++        } finally {
++            frame.perspectiveDng = before;
++        }
++    }
++
++    private static int[] photo(M10RNativeRenderer.PreparedColour colour, short[] raw, boolean on) {
++        short[] own = raw.clone();
++        int n = raw.length / 3;
++        M10RSkinLook506 look = colour.skinLook506(on);
++        if (look != null) look.apply(own, n, 1);
++        var display = M10RNativeRenderer.perspectiveColour(colour);
++        int[] out = new int[n];
++        M10RNativeRenderer.renderReferenceTile(own, n, 1, colour.copyDisplaySourceToTargetCamera(), colour.copyCa9(),
++                display.targetToWorking, display.workingToOutput, M10RContrast4B.nativeToneTable(M10RContrast4B.Level.STANDARD),
++                M10RToneDg1A.nativeDgTable(), out, new long[32],
++                com.particlesdevs.photoncamera.BuildConfig.M10R_COLOR_ORDER1A && display.applied, M10RSaturation.STANDARD);
++        return out;
++    }
++    private static M10RDngLook.Renderer renderer(M10RDngLook look) throws Exception {
++        var field = M10RDngLook.class.getDeclaredField("renderer");
++        field.setAccessible(true);
++        return (M10RDngLook.Renderer) field.get(look);
++    }
++    private static double value(int step, int levels) { return Math.pow(step / (levels - 1.), 2.2); }
++    private static int apart(int a, int b) {
++        int most = 0;
++        for (int s = 0; s < 24; s += 8) most = Math.max(most, Math.abs((a >> s & 255) - (b >> s & 255)));
++        return most;
++    }
++    private static double share(int[] a, int[] b, boolean[] held, int more) {
++        int far = 0, all = 0;
++        for (int i = 0; i < a.length; i++) if (held[i]) { all++; if (apart(a[i], b[i]) > more) far++; }
++        return far / (double) all;
++    }
++    private static double[] matrix(JSONArray a) throws Exception {
++        double[] m = new double[9];
++        for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++)
++            m[3 * r + c] = a.length() == 9 ? a.getDouble(3 * r + c) : a.getJSONArray(r).getDouble(c);
++        return m;
++    }
++    private static double[] times(double[] a, double[] b) {
++        double[] m = new double[9];
++        Arrays.setAll(m, i -> a[i / 3 * 3] * b[i % 3] + a[i / 3 * 3 + 1] * b[3 + i % 3] + a[i / 3 * 3 + 2] * b[6 + i % 3]);
++        return m;
++    }
++}

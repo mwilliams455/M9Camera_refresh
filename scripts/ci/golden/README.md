@@ -153,6 +153,12 @@ Cases (26, each pinning the dimensions and every ARGB pixel):
 - **orientation:** 90, 180 and 270 degrees;
 - **size:** the chart at 50 MP (8192 x 6144), with automatic and with manual white balance.
 
+From 5.06 these 26 cases are rendered with M10RSKINLOOK506 switched off (`patches/skinlook506/README.md`) and keep their
+pins. Nine `skin506` cases pin its default, on: the chart, the same with the switch set by hand, the ramp, the
+high-contrast scene, High saturation (the band route), 270 degrees, two tungsten scenes and 50 MP. Each must differ from its
+twin without the look and take the same white balance. The preview of a RAW saved without a JPEG has to change with the
+look as the photo does.
+
 `expected-m10r.json` also pins which white-balance path each case takes and why, for example
 `APPLIED/tintGuard` or `BASELINE/VENDOR_CAPTURE_RESULT/OUTSIDE_REFERENCE_RANGE`. The selector
 measures some scenes as outside its reference range or without a usable candidate and falls
@@ -199,7 +205,9 @@ and High saturation, and compares the 12 outputs with the `meter` and `liveView`
   uncorrected colour matrix, so chart colour never moved it.
 - **liveView** pins come from 4.11 and hold again from 4.31. The live view takes the photo look,
   so they move with the photo pins: 4.30 (chart colour always on) changed all six, and 4.31
-  restored them.
+  restored them. From 5.06 they are taken with M10RSKINLOOK506 switched off.
+- **liveViewSkin506** pins the same six at the default, on. The meter is rendered both ways against one set of pins.
+  The test also compares the photo, the live view and the look inside RAWs on one grid (`M10RSkinRoutes506`).
 
 Run on 4.10, the test matches all six meter pins and fails all six live-view pins, as intended.
 

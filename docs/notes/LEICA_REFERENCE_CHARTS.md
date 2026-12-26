@@ -164,3 +164,27 @@ Monochrom mode makes grey from each phone's own eye-brightness (CIE Y) row. App 
   illuminant A 0.61 / 0.34 / 0.06 (model only). The weights depend on the light, so one set cannot serve all scenes.
 
 Nothing was changed on these charts.
+
+## M10-R: how its sensor departs from its own colour matrix (measured 25 and 26 Dec 2026)
+
+- **Sources:** two RAWs of colour charts taken with real M10-Rs by different people. A SpyderCHECKR 48 in sunlight, and a
+  ColorChecker Digital SG under LED light of about 5000 K. The photos are their owners' and are not in this repository.
+- **Method:** patch means, light fall-off removed with the neutral patches, then Leica's own colour matrices as M10-R
+  mode uses them, before any tone curve. Compared with published patch values, not with a reading of these very charts.
+
+| Real M10-R minus true colour | Sunlight chart | LED chart |
+|---|---|---|
+| Skin and orange, hue / strength | -3.3 degrees / 0% | -2.1 / -7% |
+| Red and pink | +1.9 / +3% | -2.1 / -4% |
+| Yellow | -1.3 / -8% | +0.7 / +10% |
+| Yellow green | -1.9 / -22% | -1.0 / -6% |
+| Green | +1.6 / -10% | +2.7 / -14% |
+| Cyan | +3.2 / -15% | +8.4 / -12% |
+| Blue | +2.8 / -2% | +1.0 / -2% |
+| Purple and magenta | +7.1 / +2% | 0.0 / -1% |
+
+- **Same in both:** skin a little redder, greens and cyans quieter by a tenth to a sixth, cyan a little bluer.
+- **Contradictory or small:** yellows, purples, reds, blues.
+- **Average distance:** 2.6 (CIEDE2000, sunlight colours) and 2.0 (LED); greys alone 1.2 on the LED chart, which is about
+  what the method can resolve.
+- **Used by** 5.06's M10RSKINLOOK506 (`patches/skinlook506/README.md`), which adds only what both charts agree on.
