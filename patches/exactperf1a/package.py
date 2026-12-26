@@ -683,6 +683,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # M9GREENGREYS507: fewer greys are enough for the green cast switch in near darkness.
         for marker in (b'M9GREENGREYS507', b'greysRevision'):
             assert marker in dex, marker
+    if version_number(version) >= 508:
+        # M9VIEWFLOOR508: the viewfinder's black floor is found and taken out in near darkness too.
+        for marker in (b'M9VIEWFLOOR508', b'previewBoostLastPanel', b'liveNearDark508'):
+            assert marker in dex, marker
     if version_number(version) >= 506:
         # M10RSKINLOOK506: skin, reds and greens as a real M10-R's sensor records them, with a switch.
         for marker in (b'm10r/M10RSkinLook506;', b'm10r/M10RSkinTable506;', b'M10RSKINLOOK506', b'pref_m10r_skin_look506',
@@ -733,7 +737,7 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                    '4.99-m10r-raw-save', '5.00-m9-less-waiting', '5.01-dark-scene-exposure',
                    '5.02-focus-and-noise', '5.03-meter-and-shutter',
                    '5.04-green-cast', '5.05-green-in-the-dark', '5.06-m10r-skin',
-                   '5.07-green-in-noise'):
+                   '5.07-green-in-noise', '5.08-dark-viewfinder'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',
