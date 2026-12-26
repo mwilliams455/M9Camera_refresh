@@ -528,6 +528,9 @@ if __name__ == "__main__":
     # M10RSKINLOOK506: M10-R skin, reds and greens as a real M10-R records them.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RSkinLook506Test.java").is_file():
         SUITES.update(M10RSkinLook506Test=9)
+    # WHITE510: the M10-R's own white balance presets.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWhiteBalance510Test.java").is_file():
+        SUITES.update(M10RWhiteBalance510Test=16, M10RPhotoDate501Test=3)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

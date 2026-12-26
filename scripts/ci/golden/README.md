@@ -163,6 +163,11 @@ high-contrast scene, High saturation (the band route), 270 degrees, two tungsten
 twin without the look and take the same white balance. The preview of a RAW saved without a JPEG has to change with the
 look as the photo does.
 
+From 5.10 three `white510` cases pin photos taken with one of the camera's own fixed whites (`patches/m10rwhites510/README.md`).
+A fourth test, `aChosenLeicaWhiteIsTheSameEverywhereAndLeavesAutoAlone`, compares the photo, its RAW, the preview of a RAW
+saved alone and the viewfinder for three settings, each with two different opinions of the phone about the light, and
+checks that Auto and a measured white give the same pixels as without the setting.
+
 `expected-m10r.json` also pins which white-balance path each case takes and why, for example
 `APPLIED/tintGuard` or `BASELINE/VENDOR_CAPTURE_RESULT/OUTSIDE_REFERENCE_RANGE`. The selector
 measures some scenes as outside its reference range or without a usable candidate and falls

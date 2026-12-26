@@ -691,6 +691,11 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # M9BESIDE509: M9's second noise step follows the demosaic down the photo.
         for marker in (b'M9BESIDE509', b'noiseStepFollowedTheDemosaic', b'besideDemosaic509'):
             assert marker in dex, marker
+    if version_number(version) >= 510:
+        # WHITE510: the M10-R's own white balance presets and colour temperatures.
+        for marker in (b'm10r/M10RWhiteBalance510;', b'M10R_WHITE510_FIRMWARE_PRESETS', b'pref_m10r_white_balance',
+                       b'leicaWhite510', b'LEICA_WHITE_510', b'FLUORESCENT_COOL', b'UNAVAILABLE_USED_AUTO'):
+            assert marker in dex, marker
     if version_number(version) >= 506:
         # M10RSKINLOOK506: skin, reds and greens as a real M10-R's sensor records them, with a switch.
         for marker in (b'm10r/M10RSkinLook506;', b'm10r/M10RSkinTable506;', b'M10RSKINLOOK506', b'pref_m10r_skin_look506',
@@ -741,7 +746,7 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                    '4.99-m10r-raw-save', '5.00-m9-less-waiting', '5.01-dark-scene-exposure',
                    '5.02-focus-and-noise', '5.03-meter-and-shutter',
                    '5.04-green-cast', '5.05-green-in-the-dark', '5.06-m10r-skin',
-                   '5.07-green-in-noise', '5.08-dark-viewfinder', '5.09-m9-side-by-side'):
+                   '5.07-green-in-noise', '5.08-dark-viewfinder', '5.09-m9-side-by-side', '5.10-m10r-white-presets'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',

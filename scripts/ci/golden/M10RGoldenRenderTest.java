@@ -102,6 +102,8 @@ public class M10RGoldenRenderTest {
     static final int W50 = M9GoldenRenderTest.W50, H50 = M9GoldenRenderTest.H50;
     /** Largest difference, in 8-bit code values, between the 50 MP and 12.5 MP chart patches. */
     static final double PATCH_TOLERANCE_50MP = 1.0;
+    /** The rougher preview in a RAW saved alone, in the same units, for one white. Another white is far outside this. */
+    static final double RAW_ONLY_TOLERANCE_510 = 9;
     static final long TIMESTAMP = 1_000_000_000L;
     static final float[] DAYLIGHT = M9GoldenRenderTest.NEUTRAL;
     /** As-shot neutral of CIE illuminant A through the golden sensor's calibration and CM1. */
@@ -126,6 +128,8 @@ public class M10RGoldenRenderTest {
         String contrast = "standard", saturation = "standard", sharpness = "1";
         /** M10RSKINLOOK506's setting with the photo, or null for none, as when it was never touched. */
         String skin506;
+        /** WHITE510's setting with the photo, or null for none, as when it was never touched. */
+        String white510;
 
         Case(String name) { this.name = "m10r/" + name; }
         Case scene(String s) { scene = s; return this; }
@@ -138,6 +142,7 @@ public class M10RGoldenRenderTest {
         Case saturation(String s) { saturation = s; return this; }
         Case sharpness(String s) { sharpness = s; return this; }
         Case skin506(String s) { skin506 = s; return this; }
+        Case white510(String s) { white510 = s; auto449 = true; return this; }
     }
 
     static List<Case> cases() {
@@ -180,6 +185,9 @@ public class M10RGoldenRenderTest {
         c.add(new Case("skin506-tungsten").tungsten());
         c.add(new Case("skin506-tungsten-lowlight").scene("lowlight").tungsten().iso(3200, 33_000_000L));
         c.add(new Case("skin506-patches-50mp").size(W50, H50));
+        c.add(new Case("white510-daylight-in-tungsten").tungsten().white510("DAYLIGHT"));
+        c.add(new Case("white510-tungsten-in-tungsten").tungsten().white510("TUNGSTEN"));
+        c.add(new Case("white510-7000k-highcontrast").scene("highcontrast").iso(100, 2_000_000L).white510("KELVIN:7000"));
         return c;
     }
 
@@ -188,12 +196,14 @@ public class M10RGoldenRenderTest {
     private PhotonCamera theApp;
 
     /** The live switch, which the viewfinder follows; null leaves it untouched. */
-    private void liveSkin506(String value) throws Exception {
+    private void liveSkin506(String value) throws Exception { live("pref_m10r_skin_look506", value); }
+
+    private void live(String key, String value) throws Exception {
         Field f = PhotonCamera.class.getDeclaredField("mSettingsManager");
         f.setAccessible(true);
         f.set(theApp, settings506);
-        var edit = settings506.getDefaultPreferences().edit().remove("pref_m10r_skin_look506");
-        if (value != null) edit.putString("pref_m10r_skin_look506", value);
+        var edit = settings506.getDefaultPreferences().edit().remove(key);
+        if (value != null) edit.putString(key, value);
         assertTrue(edit.commit());
     }
 
@@ -275,7 +285,9 @@ public class M10RGoldenRenderTest {
         // because the binding was missing; the chart must always take the same-frame path.
         for (Case c : cases()) {
             String w = whites.get(c.name);
-            if (c.white == White.AUTO_BOUND) {
+            if (c.white510 != null) { // One of the camera's own whites: Auto is not asked.
+                assertTrue(c.name + ": the chosen white was not used: " + w, w.startsWith("APPLIED/leica/["));
+            } else if (c.white == White.AUTO_BOUND) {
                 assertTrue(c.name + ": bound frame treated as unbound: " + w,
                         w.equals("APPLIED/tintGuard") || (w.startsWith("BASELINE/") && !w.contains("RAW_FRAME_UNBOUND")));
                 if (c.scene.equals("patches")) {
@@ -592,6 +604,53 @@ public class M10RGoldenRenderTest {
         }
     }
 
+    private static CaptureResult lastResult;
+    private static Map<CaptureResult.Key<?>, Object> lastValues;
+
+    /**
+     * WHITE510: one of the camera's own whites. The photo, its RAW and the viewfinder have the same one; the phone's own
+     * white makes no difference to it; and Auto and a measured white are what they were.
+     */
+    @Test
+    public void aChosenLeicaWhiteIsTheSameEverywhereAndLeavesAutoAlone() throws Exception {
+        String natives = System.getenv("M10R_GOLDEN_NATIVES");
+        boolean present = natives != null;
+        for (String lib : LIBRARIES) present &= natives != null && new File(natives, lib).isFile();
+        assumeTrue("M10R_GOLDEN_NATIVES not set; M10-R chosen white check skipped", present);
+        assertTrue("OpenCV did not load", org.opencv.android.OpenCVLoader.initLocal());
+        CameraCharacteristics chars = characteristics(W, H);
+        Map<String, String> seen = new TreeMap<>();
+        for (String white : new String[] {"DAYLIGHT", "TUNGSTEN", "KELVIN:4200"}) {
+            live("pref_m10r_white_balance", white);
+            String[] hashes = new String[2];
+            for (int phone = 0; phone < 2; phone++) {
+                Case c = new Case("white510").tungsten().white510(white);
+                c.reportedNeutral = phone == 0 ? null : DAYLIGHT;
+                Rendered r = render(c, -1);
+                hashes[phone] = M9GoldenRenderTest.hash(r.bitmap);
+                r.bitmap.recycle();
+                System.out.println(REVISION + " white510 " + com.particlesdevs.photoncamera.m10r.M10RWhiteRoutes510.check(
+                        chars, lastResult, lastValues, r.diagnostics, r.dngProfile));
+            }
+            assertEquals(white + ": the phone's own white reached the picture", hashes[0], hashes[1]);
+            assertTrue(white + " looks like another setting", seen.put(hashes[0], white) == null);
+        }
+        // Photos taken on Auto, or with a measured white, are what they were, even if the app is set to 4200 K by now.
+        for (Case c : new Case[] {new Case("white510-auto").tungsten(), new Case("white510-auto"), new Case("white510-measured").white(White.MANUAL)}) {
+            c.auto449 = true;
+            live("pref_m10r_white_balance", null);
+            Rendered without = render(c, -1);
+            live("pref_m10r_white_balance", "KELVIN:4200");
+            c.white510 = c.white == White.MANUAL ? "DAYLIGHT" : "AUTO";
+            Rendered with = render(c, -1);
+            assertEquals(c.name, M9GoldenRenderTest.hash(without.bitmap), M9GoldenRenderTest.hash(with.bitmap));
+            assertEquals(c.name, without.white, with.white);
+            assertTrue(c.name + " looks like a chosen white", !seen.containsKey(M9GoldenRenderTest.hash(with.bitmap)));
+            without.bitmap.recycle();
+            with.bitmap.recycle();
+        }
+    }
+
     static final class Rendered {
         final Bitmap bitmap;
         final String white;
@@ -681,6 +740,7 @@ public class M10RGoldenRenderTest {
         settings.put("pref_m10r_jpg_sharpness", c.sharpness);
         settings.put("pref_m10r_perspective", "off");
         if (c.skin506 != null) settings.put("pref_m10r_skin_look506", c.skin506);
+        if (c.white510 != null) settings.put("pref_m10r_white_balance", c.white510);
         ProfileCapture.Snapshot snapshot = new ProfileCapture.Snapshot(RenderProfile.M10R, settings);
         if (c.auto449) {
             snapshot = com.particlesdevs.photoncamera.m10r.M10RAutoWhite449.freeze(snapshot,session,owner,"0");
@@ -696,16 +756,20 @@ public class M10RGoldenRenderTest {
         JSONObject writes = r.diagnostics.getJSONObject("nativeRuns490");
         assertTrue(c.name + ": rows not written natively " + writes,
                 writes.getInt("bandsWrittenNatively") > 0 && writes.getInt("bandsWrittenByJava") == 0);
-        if (c.auto449 && !manual && c.width == W && c.reportedNeutral == null)
+        if (c.white510 == null && c.auto449 && !manual && c.width == W && c.reportedNeutral == null)
             com.particlesdevs.photoncamera.m10r.M10RAutoWhite449Test.checkPreview(chars,result,v,r.diagnostics);
         JSONObject decision = r.diagnostics.optJSONObject("m10rPhotoWhiteBalance");
         String white = "none";
         if (decision != null) {
             String status = decision.optString("status", "none");
             JSONObject guard = decision.optJSONObject("tintGuard160");
-            if (status.equals("APPLIED")) white = status + (guard != null && guard.optBoolean("applied") ? "/tintGuard" : "/unguarded");
+            if (decision.has("leicaWhite510")) white = status + "/leica/"
+                    + decision.getJSONObject("leicaWhite510").getJSONArray("renderedGainsRGB");
+            else if (status.equals("APPLIED")) white = status + (guard != null && guard.optBoolean("applied") ? "/tintGuard" : "/unguarded");
             else white = status + "/" + decision.optString("authority", "none") + "/" + decision.optString("reason", "none");
         }
+        lastResult = result;
+        lastValues = v;
         return new Rendered(r.bitmap, white, r.diagnostics, r.dngProfile);
     }
 
@@ -733,6 +797,15 @@ public class M10RGoldenRenderTest {
      */
     private static void rawOnly506(Case c, ImageFrame frame, CameraCharacteristics chars, CaptureResult result,
             CaptureRequest request, Bitmap photo) throws Exception {
+        if (c.name.equals("m10r/white510")) { // WHITE510: the chosen white, not Auto's, is in that preview too.
+            double[][] full = M9GoldenRenderTest.patchMeans(photo);
+            Bitmap small = com.particlesdevs.photoncamera.m10r.M10RSkinRoutes506.rawOnlyPreview(frame, chars, result, request, true);
+            double apart = M9GoldenRenderTest.maxPatchDifference(full, M9GoldenRenderTest.patchMeans(small));
+            small.recycle();
+            System.out.println(REVISION + String.format(Locale.ROOT, " white510 %s RAW-only preview within %.2f of the photo", c.white510, apart));
+            assertTrue(c.white510 + ": RAW-only preview is off by " + apart, apart < RAW_ONLY_TOLERANCE_510);
+            return;
+        }
         boolean on = c.name.equals("m10r/skin506-patches");
         if (!on && !c.name.equals("m10r/patches") || PATCHES506.containsKey("photo " + on)) return;
         PATCHES506.put("photo " + on, M9GoldenRenderTest.patchMeans(photo));
