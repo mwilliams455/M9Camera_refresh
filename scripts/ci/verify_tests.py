@@ -516,6 +516,9 @@ if __name__ == "__main__":
     # M9GREENDARK505: more of it in near darkness.
     if "M9GREENDARK505" in (args.source / "app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9GreenLean504.java").read_text():
         SUITES.update(M9GreenLean504Test=16)
+    # M9GREENGREYS507: with fewer greys there.
+    if "M9GREENGREYS507" in (args.source / "app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9GreenLean504.java").read_text():
+        SUITES.update(M9GreenLean504Test=18)
     # M10RSKINLOOK506: M10-R skin, reds and greens as a real M10-R records them.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RSkinLook506Test.java").is_file():
         SUITES.update(M10RSkinLook506Test=9)
