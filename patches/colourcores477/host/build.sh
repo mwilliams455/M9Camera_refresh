@@ -20,7 +20,7 @@ jinc=$(dirname "$(dirname "$(readlink -f "$(which javac)")")")/include
 "$cxx" -std=c++17 -O3 -pthread -fopenmp -ffp-contract=off -fno-fast-math "$@" \
   -I"$stub" -I"$jinc" -I"$jinc/linux" -I"$cpp" -I"$ct/upstream/include" \
   "$here/colour_parity477.cpp" \
-  "$ct/reconstruct.cpp" "$ct/phase_noise.cpp" "$ct/chroma.cpp" "$ct/upstream/amaze.cc" "$ct/upstream/border.cc" \
+  "$cpp/m9noisecancel1b.cpp" "$ct/reconstruct.cpp" "$ct/phase_noise.cpp" "$ct/chroma.cpp" "$ct/upstream/amaze.cc" "$ct/upstream/border.cc" \
   $(test -f "$ct/phase_noise_gpu.cpp" && echo "$ct/phase_noise_gpu.cpp") \
   -o "$out" 2> >(grep -v -i "warning\|note:\|^ *|\|^ *[0-9]* |\|~~~\|\^" >&2)
 rm -rf "$stub"

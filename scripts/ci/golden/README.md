@@ -38,6 +38,10 @@ with sharpness off, standard and high respectively. All three must give differen
 Two full-size cases render the ramp at 4096 × 3072 and 8192 × 6144. Every case pins the
 dimensions and all ARGB pixels.
 
+From 5.09 `M9GoldenGpuTest` renders these fourteen once more with **RAW noise filter on the GPU** set to GPU, on Mesa's
+software GPU, and compares them with the same pins (`M9_GOLDEN_GPU=1 run.sh …`). It also checks that each photo took that
+route: `patches/m9beside509/README.md`.
+
 The test also checks the harness itself:
 
 - each camera renders the same input identically twice;

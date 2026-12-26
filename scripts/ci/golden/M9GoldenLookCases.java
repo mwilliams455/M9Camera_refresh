@@ -23,6 +23,10 @@ import org.json.JSONObject;
 
 /** Final-pixel references from 3.94 with an active noise profile and non-default capture settings. */
 public final class M9GoldenLookCases {
+    interface Check { void photo(JSONObject diagnostics) throws Exception; }
+    /** M9GoldenGpuTest: called with the record of every photo. */
+    static Check record;
+
     static void addHashes(Map<String, String> hashes, Map<String, String> sizes) throws Exception {
         int[] isos = {50, 800, 1600, 2500};
         float[][] neutrals = {{0.52f, 1, 0.61f}, {0.90f, 1, 0.29f},
@@ -111,7 +115,8 @@ public final class M9GoldenLookCases {
                     WHITE, neutral.clone(), rotation, 0.0, chars, result, cfa, null, 1.0);
             Field diagnostics = core.getClass().getDeclaredField("diagnostics");
             diagnostics.setAccessible(true);
-            JSONObject trial = ((JSONObject) diagnostics.get(core)).getJSONObject("colourTrial1C");
+            JSONObject photo = (JSONObject) diagnostics.get(core), trial = photo.getJSONObject("colourTrial1C");
+            if (record != null) record.photo(photo);
             assertTrue("Phase-noise bypassed", trial.getBoolean("rawNoiseApplied"));
             assertTrue("No RAW samples changed in phase-noise stage", trial.getLong("rawChangedSamples") > 0);
             assertTrue("Chroma preparation bypassed", trial.getBoolean("chromaPreparationInPlace"));

@@ -20,7 +20,7 @@ H
 jinc=$(dirname "$(dirname "$(readlink -f "$(which javac)")")")/include
 flags=(-std=c++17 -O3 -pthread -fopenmp -ffp-contract=off -fno-fast-math -I"$stub" -I"$jinc" -I"$jinc/linux" -I"$cpp" -I"$ct/upstream/include")
 jobs=()
-for file in "$main" "$ct/reconstruct.cpp" "$ct/phase_noise.cpp" "$ct/phase_noise_gpu.cpp" "$ct/chroma.cpp" "$ct/upstream/amaze.cc" "$ct/amaze_tiles492.cc" "$ct/upstream/border.cc"; do
+for file in "$main" "$cpp/m9noisecancel1b.cpp" "$ct/reconstruct.cpp" "$ct/phase_noise.cpp" "$ct/phase_noise_gpu.cpp" "$ct/chroma.cpp" "$ct/upstream/amaze.cc" "$ct/amaze_tiles492.cc" "$ct/upstream/border.cc"; do
   "$cxx" "${flags[@]}" "$@" -c "$file" -o "$stub/$(basename "$file").o" 2> "$stub/$(basename "$file").log" & jobs+=($!)
 done
 for job in "${jobs[@]}"; do wait "$job" || { grep -h -A3 "error" "$stub"/*.log >&2; exit 1; }; done

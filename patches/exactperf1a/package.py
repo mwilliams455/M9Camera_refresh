@@ -687,6 +687,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # M9VIEWFLOOR508: the viewfinder's black floor is found and taken out in near darkness too.
         for marker in (b'M9VIEWFLOOR508', b'previewBoostLastPanel', b'liveNearDark508'):
             assert marker in dex, marker
+    if version_number(version) >= 509:
+        # M9BESIDE509: M9's second noise step follows the demosaic down the photo.
+        for marker in (b'M9BESIDE509', b'noiseStepFollowedTheDemosaic', b'besideDemosaic509'):
+            assert marker in dex, marker
     if version_number(version) >= 506:
         # M10RSKINLOOK506: skin, reds and greens as a real M10-R's sensor records them, with a switch.
         for marker in (b'm10r/M10RSkinLook506;', b'm10r/M10RSkinTable506;', b'M10RSKINLOOK506', b'pref_m10r_skin_look506',
@@ -737,7 +741,7 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                    '4.99-m10r-raw-save', '5.00-m9-less-waiting', '5.01-dark-scene-exposure',
                    '5.02-focus-and-noise', '5.03-meter-and-shutter',
                    '5.04-green-cast', '5.05-green-in-the-dark', '5.06-m10r-skin',
-                   '5.07-green-in-noise', '5.08-dark-viewfinder'):
+                   '5.07-green-in-noise', '5.08-dark-viewfinder', '5.09-m9-side-by-side'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',
@@ -1109,6 +1113,10 @@ with zipfile.ZipFile(final) as signed:
             assert b'#version 310 es' in lib.read_bytes(), name
             needed = subprocess.check_output(['readelf', '-dW', str(lib)], text=True)
             assert 'libEGL.so' in needed and 'libGLESv3.so' in needed, name
+        if version_number(version) >= 509 and Path(name).name == 'libm9color.so':
+            # M9BESIDE509, LIGHTGPU509: the noise step in separate bands, and the GPU program that reads buffers.
+            for marker in (b'm9_noise_job509', b'phase_noise_gpu509_row', b'rawPairs'):
+                assert marker in lib.read_bytes(), (name, marker)
         if version_number(version) >= 477 and Path(name).name == 'libm9color.so':
             # COLOURCORES477: the colour worker loop that claims rows, in both ABIs.
             assert 'm9_colour_cores477' in symbols, name
