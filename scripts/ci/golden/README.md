@@ -162,7 +162,7 @@ Cases (26, each pinning the dimensions and every ARGB pixel):
 - **size:** the chart at 50 MP (8192 x 6144), with automatic and with manual white balance.
 
 From 5.06 these 26 cases are rendered with M10RSKINLOOK506 switched off (`patches/skinlook506/README.md`) and keep their
-pins. Nine `skin506` cases pin its default, on: the chart, the same with the switch set by hand, the ramp, the
+pins. Nine `skin506` cases pin it on, its default until 5.19: the chart, the same with the switch set by hand, the ramp, the
 high-contrast scene, High saturation (the band route), 270 degrees, two tungsten scenes and 50 MP. Each must differ from its
 twin without the look and take the same white balance. The preview of a RAW saved without a JPEG has to change with the
 look as the photo does.
@@ -227,6 +227,10 @@ alone, so the pins show that it is off by default and that the numbers alone cha
 daylight must differ from its twin without it, and the two under a lamp must be identical to theirs; the white balance never moves. The
 second test renders the live view a third time with it on (`liveViewColour519`), expects the meter not to see it, and compares the
 photo, the viewfinder and the RAW's look with each other.
+
+From 5.20 M10RSKINLOOK506 is off by default (`patches/skindefault520/README.md`). The cases from 5.06 to 5.19 now switch it on themselves and keep
+their pins. Five `skin520` cases leave it alone: one as a new installation takes it, two that must equal the pins from before 5.06, and two with the
+phone's colours of 5.19. The untouched live view must equal `liveView`.
 
 ### Exposure meter and live view
 

@@ -227,11 +227,12 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # Verify the isolated M10-R port additions while retaining every existing camera/model gate.
         port_stage = json.loads((patches / 'm10rcamera373/source-hashes.json').read_text())
         if version_number(scope['version']) >= 481:
-            # WHITEFIX481 adds the white fix's two red numbers to the lens table, and WHITEFIX482 sets
-            # them again. The stage being packaged pins the table when it changes it; otherwise the
+            # WHITEFIX481 adds the white fix's two red numbers to the lens table, WHITEFIX482 sets
+            # them again, and M10RPHONECOLOUR519 adds the lens's measured colours. The stage being packaged pins the table when it changes it; otherwise the
             # last stage that did stands.
             table = 'app/src/main/assets/m10r_wbselector3y/peer_stream_profiles.json'
-            last = 'm10rwhitedaylight482' if version_number(scope['version']) >= 482 else 'm10rwhitefix481'
+            last = ('lenscolour519' if version_number(scope['version']) >= 519
+                    else 'm10rwhitedaylight482' if version_number(scope['version']) >= 482 else 'm10rwhitefix481')
             port_stage[table]['after'] = scope['sourceHashes'].get(table, json.loads(
                 (patches / last / 'source-hashes.json').read_text())[table])['after']
         for path, pins in port_stage.items():
@@ -747,6 +748,9 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
             assert marker in dex, marker
         registry = json.loads(new.read('assets/m10r_wbselector3y/peer_stream_profiles.json'))
         assert '"phoneColour519"' in json.dumps(registry), 'the lens registry has no measured colours'
+    if version_number(version) >= 520:
+        # SKINDEFAULT520: M10RSKINLOOK506 starts off, under a name that no phone has stored yet.
+        assert b'pref_m10r_skin_look506_v520' in dex
     if version_number(version) >= 506:
         # M10RSKINLOOK506: skin, reds and greens as a real M10-R's sensor records them, with a switch.
         for marker in (b'm10r/M10RSkinLook506;', b'm10r/M10RSkinTable506;', b'M10RSKINLOOK506', b'pref_m10r_skin_look506',
@@ -801,7 +805,7 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                    '5.11-mono-colour-filters', '5.12-near-dark-limit',
                    '5.13-steady-live-view', '5.14-preset-light', '5.15-colour-speckle',
                    '5.16-softer-grain', '5.17-other-phones-white',
-                   '5.18-m9-white', '5.19-lens-colour'):
+                   '5.18-m9-white', '5.19-lens-colour', '5.20-skin-default'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',

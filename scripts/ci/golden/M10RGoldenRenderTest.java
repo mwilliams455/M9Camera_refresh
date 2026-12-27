@@ -92,8 +92,8 @@ import java.util.TreeSet;
  * to actual-meter.json next to {@code M10R_GOLDEN_RECORD}.
  *
  * <p>The pins older than 5.06 are taken with M10RSKINLOOK506 switched off, so they still say that nothing else moved.
- * The cases named skin506 leave the switch alone, as a new installation does, which has it on, and "liveViewSkin506"
- * pins the live view that way. The meter is rendered both ways against one pin: the look must not reach it.
+ * The later ones, up to 5.19, have it on, as a new installation had then, and "liveViewSkin506" pins the live view that
+ * way. From 5.20 it is off by default (SKINDEFAULT520): the cases named skin520 leave it alone, as a new installation does. The meter is rendered both ways against one pin: the look must not reach it.
  *
  * <p>The cases named colour519, and "liveViewColour519", have M10RPHONECOLOUR519 switched on, for a registered lens with
  * measured colours. In lamp light it must give the picture without it, and it must not reach the meter either.
@@ -137,8 +137,8 @@ public class M10RGoldenRenderTest {
         double[] lensError;
         float[] reportedNeutral;
         String contrast = "standard", saturation = "standard", sharpness = "1";
-        /** M10RSKINLOOK506's setting with the photo, or null for none, as when it was never touched. */
-        String skin506;
+        /** M10RSKINLOOK506's setting with the photo; null for none, as when it was never touched, which is off. */
+        String skin506 = "1";
         /** WHITE510's setting with the photo, or null for none, as when it was never touched. */
         String white510;
         /** M10RPHONECOLOUR519's setting with the photo, or null for none, as when it was never touched, which is off. */
@@ -199,6 +199,7 @@ public class M10RGoldenRenderTest {
         c.add(new Case("white-manual-50mp").white(White.MANUAL).size(W50, H50));
         for (Case before506 : c) before506.skin506("0");
         // M10RSKINLOOK506, by both ways a photo is developed (one pass, and the bands for other saturations).
+        // Until 5.19 these left the switch alone, which was then on.
         c.add(new Case("skin506-patches"));
         c.add(new Case("skin506-switched-on").skin506("1"));
         c.add(new Case("skin506-ramp").scene("ramp"));
@@ -236,6 +237,12 @@ public class M10RGoldenRenderTest {
         c.add(new Case("colour519-tungsten-lowlight").scene("lowlight").tungsten().iso(3200, 33_000_000L).colour519());
         c.add(new Case("colour519-patches-50mp").size(W50, H50).colour519());
         c.add(new Case("colour519-white-tungsten-in-daylight").white510("TUNGSTEN").colour519());
+        // SKINDEFAULT520. A new installation, the same with the speckle step off, and M10RPHONECOLOUR519 on top of that.
+        c.add(new Case("skin520-new-installation").skin506(null).speckle515(null));
+        c.add(new Case("skin520-patches").skin506(null));
+        c.add(new Case("skin520-tungsten").tungsten().skin506(null));
+        c.add(new Case("skin520-colour519").skin506(null).colour519());
+        c.add(new Case("skin520-colour519-tungsten").tungsten().skin506(null).colour519());
         return c;
     }
 
@@ -245,7 +252,7 @@ public class M10RGoldenRenderTest {
     private PhotonCamera theApp;
 
     /** The live switch, which the viewfinder follows; null leaves it untouched. */
-    private void liveSkin506(String value) throws Exception { live("pref_m10r_skin_look506", value); }
+    private void liveSkin506(String value) throws Exception { live(com.particlesdevs.photoncamera.m10r.M10RSkinLook506.SWITCH, value); }
 
     private void live(String key, String value) throws Exception {
         Field f = PhotonCamera.class.getDeclaredField("mSettingsManager");
@@ -325,8 +332,8 @@ public class M10RGoldenRenderTest {
             // M10RONEPASS496: a refused photo falls back to the bands and looks the same, so ask for the route.
             assertEquals(c.name + ": reconstruction and colour route", c.saturation.equals("standard") ? "applied" : "other_settings",
                     r.diagnostics.getJSONObject("onePass496").getString("status"));
-            // M10RSKINLOOK506: on unless switched off.
-            assertEquals(c.name + ": skin look", !"0".equals(c.skin506),
+            // M10RSKINLOOK506: off unless switched on, from 5.20.
+            assertEquals(c.name + ": skin look", "1".equals(c.skin506),
                     r.diagnostics.getJSONObject("skinLook506").getBoolean("applied"));
             // M10RPHONECOLOUR519: off unless switched on, and never in lamp light.
             assertEquals(c.name + ": the lens's colours", c.colour519 != null && c.neutral != TUNGSTEN,
@@ -371,7 +378,14 @@ public class M10RGoldenRenderTest {
 
         // Each setting and condition reaches the picture.
         String base = actual.get("m10r/patches");
-        assertEquals("the skin look's default is on", actual.get("m10r/skin506-switched-on"), actual.get("m10r/skin506-patches"));
+        assertEquals("the skin look's default is off", base, actual.get("m10r/skin520-patches"));
+        assertEquals("the skin look's default is off under a lamp", actual.get("m10r/tungsten"), actual.get("m10r/skin520-tungsten"));
+        assertNotEquals("a new installation cleans colour speckle", base, actual.get("m10r/skin520-new-installation"));
+        assertNotEquals("the lens's colours need the skin look", base, actual.get("m10r/skin520-colour519"));
+        assertNotEquals("the lens's colours bring the skin look", actual.get("m10r/colour519-patches"), actual.get("m10r/skin520-colour519"));
+        assertEquals("the lens's colours changed a lamp-lit photo", actual.get("m10r/tungsten"), actual.get("m10r/skin520-colour519-tungsten"));
+        for (String name : new String[] {"new-installation", "patches", "colour519"})
+            assertEquals(name + ": white balance", whites.get("m10r/patches"), whites.get("m10r/skin520-" + name));
         assertEquals("the speckle step's default is on", actual.get("m10r/speckle515-switched-on"), actual.get("m10r/speckle515-patches"));
         for (Case c : cases()) {
             if (c.name.startsWith("m10r/speckle515-") && !c.name.endsWith("switched-on")) {
@@ -389,7 +403,7 @@ public class M10RGoldenRenderTest {
                 assertNotEquals(c.name + ": the skin look had no effect", actual.get(without), actual.get(c.name));
                 assertEquals(c.name + ": the skin look changed the white balance", whites.get(without), whites.get(c.name));
             }
-            if (!c.name.equals("m10r/patches") && c.scene.equals("patches") && c.width == W) {
+            if (!c.name.equals("m10r/patches") && !c.name.equals("m10r/skin520-patches") && c.scene.equals("patches") && c.width == W) {
                 assertNotEquals(c.name + " renders the same as m10r/patches: its setting had no effect", base, actual.get(c.name));
             }
         }
@@ -492,7 +506,7 @@ public class M10RGoldenRenderTest {
                 lensHashes = new TreeMap<>();
         for (int looks = 0; looks < 3; looks++) for (String contrast : new String[] {"LOW", "STANDARD", "HIGH"}) {
             boolean skin506 = looks > 0, colour519 = looks > 1;
-            liveSkin506(skin506 ? null : "0");
+            liveSkin506(skin506 ? "1" : null); // Untouched is off, and gives the pins from before 5.06.
             live("pref_m10r_phone_colour519", colour519 ? "1" : null);
             @SuppressWarnings({"unchecked", "rawtypes"})
             Object level = Enum.valueOf((Class) levelClass, contrast);
@@ -897,7 +911,7 @@ public class M10RGoldenRenderTest {
         settings.put("pref_m10r_saturation", c.saturation);
         settings.put("pref_m10r_jpg_sharpness", c.sharpness);
         settings.put("pref_m10r_perspective", "off");
-        if (c.skin506 != null) settings.put("pref_m10r_skin_look506", c.skin506);
+        if (c.skin506 != null) settings.put(com.particlesdevs.photoncamera.m10r.M10RSkinLook506.SWITCH, c.skin506);
         if (c.white510 != null) settings.put("pref_m10r_white_balance", c.white510);
         if (c.colour519 != null) settings.put("pref_m10r_phone_colour519", c.colour519);
         if (c.speckle515 != null) settings.put("pref_colour_speckle515", c.speckle515);
