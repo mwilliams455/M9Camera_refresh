@@ -534,6 +534,9 @@ if __name__ == "__main__":
     # MONOFILTER511: colour filters in Monochrom mode.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/monochrom/render/MonoFilter511Test.java").is_file():
         SUITES.update(MonoFilter511Test=13, MonoExposureReadinessTest=32, TouchFocusHandoverTest=42)
+    # NEARDARK512: one brightness limit in near darkness, at 12 MP and 50 MP.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/preview/NearDark512Test.java").is_file():
+        SUITES.update(NearDark512Test=9, MonoM9Meter503Test=16)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

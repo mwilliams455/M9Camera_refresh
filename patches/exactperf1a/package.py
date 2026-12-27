@@ -705,6 +705,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'monochrom/render/MonoFilter511;', b'MONOFILTER511', b'pref_mono_colour_filter', b'colourFilter511',
                        b'glassPassesFromNm'):
             assert marker in dex, marker
+    if version_number(version) >= 512:
+        # NEARDARK512: one brightness limit in near darkness, at every photo size.
+        for marker in (b'm9/preview/NearDark512;', b'NEARDARK512', b'nearDark512', b'heldBackEv512', b'answerLimited512'):
+            assert marker in dex, marker
     if version_number(version) >= 506:
         # M10RSKINLOOK506: skin, reds and greens as a real M10-R's sensor records them, with a switch.
         for marker in (b'm10r/M10RSkinLook506;', b'm10r/M10RSkinTable506;', b'M10RSKINLOOK506', b'pref_m10r_skin_look506',
@@ -756,7 +760,7 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                    '5.02-focus-and-noise', '5.03-meter-and-shutter',
                    '5.04-green-cast', '5.05-green-in-the-dark', '5.06-m10r-skin',
                    '5.07-green-in-noise', '5.08-dark-viewfinder', '5.09-m9-side-by-side', '5.10-m10r-white-presets',
-                   '5.11-mono-colour-filters'):
+                   '5.11-mono-colour-filters', '5.12-near-dark-limit'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',

@@ -1,0 +1,882 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 5f6011aa864f6fe240204d6ea4847b1e34b5658c..89a79cb80a5af6493ac3ba695c01ce5169a0a576 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27524
++        versionCode 27525
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '5.11-mono-colour-filters'
++        versionName '5.12-near-dark-limit'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_5.11_MonoFilters-${variant.name}.apk"
++            outputFileName = "M9Cam_5.12_NearDark-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 59755b83b0becfd4a68954d58c2d20755b7b68be..2b71a6d04e5c76f78a3f4e71530e61d3ed1eca0d 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -6252,7 +6252,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         // METERLEVEL413: the M9 colour brightness decision (already smoothed in the viewfinder)
+         // acts outside the meter timing, like exposure compensation, so the photo lands on it.
+         double outsideEv = plan.userEv + plan.tonePlacementEv;
+-        double target = m9MeterTiming.update(nowNs, pipeline, outsideEv, settled);
++        double target = m9MeterTiming.update(nowNs, pipeline, outsideEv, settled, plan.heldBackEv512,
++                com.particlesdevs.photoncamera.m9.preview.NearDark512.mostLog2(
++                        com.particlesdevs.photoncamera.m9.preview.NearDark512.applies(plan.autoReason),
++                        M9ExposurePlan1A.energy(plan.referenceIso, plan.referenceExposureNs)));
+         if (!Double.isFinite(target) || !Double.isFinite(pipeline)) return plan;
+         double delta = target - pipeline;
+         if (Math.abs(delta) < 1e-4) return plan;
+@@ -6287,7 +6290,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 .withAeLockState(plan.aeLockGeneration, plan.aeLockSourcePlanId)
+                 .withShutterPreviewSnapshot1W(plan.getShutterPreviewSnapshot1W())
+                 .withAutoIsoRule359(rule)
+-                .withTonePlacementEv(plan.tonePlacementEv);
++                .withTonePlacementEv(plan.tonePlacementEv)
++                .withHeldBackEv512(plan.heldBackEv512);
+     }
+ 
+     /** Status-line tag while M9 meter timing is metering (hidden under AE-L). */
+@@ -8829,7 +8833,9 @@ private MonoExposurePlan1A applyMonoMeterTiming358(MonoExposurePlan1A plan, Capt
+         boolean settled=aeState==null || aeState==CaptureResult.CONTROL_AE_STATE_CONVERGED
+                 || aeState==CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
+                 || aeState==CaptureResult.CONTROL_AE_STATE_LOCKED;
+-        double target=timing503.update(nowNs,pipeline,plan.controls.userEv,settled);
++        double target=timing503.update(nowNs,pipeline,plan.controls.userEv,settled,plan.heldBackEv512,
++                com.particlesdevs.photoncamera.m9.preview.NearDark512.mostLog2(monoM9MeterOwned503,
++                        MonoExposurePlan1A.energy(plan.observedIso,plan.observedExposureNs)));
+         if(!Double.isFinite(target) || !Double.isFinite(pipeline)) return plan;
+         double delta=target-pipeline;
+         if(Math.abs(delta)<1e-4) return plan;
+@@ -8866,6 +8872,7 @@ private MonoExposurePlan1A applyMonoMeterTiming358(MonoExposurePlan1A plan, Capt
+                 plan.controls,plan.observedIso,plan.observedExposureNs,iso,time,plan.postRawBoost,plan.autoEv,
+                 (plan.autoReason==null?"":plan.autoReason)+"+m9_meter_timing",plan.placementDiagnosticJson,flags);
+         timed.autoIsoRule359=rule;
++        timed.heldBackEv512=plan.heldBackEv512;
+         return timed;
+     }
+ org.json.JSONObject monoMeterTimingDiagnostics358() {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/M9ExposurePlan1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/M9ExposurePlan1A.java
+index caab8c4391ca634773b648c4aef1964b131bf77a..fa90c687dab36b9d90fcf96b58b98e33002c6c71 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/M9ExposurePlan1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/M9ExposurePlan1A.java
+@@ -20,7 +20,16 @@ public final class M9ExposurePlan1A {
+                 observedIso, observedExposureNs, referenceIso, referenceExposureNs, iso, exposureNs,
+                 userEv, autoEv, autoReason, manualExposureNs, manualIso, postRawBoost,
+                 shutterPreviewSnapshot1W, autoPlacementSnapshot2D, allocationSnapshot2G,
+-                autoIsoControlsIdentity, aeLockGeneration, aeLockSourcePlanId, bracket, autoIsoRule359, ev);
++                autoIsoControlsIdentity, aeLockGeneration, aeLockSourcePlanId, bracket, autoIsoRule359, ev, heldBackEv512);
++    }
++    /** NEARDARK512: how many stops more than {@link #autoEv} the meter asked for. The meter timing smooths the full request. */
++    public final double heldBackEv512;
++    public M9ExposurePlan1A withHeldBackEv512(double ev) {
++        return new M9ExposurePlan1A(id, createdMs, sensorTimestampNs, cameraId, mode,
++                observedIso, observedExposureNs, referenceIso, referenceExposureNs, iso, exposureNs,
++                userEv, autoEv, autoReason, manualExposureNs, manualIso, postRawBoost,
++                shutterPreviewSnapshot1W, autoPlacementSnapshot2D, allocationSnapshot2G,
++                autoIsoControlsIdentity, aeLockGeneration, aeLockSourcePlanId, bracket, autoIsoRule359, tonePlacementEv, ev);
+     }
+     public final long manualExposureNs;
+     public final int manualIso;
+@@ -33,7 +42,7 @@ public final class M9ExposurePlan1A {
+                 observedExposureNs,referenceIso,referenceExposureNs,iso,exposureNs,userEv,autoEv,
+                 autoReason,manualExposureNs,manualIso,postRawBoost,shutterPreviewSnapshot1W,
+                 autoPlacementSnapshot2D,allocationSnapshot2G,autoIsoControlsIdentity,
+-                aeLockGeneration,aeLockSourcePlanId,frame,autoIsoRule359, tonePlacementEv);
++                aeLockGeneration,aeLockSourcePlanId,frame,autoIsoRule359, tonePlacementEv, heldBackEv512);
+     }
+     public final long aeLockGeneration, aeLockSourcePlanId;
+     public M9ExposurePlan1A withAeLockState(long generation, long sourcePlanId) {
+@@ -41,7 +50,7 @@ public final class M9ExposurePlan1A {
+                 observedIso, observedExposureNs, referenceIso, referenceExposureNs, iso, exposureNs,
+                 userEv, autoEv, autoReason, manualExposureNs, manualIso, postRawBoost,
+                 shutterPreviewSnapshot1W, autoPlacementSnapshot2D, allocationSnapshot2G,
+-                autoIsoControlsIdentity, generation, sourcePlanId, bracket, autoIsoRule359, tonePlacementEv);
++                autoIsoControlsIdentity, generation, sourcePlanId, bracket, autoIsoRule359, tonePlacementEv, heldBackEv512);
+     }
+     private final String autoIsoControlsIdentity;
+     public String getAutoIsoControlsIdentity() { return autoIsoControlsIdentity; }
+@@ -52,21 +61,21 @@ public final class M9ExposurePlan1A {
+         return new M9ExposurePlan1A(id, createdMs, sensorTimestampNs, cameraId, mode,
+                 observedIso, observedExposureNs, referenceIso, referenceExposureNs, iso, exposureNs,
+                 userEv, autoEv, autoReason, manualExposureNs, manualIso, postRawBoost,
+-                shutterPreviewSnapshot1W, autoPlacementSnapshot2D, allocationSnapshot2G, identity, aeLockGeneration, aeLockSourcePlanId, bracket, autoIsoRule359, tonePlacementEv);
++                shutterPreviewSnapshot1W, autoPlacementSnapshot2D, allocationSnapshot2G, identity, aeLockGeneration, aeLockSourcePlanId, bracket, autoIsoRule359, tonePlacementEv, heldBackEv512);
+     }
+     public String getAllocationSnapshot2G() { return allocationSnapshot2G; }
+     public M9ExposurePlan1A withAllocationSnapshot2G(String snapshot) {
+         return new M9ExposurePlan1A(id, createdMs, sensorTimestampNs, cameraId, mode,
+                 observedIso, observedExposureNs, referenceIso, referenceExposureNs, iso, exposureNs,
+                 userEv, autoEv, autoReason, manualExposureNs, manualIso, postRawBoost,
+-                shutterPreviewSnapshot1W, autoPlacementSnapshot2D, snapshot, autoIsoControlsIdentity, aeLockGeneration, aeLockSourcePlanId, bracket, autoIsoRule359, tonePlacementEv);
++                shutterPreviewSnapshot1W, autoPlacementSnapshot2D, snapshot, autoIsoControlsIdentity, aeLockGeneration, aeLockSourcePlanId, bracket, autoIsoRule359, tonePlacementEv, heldBackEv512);
+     }
+     public String getAutoPlacementSnapshot2D() { return autoPlacementSnapshot2D; }
+     public M9ExposurePlan1A withAutoPlacement2D(String snapshot) {
+         return new M9ExposurePlan1A(id, createdMs, sensorTimestampNs, cameraId, mode,
+                 observedIso, observedExposureNs, referenceIso, referenceExposureNs, iso, exposureNs,
+                 userEv, autoEv, autoReason, manualExposureNs, manualIso, postRawBoost,
+-                shutterPreviewSnapshot1W, snapshot, allocationSnapshot2G, autoIsoControlsIdentity, aeLockGeneration, aeLockSourcePlanId, bracket, autoIsoRule359, tonePlacementEv);
++                shutterPreviewSnapshot1W, snapshot, allocationSnapshot2G, autoIsoControlsIdentity, aeLockGeneration, aeLockSourcePlanId, bracket, autoIsoRule359, tonePlacementEv, heldBackEv512);
+     }
+ 
+     /** M9AUTOISORULE359: limits the live plan was split with; null when the rule did not apply. */
+@@ -77,7 +86,7 @@ public final class M9ExposurePlan1A {
+                 observedIso, observedExposureNs, referenceIso, referenceExposureNs, iso, exposureNs,
+                 userEv, autoEv, autoReason, manualExposureNs, manualIso, postRawBoost,
+                 shutterPreviewSnapshot1W, autoPlacementSnapshot2D, allocationSnapshot2G,
+-                autoIsoControlsIdentity, aeLockGeneration, aeLockSourcePlanId, bracket, rule, tonePlacementEv);
++                autoIsoControlsIdentity, aeLockGeneration, aeLockSourcePlanId, bracket, rule, tonePlacementEv, heldBackEv512);
+     }
+ 
+     public String getShutterPreviewSnapshot1W() { return shutterPreviewSnapshot1W; }
+@@ -86,7 +95,7 @@ public final class M9ExposurePlan1A {
+     public M9ExposurePlan1A withShutterPreviewSnapshot1W(String snapshot) {
+         return new M9ExposurePlan1A(id, createdMs, sensorTimestampNs, cameraId, mode,
+                 observedIso, observedExposureNs, referenceIso, referenceExposureNs, iso, exposureNs,
+-                userEv, autoEv, autoReason, manualExposureNs, manualIso, postRawBoost, snapshot, autoPlacementSnapshot2D, allocationSnapshot2G, autoIsoControlsIdentity, aeLockGeneration, aeLockSourcePlanId, bracket, autoIsoRule359, tonePlacementEv);
++                userEv, autoEv, autoReason, manualExposureNs, manualIso, postRawBoost, snapshot, autoPlacementSnapshot2D, allocationSnapshot2G, autoIsoControlsIdentity, aeLockGeneration, aeLockSourcePlanId, bracket, autoIsoRule359, tonePlacementEv, heldBackEv512);
+     }
+ 
+     public M9ExposurePlan1A(long id, long createdMs, long sensorTimestampNs,
+@@ -96,7 +105,7 @@ public final class M9ExposurePlan1A {
+             long manualExposureNs, int manualIso, int postRawBoost) {
+         this(id, createdMs, sensorTimestampNs, cameraId, mode, observedIso, observedExposureNs,
+                 referenceIso, referenceExposureNs, iso, exposureNs, userEv, autoEv, autoReason,
+-                manualExposureNs, manualIso, postRawBoost, null, null, null, null, 0L, 0L, null, null, 0.0);
++                manualExposureNs, manualIso, postRawBoost, null, null, null, null, 0L, 0L, null, null, 0.0, 0.0);
+     }
+ 
+     private M9ExposurePlan1A(long id, long createdMs, long sensorTimestampNs,
+@@ -105,9 +114,11 @@ public final class M9ExposurePlan1A {
+             double userEv, double autoEv, String autoReason,
+             long manualExposureNs, int manualIso, int postRawBoost, String snapshot, String autoSnapshot, String allocationSnapshot, String controlsIdentity,
+             long lockGeneration, long lockSourcePlanId, M9Bracket1A.Frame bracket,
+-            M9AutoIsoRule1A.Bounds autoIsoRule, double tonePlacementEv) {
++            M9AutoIsoRule1A.Bounds autoIsoRule, double tonePlacementEv, double heldBackEv512) {
+         if (!Double.isFinite(tonePlacementEv)) throw new IllegalArgumentException("Invalid M9 tone placement");
++        if (!(heldBackEv512 >= 0) || Double.isInfinite(heldBackEv512)) throw new IllegalArgumentException("Invalid M9 bound");
+         this.tonePlacementEv=tonePlacementEv;
++        this.heldBackEv512=heldBackEv512;
+         this.bracket=bracket;
+         this.autoIsoRule359=autoIsoRule;
+         this.aeLockGeneration=lockGeneration; this.aeLockSourcePlanId=lockSourcePlanId;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9AutoExposure2D.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9AutoExposure2D.java
+index 870cc40cc6f04d9df1b8358d8b1abdcb17fe6956..812787ddb8a01d738fdce7ea72213a4145ba1bea 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9AutoExposure2D.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9AutoExposure2D.java
+@@ -554,8 +554,12 @@ public final class M9AutoExposure2D {
+     public static final class Decision {
+         public final double appliedEv;
+         public final String reason,diagnostics;
+-        Decision(double appliedEv,String reason,JSONObject diagnostics) {
++        /** NEARDARK512: how many stops more the meter asked for. */
++        public final double heldBackEv512;
++        Decision(double appliedEv,String reason,JSONObject diagnostics) {this(appliedEv,reason,diagnostics,0);}
++        Decision(double appliedEv,String reason,JSONObject diagnostics,double heldBackEv512) {
+             this.appliedEv=appliedEv;this.reason=reason;this.diagnostics=diagnostics.toString();
++            this.heldBackEv512=heldBackEv512;
+         }
+     }
+ 
+@@ -895,6 +899,14 @@ public final class M9AutoExposure2D {
+             target += faceTrim;
+             rawTarget += faceTrim;
+         }
++        // NEARDARK512: in near darkness both meters stop at the same exposure at every photo size.
++        final boolean metered512 = NearDark512.applies(reason);
++        final double asked512 = result;
++        if (metered512) {
++            result = NearDark512.limit(result, referenceEnergy);
++            target = NearDark512.limit(target, referenceEnergy);
++            rawTarget = NearDark512.limit(rawTarget, referenceEnergy);
++        }
+         // At most one evidence row per accepted probe, plus state transitions across
+         // unavailable/manual evidence. Serialization occurs on the existing trace worker.
+         String status=camera+"|"+mode+"|"+reason;
+@@ -956,6 +968,7 @@ public final class M9AutoExposure2D {
+                     .put("backlight469",backlight469Decision==null
+                             ?new JSONObject().put("enabled",false)
+                             :new JSONObject(backlight469Decision.diagnostics).put("enabled",true))
++                    .put("nearDark512",metered512?NearDark512.json(asked512,referenceEnergy):JSONObject.NULL)
+                     .put("meterDomain","neutral_reference_same_M9_GPU_shader")
+                     .put("meterIncludesUserOrAutoEv",false)
+                     .put("maximumPositiveSearchEv",SEARCH_MAX_EV)
+@@ -1067,7 +1080,7 @@ public final class M9AutoExposure2D {
+                 o.put("bracket",a);
+             }
+         } catch(org.json.JSONException e){throw new IllegalStateException(e);}
+-        return new Decision(result,reason,o);
++        return new Decision(result,reason,o,asked512-result);
+     }
+ 
+     private static M9MeterDecisionHistory1A.Highlight highlightEvidence(Sample sample,
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterTiming1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterTiming1A.java
+index eb913d0716ce456bb3e4594dde6b1978ba865d5e..d4263ce6fed34bac6cfb272f178063cf9be35fea 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterTiming1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterTiming1A.java
+@@ -63,6 +63,9 @@ import org.json.JSONObject;
+  * after-capture correction applies 0 EV), so it realigns on settle exactly as M9 colour does.
+  * Two 4.33 Monochrom photos landed 0.56 and 0.43 EV below their plan with the slow alignment.
+  * The Monochrom timing is made with {@link #monochrom()}; nothing else about it changes.
++ *
++ * <p>NEARDARK512: a plan held back in near darkness ({@link NearDark512}) is smoothed as if it were not,
++ * and only the answer is held back.
+  */
+ public final class M9MeterTiming1A {
+     public static final String KEY = "pref_m9_meter_timing";
+@@ -222,7 +225,7 @@ public final class M9MeterTiming1A {
+     private final String levelRevision;
+     /** The phone's AE reported adjusting since the level was last aligned. */
+     private boolean unsettledSinceAlign;
+-    private double lastOutsideEv;
++    private double lastOutsideEv, lastHeldBackEv, lastMostLog2 = Double.POSITIVE_INFINITY;
+     private long settleRealigns;
+ 
+     private boolean primed, aligned;
+@@ -260,8 +263,21 @@ public final class M9MeterTiming1A {
+      *                        for level alignment
+      */
+     public synchronized double update(long nowNs, double pipelineLog2, double userEv, boolean pipelineSettled) {
+-        if (!Double.isFinite(pipelineLog2) || !Double.isFinite(userEv)) return pipelineLog2;
+-        double base = pipelineLog2 - userEv;
++        return update(nowNs, pipelineLog2, userEv, pipelineSettled, 0, Double.POSITIVE_INFINITY);
++    }
++
++    /**
++     * NEARDARK512.
++     *
++     * @param heldBackEv how much more the meter asked for than pipelineLog2 has
++     * @param mostLog2   the most the answer may be, before userEv; infinite without a bound
++     */
++    public synchronized double update(long nowNs, double pipelineLog2, double userEv, boolean pipelineSettled,
++            double heldBackEv, double mostLog2) {
++        if (!Double.isFinite(pipelineLog2) || !Double.isFinite(userEv) || !Double.isFinite(heldBackEv)) return pipelineLog2;
++        lastHeldBackEv = heldBackEv;
++        lastMostLog2 = mostLog2;
++        double base = pipelineLog2 - userEv + heldBackEv;
+         lastPipeline = base;
+         lastOutsideEv = userEv;
+         if (!pipelineSettled) unsettledSinceAlign = true;
+@@ -283,7 +299,7 @@ public final class M9MeterTiming1A {
+             lastReading = base;
+             lastReadingNs = nowNs;
+             lastSource = "wake";
+-            return out + userEv;
++            return answer(userEv);
+         }
+         // At most one reading per M9 meter interval, whatever the probe rate.
+         if (fresh && lastReadingNs >= 0 && nowNs - lastReadingNs < MIN_READING_INTERVAL_NS) fresh = false;
+@@ -316,7 +332,7 @@ public final class M9MeterTiming1A {
+             fallbackReadings++;
+             lastSource = "pipeline";
+         } else {
+-            return out + userEv;
++            return answer(userEv);
+         }
+         lastReadingNs = nowNs;
+         lastReading = reading;
+@@ -326,7 +342,7 @@ public final class M9MeterTiming1A {
+             java.util.Arrays.fill(history, reading);
+             out = reading;
+             bigChanges++;
+-            return out + userEv;
++            return answer(userEv);
+         }
+         System.arraycopy(history, 0, history, 1, history.length - 1);
+         history[0] = reading;
+@@ -338,7 +354,11 @@ public final class M9MeterTiming1A {
+         double smoothed = sum / weight;
+         if (Math.abs(smoothed - out) >= DEADBAND_EV) out = smoothed;
+         else deadbandHolds++;
+-        return out + userEv;
++        return answer(userEv);
++    }
++
++    private double answer(double userEv) {
++        return Math.min(out, lastMostLog2) + userEv;
+     }
+ 
+     public synchronized JSONObject diagnostics() {
+@@ -354,6 +374,7 @@ public final class M9MeterTiming1A {
+                     .put("realignOnSettle", realignOnSettle).put("settleRealigns", settleRealigns)
+                     .put("levelRevision", levelRevision != null ? levelRevision : JSONObject.NULL)
+                     .put("outsideEv", round(lastOutsideEv))
++                    .put("heldBackEv512", round(lastHeldBackEv)).put("answerLimited512", out > lastMostLog2)
+                     .put("deadbandEv", DEADBAND_EV).put("bigChangeEv", BIG_CHANGE_EV).put("weights", "4:2:1:1");
+         } catch (JSONException e) {
+             return new JSONObject();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/NearDark512.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/NearDark512.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ffeb40d716276b746bcf3524f79edcc614e28bb
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/NearDark512.java
+@@ -0,0 +1,64 @@
++package com.particlesdevs.photoncamera.m9.preview;
++
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/**
++ * NEARDARK512: the most light Auto gives a photo in near darkness, the same at every photo size.
++ *
++ * <p>The M9 meter ({@link M9PlainMeter471}) may ask for up to 4.5 stops more than the phone's viewfinder
++ * exposure. That bounds the photo only as well as the viewfinder's own exposure is bounded, and that depends
++ * on the photo size: at 50 MP the phone's viewfinder stops at ISO 800, at 12 MP it goes on to ISO 3200. One
++ * window in a dark room got ISO 2500 for 0.51 s at 50 MP and 1.13 s at 12 MP, over a stop more, and the
++ * longer hand-held exposure was blurred.
++ *
++ * <p>So the automatic exposure also has an absolute bound, ISO x time, and it is the one 50 MP photos
++ * already had: 4.5 stops over ISO 800 for 70 ms, or half a second at the M9's highest ISO. A real M9 has no
++ * reading to follow there. Leica gives its meter a range from EV 0 (f/1.0 and 1.2 s at ISO 160), and this
++ * bound is reached about a stop and a half below that. Lamp-lit rooms stay several stops under it.
++ *
++ * <p>Exposure compensation adds on top, and what is set by hand is never bounded here. The bound takes away
++ * from the meter's lift only: it never asks for less than the viewfinder's own exposure.
++ *
++ * <p>The meter's timing ({@link M9MeterTiming1A}) smooths what the meter asked for, and the bound is applied
++ * to its answer. Smoothing the bounded value instead would let the photo drift over the bound while a scene
++ * darkens, and dip too dark for a second or two when it brightens again.
++ */
++public final class NearDark512 {
++    public static final String REVISION = "NEARDARK512";
++    /** ISO x nanoseconds. */
++    public static final double MAX_ENERGY = 800 * 70e6 * Math.pow(2, M9PlainMeter471.MAX_EV);
++
++    private NearDark512() {}
++
++    /** The most stops Auto may add to a viewfinder exposure of this ISO x time. */
++    public static double maxEv(double energy) {
++        if (!(energy > 0) || Double.isInfinite(energy)) return Double.POSITIVE_INFINITY;
++        return Math.max(0, Math.log(MAX_ENERGY / energy) / Math.log(2));
++    }
++
++    /** The same bound as log2 of an exposure, for the meter's timing. Without a bound: infinite. */
++    public static double mostLog2(boolean metered, double energy) {
++        if (!metered || !(energy > 0) || Double.isInfinite(energy)) return Double.POSITIVE_INFINITY;
++        return Math.log(Math.max(MAX_ENERGY, energy)) / Math.log(2);
++    }
++
++    /** True for a colour plan whose automatic exposure one of the M9's two meter rules decided. */
++    public static boolean applies(String autoReason) {
++        return M9PlainMeter471.ownsExposure(autoReason) || M9Backlight469.ownsExposure(autoReason);
++    }
++
++    /** What is left of the stops the meter asked for. */
++    public static double limit(double askedEv, double energy) {
++        return Math.min(askedEv, maxEv(energy));
++    }
++
++    public static JSONObject json(double askedEv, double energy) throws JSONException {
++        double most = maxEv(energy);
++        return new JSONObject().put("revision", REVISION)
++                .put("maxIsoSeconds", MAX_ENERGY / 1e9)
++                .put("meterAskedEv", askedEv)
++                .put("mostEvHere", Double.isInfinite(most) ? JSONObject.NULL : most)
++                .put("limited", askedEv > most);
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/exposure/MonoExposurePlan1A.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/exposure/MonoExposurePlan1A.java
+index 7c63d1102939c3781d04f97e6eaa0bf7fafd9703..9ea96a583fba4e4065a480e68ab981d122458934 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/exposure/MonoExposurePlan1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/exposure/MonoExposurePlan1A.java
+@@ -25,6 +25,8 @@ public final class MonoExposurePlan1A {
+      * meter-timed copy); other copies (AE-L, bracketing, capture) do not re-split and leave it null.
+      */
+     public com.particlesdevs.photoncamera.m9.M9AutoIsoRule1A.Bounds autoIsoRule359;
++    /** NEARDARK512: how many stops more the M9's meter asked for than this plan has. */
++    public double heldBackEv512;
+ 
+     public MonoExposurePlan1A(long id, long epoch, long createdNs, long sensorTimestampNs,
+             String cameraKey, Controls controls, int observedIso, long observedExposureNs,
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/exposure/MonoM9Meter503.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/exposure/MonoM9Meter503.java
+index 7f03f0c953ddde681f6b315dd172a479c7bdde04..8f895641b68fb8d6147c53653c835e1930021c23 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/exposure/MonoM9Meter503.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/exposure/MonoM9Meter503.java
+@@ -2,6 +2,7 @@ package com.particlesdevs.photoncamera.monochrom.exposure;
+ 
+ import com.particlesdevs.photoncamera.app.PhotonCamera;
+ import com.particlesdevs.photoncamera.m9.preview.M9PlainMeter471;
++import com.particlesdevs.photoncamera.m9.preview.NearDark512;
+ import com.particlesdevs.photoncamera.monochrom.preview.MonoGpuPreview2A;
+ import com.particlesdevs.photoncamera.settings.SettingsManager;
+ import org.json.JSONException;
+@@ -22,7 +23,7 @@ import org.json.JSONObject;
+  * photos taken seconds apart with the M9's meter running give 0.137, 0.137, 0.137, 0.144 and, in a very
+  * dark and noisy one, 0.19. A sixth pair, taken while that meter was not running, gives 0.120.
+  *
+- * <p>Limits, range and gap handling follow M9 mode. Nothing here looks at highlights, day or night, because
++ * <p>Limits, range and gap handling follow M9 mode, the bound in near darkness ({@link NearDark512}) included. Nothing here looks at highlights, day or night, because
+  * the camera does not. Exposure compensation adds on top as before.
+  */
+ public final class MonoM9Meter503 {
+@@ -99,13 +100,24 @@ public final class MonoM9Meter503 {
+         /** Above the phone's ISO x time. Includes everything automatic; compensation is not in it. */
+         public final double ev;
+         public final String state;
++        /** The phone's ISO x time this counts from, and the stops asked for before the bound in near darkness. */
++        final double energy, askedEv;
+ 
+         Decision(boolean active, double ev, String state) {
++            this(active, ev, state, Double.NaN, ev);
++        }
++
++        Decision(boolean active, double ev, String state, double energy, double askedEv) {
+             this.active = active;
+             this.ev = ev;
+             this.state = state;
++            this.energy = energy;
++            this.askedEv = askedEv;
+         }
+ 
++        /** How many stops more than {@link #ev} the meter asked for. */
++        public double heldBackEv() { return active ? askedEv - ev : 0; }
++
+         /** The plan's correction: {@code countedEv} of it is already counted for the phone's own brightening. */
+         public MonoPlacementAssist1D.Decision placement(double countedEv, MonoPlacementAssist1D.Decision appRule,
+                 MonoGpuPreview2A.PlacementObservation1D measured) {
+@@ -149,7 +161,8 @@ public final class MonoM9Meter503 {
+             }
+             state = "held_through_meter_gap";
+         }
+-        return new Decision(true, clamp(targetLog2 - log2(energy)), state);
++        double asked = clamp(targetLog2 - log2(energy));
++        return new Decision(true, NearDark512.limit(asked, energy), state, energy, asked);
+     }
+ 
+     /** What this meter would have done, for photos taken with the switch off. */
+@@ -171,7 +184,8 @@ public final class MonoM9Meter503 {
+                     .put("evRange", MIN_EV + ".." + MAX_EV);
+             double app = (appRule == null ? 0 : appRule.appliedEv) + countedEv;
+             o.put("appRuleEv", app);
+-            if (used) o.put("ev", d.ev).put("moreThanAppRuleEv", d.ev - app);
++            if (used) o.put("ev", d.ev).put("moreThanAppRuleEv", d.ev - app)
++                    .put("nearDark512", NearDark512.json(d.askedEv, d.energy));
+             if (measured != null && measured.valid && Double.isFinite(measured.m9Ev503)) {
+                 o.put("measuredEv", measured.m9Ev503).put("readingAgeMs", measured.ageMs);
+                 if (!used) o.put("moreThanAppRuleEv", measured.m9Ev503 - app);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/parameters/IsoExpoSelector.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/parameters/IsoExpoSelector.java
+index d359a79eeaadb31247d338384a02cabcf1111db4..6021db14ab6a8ff34cee4e0025a324511dcc2bc1 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/parameters/IsoExpoSelector.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/parameters/IsoExpoSelector.java
+@@ -220,7 +220,8 @@ public class IsoExpoSelector {
+                 .withAllocationSnapshot2G(allocationSnapshot2G(reference, intended))
+                 .withAutoIsoControls(autoIso.identity)
+                 .withAutoIsoRule359(intended.autoIsoRule359)
+-                .withTonePlacementEv(toneEv);
++                .withTonePlacementEv(toneEv)
++                .withHeldBackEv512(placement2D.heldBackEv512);
+     }
+ 
+     /** Neutral metering remains live during AE-L so TC20 cannot normalize away held exposure. */
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/parameters/MonoIsoExpoSelector.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/parameters/MonoIsoExpoSelector.java
+index 56d2d29a95966121fb2b56f1febd21a844ee3a5f..1bd6bfb50ceedc66e5e4affc649c535ccd6e7b82 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/parameters/MonoIsoExpoSelector.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/parameters/MonoIsoExpoSelector.java
+@@ -359,6 +359,7 @@ public class MonoIsoExpoSelector {
+                 iso,exposure,pair.iso,pair.exposure,boost==null||boost<=0?100:boost,
+                 placement1D.appliedEv,placement1D.reason,placement1D.diagnosticJson(),flags);
+         plan.autoIsoRule359=rule359;
++        plan.heldBackEv512=tap1A==null?meter503.heldBackEv():0;
+         return plan;
+     }
+ 
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/NearDark512Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/NearDark512Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..737efbdf1a159318ca92adf8921c89f64c96679e
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/NearDark512Test.java
+@@ -0,0 +1,308 @@
++package com.particlesdevs.photoncamera.m9.preview;
++
++import android.app.Application;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureResult;
++import android.os.SystemClock;
++import android.util.Range;
++import android.util.SizeF;
++import com.particlesdevs.photoncamera.api.CameraMode;
++import com.particlesdevs.photoncamera.api.Settings;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.capture.CaptureController;
++import com.particlesdevs.photoncamera.capture.ZoomController;
++import com.particlesdevs.photoncamera.control.Gyro;
++import com.particlesdevs.photoncamera.m9.M9Bracket1A;
++import com.particlesdevs.photoncamera.m9.M9ExposurePlan1A;
++import com.particlesdevs.photoncamera.m9.render.M9TargetFirmwareCalibration;
++import com.particlesdevs.photoncamera.manual.ParamController;
++import com.particlesdevs.photoncamera.processing.parameters.IsoExpoSelector;
++import com.particlesdevs.photoncamera.renderprofile.RenderProfile;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import java.time.Duration;
++import org.json.JSONObject;
++import org.junit.*;
++import org.junit.runner.RunWith;
++import org.mockito.MockedStatic;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.annotation.Config;
++import org.robolectric.shadows.ShadowSystemClock;
++import org.robolectric.util.ReflectionHelpers;
++import static org.junit.Assert.*;
++import static org.mockito.ArgumentMatchers.anyBoolean;
++import static org.mockito.ArgumentMatchers.anyString;
++import static org.mockito.Mockito.*;
++
++/** NEARDARK512 in M9 mode, from the viewfinder's readings to the planned photo. Synthetic scenes only. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class NearDark512Test {
++    private static final double MAX = NearDark512.MAX_ENERGY;
++    /** The most the phone's viewfinder exposes: at 50 MP, and at 12 MP. */
++    private static final int ISO_50MP = 800, ISO_12MP = 3205;
++    private static final long NS = 70_000_000L;
++    private MockedStatic<PhotonCamera> photon;
++    private CaptureController live, timed;
++    private int[] curve;
++    private boolean m9 = true;
++    private double userEv;
++    private int manualIso;
++    private long manualNs;
++    private int aeState = CaptureResult.CONTROL_AE_STATE_CONVERGED;
++
++    @Before public void setUp() throws Exception {
++        ShadowSystemClock.advanceBy(Duration.ofSeconds(100));
++        photon = mockStatic(PhotonCamera.class);
++        photon.when(PhotonCamera::getResourcesStatic).thenReturn(RuntimeEnvironment.getApplication().getResources());
++        SettingsManager stored = mock(SettingsManager.class);
++        when(stored.getString(anyString(), anyString(), anyString())).thenAnswer(i ->
++                RenderProfile.KEY.equals(i.getArgument(1)) ? (m9 ? "M9" : "M10R") : i.getArgument(2));
++        when(stored.getBoolean(anyString(), anyString(), anyBoolean())).thenAnswer(i -> i.getArgument(2));
++        when(stored.getDefaultPreferences()).thenReturn(RuntimeEnvironment.getApplication().getSharedPreferences("test", 0));
++        photon.when(PhotonCamera::getSettingsManagerStatic).thenReturn(stored);
++        Settings settings = mock(Settings.class);
++        settings.selectedMode = CameraMode.PHOTO;
++        settings.mCameraID = "0";
++        photon.when(PhotonCamera::getSettings).thenReturn(settings);
++        photon.when(PhotonCamera::getGyro).thenReturn(mock(Gyro.class));
++        ParamController params = mock(ParamController.class);
++        when(params.useM9ExposurePlan1A()).thenReturn(true);
++        when(params.getM9UserEv1A()).thenAnswer(i -> userEv);
++        when(params.getCurrentISOValue()).thenAnswer(i -> (double) manualIso);
++        when(params.getCurrentExposureValue()).thenAnswer(i -> (double) manualNs);
++        live = mock(CaptureController.class);
++        when(live.getParamController()).thenReturn(params);
++        live.exposureBalanceMultiplier = 1; live.exposureBalanceIsoLimit = -1; live.exposureBalanceShutterLimit = -1;
++        ZoomController zoom = mock(ZoomController.class);
++        doReturn(1f).when(zoom).getDigitalZoom();
++        ReflectionHelpers.setField(live, "zoomController", zoom);
++        photon.when(PhotonCamera::getCaptureController).thenReturn(live);
++        CameraCharacteristics chars = mock(CameraCharacteristics.class);
++        when(chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)).thenReturn(new Range<>(50, 12800));
++        when(chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)).thenReturn(new Range<>(36098L, 31645064894L));
++        when(chars.get(CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY)).thenReturn(12800);
++        when(chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)).thenReturn(new float[]{8.7f});
++        when(chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)).thenReturn(new SizeF(13.1f, 9.8f));
++        CaptureController.mCameraCharacteristics = chars;
++        timed = mock(CaptureController.class, CALLS_REAL_METHODS);
++        ReflectionHelpers.setField(timed, "m9MeterTiming", new M9MeterTiming1A());
++        ReflectionHelpers.setField(timed, "m9Bracket", new M9Bracket1A.Series());
++        curve = M9Backlight469.toInts(M9TargetFirmwareCalibration.get().contrastCurve(2));
++        fresh();
++    }
++
++    @After public void tearDown() {
++        fresh();
++        CaptureController.mCameraCharacteristics = null;
++        photon.close();
++    }
++
++    private static void fresh() {
++        M9AutoExposure2D.reset(); M9PlainMeter471.reset(); M9Backlight469.reset(); M9MeterTiming1A.clearProbe();
++    }
++
++    /** The probe's bracket over a scene lit so that the photo should get {@code light} ISO x ns. */
++    private M9AutoExposure2D.Stats[] scene(double light, double energy, boolean backlit) {
++        double level = M9PlainMeter471.LEVEL * energy / light;
++        M9AutoExposure2D.Stats[] s = new M9AutoExposure2D.Stats[M9AutoExposure2D.STEPS];
++        for (int i = 0; i < s.length; i++) {
++            double l = level * Math.pow(2, .25 * i);
++            int code = M9Backlight469.forward(curve, l), dark = M9Backlight469.forward(curve, backlit ? .4 * l : l),
++                    sky = backlit ? M9Backlight469.forward(curve, 20 * l) : code;
++            double[] h = new double[768];
++            h[code] = h[256 + code] = h[512 + code] = 1;
++            s[i] = new M9AutoExposure2D.Stats(code, .1, backlit ? .25 : 0, 0, code, dark, sky, .1, backlit ? .25 : 0,
++                    backlit ? .25 : 0, 0, 0, null, null, null, null, null, dark, code, sky, h);
++        }
++        return s;
++    }
++
++    private M9ExposurePlan1A plan(double light, int iso, long ns) { return plan(light, iso, ns, false); }
++
++    /** One viewfinder frame a quarter of a second after the last, its reading, and the plan made from it. */
++    private M9ExposurePlan1A plan(double light, int iso, long ns, boolean backlit) {
++        ShadowSystemClock.advanceBy(Duration.ofMillis(250));
++        long now = SystemClock.elapsedRealtimeNanos();
++        double energy = M9ExposurePlan1A.energy(iso, ns);
++        M9AutoExposure2D.publish(new M9AutoExposure2D.Sample("0", "PHOTO", now, now, now, energy, scene(light, energy, backlit)));
++        M9ExposurePlan1A p = IsoExpoSelector.planM9LiveExposure1A(live, observation(iso, ns));
++        assertNotNull(p);
++        return p;
++    }
++
++    private CaptureResult observation(int iso, long ns) {
++        CaptureResult r = mock(CaptureResult.class);
++        when(r.get(CaptureResult.SENSOR_SENSITIVITY)).thenReturn(iso);
++        when(r.get(CaptureResult.SENSOR_EXPOSURE_TIME)).thenReturn(ns);
++        when(r.get(CaptureResult.CONTROL_AE_STATE)).thenReturn(aeState);
++        return r;
++    }
++
++    /** What the viewfinder shows and the photo gets: the plan after the meter's timing. */
++    private M9ExposurePlan1A shown(M9ExposurePlan1A p) {
++        return ReflectionHelpers.callInstanceMethod(timed, "applyM9MeterTiming356",
++                ReflectionHelpers.ClassParameter.from(M9ExposurePlan1A.class, p),
++                ReflectionHelpers.ClassParameter.from(CaptureResult.class, observation(p.observedIso, p.observedExposureNs)));
++    }
++
++    /** Stops from the bound to what the meter itself reads: the probe's 8 bits are coarse in the dark. */
++    private double read(double light, int iso, long ns) {
++        double energy = M9ExposurePlan1A.energy(iso, ns);
++        double ev = M9PlainMeter471.estimate(scene(light, energy, false), curve).plannedEv + Math.log(energy / MAX) / Math.log(2);
++        assertEquals("a sensible reading", Math.log(light / MAX) / Math.log(2), ev, .4);
++        return ev;
++    }
++
++    private static double stops(M9ExposurePlan1A p) { return Math.log(M9ExposurePlan1A.energy(p.iso, p.exposureNs) / MAX) / Math.log(2); }
++
++    private static JSONObject near(M9ExposurePlan1A p) throws Exception {
++        return new JSONObject(p.getAutoPlacementSnapshot2D()).getJSONObject("nearDark512");
++    }
++
++    @Test public void theBoundIsWhat50MpPhotosAlreadyHad() {
++        assertEquals("half a second at ISO 2500", .507, MAX / 1e9 / 2500, .001);
++        assertEquals(M9PlainMeter471.MAX_EV, NearDark512.maxEv(M9ExposurePlan1A.energy(ISO_50MP, NS)), 1e-9);
++        assertEquals(2.498, NearDark512.maxEv(M9ExposurePlan1A.energy(ISO_12MP, NS)), .001);
++        assertEquals("never darker than the viewfinder", 0, NearDark512.maxEv(4 * MAX), 0);
++        assertEquals(1.2, NearDark512.limit(1.2, MAX / 4), 0);
++        assertEquals(2, NearDark512.limit(3.7, MAX / 4), 1e-9);
++        assertEquals("a bright scene's correction stays", -1.5, NearDark512.limit(-1.5, 4 * MAX), 0);
++        for (double unknown : new double[]{0, -1, Double.NaN, Double.POSITIVE_INFINITY}) {
++            assertEquals(3.7, NearDark512.limit(3.7, unknown), 0);
++            assertEquals(Double.POSITIVE_INFINITY, NearDark512.mostLog2(true, unknown), 0);
++        }
++        assertEquals(Math.log(MAX) / Math.log(2), NearDark512.mostLog2(true, MAX / 9), 1e-9);
++        assertEquals(Math.log(MAX) / Math.log(2) + 2, NearDark512.mostLog2(true, 4 * MAX), 1e-9);
++        assertEquals(Double.POSITIVE_INFINITY, NearDark512.mostLog2(false, MAX / 9), 0);
++    }
++
++    @Test public void bothPhotoSizesGetTheSamePhotoInNearDarkness() throws Exception {
++        // The window of 27 December: the meter wants a stop more than the bound.
++        M9ExposurePlan1A big = plan(2.1 * MAX, ISO_50MP, NS);
++        fresh();
++        M9ExposurePlan1A small = plan(2.1 * MAX, ISO_12MP, NS);
++        for (M9ExposurePlan1A p : new M9ExposurePlan1A[]{big, small}) {
++            assertEquals(M9PlainMeter471.REASON, p.autoReason);
++            assertEquals(0, stops(p), .01);
++            assertEquals(2500, p.iso);
++            assertEquals(507, p.exposureNs / 1e6, 4);
++        }
++        assertEquals(2.498, small.autoEv, .001);
++        assertEquals("a stop is held back", read(2.1 * MAX, ISO_12MP, NS), small.heldBackEv512, 1e-9);
++        assertTrue(small.heldBackEv512 > .9);
++        JSONObject n = near(small);
++        assertEquals("NEARDARK512", n.getString("revision"));
++        assertTrue(n.getBoolean("limited"));
++        assertEquals(small.autoEv + small.heldBackEv512, n.getDouble("meterAskedEv"), 1e-9);
++        assertEquals(small.autoEv, n.getDouble("mostEvHere"), 1e-9);
++        assertEquals(1267, n.getDouble("maxIsoSeconds"), 1);
++    }
++
++    @Test public void lampLitRoomsAndDaylightStayAsTheyWere() throws Exception {
++        for (double light : new double[]{.7, .5, .1, .01}) for (int iso : new int[]{ISO_50MP, ISO_12MP}) {
++            fresh();
++            double phone = Math.min(M9ExposurePlan1A.energy(iso, NS), light * MAX / 2);
++            long ns = Math.round(phone / iso);
++            M9ExposurePlan1A p = plan(light * MAX, iso, ns);
++            assertEquals(light + " " + iso, read(light * MAX, iso, ns), stops(p), .01);
++            assertEquals(0, p.heldBackEv512, 0);
++            assertFalse(near(p).getBoolean("limited"));
++        }
++        m9 = false;
++        fresh();
++        assertTrue("other cameras' rules are left alone",
++                new JSONObject(plan(2 * MAX, ISO_12MP, NS).getAutoPlacementSnapshot2D()).isNull("nearDark512"));
++    }
++
++    @Test public void aBacklitSubjectIsBoundTheSameWay() throws Exception {
++        plan(3 * MAX, ISO_12MP, NS, true);
++        M9ExposurePlan1A p = plan(3 * MAX, ISO_12MP, NS, true);
++        assertEquals(M9Backlight469.REASON, p.autoReason);
++        assertEquals(0, stops(p), .01);
++        assertTrue(p.heldBackEv512 > .3);
++        assertTrue(near(p).getBoolean("limited"));
++        assertEquals(0, stops(shown(p)), .01);
++    }
++
++    @Test public void compensationStillGoesBrighterAndHandSetValuesStay() {
++        for (double ev : new double[]{1, 2, -1}) {
++            fresh();
++            userEv = ev;
++            M9ExposurePlan1A p = plan(3 * MAX, ISO_12MP, NS);
++            assertEquals(ev, stops(p), .01);
++            assertEquals(ev, stops(shown(p)), .01);
++        }
++        userEv = 0; manualIso = 2500; manualNs = 4_000_000_000L;
++        fresh();
++        M9ExposurePlan1A p = shown(plan(3 * MAX, ISO_12MP, NS));
++        assertEquals(2500, p.iso);
++        assertEquals(4_000_000_000L, p.exposureNs);
++        assertEquals(0, p.heldBackEv512, 0);
++    }
++
++    @Test public void theShownPlanStaysOnTheBoundWhileTheRoomDarkens() {
++        double last = -9;
++        for (int i = 0; i < 24; i++) {
++            M9ExposurePlan1A p = shown(plan(MAX * Math.pow(2, Math.min(2, -1.5 + .25 * i)), ISO_12MP, NS));
++            assertTrue(i + ": " + stops(p), stops(p) < .01);
++            assertTrue("no step back", stops(p) > last - .01);
++            last = stops(p);
++        }
++        assertEquals(0, last, .01);
++    }
++
++    @Test public void theShownPlanDoesNotDipWhenALampIsSwitchedOn() {
++        double settled = read(.5 * MAX, ISO_12MP, NS);
++        // From two stops over the bound, and from close enough above it that the timing follows its own reading.
++        for (double dark : new double[]{4, 1.6}) {
++            fresh();
++            ReflectionHelpers.setField(timed, "m9MeterTiming", new M9MeterTiming1A());
++            for (int i = 0; i < 8; i++) assertEquals(0, stops(shown(plan(dark * MAX, ISO_12MP, NS))), .01);
++            for (int i = 0; i < 12; i++) {
++                aeState = i < 2 ? CaptureResult.CONTROL_AE_STATE_SEARCHING : CaptureResult.CONTROL_AE_STATE_CONVERGED;
++                double now = stops(shown(plan(.5 * MAX, ISO_12MP, NS)));
++                assertTrue(dark + " " + i + " darker than the room needs: " + now, now > settled - .15);
++                if (i == 11) assertEquals(settled, now, .1);
++            }
++        }
++    }
++
++    /** The timing's own state never knows about the bound: with it, the answer is just cut off there. */
++    @Test public void theTimingSmoothsTheFullRequest() throws Exception {
++        M9MeterTiming1A plain = new M9MeterTiming1A(), bound = new M9MeterTiming1A();
++        java.util.Random r = new java.util.Random(512);
++        double asked = 40, most = 40.3;
++        long now = 1_000_000_000L;
++        int cut = 0;
++        for (int i = 0; i < 400; i++) {
++            now += 50_000_000L + r.nextInt(200) * 1_000_000L;
++            if (i % 5 == 0) asked = 40 + r.nextGaussian();
++            double ev = i % 60 < 30 ? 0 : .7;
++            boolean settled = r.nextInt(4) != 0;
++            if (r.nextInt(5) != 0) M9MeterTiming1A.COLOR_PROBES.put(now - 5_000_000L, asked + .2);
++            double held = Math.max(0, asked - most);
++            double full = plain.update(now, asked + ev, ev, settled);
++            double got = bound.update(now, asked - held + ev, ev, settled, held, most);
++            assertEquals("" + i, Math.min(full - ev, most) + ev, got, 1e-9);
++            if (Math.abs(full - ev - most) > 1e-6)
++                assertEquals(full - ev > most, bound.diagnostics().getBoolean("answerLimited512"));
++            if (full - ev > most) cut++;
++        }
++        assertTrue(cut + "", cut > 40 && cut < 360);
++        assertEquals(plain.diagnostics().getDouble("outputLog2"), bound.diagnostics().getDouble("outputLog2"), 1e-3);
++    }
++
++    @Test public void everyCopyOfThePlanCarriesWhatWasHeldBack() {
++        M9ExposurePlan1A plan = new M9ExposurePlan1A(1L, 2L, 3L, "0", "PHOTO", 400, 10_000_000L,
++                400, 10_000_000L, 320, 10_000_000L, 0, .25, "test", 0L, 0, 100);
++        assertEquals(0, plan.heldBackEv512, 0);
++        M9ExposurePlan1A copied = plan.withHeldBackEv512(.75).withAutoIsoControls("x").withAllocationSnapshot2G("{}")
++                .withAutoPlacement2D("{}").withShutterPreviewSnapshot1W("{}").withAeLockState(4L, 5L)
++                .withAutoIsoRule359(null).withBracket(null).withTonePlacementEv(-.5);
++        assertEquals(.75, copied.heldBackEv512, 0);
++        assertEquals(-.5, copied.tonePlacementEv, 0);
++        for (double bad : new double[]{-.1, Double.NaN, Double.POSITIVE_INFINITY})
++            assertThrows(IllegalArgumentException.class, () -> plan.withHeldBackEv512(bad));
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/monochrom/preview/MonoM9Meter503Test.java b/app/src/test/java/com/particlesdevs/photoncamera/monochrom/preview/MonoM9Meter503Test.java
+index 6de5bd084b1a30a28d19fb79369ff545d598e7e6..32704b04641811b1e2763fdd76c47bb107d2399a 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/monochrom/preview/MonoM9Meter503Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/monochrom/preview/MonoM9Meter503Test.java
+@@ -323,6 +323,62 @@ public class MonoM9Meter503Test {
+         assertEquals(pipeline, timing.update(SystemClock.elapsedRealtimeNanos(), pipeline, 0), .03);
+     }
+ 
++    /** NEARDARK512. The phone's viewfinder stops at ISO 800 at 50 MP and at ISO 3205 at 12 MP; both are 70 ms. */
++    @Test public void nearDarknessGetsTheSamePhotoAtBothSizes() throws Exception {
++        on(true);
++        double most = com.particlesdevs.photoncamera.m9.preview.NearDark512.MAX_ENERGY;
++        for (int size : new int[]{800, 3205}) for (double ev : new double[]{0, 1.5, -1}) {
++            session("0", "4");
++            phone(size, 70_000_000L, 100);
++            double bright = size / 800.0;
++            reads((x, y) -> .0025 * bright, 16);
++            MonoExposurePlan1A p = plan(ev, 0, 0);
++            assertEquals(size + " " + ev, most * Math.pow(2, ev), p.iso * (double) p.exposureNs, most * Math.pow(2, ev) * .01);
++            JSONObject near = json(p).getJSONObject("nearDark512");
++            assertEquals("NEARDARK512", near.getString("revision"));
++            assertEquals(size == 3205, near.getBoolean("limited"));
++            double asked = size == 3205 ? ev(.0025 * bright) : 4.5;
++            assertEquals(asked, near.getDouble("meterAskedEv"), .02);
++            assertEquals(asked - p.autoEv, p.heldBackEv512, .02);
++            assertEquals(json(p).getDouble("ev"), p.autoEv, 1e-9);
++        }
++        // A brighter room is left alone, and so is the app's own rule.
++        reads((x, y) -> .04, 2);
++        assertEquals(ev(.04), stops(plan()), .01);
++        assertEquals(0, plan().heldBackEv512, 0);
++        assertFalse(json(plan()).getJSONObject("nearDark512").getBoolean("limited"));
++        on(false);
++        assertFalse(json(plan()).has("nearDark512"));
++        assertEquals(0, plan().heldBackEv512, 0);
++    }
++
++    @Test public void theShutterStaysOnTheNearDarkBoundAsTheLightChanges() throws Exception {
++        CaptureController real = mock(CaptureController.class, CALLS_REAL_METHODS);
++        ReflectionHelpers.setField(real, "monoMeterTiming", M9MeterTiming1A.monochrom());
++        ReflectionHelpers.setField(real, "monoM9MeterTiming503", M9MeterTiming1A.monochromM9Meter503());
++        when(stored.getBoolean(SettingsManager.SCOPE_GLOBAL, M9MeterTiming1A.KEY, true)).thenReturn(true);
++        on(true);
++        phone(3205, 70_000_000L, 100);
++        double most = Math.log(com.particlesdevs.photoncamera.m9.preview.NearDark512.MAX_ENERGY / (3205 * 70e6)) / Math.log(2);
++        double last = -9;
++        for (int i = 0; i < 40; i++) {
++            // From a stop and a half under the bound to two stops over it, then a lamp: a stop under it.
++            double wants = i < 24 ? Math.min(most + 2, most - 1.5 + .25 * i) : most - 1, level = MonoM9Meter503.LEVEL / Math.pow(2, wants);
++            pass(250);
++            reads((x, y) -> level, 1 / (level * 4));
++            MonoExposurePlan1A timed = ReflectionHelpers.callInstanceMethod(real, "applyMonoMeterTiming358",
++                    ReflectionHelpers.ClassParameter.from(MonoExposurePlan1A.class, plan()),
++                    ReflectionHelpers.ClassParameter.from(CaptureResult.class, physical));
++            double now = stops(timed);
++            assertTrue(i + " over the bound " + now, now < most + .01);
++            if (i < 24) assertTrue(i + " a step back", now > last - .01);
++            else assertTrue(i + " darker than the room needs " + now, now > most - 1.1);
++            if (i == 23) assertEquals(most, now, .01);
++            last = now;
++        }
++        assertEquals(most - 1, last, .1);
++    }
++
+     @Test public void theShutterSmoothsEachMetersPlanWithItsOwnReading() throws Exception {
+         CaptureController real = mock(CaptureController.class, CALLS_REAL_METHODS);
+         M9MeterTiming1A app = M9MeterTiming1A.monochrom(), m9 = M9MeterTiming1A.monochromM9Meter503();
