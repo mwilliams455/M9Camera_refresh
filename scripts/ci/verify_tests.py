@@ -552,6 +552,9 @@ if __name__ == "__main__":
     # LENS517: M10-R whites on a lens without a registered translation.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLens517Test.java").is_file():
         SUITES.update(M10RLens517Test=9)
+    # M9PRESETLIGHT518 and M9LAMPCEILING518: M9 presets in the light that is there, and a limit on lamp readings.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/M9PresetLight518Test.java").is_file():
+        SUITES.update(M9PresetLight518Test=15, M9LampCeiling518Test=5, M10RLensReading518Test=2)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

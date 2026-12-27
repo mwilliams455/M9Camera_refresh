@@ -181,6 +181,10 @@ From 5.16 two `+softgrain516` names (`monochrom/lowlight`, `monochrom/patches-50
 on (`patches/monograin516/README.md`). The test first applies the step with the switch off and expects the pinned picture. It also renders
 `monochrom/lowlight` in all six tones: each must give the softened untoned picture in its own tone.
 
+From 5.18 four `m9/white-` names pin M9 photos on a chosen white: Tungsten, Daylight and Shade in the light the photo's record reports
+(`patches/m9white518/README.md`). From one to the next the grey patch must get warmer without changing brightness, and on
+`m9/white-tungsten-sun` the clipped sun must be pure white.
+
 `expected-m10r.json` also pins which white-balance path each case takes and why, for example
 `APPLIED/tintGuard` or `BASELINE/VENDOR_CAPTURE_RESULT/OUTSIDE_REFERENCE_RANGE`. The selector
 measures some scenes as outside its reference range or without a usable candidate and falls

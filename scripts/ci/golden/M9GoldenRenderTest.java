@@ -115,6 +115,9 @@ public class M9GoldenRenderTest {
         /** MONOFILTER511: the colour filter a Monochrom photo is taken with, frozen with the photo's settings. */
         String filter;
         Case filter(String name) { filter = name; return this; }
+        /** The white an M9 photo is taken on; null for Auto. */
+        String white;
+        Case white(String name) { white = name; return this; }
         /** Settings a Monochrom photo is taken with, frozen with it in the same way. */
         Map<String, Object> settings = Collections.emptyMap();
         Case settings(Map<String, Object> values) { settings = values; return this; }
@@ -139,6 +142,10 @@ public class M9GoldenRenderTest {
         // LARGERAW382: the 50 MP readout through the same production cores.
         out.add(new Case("m9/patches-50mp", COLOUR, "patches", 0, 1.0, false, W50, H50));
         out.add(new Case("monochrom/patches-50mp", MONO, "patches", 0, 1.0, false, W50, H50));
+        if (presets518()) {
+            for (String white : WHITES_518) out.add(new Case("m9/white-" + white.toLowerCase(java.util.Locale.ROOT), COLOUR, "patches", 0, 1.0).white(white));
+            out.add(new Case("m9/white-tungsten-sun", COLOUR, "highcontrast", 0, 1.0).white("TUNGSTEN"));
+        }
         if (colourFilters511()) {
             for (String filter : FILTERS_511)
                 out.add(new Case("monochrom/filter-" + filter.toLowerCase(java.util.Locale.ROOT), MONO, "patches", 0, 1.0).filter(filter));
@@ -206,6 +213,10 @@ public class M9GoldenRenderTest {
             assertPlausible(c.name, bitmap);
             sizes.put(c.name, bitmap.getWidth() + "x" + bitmap.getHeight());
             if (c.scene.equals("patches") && c.rotation == 0 && c.zoom == 1.0) patchMeans.put(c.name, patchMeans(bitmap));
+            if (c.scene.equals("highcontrast") && c.white != null) {
+                int clipped = bitmap.getPixel((int) (0.72 * bitmap.getWidth()), (int) (0.18 * bitmap.getHeight()));
+                assertEquals("a clipped sun on " + c.white, 0xffffff, clipped & 0xffffff);
+            }
             if (c.scene.equals("highcontrast") && c.renderer.equals(MONO))
                 sun.put(c.name, bitmap.getPixel((int) (0.72 * bitmap.getWidth()), (int) (0.18 * bitmap.getHeight())) & 255);
             if (c.renderer.equals(MONO)) {
@@ -219,6 +230,7 @@ public class M9GoldenRenderTest {
         }
 
         if (colourFilters511()) colourFilters511(patchMeans, sun);
+        if (presets518()) presets518(patchMeans);
         softGrainOnEveryTone516();
 
         // The 50 MP readout renders the chart with the same colour and tone as 12.5 MP.
@@ -535,8 +547,10 @@ public class M9GoldenRenderTest {
         Object core;
         if (c.renderer.equals(COLOUR)) {
             Method m = method(renderer, "renderNativeSourceProduction1P", 13);
-            core = m.invoke(null, raw, c.width, c.height, black, WHITE, NEUTRAL.clone(), c.rotation, 0.0,
-                    chars, result, RGGB, c.plan ? exposurePlan() : null, c.zoom);
+            try (org.mockito.MockedStatic<?> chosen = c.white == null ? null : white518(c.white, result)) {
+                core = m.invoke(null, raw, c.width, c.height, black, WHITE, NEUTRAL.clone(), c.rotation, 0.0,
+                        chars, result, RGGB, c.plan ? exposurePlan() : null, c.zoom);
+            }
             // M9STEPS492: the code they stand in for gives the same photo, so a native step that
             // always declines would go unnoticed.
             if (nativeSteps492()) {
@@ -590,6 +604,45 @@ public class M9GoldenRenderTest {
         Field f = core.getClass().getDeclaredField("bitmap");
         f.setAccessible(true);
         return (Bitmap) f.get(core);
+    }
+
+    static final String[] WHITES_518 = {"TUNGSTEN", "SUNLIGHT", "SHADE"};
+
+    /** 5.18 and later: a chosen M9 white is used in the light the photo reports (patches/m9white518). */
+    private static boolean presets518() {
+        try {
+            Class.forName("com.particlesdevs.photoncamera.m9.M9PresetLight518");
+            return true;
+        } catch (ClassNotFoundException before518) {
+            return false;
+        }
+    }
+
+    /** The photo's settings as M9CaptureParameters.withSceneWhite resolves them for a chosen white. */
+    private static org.mockito.MockedStatic<?> white518(String white, CaptureResult result) throws Exception {
+        com.particlesdevs.photoncamera.m9.M9WhiteBalance dial = com.particlesdevs.photoncamera.m9.M9WhiteBalance.decode(white);
+        Object lit = Class.forName("com.particlesdevs.photoncamera.m9.M9PresetLight518").getMethod("forPhoto",
+                com.particlesdevs.photoncamera.m9.M9WhiteBalance.class, CaptureResult.class).invoke(null, dial, result);
+        assertNotEquals("the light was not taken from the photo's record", dial, lit);
+        org.mockito.MockedStatic<com.particlesdevs.photoncamera.processing.render.M9CaptureParameters> capture =
+                org.mockito.Mockito.mockStatic(com.particlesdevs.photoncamera.processing.render.M9CaptureParameters.class,
+                        org.mockito.Mockito.CALLS_REAL_METHODS);
+        capture.when(com.particlesdevs.photoncamera.processing.render.M9CaptureParameters::whiteBalance)
+                .thenReturn((com.particlesdevs.photoncamera.m9.M9WhiteBalance) lit);
+        return capture;
+    }
+
+    /** From Tungsten to Shade a grey goes from blue to orange, and its brightness stays. */
+    private static void presets518(Map<String, double[][]> means) {
+        double before = -1000;
+        for (String white : WHITES_518) {
+            double[] grey = means.get("m9/white-" + white.toLowerCase(java.util.Locale.ROOT))[21], auto = means.get("m9/patches")[21];
+            System.out.println(REVISION + " m9 " + white + String.format(java.util.Locale.ROOT,
+                    ": grey patch %.1f %.1f %.1f, on Auto %.1f %.1f %.1f", grey[0], grey[1], grey[2], auto[0], auto[1], auto[2]));
+            assertTrue(white + " is not warmer than the white before it", grey[0] - grey[2] > before + 10);
+            assertTrue(white + " moved a grey's brightness", Math.abs(grey[1] - auto[1]) < 12);
+            before = grey[0] - grey[2];
+        }
     }
 
     static final String[] FILTERS_511 = {"YELLOW", "ORANGE", "RED"};
