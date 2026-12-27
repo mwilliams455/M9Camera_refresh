@@ -118,6 +118,12 @@ public class M9GoldenRenderTest {
         /** The white an M9 photo is taken on; null for Auto. */
         String white;
         Case white(String name) { white = name; return this; }
+        /**
+         * M9PHONECOLOUR521 switched on: the light on this camera's lens, taken as the measured one of
+         * M10RPHONECOLOUR519; null for the switch left alone, which is off.
+         */
+        float[] light521;
+        Case light521(float... white) { light521 = white; return this; }
         /** Settings a Monochrom photo is taken with, frozen with it in the same way. */
         Map<String, Object> settings = Collections.emptyMap();
         Case settings(Map<String, Object> values) { settings = values; return this; }
@@ -146,6 +152,15 @@ public class M9GoldenRenderTest {
             for (String white : WHITES_518) out.add(new Case("m9/white-" + white.toLowerCase(java.util.Locale.ROOT), COLOUR, "patches", 0, 1.0).white(white));
             out.add(new Case("m9/white-tungsten-sun", COLOUR, "highcontrast", 0, 1.0).white("TUNGSTEN"));
         }
+        if (phoneColour521()) {
+            // This harness's light lies between lamps and daylight, so both halves of the step take part.
+            out.add(new Case("m9/colour521-patches", COLOUR, "patches", 0, 1.0).light521(NEUTRAL));
+            out.add(new Case("m9/colour521-highcontrast", COLOUR, "highcontrast", 0, 1.0).light521(NEUTRAL));
+            out.add(new Case("m9/colour521-daylight", COLOUR, "patches", 0, 1.0).light521(DAY_521));
+            out.add(new Case("m9/colour521-lamp", COLOUR, "patches", 0, 1.0).light521(LAMP_521));
+            out.add(new Case("m9/colour521-lamp-tungsten", COLOUR, "patches", 0, 1.0).light521(LAMP_521).white("TUNGSTEN"));
+            out.add(new Case("m9/colour521-patches-50mp", COLOUR, "patches", 0, 1.0, false, W50, H50).light521(NEUTRAL));
+        }
         if (colourFilters511()) {
             for (String filter : FILTERS_511)
                 out.add(new Case("monochrom/filter-" + filter.toLowerCase(java.util.Locale.ROOT), MONO, "patches", 0, 1.0).filter(filter));
@@ -153,6 +168,67 @@ public class M9GoldenRenderTest {
         }
         return out;
     }
+
+    /** What the measured lens reports as white in daylight and under a 2700 K household lamp. */
+    static final float[] DAY_521 = {0.3809f, 1.0f, 0.5577f}, LAMP_521 = {0.62305f, 1.0f, 0.31934f};
+    static final double[] LENS_521 = {0.2499, -0.0654, -0.1110, -0.0706, 0.1413, -0.0260};
+
+    /** 5.21 and later: a measured lens's own colour error is taken out of M9 mode (patches/m9phonecolour521). */
+    private static boolean phoneColour521() {
+        try {
+            Class.forName("com.particlesdevs.photoncamera.m9.render.M9PhoneColour521");
+            return true;
+        } catch (ClassNotFoundException before521) {
+            return false;
+        }
+    }
+
+    /** The lens counts as the measured one while a photo is rendered. */
+    private static AutoCloseable lens521() throws Exception {
+        Class<?> numbers = Class.forName("com.particlesdevs.photoncamera.m10r.M10RPhoneColour519");
+        Class<?> reading = Class.forName("com.particlesdevs.photoncamera.m10r.M10RLensReading518");
+        Method measured = numbers.getMethod("measured", CameraCharacteristics.class);
+        Method scales = reading.getMethod("lampAndDaylight", CameraCharacteristics.class);
+        org.mockito.MockedStatic<?> a = org.mockito.Mockito.mockStatic(numbers, org.mockito.Mockito.CALLS_REAL_METHODS);
+        org.mockito.MockedStatic<?> b = org.mockito.Mockito.mockStatic(reading, org.mockito.Mockito.CALLS_REAL_METHODS);
+        a.when(() -> measured.invoke(null, (Object) any())).thenReturn(LENS_521);
+        b.when(() -> scales.invoke(null, (Object) any())).thenReturn(new double[][] {{1.30, 1, 1.18546551184976}, {1.55, 1, 1.18546551184976}});
+        return () -> { b.close(); a.close(); };
+    }
+
+    /** The same light and lens with the switch off, and the switch on another lens. */
+    private static void phoneColour521(Map<String, String> actual, Map<String, double[][]> means) throws Exception {
+        for (Case c : cases()) {
+            if (c.light521 == null || c.width == W50) continue;
+            off521 = true;
+            try {
+                Bitmap off = render(c, scene(c.scene, -1, c.width, c.height));
+                assertNotEquals(c.name + ": the switch did nothing", actual.get(c.name), hash(off));
+                if (c.light521 == NEUTRAL) assertEquals("the switch is off", actual.get(c.name.replace("colour521-", "")), hash(off));
+                if (means.containsKey(c.name)) {
+                    double[] before = patchMeans(off)[21], now = means.get(c.name)[21];
+                    System.out.println(REVISION + " " + c.name + String.format(java.util.Locale.ROOT,
+                            ": grey patch %.1f %.1f %.1f, without the step %.1f %.1f %.1f", now[0], now[1], now[2], before[0], before[1], before[2]));
+                    // Patches and lights are not made for each other here except in NEUTRAL, where grey must stay grey.
+                    if (c.light521 == NEUTRAL) for (int k = 0; k < 3; k++) assertEquals(c.name + ": a grey moved", before[k], now[k], 0.6);
+                }
+                off.recycle();
+            } finally {
+                off521 = false;
+            }
+        }
+        other521 = true;
+        try {
+            Bitmap other = render(new Case("m9/colour521-patches", COLOUR, "patches", 0, 1.0).light521(NEUTRAL), scene("patches", -1, W, H));
+            assertEquals("a lens nobody measured", actual.get("m9/patches"), hash(other));
+            other.recycle();
+        } finally {
+            other521 = false;
+        }
+        double worst = maxPatchDifference(means.get("m9/colour521-patches"), means.get("m9/colour521-patches-50mp"));
+        assertTrue("50 MP chart with the lens's colours differs by " + worst, worst <= PATCH_TOLERANCE_50MP);
+    }
+    private static boolean off521, other521;
 
     private Object previousApp, previousKeys;
 
@@ -213,9 +289,9 @@ public class M9GoldenRenderTest {
             assertPlausible(c.name, bitmap);
             sizes.put(c.name, bitmap.getWidth() + "x" + bitmap.getHeight());
             if (c.scene.equals("patches") && c.rotation == 0 && c.zoom == 1.0) patchMeans.put(c.name, patchMeans(bitmap));
-            if (c.scene.equals("highcontrast") && c.white != null) {
+            if (c.scene.equals("highcontrast") && (c.white != null || c.light521 != null)) {
                 int clipped = bitmap.getPixel((int) (0.72 * bitmap.getWidth()), (int) (0.18 * bitmap.getHeight()));
-                assertEquals("a clipped sun on " + c.white, 0xffffff, clipped & 0xffffff);
+                assertEquals("a clipped sun, " + c.name, 0xffffff, clipped & 0xffffff);
             }
             if (c.scene.equals("highcontrast") && c.renderer.equals(MONO))
                 sun.put(c.name, bitmap.getPixel((int) (0.72 * bitmap.getWidth()), (int) (0.18 * bitmap.getHeight())) & 255);
@@ -231,6 +307,7 @@ public class M9GoldenRenderTest {
 
         if (colourFilters511()) colourFilters511(patchMeans, sun);
         if (presets518()) presets518(patchMeans);
+        if (phoneColour521()) phoneColour521(actual, patchMeans);
         softGrainOnEveryTone516();
 
         // The 50 MP readout renders the chart with the same colour and tone as 12.5 MP.
@@ -547,9 +624,23 @@ public class M9GoldenRenderTest {
         Object core;
         if (c.renderer.equals(COLOUR)) {
             Method m = method(renderer, "renderNativeSourceProduction1P", 13);
-            try (org.mockito.MockedStatic<?> chosen = c.white == null ? null : white518(c.white, result)) {
-                core = m.invoke(null, raw, c.width, c.height, black, WHITE, NEUTRAL.clone(), c.rotation, 0.0,
+            float[] neutral = c.light521 == null ? NEUTRAL.clone() : c.light521.clone();
+            if (c.light521 != null && c.light521 != NEUTRAL) result = captureResult(200, c.light521);
+            try (org.mockito.MockedStatic<?> chosen = c.white == null && c.light521 == null ? null : white518(c, result);
+                    AutoCloseable lens = c.light521 == null || other521 ? null : lens521()) {
+                core = m.invoke(null, raw, c.width, c.height, black, WHITE, neutral, c.rotation, 0.0,
                         chars, result, RGGB, c.plan ? exposurePlan() : null, c.zoom);
+            }
+            if (c.light521 != null) {
+                Field notes = core.getClass().getDeclaredField("diagnostics");
+                notes.setAccessible(true);
+                JSONObject record = ((JSONObject) notes.get(core)).getJSONObject("m9PhoneColour521");
+                assertEquals(c.name, !off521, record.getBoolean("on"));
+                assertEquals(c.name, !off521 && !other521, record.getBoolean("measuredLens"));
+                if (!off521 && !other521) {
+                    assertEquals(c.name, c.light521 == DAY_521 ? 1 : c.light521 == LAMP_521 ? 0 : 0.6, record.getDouble("colourShare"), 0.1);
+                    assertEquals(c.name, c.light521 != DAY_521, record.getBoolean("lampReading"));
+                }
             }
             // M9STEPS492: the code they stand in for gives the same photo, so a native step that
             // always declines would go unnoticed.
@@ -619,16 +710,21 @@ public class M9GoldenRenderTest {
     }
 
     /** The photo's settings as M9CaptureParameters.withSceneWhite resolves them for a chosen white. */
-    private static org.mockito.MockedStatic<?> white518(String white, CaptureResult result) throws Exception {
-        com.particlesdevs.photoncamera.m9.M9WhiteBalance dial = com.particlesdevs.photoncamera.m9.M9WhiteBalance.decode(white);
+    private static org.mockito.MockedStatic<?> white518(Case c, CaptureResult result) throws Exception {
+        com.particlesdevs.photoncamera.m9.M9WhiteBalance dial =
+                com.particlesdevs.photoncamera.m9.M9WhiteBalance.decode(c.white == null ? "AUTO" : c.white);
         Object lit = Class.forName("com.particlesdevs.photoncamera.m9.M9PresetLight518").getMethod("forPhoto",
                 com.particlesdevs.photoncamera.m9.M9WhiteBalance.class, CaptureResult.class).invoke(null, dial, result);
-        assertNotEquals("the light was not taken from the photo's record", dial, lit);
+        if (c.white != null) assertNotEquals("the light was not taken from the photo's record", dial, lit);
         org.mockito.MockedStatic<com.particlesdevs.photoncamera.processing.render.M9CaptureParameters> capture =
                 org.mockito.Mockito.mockStatic(com.particlesdevs.photoncamera.processing.render.M9CaptureParameters.class,
                         org.mockito.Mockito.CALLS_REAL_METHODS);
         capture.when(com.particlesdevs.photoncamera.processing.render.M9CaptureParameters::whiteBalance)
                 .thenReturn((com.particlesdevs.photoncamera.m9.M9WhiteBalance) lit);
+        if (c.light521 != null && !off521) {
+            Method on = com.particlesdevs.photoncamera.processing.render.M9CaptureParameters.class.getMethod("phoneColour521");
+            capture.when(() -> on.invoke(null)).thenReturn(true);
+        }
         return capture;
     }
 
@@ -905,9 +1001,13 @@ public class M9GoldenRenderTest {
     }
 
     static CaptureResult captureResult(int iso) throws Exception {
+        return captureResult(iso, NEUTRAL);
+    }
+
+    static CaptureResult captureResult(int iso, float[] neutral) throws Exception {
         Map<CaptureResult.Key<?>, Object> v = new LinkedHashMap<>();
         v.put(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT, new Rational[] {
-                new Rational(5200, 10000), new Rational(1, 1), new Rational(6100, 10000)});
+                new Rational(Math.round(neutral[0] * 10000), 10000), new Rational(1, 1), new Rational(Math.round(neutral[2] * 10000), 10000)});
         v.put(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP, shadingMap());
         v.put(CaptureResult.SENSOR_SENSITIVITY, iso);
         v.put(CaptureResult.SENSOR_EXPOSURE_TIME, 8_000_000L);

@@ -296,8 +296,11 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # 4.15 added the M9 white balance presets; 4.18 adds the optional golden browns turn;
         # 4.23 adds the optional oranges turn; 4.29 halves the golden browns turn;
         # 4.71 removes the preview's black floor on the display draw (uM9Floor471);
-        # 4.74 adds the daylight yellow lift (uM9YellowLift468).
-        shader_hash = ('66c2823421fc096d9179b5ea57716a5b1987664fe2c9c650db1f83f38d9d37a8'
+        # 4.74 adds the daylight yellow lift (uM9YellowLift468);
+        # 5.21 lets that lift start earlier (uM9YellowReach521).
+        shader_hash = ('bc7907b9aca6baca14ed96c5a0c8924c38ebba4fb47daf6b84bc16c2d8e440fb'
+                       if version_number(version) >= 521 else
+                       '66c2823421fc096d9179b5ea57716a5b1987664fe2c9c650db1f83f38d9d37a8'
                        if version_number(version) >= 474 else
                        'd72f34d390b204176e21d72499419b899f8d724def84b106c7422f95e565b9b7'
                        if version_number(version) >= 471 else
@@ -748,6 +751,9 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
             assert marker in dex, marker
         registry = json.loads(new.read('assets/m10r_wbselector3y/peer_stream_profiles.json'))
         assert '"phoneColour519"' in json.dumps(registry), 'the lens registry has no measured colours'
+    if version_number(version) >= 521:
+        # M9PHONECOLOUR521: a measured lens's colour error and lamp reading in M9 mode, off unless switched on.
+        assert b'pref_m9_phone_colour521' in dex and b'M9PHONECOLOUR521' in dex and b'setYellowReach521' in dex
     if version_number(version) >= 520:
         # SKINDEFAULT520: M10RSKINLOOK506 starts off, under a name that no phone has stored yet.
         assert b'pref_m10r_skin_look506_v520' in dex
@@ -805,7 +811,7 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                    '5.11-mono-colour-filters', '5.12-near-dark-limit',
                    '5.13-steady-live-view', '5.14-preset-light', '5.15-colour-speckle',
                    '5.16-softer-grain', '5.17-other-phones-white',
-                   '5.18-m9-white', '5.19-lens-colour', '5.20-skin-default'):
+                   '5.18-m9-white', '5.19-lens-colour', '5.20-skin-default', '5.21-m9-phone-colour'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',
@@ -1181,6 +1187,9 @@ with zipfile.ZipFile(final) as signed:
             # M9BESIDE509, LIGHTGPU509: the noise step in separate bands, and the GPU program that reads buffers.
             for marker in (b'm9_noise_job509', b'phase_noise_gpu509_row', b'rawPairs'):
                 assert marker in lib.read_bytes(), (name, marker)
+        if version_number(version) >= 521 and Path(name).name == 'libm9color.so':
+            # M9PHONECOLOUR521: where the yellow lift starts is set from the app.
+            assert 'Java_com_particlesdevs_photoncamera_m9_render_M9NativeColorCore_setYellowReach521' in symbols, name
         if version_number(version) >= 477 and Path(name).name == 'libm9color.so':
             # COLOURCORES477: the colour worker loop that claims rows, in both ABIs.
             assert 'm9_colour_cores477' in symbols, name

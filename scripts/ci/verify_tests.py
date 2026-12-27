@@ -558,6 +558,9 @@ if __name__ == "__main__":
     # M10RPHONECOLOUR519: a measured lens's own colour error taken out of M10-R mode, off unless switched on.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhoneColour519Test.java").is_file():
         SUITES.update(M10RPhoneColour519Test=12)
+    # M9PHONECOLOUR521: the same in M9 mode, and lamps read as what they are; off unless switched on.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9PhoneColour521Test.java").is_file():
+        SUITES.update(M9PhoneColour521Test=14)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
