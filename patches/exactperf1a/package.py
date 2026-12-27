@@ -713,6 +713,11 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # LIVEWHITE513: the M10-R live view keeps its look when a camera record does not confirm Auto white balance.
         for marker in (b'm10r/M10RLiveRecords513;', b'M10R_LIVERECORDS513', b'liveRecords513', b'capture/FocusReadout513;', b'keeps513'):
             assert marker in dex, marker
+    if version_number(version) >= 514:
+        # PRESETLIGHT514: an M10-R preset converts the phone's RAW in the light that is there.
+        for marker in (b'm10r/M10RPreviewColour1A$Light514;', b'M10R_PRESETLIGHT514_PHONE_WHITE', b'light514', b'underLight514',
+                       b'NO_PHONE_WHITE', b'UNUSABLE_LIGHT', b'lightKelvin'):
+            assert marker in dex, marker
     if version_number(version) >= 506:
         # M10RSKINLOOK506: skin, reds and greens as a real M10-R's sensor records them, with a switch.
         for marker in (b'm10r/M10RSkinLook506;', b'm10r/M10RSkinTable506;', b'M10RSKINLOOK506', b'pref_m10r_skin_look506',
@@ -765,7 +770,7 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                    '5.04-green-cast', '5.05-green-in-the-dark', '5.06-m10r-skin',
                    '5.07-green-in-noise', '5.08-dark-viewfinder', '5.09-m9-side-by-side', '5.10-m10r-white-presets',
                    '5.11-mono-colour-filters', '5.12-near-dark-limit',
-                   '5.13-steady-live-view'):
+                   '5.13-steady-live-view', '5.14-preset-light'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',

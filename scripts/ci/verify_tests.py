@@ -540,6 +540,9 @@ if __name__ == "__main__":
     # LIVEWHITE513: a steady M10-R live view on Auto white balance.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLiveWhite513Test.java").is_file():
         SUITES.update(M10RLiveWhite513Test=7, FocusReadout513Test=4)
+    # PRESETLIGHT514: M10-R presets in the light that is there.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPresetLight514Test.java").is_file():
+        SUITES.update(M10RPresetLight514Test=13)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

@@ -608,8 +608,9 @@ public class M10RGoldenRenderTest {
     private static Map<CaptureResult.Key<?>, Object> lastValues;
 
     /**
-     * WHITE510: one of the camera's own whites. The photo, its RAW and the viewfinder have the same one; the phone's own
-     * white makes no difference to it; and Auto and a measured white are what they were.
+     * WHITE510: one of the camera's own whites. The photo, its RAW and the viewfinder have the same one, and Auto and a
+     * measured white are what they were. PRESETLIGHT514 (5.14): the phone's own white says what light the RAW was taken
+     * in, so another light gives another picture; the chosen gains stay (M10RWhiteRoutes510 checks them each time).
      */
     @Test
     public void aChosenLeicaWhiteIsTheSameEverywhereAndLeavesAutoAlone() throws Exception {
@@ -632,8 +633,7 @@ public class M10RGoldenRenderTest {
                 System.out.println(REVISION + " white510 " + com.particlesdevs.photoncamera.m10r.M10RWhiteRoutes510.check(
                         chars, lastResult, lastValues, r.diagnostics, r.dngProfile));
             }
-            assertEquals(white + ": the phone's own white reached the picture", hashes[0], hashes[1]);
-            assertTrue(white + " looks like another setting", seen.put(hashes[0], white) == null);
+            for (String hash : hashes) assertTrue(white + " looks like another setting or another light", seen.put(hash, white) == null);
         }
         // Photos taken on Auto, or with a measured white, are what they were, even if the app is set to 4200 K by now.
         for (Case c : new Case[] {new Case("white510-auto").tungsten(), new Case("white510-auto"), new Case("white510-measured").white(White.MANUAL)}) {
