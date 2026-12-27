@@ -639,7 +639,9 @@ public class M9GoldenRenderTest {
                 assertEquals(c.name, !off521 && !other521, record.getBoolean("measuredLens"));
                 if (!off521 && !other521) {
                     assertEquals(c.name, c.light521 == DAY_521 ? 1 : c.light521 == LAMP_521 ? 0 : 0.6, record.getDouble("colourShare"), 0.1);
-                    assertEquals(c.name, c.light521 != DAY_521, record.getBoolean("lampReading"));
+                    // M9TRUELIGHT522: the light that is there, in daylight too; 5.21 had it only where a lamp took part.
+                    if (record.has("trueLight")) assertTrue(c.name, record.getBoolean("trueLight"));
+                    else assertEquals(c.name, c.light521 != DAY_521, record.getBoolean("lampReading"));
                 }
             }
             // M9STEPS492: the code they stand in for gives the same photo, so a native step that

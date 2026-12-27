@@ -754,6 +754,9 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
     if version_number(version) >= 521:
         # M9PHONECOLOUR521: a measured lens's colour error and lamp reading in M9 mode, off unless switched on.
         assert b'pref_m9_phone_colour521' in dex and b'M9PHONECOLOUR521' in dex and b'setYellowReach521' in dex
+    if version_number(version) >= 522:
+        # M9TRUELIGHT522: with that switch on, the M9 steps get the light that is there in daylight too.
+        assert b'M9TRUELIGHT522' in dex
     if version_number(version) >= 520:
         # SKINDEFAULT520: M10RSKINLOOK506 starts off, under a name that no phone has stored yet.
         assert b'pref_m10r_skin_look506_v520' in dex
@@ -811,7 +814,8 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                    '5.11-mono-colour-filters', '5.12-near-dark-limit',
                    '5.13-steady-live-view', '5.14-preset-light', '5.15-colour-speckle',
                    '5.16-softer-grain', '5.17-other-phones-white',
-                   '5.18-m9-white', '5.19-lens-colour', '5.20-skin-default', '5.21-m9-phone-colour'):
+                   '5.18-m9-white', '5.19-lens-colour', '5.20-skin-default', '5.21-m9-phone-colour',
+                   '5.22-m9-true-light'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',

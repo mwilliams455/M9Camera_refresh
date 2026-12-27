@@ -51,6 +51,7 @@ Nothing has been changed on this evidence.
 |---|---|---|---|
 | ephotozine, "Leica M9 Digital Rangefinder Review" (two charts) | Tungsten and fluorescent | Camera JPEGs from the review | Yes. It was used for 4.16–4.23. |
 | LeicaRumors, 11 Apr 2012, M9 vs Fuji X-Pro1 comparison | Daylight | Camera JPEG | Yes. It was used for 4.18–4.23. |
+| Imaging Resource, M9 still life `M9hSLI0160` (firmware 1.176, ISO 160) | Studio light near daylight | The camera's DNG and its own JPEG of the same exposure, with a 24-patch ColorChecker at the front | Yes, the best one: with grey made neutral its RAW through the app's firmware steps gives its JPEG within 0.56 CIEDE2000. Used to judge 5.22 (`patches/m9truelight522`). The photos are copyrighted and not in this repository. |
 | fredmiranda.com forum, topic 1808508 (2023), M9 shot of the same scene as the M10-R above | Sunny daylight | Called straight out of camera; metadata stripped; no DNG | Yes, with unknown settings. |
 
 ## fredmiranda pair, measured 12 Dec 2026

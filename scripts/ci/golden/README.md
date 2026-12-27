@@ -188,7 +188,8 @@ From 5.18 four `m9/white-` names pin M9 photos on a chosen white: Tungsten, Dayl
 From 5.21 six `m9/colour521-` names pin M9 photos with **Correct the main camera's colours (test)** on, on a camera that counts as the
 measured one (`patches/m9phonecolour521/README.md`): between lamp light and daylight, where both halves of the step take part (12.5 and
 50 MP, and a clipped sun), in daylight, and under a lamp on Auto and on Tungsten. The test also renders them with the switch off, and with the
-switch on for another camera. Both must give the earlier pins, and no grey may move.
+switch on for another camera. Both must give the earlier pins, and no grey may move. 5.22 changed the four of them that have daylight in
+their light (`patches/m9truelight522/README.md`); the two under a lamp stayed.
 
 `expected-m10r.json` also pins which white-balance path each case takes and why, for example
 `APPLIED/tintGuard` or `BASELINE/VENDOR_CAPTURE_RESULT/OUTSIDE_REFERENCE_RANGE`. The selector

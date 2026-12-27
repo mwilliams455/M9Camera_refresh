@@ -559,8 +559,10 @@ if __name__ == "__main__":
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhoneColour519Test.java").is_file():
         SUITES.update(M10RPhoneColour519Test=12)
     # M9PHONECOLOUR521: the same in M9 mode, and lamps read as what they are; off unless switched on.
-    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9PhoneColour521Test.java").is_file():
-        SUITES.update(M9PhoneColour521Test=14)
+    phone_colour = args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9PhoneColour521Test.java"
+    if phone_colour.is_file():
+        # M9TRUELIGHT522 adds two tests: the light that is there, in daylight too.
+        SUITES.update(M9PhoneColour521Test=16 if "M9TRUELIGHT522" in phone_colour.read_text() else 14)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
