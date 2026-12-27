@@ -537,6 +537,9 @@ if __name__ == "__main__":
     # NEARDARK512: one brightness limit in near darkness, at 12 MP and 50 MP.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/preview/NearDark512Test.java").is_file():
         SUITES.update(NearDark512Test=9, MonoM9Meter503Test=16)
+    # LIVEWHITE513: a steady M10-R live view on Auto white balance.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLiveWhite513Test.java").is_file():
+        SUITES.update(M10RLiveWhite513Test=7, FocusReadout513Test=4)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
