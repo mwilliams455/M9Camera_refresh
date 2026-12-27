@@ -66,6 +66,7 @@ ColorContext makeContext(const Variant& v) {
     q.goldenBrowns418 = v.browns;
     q.oranges423 = v.oranges;
     q.yellowLift468 = v.yellow;
+    q.yellowReach521 = 10 * v.yellow;   // M9PHONECOLOUR521
     return q;
 }
 

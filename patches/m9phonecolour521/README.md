@@ -38,6 +38,23 @@ Beside it, what the notes have of a real M9's daylight chart (LeicaRumors 2012, 
 
 Overall strength stays (median 1.05 and 1.04 of the chart's own colours). The warm colours lose what the phone had added (1.04 to 0.96).
 
+**Against a real M9's RAW and JPEG (added 27 December 2026).** The table's last column is one web photo with unknown settings, and its pale light skin turned out
+to be wrong. Imaging Resource's still life (`M9hSLI0160`, firmware 1.176, ISO 160, studio light) has a 24-patch ColorChecker at the front, as RAW and
+JPEG straight from the camera. Its photos are copyrighted and are not in this repository. Same chart, brightness matched to within a few L*, greys made neutral:
+
+| Lab hue and chroma | Off | On | Real M9 |
+|---|---|---|---|
+| Light skin | 48, 25.0 | 40, 20.7 | 41, 22.1 |
+| Dark skin | 52, 33.0 | 49, 27.8 | 54, 27.3 |
+| Orange | 68, 71.2 | 65, 59.7 | 70, 73.6 |
+| Orange yellow | 82, 76.8 | 82, 68.7 | 86, 76.7 |
+| Yellow | 97, 84.3 | 98, 71.3 | 95, 82.4 |
+| Yellow green | 123, 62.7 | 122, 54.2 | 112, 68.4 |
+| Mean difference from the real M9, 18 colours (CIEDE2000) | 4.2 | 4.0 | |
+
+Both skin colours land on the real M9 with the switch on. Oranges and yellows are then 10 to 20 % too weak. A phone without the error shows the same, so
+that part belongs to the app's model of the M9's sensor (4.16), not to this phone. It is not changed here.
+
 **Yellows.** `M9YELLOWFIX468` raises yellows only above a certain strength, because real M9s make those richer. The error had made
 yellows stronger than they are, so without it the card's yellow fell short of that point and lost 17 % of its strength. The point moves
 down by ten codes with the correction (from 35-50 to 25-40).
@@ -94,6 +111,7 @@ so a change of lens could put it back to an older state. It is on the list now, 
 - Golden render: all 42 M9 and Monochrom pins of 5.20 are unchanged. Six `m9/colour521-` cases pin the switch on.
 - The native yellow step gives the same pixels with and without its colour table for reaches of 0, 4.1, 8.2 and 10. The viewfinder's shader matches the
   photo's step within 0.0003 codes for every colour.
+- The host checks `colour_parity477`, `exact489` and `exact497` also use the yellow step with its new starting point.
 - Six real photos (four in daylight or near it, two under lamps) are byte for byte those of 5.20 with the switch off.
 
 The photos are private and are not in the repository.

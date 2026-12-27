@@ -101,7 +101,7 @@ static void preparation(bool quick) {
 }
 
 // ---- colour block render: renderStripScalar and 4.76's pixel-by-pixel write
-struct Look { int sky; bool browns, oranges; double yellow, cb, cr; };
+struct Look { int sky; bool browns, oranges; double yellow, cb, cr, reach = 0; };   // reach: M9PHONECOLOUR521
 
 // The pair arithmetic of renderStripScalar after its tone curve.
 static void pairAsBefore(const Look& l, int64_t yy0, int64_t yy1, int cb, int cr, int* rgb) {
@@ -109,7 +109,7 @@ static void pairAsBefore(const Look& l, int64_t yy0, int64_t yy1, int cb, int cr
     double crModern = cr < 0 ? cr * l.cr : static_cast<double>(cr);
     if (l.browns) goldenBrowns418(0.5 * static_cast<double>(yy0 + yy1), cbModern, crModern, cbModern, crModern);
     if (l.oranges) oranges423(cbModern, crModern, cbModern, crModern);
-    if (l.yellow > 0.0) yellowLift468(l.yellow, static_cast<double>(yy0), static_cast<double>(yy1), cbModern, crModern, cbModern, crModern);
+    if (l.yellow > 0.0) yellowLift468(l.yellow, l.reach, static_cast<double>(yy0), static_cast<double>(yy1), cbModern, crModern, cbModern, crModern);
     rgb[0] = roundU8(yy0 + 1.402 * crModern);
     rgb[1] = roundU8(yy0 - .344136 * cbModern - .714136 * crModern);
     rgb[2] = roundU8(yy0 + 1.772 * cbModern);
@@ -120,11 +120,13 @@ static void pairAsBefore(const Look& l, int64_t yy0, int64_t yy1, int cb, int cr
 
 static void everyChroma(bool quick) {
     for (const Look& l : {Look{0, true, true, 0, 1, 1}, {0, true, true, 0, .81, .87}, {0, false, false, 0, 1, 1}, {0, true, false, 0, .75, .84},
-                          {0, false, true, .4, 1, 1}, {0, true, true, 1, .93, .95}}) {
+                          {0, false, true, .4, 1, 1}, {0, true, true, 1, .93, .95},
+                          {0, true, true, 1, 1, 1, 10}, {0, true, true, .7, .93, .95, 4.1}, {0, false, false, 1, 1, 1, 10}}) {
         ColorContext c = photo(0);
         c.goldenBrowns418 = l.browns;
         c.oranges423 = l.oranges;
         c.yellowLift468 = l.yellow;
+        c.yellowReach521 = l.reach;
         const auto table = chromaTableFor489(c, l.cb, l.cr);
         if (!table) { report(false, "chroma table"); continue; }
         int64_t wrong = 0, original = 0;
@@ -144,15 +146,16 @@ static void everyChroma(bool quick) {
                 wrong += std::memcmp(want, got, sizeof want) != 0;
             }
         }
-        std::printf("chroma table browns %d oranges %d yellow %.2f guard %.2f/%.2f: %zu entries, %lld wrong, %lld left to the original code\n",
-                    l.browns, l.oranges, l.yellow, l.cb, l.cr, table->entries.size(), (long long) wrong, (long long) original);
+        std::printf("chroma table browns %d oranges %d yellow %.2f from %.1f codes earlier guard %.2f/%.2f: %zu entries, %lld wrong, %lld left to the original code\n",
+                    l.browns, l.oranges, l.yellow, l.reach, l.cb, l.cr, table->entries.size(), (long long) wrong, (long long) original);
         report(wrong == 0, "chroma table");
     }
 }
 
 static void blocks(bool quick) {
     const Look looks[] = {{0, true, true, 0, 1, 1}, {9, true, true, 0, .8, .9}, {10, false, false, 0, 1, 1}, {11, false, true, 0, 1, 1},
-                          {12, true, false, 0, .75, .84}, {0, true, true, .6, 1, 1}, {8, true, true, 0, 1, 1}, {7, false, false, 0, 1, 1}, {5, true, true, 0, 1, 1}};
+                          {12, true, false, 0, .75, .84}, {0, true, true, .6, 1, 1}, {8, true, true, 0, 1, 1}, {7, false, false, 0, 1, 1}, {5, true, true, 0, 1, 1},
+                          {0, true, true, 1, 1, 1, 10}, {0, true, true, .6, .8, .9, 4.1}};
     for (const Look& l : looks) for (int scene = 0; scene < kScenes; ++scene) for (int rotation : {0, 90, 180, 270, -90, 450})
         for (auto size : {std::pair<int, int>{quick ? 131 : 1030, 37}, {97, 61}, {258, 48}, {2, 3}, {1, 5}}) {
             const int w = size.first, h = size.second, workers = 1 + pick(5), rows = 1 + pick(h);
@@ -163,11 +166,15 @@ static void blocks(bool quick) {
             plain.goldenBrowns418 = l.browns;
             plain.oranges423 = l.oranges;
             plain.yellowLift468 = l.yellow;
+            plain.yellowReach521 = l.reach;
             ColorContext quickly = plain;
             quickly.chromaTable489 = chromaTableFor489(plain, l.cb, l.cr);
             const bool expected = l.sky == 0 || l.sky >= 9;
             report(colourRunsApply489(quickly, 1., l.cb, l.cr) == expected && !colourRunsApply489(plain, 1., l.cb, l.cr)
                    && !colourRunsApply489(quickly, 1.1, l.cb, l.cr) && !colourRunsApply489(quickly, 1., .5, l.cr), "when runs apply");
+            ColorContext later = quickly;   // the table must not outlive the reach it was made for
+            later.yellowReach521 += 1;
+            report(!colourRunsApply489(later, 1., l.cb, l.cr), "a table for another reach");
             const bool sideways = ((rotation % 180) + 180) % 180 == 90;
             const uint32_t stride = uint32_t(sideways ? h : w) * 4u + 12u;
             std::vector<uint8_t> a(size_t(stride) * size_t(sideways ? w : h), 0xA5), b = a;

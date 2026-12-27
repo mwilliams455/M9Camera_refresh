@@ -60,6 +60,7 @@ static ColorContext photo(int kind) {
     c.goldenBrowns418 = pick(2);
     c.oranges423 = pick(2);
     if (pick(4) == 0) c.yellowLift468 = .5 * unit();
+    c.yellowReach521 = 20 * c.yellowLift468;   // M9PHONECOLOUR521: 0 to 10 codes
     const int modes[] = {0, 0, 0, 0, 9, 10, 11, 12, 1, 2, 4};
     c.skyChromaMode1A = modes[pick(11)];
     return c;
