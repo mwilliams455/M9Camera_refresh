@@ -214,6 +214,10 @@ so for that one comparison the M9 test's ISO-push lines were stubbed out; its sc
 calibration were unchanged. Raising the high saturation word by one fails exactly the two cases
 that use it. The standard saturation word changes nothing, because standard bypasses that stage.
 
+From 5.17 every case is of a lens the app knows, with matrices that are right as they are, as on the phone it is tuned for; no pin
+moved. The six `lens517` cases are of a lens it does not know (`patches/lenswhite517/README.md`), three of them with wrong matrices, and
+report neither pixel mode nor binning. A test of its own compares the greys through right and wrong matrices, on Auto and on two of the camera's own whites.
+
 ### Exposure meter and live view
 
 A second test, added in 4.11, renders a grid of 64,000 colours (40 levels per channel) through the

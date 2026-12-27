@@ -549,6 +549,9 @@ if __name__ == "__main__":
     # MONOGRAIN516: softer grain in Monochrom photos, with a switch.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/monochrom/render/MonoGrain516Test.java").is_file():
         SUITES.update(MonoGrain516Test=7)
+    # LENS517: M10-R whites on a lens without a registered translation.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLens517Test.java").is_file():
+        SUITES.update(M10RLens517Test=9)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

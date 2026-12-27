@@ -20,6 +20,7 @@ import android.hardware.camera2.params.RggbChannelVector;
 import android.media.Image;
 import android.util.Rational;
 
+import com.particlesdevs.photoncamera.m10r.M10RLens517Test;
 import com.particlesdevs.photoncamera.app.PhotonCamera;
 import com.particlesdevs.photoncamera.m10r.M10RNativeRenderer;
 import com.particlesdevs.photoncamera.m10r.M10RRawBinding4A;
@@ -123,7 +124,14 @@ public class M10RGoldenRenderTest {
         long exposureNs = 8_000_000L;
         White white = White.AUTO_BOUND;
         float[] neutral = DAYLIGHT;
-        boolean auto449, flatLight453, identified485;
+        boolean auto449, flatLight453, identified485 = true;
+        /**
+         * LENS517: the app does not know this lens, and as on many phones the record says nothing of pixel mode or
+         * binning. The other cases are of a registered lens whose matrices are right as they are.
+         */
+        boolean unknown517;
+        /** LENS517: row factors by which the maker's matrices are off; the RAW stays that of the same sensor. */
+        double[] lensError;
         float[] reportedNeutral;
         String contrast = "standard", saturation = "standard", sharpness = "1";
         /** M10RSKINLOOK506's setting with the photo, or null for none, as when it was never touched. */
@@ -146,6 +154,12 @@ public class M10RGoldenRenderTest {
         Case skin506(String s) { skin506 = s; return this; }
         Case white510(String s) { white510 = s; auto449 = true; return this; }
         Case speckle515(String s) { speckle515 = s; return this; }
+        Case unknown517(boolean matricesOff) {
+            unknown517 = auto449 = true;
+            identified485 = false;
+            if (matricesOff) lensError = new double[] {1.3, 1, 1.2};
+            return this;
+        }
     }
 
     static List<Case> cases() {
@@ -200,10 +214,18 @@ public class M10RGoldenRenderTest {
         c.add(new Case("speckle515-saturation-high").saturation("high").speckle515(null));
         c.add(new Case("speckle515-rotate270").rotation(270).speckle515(null));
         c.add(new Case("speckle515-patches-50mp").size(W50, H50).speckle515(null));
+        // LENS517. Every case above is of a registered lens, so their pins show that those are what they were.
+        for (boolean off : new boolean[] {false, true}) {
+            String name = off ? "lens517-matrices-off" : "lens517-unknown";
+            c.add(new Case(name).unknown517(off).speckle515(null));
+            c.add(new Case(name + "-tungsten").tungsten().unknown517(off).speckle515(null));
+            c.add(new Case(name + "-white-daylight-in-tungsten").tungsten().unknown517(off).white510("DAYLIGHT").speckle515(null));
+        }
         return c;
     }
 
     private Object previousApp, previousKeys;
+    private AutoCloseable lenses517;
     private SettingsManager settings506;
     private PhotonCamera theApp;
 
@@ -242,10 +264,12 @@ public class M10RGoldenRenderTest {
         settings506 = manager;
         PreferenceKeys.initialise(manager);
         manager.getDefaultPreferences().edit().clear().commit();
+        lenses517 = M10RLens517Test.registered(characteristics(W, H), characteristics(W50, H50));
     }
 
     @After
     public void restoreApplication() throws Exception {
+        lenses517.close();
         Field f = PhotonCamera.class.getDeclaredField("sPhotonCamera");
         f.setAccessible(true);
         f.set(null, previousApp);
@@ -269,11 +293,16 @@ public class M10RGoldenRenderTest {
         Map<String, String> sizes = new TreeMap<>();
         Map<String, String> whites = new TreeMap<>();
         Map<String, double[][]> patchMeans = new TreeMap<>();
+        String pinnedPath = System.getenv("M10R_GOLDEN_EXPECTED");
+        JSONObject pins = pinnedPath == null ? new JSONObject() : new JSONObject(new String(
+                Files.readAllBytes(new File(pinnedPath).toPath()), StandardCharsets.UTF_8)).getJSONObject("sha256");
         for (Case c : cases()) {
             long started = System.nanoTime();
             Rendered r = render(c, -1);
             long renderMs = (System.nanoTime() - started) / 1_000_000L;
             actual.put(c.name, M9GoldenRenderTest.hash(r.bitmap));
+            if (pins.has(c.name) && !pins.getString(c.name).equals(actual.get(c.name)))
+                System.out.println(REVISION + " " + c.name + " is not its pin. " + onceMore(c, r.bitmap));
             sizes.put(c.name, r.bitmap.getWidth() + "x" + r.bitmap.getHeight());
             whites.put(c.name, r.white);
             M9GoldenRenderTest.preview(c.name, r.bitmap);
@@ -301,7 +330,9 @@ public class M10RGoldenRenderTest {
         // because the binding was missing; the chart must always take the same-frame path.
         for (Case c : cases()) {
             String w = whites.get(c.name);
-            if (c.white510 != null) { // One of the camera's own whites: Auto is not asked.
+            if (c.unknown517 && c.white510 == null) {
+                assertEquals(c.name + ": no white balance of its own", "APPLIED/unguarded", w);
+            } else if (c.white510 != null) { // One of the camera's own whites: Auto is not asked.
                 assertTrue(c.name + ": the chosen white was not used: " + w, w.startsWith("APPLIED/leica/["));
             } else if (c.white == White.AUTO_BOUND) {
                 assertTrue(c.name + ": bound frame treated as unbound: " + w,
@@ -561,6 +592,54 @@ public class M10RGoldenRenderTest {
         System.out.println(REVISION + " auto453-warm " + hash + " " + decision);
     }
 
+    /** LENS517: on a lens nobody registered, the photo's white is at most 5 mired warmer or 15 cooler than the phone's. */
+    private static void nearThePhone517(JSONObject decision) throws Exception {
+        assertEquals(decision.toString(), "this_frame_517", decision.getString("profileId"));
+        JSONObject near = decision.getJSONObject("nearPhone517");
+        // The picture's kelvin is worked out in another way than the limits' mired, one or two apart.
+        double moved = 1e6 / near.getDouble("kelvin") - near.getDouble("phoneMired");
+        assertTrue("moved by " + moved + " mired: " + near, moved > -7 && moved < 17);
+    }
+
+    /**
+     * LENS517: the matrices of many phones are off. The same RAW, developed through right ones and through ones that
+     * are a third off in red and a fifth in blue, must have the same greys, on Auto and on the camera's own whites.
+     */
+    @Test
+    public void anUnknownLensWhoseMatricesAreOffKeepsItsGreys() throws Exception {
+        String natives = System.getenv("M10R_GOLDEN_NATIVES");
+        boolean present = natives != null;
+        for (String lib : LIBRARIES) present &= natives != null && new File(natives, lib).isFile();
+        assumeTrue("M10R_GOLDEN_NATIVES not set; M10-R unknown lens check skipped", present);
+        assertTrue("OpenCV did not load", org.opencv.android.OpenCVLoader.initLocal());
+        StringBuilder wrong = new StringBuilder();
+        for (boolean lamp : new boolean[] {false, true}) for (String white : new String[] {"AUTO", "TUNGSTEN", "DAYLIGHT"}) {
+            double[][][] greys = new double[2][][];
+            for (int off = 0; off < 2; off++) {
+                Case c = new Case("lens517").unknown517(off == 1);
+                if (lamp) c.tungsten();
+                if (!white.equals("AUTO")) c.white510(white);
+                Rendered r = render(c, -1);
+                greys[off] = M9GoldenRenderTest.patchMeans(r.bitmap);
+                r.bitmap.recycle();
+                if (white.equals("AUTO")) nearThePhone517(r.diagnostics.getJSONObject("m10rPhotoWhiteBalance"));
+            }
+            double green = 0, blue = 0;
+            for (int patch = 19; patch <= 21; patch++) { // the three middle greys: neither clipped nor nearly black
+                double[] right = greys[0][patch], off = greys[1][patch];
+                double red = off[0] - off[1] - (right[0] - right[1]), b = off[2] - off[1] - (right[2] - right[1]);
+                green = Math.max(green, Math.abs(red + b) / 2);
+                blue = Math.max(blue, Math.abs(red - b) / 2);
+            }
+            String line = String.format(Locale.ROOT, "%s in %s: green to magenta %.2f codes, blue to yellow %.2f", white,
+                    lamp ? "lamplight" : "daylight", green, blue);
+            System.out.println(REVISION + " lens517 " + line);
+            if (green > GREEN_517 || blue > BLUE_517) wrong.append(line).append("; ");
+        }
+        assertEquals("greys moved", "", wrong.toString());
+    }
+    static final double GREEN_517 = 8, BLUE_517 = 14;
+
     // Keep the complete legacy pins and exercise the integrated M9Cam request tag too.
     private static void checkAutoWhite449() throws Exception {
         for (Case c : new Case[]{new Case("auto449-daylight"), new Case("auto449-tungsten").tungsten(),
@@ -684,15 +763,39 @@ public class M10RGoldenRenderTest {
     }
 
     /** Renders one case through the production M10-R photo render. */
+    /**
+     * For a picture that is not its pin: renders it a second time and says where the two differ. The same again means
+     * that the look changed; anything else that a render depends on more than its input. The check fails either way.
+     */
+    static String onceMore(Case c, Bitmap picture) throws Exception {
+        int w = picture.getWidth(), h = picture.getHeight(), differing = 0;
+        int[] one = new int[w * h], two = new int[w * h];
+        picture.getPixels(one, 0, w, 0, 0, w, h);
+        Rendered again = render(c, -1);
+        again.bitmap.getPixels(two, 0, w, 0, 0, w, h);
+        String hash = M9GoldenRenderTest.hash(again.bitmap);
+        again.bitmap.recycle();
+        StringBuilder where = new StringBuilder();
+        for (int i = 0; i < one.length; i++) if (one[i] != two[i] && ++differing <= 24)
+            where.append(String.format(Locale.ROOT, " (%d,%d) %06x then %06x", i % w, i / w, one[i] & 0xffffff, two[i] & 0xffffff));
+        return differing == 0 ? "A second render is the same." : "A second render, " + hash + ", differs from the first in "
+                + differing + " pixels:" + where;
+    }
+
     static Rendered render(Case c, int flip) throws Exception {
         return render(c, c.neutral == DAYLIGHT ? M9GoldenRenderTest.scene(c.scene, flip, c.width, c.height)
                 : scene(c.scene, c.neutral, flip, c.width, c.height));
     }
 
     static Rendered render(Case c, ByteBuffer raw) throws Exception {
+        if (!c.unknown517) return renderOnItsLens(c, raw);
+        try (AutoCloseable none = M10RLens517Test.registered()) { return renderOnItsLens(c, raw); }
+    }
+
+    private static Rendered renderOnItsLens(Case c, ByteBuffer raw) throws Exception {
         int w = c.width, h = c.height;
         ImageFrame frame = ImageFrame.borrowedRaw16(raw, w, h, TIMESTAMP);
-        CameraCharacteristics chars = characteristics(w, h);
+        CameraCharacteristics chars = c.lensError == null ? characteristics(w, h) : characteristics(w, h, c.lensError);
 
         boolean manual = c.white == White.MANUAL;
         int awb = manual ? CaptureRequest.CONTROL_AWB_MODE_OFF : CaptureRequest.CONTROL_AWB_MODE_AUTO;
@@ -850,6 +953,23 @@ public class M10RGoldenRenderTest {
 
     static Rational rational(float x) {
         return new Rational(Math.round(x * 10000), 10000);
+    }
+
+    /** LENS517: the same, but its maker wrote down matrices whose rows are off by these factors. */
+    static CameraCharacteristics characteristics(int w, int h, double[] error) {
+        CameraCharacteristics base = characteristics(w, h);
+        double[][] rows = {M9GoldenRenderTest.CM1.clone(), M9GoldenRenderTest.CM2.clone()};
+        for (double[] m : rows) for (int k = 0; k < 9; k++) m[k] *= error[k / 3];
+        var one = M9GoldenRenderTest.transform(rows[0]);
+        var two = M9GoldenRenderTest.transform(rows[1]);
+        CameraCharacteristics chars = mock(CameraCharacteristics.class);
+        when(chars.get(any())).thenAnswer(inv -> {
+            Object key = inv.getArgument(0);
+            if (CameraCharacteristics.SENSOR_COLOR_TRANSFORM1.equals(key)) return one;
+            if (CameraCharacteristics.SENSOR_COLOR_TRANSFORM2.equals(key)) return two;
+            return base.get((CameraCharacteristics.Key<?>) key);
+        });
+        return chars;
     }
 
     /** The golden calibration, with a single non-logical camera that delivers RAW. */

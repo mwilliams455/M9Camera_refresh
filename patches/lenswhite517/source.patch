@@ -1,0 +1,867 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 38dcdbb556bb266c6c062fbc80a2e29db7b0327b..9240c0f8233e08af00e030eb1690fb7ce144b073 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27529
++        versionCode 27530
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '5.16-softer-grain'
++        versionName '5.17-other-phones-white'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_5.16_SofterGrain-${variant.name}.apk"
++            outputFileName = "M9Cam_5.17_OtherPhonesWhite-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAutoCal465.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAutoCal465.java
+index 0a2384de39e0b0afde313a5c7d80b9e3af0f33d4..3e07cdc0e121bc1092ae44726202cc6951a1a38e 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAutoCal465.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAutoCal465.java
+@@ -324,6 +324,19 @@ final class M10RAutoCal465 {
+         return lastModel != null && lastFingerprint != null && !lastFingerprint.isEmpty();
+     }
+ 
++    /** LENS517: the row scale that puts this phone white on the nearest locus point, under any light; null if none is sound. */
++    static double[] nearest517(CameraCharacteristics c, double red, double blue) {
++        try {
++            synchronized (M10RAutoCal465.class) {
++                if (!bind(c)) return null;
++                double[] full = lastModel.nearest(red, blue);
++                double kelvin = lastModel.white(red, blue, full)[0];
++                return full[0] >= MIN_SCALE && full[0] <= MAX_SCALE && full[2] >= MIN_SCALE && full[2] <= MAX_SCALE
++                        && kelvin > 2050 && kelvin < 19500 ? full : null;
++            }
++        } catch (RuntimeException | LinkageError none) { return null; }
++    }
++
+     /** red/green and blue/green of the frame's phone white, or null. */
+     static double[] phoneWhite(CaptureResult result) {
+         Rational[] n = result == null ? null : result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLens517.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLens517.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7f87b1626d5dfa49a16ad27f58d4a369bca3eefb
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLens517.java
+@@ -0,0 +1,115 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureResult;
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/**
++ * LENS517: M10-R Auto white on a lens the app has no calibration for.
++ *
++ * The Leica selector looks for whites near the M10-R's own line of lights. A phone maker's matrices
++ * can put real whites well beside that line, and then the selector may settle on something else:
++ * whites came out up to a third short of red, which looks green. Until 5.16 only a translation
++ * learned from ten minutes of daylight (4.65) helped, and lamps never taught it anything.
++ *
++ *  - The lens's translation now comes from the frame itself: the row scale that puts the phone's own
++ *    white of this frame on the nearest point of the line (M10RCamera2C.nearest). It corrects green
++ *    to magenta; the selector still decides how warm or cool the picture is.
++ *  - A translation learned in daylight keeps the daylight calibration, where a green scene can fool
++ *    the phone's white. The lamp calibration always takes this frame's.
++ *  - Wrong matrices can also shift warm to cool, and that part does not show in the phone's white. So
++ *    the answer may be at most WARMER or COOLER mired from the phone's own white, both read through the
++ *    same translation. The calibrated test phone's answers lie mostly 0 to 35 mired to the cooler side:
++ *    phones like to leave lamp light warm, the M10-R does not.
++ *  - Without a translation the selector is not asked: the phone's own white is used.
++ *
++ * It has the shape of a registered translation with one number per light (WHITEFIX481), so the photo,
++ * its RAW file and the viewfinder use it through the same code. A registered lens never comes here.
++ */
++final class M10RLens517 {
++    static final String REVISION = "M10R_LENS517";
++    static final String PROFILE_ID = "this_frame_517", SOURCE = "PHONE_WHITE_517";
++    /** Where a selector trial keeps the entry it ran with, and why there is none. */
++    static final String ENTRY = "lensEntry517", DECLINED = "NO_LENS_TRANSLATION_517";
++
++    static final double WARMER = 5, COOLER = 15;
++
++    private M10RLens517() {}
++
++    /** How much of the step from the phone's white to the selector's answer is allowed: 1 is all of it. */
++    static double share(double phoneMired, double answerMired) {
++        double step = answerMired - phoneMired;
++        return step > COOLER ? COOLER / step : step < -WARMER ? -WARMER / step : 1;
++    }
++
++    /** The white that far along the step, green 1. */
++    static float[] between(double[] phone, float[] answer, double share) {
++        return new float[]{(float) (phone[0] * Math.pow(answer[0] / phone[0], share)), 1f,
++                (float) (phone[1] * Math.pow(answer[2] / phone[1], share))};
++    }
++
++    /** An entry like a registered lens's, or null when the phone white or the matrices cannot give one. */
++    static JSONObject entry(CameraCharacteristics c, double red, double blue, double[] learned) {
++        double[] own = M10RAutoCal465.nearest517(c, red, blue);
++        if (own == null) return null;
++        double[] day = learned == null ? own : learned;
++        try {
++            return new JSONObject().put("id", PROFILE_ID).put("revision", REVISION)
++                    .put("calibrationSource449", SOURCE).put("sourceScaleRGB", new JSONArray(own))
++                    .put("daylight", learned == null ? "THIS_FRAME" : "LEARNED")
++                    .put("phoneWhite", new JSONArray().put(red).put(blue))
++                    .put(M10RWhiteFix481.NUMBERS, new JSONObject().put("lampRed", own[0])
++                            .put("daylightRed", day[0]).put(M10RWhiteFix481.DAYLIGHT_BLUE, day[2]));
++        } catch (JSONException invalid) { return null; }
++    }
++
++    /** The photo's own frame. */
++    static JSONObject forPhoto(CameraCharacteristics c, CaptureResult result, M10RAutoCal465.Choice learned) {
++        double[] white = M10RAutoCal465.phoneWhite(result);
++        return white == null ? null : entry(c, white[0], white[1], learned == null ? null : learned.scale);
++    }
++
++    /** The two translations of an entry; null without one. */
++    static M10RWhiteFix481.Scales scales(JSONObject entry) {
++        try { return M10RWhiteFix481.scales(entry); }
++        catch (JSONException | RuntimeException invalid) { return null; }
++    }
++
++    /** A chosen white (WHITE510) in the light the phone reports. Null for a registered lens or without a light. */
++    static M10RWhiteFix481.Scales forLight(CameraCharacteristics c, float[] light) {
++        return light == null || M10RWbPeerProfile.registered(c) ? null
++                : scales(entry(c, light[0], light[2], M10RAutoCal465.forLens(c).scale));
++    }
++
++    private static final class View {
++        final Object owner;
++        final String key;
++        final M10RPreviewColour1A.Light514 light;
++        final M10RWhiteFix481.Scales scales;
++        View(Object owner, String key, M10RPreviewColour1A.Light514 light, M10RWhiteFix481.Scales scales) {
++            this.owner = owner; this.key = key; this.light = light; this.scales = scales;
++        }
++    }
++    private static volatile View view;
++
++    /**
++     * The viewfinder's translation: it follows the phone's white in steps of a percent and, as the light of
++     * a preset does, is not replaced by a record that does not confirm the phone's Auto. Null for a
++     * registered lens, or while there is no phone white.
++     */
++    static M10RWhiteFix481.Scales forView(M10RPreviewState1A.Observation o) {
++        View shown = view;
++        if (shown != null && (shown.owner != o.owner || !shown.key.equals(o.key))) shown = null;
++        M10RPreviewColour1A.Light514 light = M10RPreviewColour1A.Light514.next(shown == null ? null : shown.light, o);
++        if (light == null) return null;
++        if (shown != null && M10RPreviewColour1A.Light514.same(shown.light, light)) return shown.scales;
++        View next = new View(o.owner, o.key, light, forLight(o.characteristics, light.white()));
++        view = next;
++        return next.scales;
++    }
++
++    /** The entry a photo's trial ran with; null for a registered or learned one. */
++    static JSONObject of(JSONObject trial) { return trial == null ? null : trial.optJSONObject(ENTRY); }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+index 5d7239d132507aaf99f820cd815b2f788dbe3612..593ff0e9116a4d9880f9b0a2aa089e9cde8904b3 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -329,6 +329,7 @@ public final class M10RNativeRenderer {
+         timing3E.next("photographicSourceColour");
+         PreparedColour colour = preparePhotoColour(BuildConfig.M10R_PEER_PHOTO_WB, characteristics, captureResult, captureRequest, d, shading);
+         colour = steadyWhite485(frame, characteristics, captureResult, captureRequest, d, shading, colour);
++        colour = nearPhone517(characteristics, captureResult, colour, white517(d), d);
+         JSONObject selector = d.optJSONObject("m10rWbSelector3Y");
+         if (selector != null) selector.put("captureWhiteBalanceAuthority", colour.sourceWhite().authority().name());
+         M10RAutoWhite449.recordPhoto(d, captureRequest, colour.sourceWhite());
+@@ -2260,6 +2261,11 @@ public final class M10RNativeRenderer {
+         }
+     }
+ 
++    private static JSONObject white517(JSONObject d) {
++        JSONObject decision = d.optJSONObject("m10rPhotoWhiteBalance");
++        return decision == null ? d : decision;
++    }
++
+     /** WHITE485 (see M10RWhiteFix481): the photo's white from the middle of 25 selector answers. Any
+      * failure, or too few answers, keeps the single answer it was given. */
+     private static PreparedColour steadyWhite485(ImageFrame frame, CameraCharacteristics c, CaptureResult result,
+@@ -2336,6 +2342,14 @@ public final class M10RNativeRenderer {
+     static PreparedColour leicaWhite510(CameraCharacteristics c, M10RWhiteBalance510.White chosen, float[] light,
+             long timestamp, long frameNumber, JSONObject prepared, JSONObject lightInfo) throws Exception {
+         M10RWhiteFix481.Scales pair = M10RWbPeerProfile.previewScales(c);
++        return leicaWhite510(c, pair != null ? pair : M10RLens517.forLight(c, light), chosen, light,
++                timestamp, frameNumber, prepared, lightInfo);
++    }
++
++    /** The same through given translations of the lens; null uses its learned one, else its maker's matrices. */
++    static PreparedColour leicaWhite510(CameraCharacteristics c, M10RWhiteFix481.Scales pair,
++            M10RWhiteBalance510.White chosen, float[] light, long timestamp, long frameNumber, JSONObject prepared,
++            JSONObject lightInfo) throws Exception {
+         M10RSourceWhite3N basis = M10RSourceWhite3N.forLeicaWhite510(
+                 pair != null ? pair.lamp : M10RWbPeerProfile.previewScale(c), timestamp, frameNumber)
+                 .withDaylight481(pair == null ? null : pair.daylight);
+@@ -3323,7 +3337,7 @@ public final class M10RNativeRenderer {
+         }
+         // An inconclusive illuminant must not change the sensor calibration.
+         if (M10RPreviewWhite449.eligible(o)) {
+-            M10RWhiteFix481.Scales pair = M10RWbPeerProfile.previewScales(o.characteristics);
++            M10RWhiteFix481.Scales pair = viewScales517(o);
+             double[] scale = pair != null ? pair.lamp : M10RWbPeerProfile.previewScale(o.characteristics);
+             if (scale[0] != 1 || scale[2] != 1) {
+                 M10RSourceWhite3N vendor = M10RSourceWhite3N.fromCaptureResult(o.result);
+@@ -3353,7 +3367,10 @@ public final class M10RNativeRenderer {
+         M10RAutoCal465.Choice learned = M10RAutoCal465.forLens(o.characteristics);
+         double[] scale = M10RWbPeerProfile.previewScale(o.characteristics, learned);
+         if (learned.record != null) check.put("autoCalibration465", learned.record);
+-        M10RWhiteFix481.Scales pair = M10RWbPeerProfile.previewScales(o.characteristics);
++        M10RWhiteFix481.Scales pair = viewScales517(o);
++        // LENS517: as the photo, no answer through matrices nobody has checked.
++        if (pair == null && !M10RLeica464.calibrated(scale) && !M10RWbPeerProfile.registered(o.characteristics))
++            throw new IllegalArgumentException(M10RLens517.DECLINED);
+         if (pair == null)
+             return displayContext449(o, gridColour485(o, means, scale, null, check, tracker, null, grid.epoch, forDisplay));
+         // WHITE485: as the photo, the middle of the selector's answers to a slightly nudged translation.
+@@ -3385,11 +3402,11 @@ public final class M10RNativeRenderer {
+                         M10RWhiteFix481.middle(picks), new JSONObject());
+                 info.put("status", "APPLIED").put("kelvin", steady.source.sceneKelvin);
+                 if (single != null) info.put("singleKelvin", single.source.sceneKelvin);
+-                return displayContext449(o, steady);
++                return displayContext449(o, nearPhone517(o.characteristics, o.result, steady, check, null));
+             } catch (Exception unsolved) { info.put("status", String.valueOf(unsolved.getMessage())); }
+         } else info.put("status", "TOO_FEW_PICKS");
+         if (single == null) throw refused;
+-        return displayContext449(o, single);
++        return displayContext449(o, nearPhone517(o.characteristics, o.result, single, check, null));
+     }
+ 
+     /** One selector answer to a live grid, through one translation. */
+@@ -3423,12 +3440,50 @@ public final class M10RNativeRenderer {
+ 
+     /** WHITE485: a live white in this lens's translation: both numbers where it has them, else its one scale. */
+     private static M10RSourceWhite3N previewWhite485(M10RPreviewState1A.Observation o, float[] neutral) {
+-        M10RWhiteFix481.Scales pair = M10RWbPeerProfile.previewScales(o.characteristics);
++        M10RWhiteFix481.Scales pair = viewScales517(o);
+         return M10RSourceWhite3N.fromPreview(neutral,
+                 pair != null ? pair.lamp : M10RWbPeerProfile.previewScale(o.characteristics),
+                 o.timestamp, o.result.getFrameNumber()).withDaylight481(pair == null ? null : pair.daylight);
+     }
+ 
++    /** The registered lens's two translations, else (LENS517) those of the light in the viewfinder. */
++    private static M10RWhiteFix481.Scales viewScales517(M10RPreviewState1A.Observation o) {
++        M10RWhiteFix481.Scales pair = M10RWbPeerProfile.previewScales(o.characteristics);
++        return pair != null ? pair : M10RLens517.forView(o);
++    }
++
++    /**
++     * LENS517: on a lens without a registered translation the answer stays near the phone's own white of the
++     * frame, both read through the frame's translation. Any failure keeps the white it was given.
++     */
++    private static PreparedColour nearPhone517(CameraCharacteristics c, CaptureResult result, PreparedColour colour,
++            JSONObject report, JSONObject prepared) {
++        try {
++            if (!colour.sourceWhite().isPeer() || M10RWbPeerProfile.registered(c)) return colour;
++            double[] phone = M10RAutoCal465.phoneWhite(result);
++            if (phone == null) return colour;
++            float[] answer = colour.sourceWhite().copySourceNeutral();
++            double[] phoneUv = M10RWbTintGuard.uv(buildSourceModel(c, colour.sourceWhite().refined452(
++                    new float[]{(float) phone[0], 1f, (float) phone[1]}), new JSONObject()).sceneXy);
++            double[] answerUv = M10RWbTintGuard.uv(colour.source.sceneXy);
++            double from = M10RWbTintGuard.mired(phoneUv, LOCUS), to = M10RWbTintGuard.mired(answerUv, LOCUS);
++            double share = M10RLens517.share(from, to);
++            JSONObject info = new JSONObject().put("revision", M10RLens517.REVISION).put("phoneMired", from)
++                    .put("answerMired", to).put("share", share).put("answerNeutral", json(answer));
++            PreparedColour near = colour;
++            if (share < 1) {
++                JSONObject own = new JSONObject();
++                near = prepareColour(c, colour.sourceWhite().refined452(M10RLens517.between(phone, answer, share)), own);
++                if (prepared != null) copyColourDiagnostics(own, prepared);
++            }
++            report.put("nearPhone517", info.put("neutral", json(near.sourceWhite().copySourceNeutral()))
++                    .put("kelvin", near.source.sceneKelvin));
++            return near;
++        } catch (Exception | LinkageError unavailable) {
++            return colour;
++        }
++    }
++
+     private static M10RExposureNative1B.Context displayContext449(M10RPreviewState1A.Observation o, PreparedColour colour) {
+         return displayContext506(colour, o.key, o.timestamp, o.contrast4B);
+     }
+@@ -3455,6 +3510,7 @@ public final class M10RNativeRenderer {
+         M10RWbShadow3Y.append(d,frame,c,physical,request,M10_CM_A,M10_CM_D65,RENDERED_COLOR,true);
+         PreparedColour colour=preparePhotoColour(BuildConfig.M10R_PEER_PHOTO_WB,c,physical,request,d);
+         colour=steadyWhite485(frame,c,physical,request,d,null,colour);
++        colour=nearPhone517(c,physical,colour,white517(d),d);
+         if (!colour.sourceWhite().isPeer()) return null;
+         return displayContext506(colour,cameraKey,frame.timestamp,contrast);
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfile.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfile.java
+index 31422e45824ac9212680edc24ce5c6e73bf33c32..233e4ec99cffaad6625038358269fd6512ccd7bb 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfile.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfile.java
+@@ -165,6 +165,30 @@ final class M10RWbPeerProfile {
+         } catch (Exception | LinkageError unavailable) { return null; }
+     }
+ 
++    private static final class Known {
++        final android.hardware.camera2.CameraCharacteristics camera;
++        final boolean registered;
++        Known(android.hardware.camera2.CameraCharacteristics camera, boolean registered) {
++            this.camera = camera; this.registered = registered;
++        }
++    }
++    private static volatile Known known;
++
++    /**
++     * LENS517: true when the app has a translation for this lens, and while its registry cannot be read.
++     * The viewfinder asks for every colour table, so the last lens's answer is kept.
++     */
++    static boolean registered(android.hardware.camera2.CameraCharacteristics c) {
++        Known last = known;
++        if (last != null && last.camera == c) return last.registered;
++        try {
++            boolean found = uniqueSensor(registry(),
++                    M10RMfm1DSourceProxy.resolve(c, Double.NaN, Double.NaN).fingerprint) != null;
++            known = new Known(c, found);
++            return found;
++        } catch (Exception | LinkageError unavailable) { return true; }
++    }
++
+     private static double[] registeredScale(android.hardware.camera2.CameraCharacteristics c) {
+         try {
+             String fingerprint = M10RMfm1DSourceProxy.resolve(c, Double.NaN, Double.NaN).fingerprint;
+@@ -180,6 +204,8 @@ final class M10RWbPeerProfile {
+      */
+     static JSONObject fallbackCalibration(JSONObject trial, JSONObject binding, JSONObject raw, Long timestamp,
+             long frame) throws IOException, JSONException {
++        // LENS517: the phone white stays in the translation this frame gave the lens.
++        if (M10RLens517.of(trial) != null) return M10RLens517.of(trial);
+         if (M10RAutoCal465.learned(trial) && boundFrame(binding, raw, timestamp, frame))
+             return new JSONObject().put("id", trial.getString("profileId"))
+                     .put("sourceScaleRGB", trial.getJSONArray("sourceScaleRGB"))
+@@ -247,6 +273,14 @@ final class M10RWbPeerProfile {
+     static void append(JSONObject output, JSONObject raw, JSONObject binding, long timestamp, long frameNumber,
+             M10RWbShadow3Y.Profile[] source, M10RWbExposureTrial exposure, double[] targetA, double[] targetD65,
+             M10RRenderedColor1A color, byte[] config, byte[] table, M10RAutoCal465.Choice learned) throws JSONException {
++        append(output, raw, binding, timestamp, frameNumber, source, exposure, targetA, targetD65, color, config, table, learned, null);
++    }
++
++    /** @param lens517 LENS517: this frame's translation of a lens without a registered one, or null */
++    static void append(JSONObject output, JSONObject raw, JSONObject binding, long timestamp, long frameNumber,
++            M10RWbShadow3Y.Profile[] source, M10RWbExposureTrial exposure, double[] targetA, double[] targetD65,
++            M10RRenderedColor1A color, byte[] config, byte[] table, M10RAutoCal465.Choice learned, JSONObject lens517)
++            throws JSONException {
+         if (binding == null || raw == null
+                 || !"IMAGE_AND_SOURCE_RESULT_BOUND".equals(binding.optString("status"))) return;
+         if (!compatibleLayout(binding)) return;
+@@ -270,6 +304,25 @@ final class M10RWbPeerProfile {
+         } catch (IOException | JSONException | RuntimeException | LinkageError failure) {
+             profileUnavailable = true;
+         }
++        // LENS517: the picture, its record and the matrices belong together, as checked above, and the translation needs
++        // no more. boundFrame would also ask for the delivered stream's identity, which many phones do not report.
++        if (!profileUnavailable && lens517 != null) {
++            try {
++                JSONObject entry = new JSONObject(lens517.toString())
++                        .put("physicalFingerprint", raw.optString("physicalFingerprint"));
++                JSONObject trial = evaluate(entry, raw, source, exposure, targetA, targetD65, color, config, table);
++                if (trial != null) {
++                    if (learned != null && learned.record != null)
++                        trial.put("autoCalibration465", learned.record.put("use", learned.scale == null ? "NONE" : "DAYLIGHT_517"));
++                    trial.put(M10RLens517.ENTRY, entry).put("currentFramePhoneWhiteUsed", true)
++                            .put("deliveredStreamIdentitySha256", binding.getString("deliveredStreamIdentitySha256"));
++                    output.put("peerCalibrationTrial", trial);
++                    return;
++                }
++            } catch (JSONException | RuntimeException | LinkageError failure) {
++                output.put("lens517Failure", String.valueOf(failure.getMessage()));
++            }
++        }
+         // 4.65: a lens with no registered translation uses the one it learned, on the same bound frame.
+         if (!profileUnavailable && learned != null && learned.scale != null
+                 && boundFrame(binding, raw, timestamp, frameNumber)) {
+@@ -291,6 +344,8 @@ final class M10RWbPeerProfile {
+                 .put("sourceScaleRGB", new JSONArray(new double[]{1, 1, 1}))
+                 .put("currentFramePhoneWhiteUsed", false);
+         if (profileUnavailable) nativeTrial.put("optionalProfileStatus", "UNAVAILABLE");
++        // LENS517: through matrices nobody has checked, an answer can be far off. Keep it as a record only.
++        nativeTrial.put("uncheckedStatus517", nativeTrial.opt("status")).put("status", M10RLens517.DECLINED);
+         output.put("peerCalibrationTrial", nativeTrial);
+     }
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java
+index a765793bd088a9217100e4857aa8ff638ecb40df..75aa558a4b44d32555b2c9cdc223166f495acc44 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java
+@@ -125,7 +125,8 @@ public final class M10RWbShadow3Y {
+                 M10RAutoCal465.Choice learned = M10RAutoCal465.forLens(characteristics);
+                 if (learned.record != null) output.put("autoCalibration465", learned.record);
+                 M10RWbPeerProfile.append(output, raw, destination.optJSONObject("rawBinding4A"), timestamp, result.getFrameNumber(),
+-                        profiles, exposureTrial, targetA, targetD65, targetColor, assets.configuration, assets.table, learned);
++                        profiles, exposureTrial, targetA, targetD65, targetColor, assets.configuration, assets.table, learned,
++                        M10RLens517.forPhoto(characteristics, result, learned));
+             }
+             output.put("actualPhotographicFrameBound", true)
+                     .put("requestedAwbMode", optional(request == null ? null
+@@ -545,6 +546,10 @@ public final class M10RWbShadow3Y {
+         Long timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP);
+         if (raw == null || binding == null || timestamp == null || timestamp != frame.timestamp) return null;
+         JSONObject entry = M10RWbPeerProfile.registeredForFrame(binding, raw, timestamp, result.getFrameNumber());
++        if (entry == null) {
++            JSONObject selector = d.optJSONObject("m10rWbSelector3Y"); // LENS517: this frame's own translation
++            entry = M10RLens517.of(selector == null ? null : selector.optJSONObject("peerCalibrationTrial"));
++        }
+         Profile[] profiles = cameraProfiles(c);
+         M10RWhiteFix481.Scales scales = M10RWhiteFix481.forLens(entry, profiles);
+         if (scales == null) return null;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWhiteFix481.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWhiteFix481.java
+index b7b6c6f7d3021053b5dc5ee91b4517d773b4ab82..0063929af0ba1b4272376787d03c3e7a87f8bb10 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWhiteFix481.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWhiteFix481.java
+@@ -25,6 +25,8 @@ final class M10RWhiteFix481 {
+     static final String REVISION = "M10R_WHITE485";
+     /** Key of the two red numbers inside a registered translation. */
+     static final String NUMBERS = "whiteFix481";
++    /** LENS517: a daylight blue of its own; a registered lens has one blue for both lights. */
++    static final String DAYLIGHT_BLUE = "daylightBlue517";
+     /** Key of the daylight translation inside a selector trial; absent for every ordinary trial. */
+     static final String DAYLIGHT_SCALE = "sourceScaleDaylight481";
+     /** DNG LightSource codes of the only calibration pair the numbers are defined for. */
+@@ -64,9 +66,10 @@ final class M10RWhiteFix481 {
+         if (numbers == null) return null;
+         double lamp = numbers.getDouble("lampRed"), daylight = numbers.getDouble("daylightRed");
+         double blue = M10RWbShadow3Y.doubles(entry.getJSONArray("sourceScaleRGB"), 3)[2];
+-        for (double v : new double[]{lamp, daylight, blue})
++        double daylightBlue = numbers.has(DAYLIGHT_BLUE) ? numbers.getDouble(DAYLIGHT_BLUE) : blue;
++        for (double v : new double[]{lamp, daylight, blue, daylightBlue})
+             if (!(v > 0) || !Double.isFinite(v)) throw new IllegalArgumentException("INVALID_SOURCE_SCALE");
+-        return new Scales(new double[]{lamp, 1, blue}, new double[]{daylight, 1, blue});
++        return new Scales(new double[]{lamp, 1, blue}, new double[]{daylight, 1, daylightBlue});
+     }
+ 
+     /** The lens's two translations, or null: no numbers, or not one lamp (A) and one daylight (D65) calibration. */
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RAutoWhite449Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RAutoWhite449Test.java
+index 21a44fdbdaa062f98c07c1b60bdb2bb8665d7622..54b6e92f8d910fa8b7e03b92b07d27fa3bb100b0 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RAutoWhite449Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RAutoWhite449Test.java
+@@ -273,6 +273,13 @@ public class M10RAutoWhite449Test {
+         System.out.println("M10RDAYLIGHT454 synthetic RAW and preview agree " + info);
+     }
+ 
++    /** The photo's white. LENS517 keeps it near the phone's on a lens without a registered translation, after the selector. */
++    private static org.json.JSONArray finalNeutral517(org.json.JSONObject diagnostics) throws Exception {
++        var decision = diagnostics.getJSONObject("m10rPhotoWhiteBalance");
++        var near = decision.optJSONObject("nearPhone517");
++        return near != null ? near.getJSONArray("neutral") : decision.getJSONArray("physicalAsShotNeutral");
++    }
++
+     // Called with the real native libraries by the M10-R golden render job.
+     public static void checkPreview(android.hardware.camera2.CameraCharacteristics chars, CaptureResult result,
+             java.util.Map<CaptureResult.Key<?>, Object> values, org.json.JSONObject diagnostics) throws Exception {
+@@ -308,7 +315,7 @@ public class M10RAutoWhite449Test {
+             assertEquals("M10R_AUTO_PREVIEW_GRID",frame.reason);
+             if (diagnostics.getJSONObject("m10rPhotoWhiteBalance").optBoolean("warmAuto453")) {
+                 assertTrue(frame.evidence, frame.evidence.startsWith("GRID_WARM453"));
+-                var expected = diagnostics.getJSONObject("m10rPhotoWhiteBalance").getJSONArray("physicalAsShotNeutral");
++                var expected = finalNeutral517(diagnostics);
+                 float[] displayed = colour.sourceWhite.copySourceNeutral();
+                 for (int ch = 0; ch < 3; ch++)
+                     assertEquals("warm preview vs saved neutral", expected.getDouble(ch), displayed[ch], .01);
+@@ -316,7 +323,7 @@ public class M10RAutoWhite449Test {
+             assertTrue(frame.ready && frame.matches(o));
+             checkStability450(o, frame, values);
+             float[] preview = colour.sourceWhite.copySourceNeutral();
+-            var saved = diagnostics.getJSONObject("m10rPhotoWhiteBalance").getJSONArray("physicalAsShotNeutral");
++            var saved = finalNeutral517(diagnostics);
+             System.out.println("M10RGOLDENRENDER449 preview " + Arrays.toString(preview) + " raw " + saved);
+             for (int ch = 0; ch < 3; ch++)
+                 assertEquals("preview vs saved neutral", saved.getDouble(ch), preview[ch], .05);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLens517Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLens517Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..09d50b22d40192fd3924d5c7e8c7c3a3677ab1dd
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLens517Test.java
+@@ -0,0 +1,308 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.app.Application;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureRequest;
++import android.hardware.camera2.CaptureResult;
++import android.hardware.camera2.params.ColorSpaceTransform;
++import android.util.Rational;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.renderprofile.ProfileCapture;
++import com.particlesdevs.photoncamera.renderprofile.RenderProfile;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import com.particlesdevs.photoncamera.util.AssetLoader;
++import java.lang.reflect.Field;
++import java.lang.reflect.Method;
++import java.util.HashMap;
++import java.util.Map;
++import org.json.JSONArray;
++import org.json.JSONObject;
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.mockito.MockedStatic;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.annotation.Config;
++import static org.junit.Assert.*;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.Mockito.CALLS_REAL_METHODS;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.mockStatic;
++import static org.mockito.Mockito.when;
++
++/** LENS517: whites on a lens nobody calibrated, whose maker's matrices are off, must not come out green. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class M10RLens517Test {
++    private static final double[] D65 = {.75, -.22, -.08, -.42, 1.24, .2, -.06, .2, .56};
++    private static final double[] A = {.95, -.38, -.03, -.37, 1.2, .19, -.02, .14, .6};
++    private static final double[] NONE = {1, 1, 1}, ERROR = {1.3, 1, 1.2}, OTHER = {.8, 1, 1.15};
++    private static final int DAY = 12, LAMP = 18; // 150 and 300 mired
++
++    private Object previousApp;
++    private SettingsManager settings;
++
++    @Before public void installApplication() throws Exception {
++        Field f = PhotonCamera.class.getDeclaredField("sPhotonCamera");
++        f.setAccessible(true);
++        previousApp = f.get(null);
++        PhotonCamera app = mock(PhotonCamera.class);
++        var resources = RuntimeEnvironment.getApplication().getResources();
++        when(app.getResources()).thenReturn(resources);
++        when(app.getAssets()).thenReturn(resources.getAssets());
++        settings = new SettingsManager(RuntimeEnvironment.getApplication());
++        set(app, "mAssetLoader", new AssetLoader(RuntimeEnvironment.getApplication()));
++        set(app, "mSettingsManager", settings);
++        f.set(null, app);
++        settings.getDefaultPreferences().edit().clear().commit();
++        M10RAutoCal465.resetForTest(null);
++    }
++
++    @After public void restoreApplication() throws Exception {
++        settings.getDefaultPreferences().edit().clear().commit();
++        M10RAutoCal465.resetForTest(null);
++        Field f = PhotonCamera.class.getDeclaredField("sPhotonCamera");
++        f.setAccessible(true);
++        f.set(null, previousApp);
++    }
++
++    /**
++     * For the golden pictures: these cameras are the registered ones, their matrices right as they are; none leaves
++     * every camera unknown. Until closed.
++     */
++    public static AutoCloseable registered(CameraCharacteristics... cameras) throws Exception {
++        Field profiles = M10RWbPeerProfile.class.getDeclaredField("profiles");
++        profiles.setAccessible(true);
++        Object previous = profiles.get(null);
++        JSONObject catalog = new JSONObject();
++        for (int i = 0; i < cameras.length; i++) catalog.put("golden-" + i, new JSONObject().put("id", "golden")
++                .put("physicalFingerprint", M10RMfm1DSourceProxy.resolve(cameras[i], Double.NaN, Double.NaN).fingerprint)
++                .put("sourceScaleRGB", new JSONArray(NONE)));
++        profiles.set(null, catalog);
++        return () -> profiles.set(null, previous);
++    }
++
++    private static void set(PhotonCamera app, String name, Object value) throws Exception {
++        Field f = PhotonCamera.class.getDeclaredField(name);
++        f.setAccessible(true);
++        f.set(app, value);
++    }
++
++    private static ColorSpaceTransform transform(double... v) {
++        Rational[] r = new Rational[9];
++        for (int i = 0; i < 9; i++) r[i] = new Rational((int) Math.round(v[i] * 10000), 10000);
++        return new ColorSpaceTransform(r);
++    }
++
++    private static double[] rows(double[] m, double[] by) {
++        double[] out = m.clone();
++        for (int i = 0; i < 9; i++) out[i] *= by[i / 3];
++        return out;
++    }
++
++    /** One and the same made-up sensor, whose maker wrote down matrices that are off by these row factors. */
++    private static CameraCharacteristics camera(double[] error, int secondLight) {
++        Map<CameraCharacteristics.Key<?>, Object> v = new HashMap<>();
++        v.put(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1, 21);
++        v.put(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2, (byte) secondLight);
++        v.put(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1, transform(rows(D65, error)));
++        v.put(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2, transform(rows(A, error)));
++        v.put(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM1, transform(1, 0, 0, 0, 1, 0, 0, 0, 1));
++        v.put(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM2, transform(1, 0, 0, 0, 1, 0, 0, 0, 1));
++        v.put(CameraCharacteristics.SENSOR_FORWARD_MATRIX1, transform(.7, .15, .1142, .27, .78, -.05, .02, -.1, .9051));
++        v.put(CameraCharacteristics.SENSOR_FORWARD_MATRIX2, transform(.76, .06, .1442, .31, .74, -.05, .04, -.2, .9851));
++        CameraCharacteristics c = mock(CameraCharacteristics.class);
++        when(c.get(any())).thenAnswer(call -> v.get(call.getArgument(0)));
++        return c;
++    }
++
++    private static CameraCharacteristics camera(double[] error) { return camera(error, 17); }
++
++    /** What that sensor really records of white in a light on the locus table, green 1. */
++    private static float[] white(int row) {
++        double[] light = M10RNativeRenderer.LOCUS[row];
++        double u = light[1], v = light[2], x = 1.5 * u / v, z = (4 - u - 10 * v) / (2 * v);
++        double w = M10RCamera2C.weight(light[0] * 1e-6);
++        double[] c = new double[3];
++        for (int r = 0; r < 3; r++) {
++            double d = D65[3 * r] * x + D65[3 * r + 1] + D65[3 * r + 2] * z, a = A[3 * r] * x + A[3 * r + 1] + A[3 * r + 2] * z;
++            c[r] = d + w * (a - d);
++        }
++        return new float[]{(float) (c[0] / c[1]), 1f, (float) (c[2] / c[1])};
++    }
++
++    private static CaptureResult result(float[] phone, boolean confirmed, CaptureRequest request) {
++        Map<CaptureResult.Key<?>, Object> v = new HashMap<>();
++        if (phone != null) v.put(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT, new Rational[]{
++                new Rational(Math.round(phone[0] * 1000000), 1000000), new Rational(1, 1),
++                new Rational(Math.round(phone[2] * 1000000), 1000000)});
++        v.put(CaptureResult.SENSOR_TIMESTAMP, 1000L);
++        v.put(CaptureResult.SENSOR_EXPOSURE_TIME, 10_000_000L);
++        v.put(CaptureResult.SENSOR_SENSITIVITY, 100);
++        if (confirmed) {
++            v.put(CaptureResult.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO);
++            v.put(CaptureResult.CONTROL_AWB_STATE, CaptureResult.CONTROL_AWB_STATE_CONVERGED);
++            v.put(CaptureResult.CONTROL_AWB_LOCK, false);
++        } else v.put(CaptureResult.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF);
++        CaptureResult r = mock(CaptureResult.class);
++        when(r.get(any())).thenAnswer(call -> v.get(call.getArgument(0)));
++        when(r.getRequest()).thenReturn(request);
++        when(r.getFrameNumber()).thenReturn(7L);
++        return r;
++    }
++
++    private static CaptureRequest request() {
++        CaptureRequest r = mock(CaptureRequest.class);
++        when(r.get(CaptureRequest.CONTROL_AWB_MODE)).thenReturn(CaptureRequest.CONTROL_AWB_MODE_AUTO);
++        when(r.getTag()).thenReturn(new ProfileCapture.Snapshot(RenderProfile.M10R, new HashMap<>()));
++        return r;
++    }
++
++    private static M10RPreviewState1A.Observation seen(Object owner, String key, CameraCharacteristics c, float[] phone,
++            boolean confirmed, long ms) {
++        return new M10RPreviewState1A.Observation(owner, key, "controls", c, result(phone, confirmed, request()), ms * 1_000_000L, 0, 0);
++    }
++
++    /** How a white object looks in this picture: red and blue against green, 1 is neutral. */
++    private static double[] cast(M10RNativeRenderer.PreparedColour colour, float[] white) {
++        double[] m = colour.copyDisplaySourceToTargetCamera(), asn = colour.copyTargetAsn(), out = new double[3];
++        for (int y = 0; y < 3; y++) for (int x = 0; x < 3; x++) out[y] += m[3 * y + x] * white[x] / asn[y];
++        return new double[]{out[0] / out[1], out[2] / out[1]};
++    }
++
++    private static double tint(CameraCharacteristics c, float[] white, double[] scale) {
++        return new M10RCamera2C(M10RWbShadow3Y.cameraProfiles(c), M10RNativeRenderer.LOCUS).white(white[0], white[2], scale)[1];
++    }
++
++    @Test public void thePhonesWhiteLiesOnTheLineOfLightsAfterwards() throws Exception {
++        for (double[] error : new double[][]{ERROR, OTHER}) for (int light : new int[]{DAY, LAMP}) {
++            var c = camera(error);
++            float[] w = white(light);
++            JSONObject entry = M10RLens517.entry(c, w[0], w[2], null);
++            var scales = M10RLens517.scales(entry);
++            assertEquals(0, tint(c, w, scales.lamp), 5e-4);
++            assertArrayEquals("one light, one translation", scales.lamp, scales.daylight, 0);
++            assertEquals("THIS_FRAME", entry.getString("daylight"));
++            assertEquals(M10RLens517.PROFILE_ID, entry.getString("id"));
++        }
++        assertTrue("the matrices alone show a tint", Math.abs(tint(camera(ERROR), white(LAMP), NONE)) > .015);
++    }
++
++    @Test public void daylightKeepsWhatDaylightTaught() throws Exception {
++        float[] w = white(LAMP);
++        double[] learned = {1.28, 1, 1.19};
++        JSONObject entry = M10RLens517.entry(camera(ERROR), w[0], w[2], learned);
++        var scales = M10RLens517.scales(entry);
++        assertArrayEquals(learned, scales.daylight, 0);
++        assertEquals("LEARNED", entry.getString("daylight"));
++        assertArrayEquals("the lamp takes this frame's",
++                M10RLens517.scales(M10RLens517.entry(camera(ERROR), w[0], w[2], null)).lamp, scales.lamp, 0);
++        assertTrue(Math.abs(scales.lamp[2] - learned[2]) > .01);
++    }
++
++    @Test public void withoutAPhoneWhiteOrUsableMatricesThereIsNoTranslation() {
++        var c = camera(ERROR);
++        float[] w = white(LAMP);
++        assertNotNull(M10RLens517.entry(c, w[0], w[2], null));
++        for (double bad : new double[]{0, -1, Double.NaN, Double.POSITIVE_INFINITY}) {
++            assertNull(M10RLens517.entry(c, bad, w[2], null));
++            assertNull(M10RLens517.entry(c, w[0], bad, null));
++        }
++        assertNull("beyond any real lens", M10RLens517.entry(camera(new double[]{3, 1, 3}), w[0], w[2], null));
++        assertNull("no daylight-and-lamp pair", M10RLens517.entry(camera(ERROR, 23), w[0], w[2], null));
++        assertNull(M10RLens517.forPhoto(c, result(null, true, request()), null));
++        assertNotNull(M10RLens517.forPhoto(c, result(w, true, request()), null));
++        assertNull(M10RLens517.forLight(c, null));
++        assertNull(M10RLens517.scales(null));
++        assertNull(M10RLens517.of(null));
++        assertNull(M10RLens517.of(new JSONObject()));
++    }
++
++    @Test public void lightsBeyondTheEndsOfTheLineGiveNone() {
++        var c = camera(NONE);
++        float[] ember = {2.2f, 1, .06f}, sky = {.25f, 1, 1.5f};
++        assertNull(M10RLens517.forLight(c, ember));
++        assertNull(M10RLens517.forLight(c, sky));
++    }
++
++    @Test public void aRegisteredLensNeverComesHere() {
++        var c = camera(ERROR);
++        float[] w = white(LAMP);
++        assertFalse(M10RWbPeerProfile.registered(c));
++        assertNotNull(M10RLens517.forLight(c, w));
++        assertNotNull(M10RLens517.forView(seen(new Object(), "lens", c, w, true, 1000)));
++        try (MockedStatic<M10RWbPeerProfile> known = mockStatic(M10RWbPeerProfile.class, CALLS_REAL_METHODS)) {
++            known.when(() -> M10RWbPeerProfile.registered(any())).thenReturn(true);
++            assertNull(M10RLens517.forLight(c, w));
++            assertNull(M10RLens517.forView(seen(new Object(), "lens", c, w, true, 1000)));
++        }
++    }
++
++    @Test public void aRegisteredEntryStillHasOneBlueForBothLights() throws Exception {
++        JSONObject entry = new JSONObject().put("sourceScaleRGB", new JSONArray(new double[]{1.4, 1, 1.18}))
++                .put(M10RWhiteFix481.NUMBERS, new JSONObject().put("lampRed", 1.3).put("daylightRed", 1.55));
++        var scales = M10RWhiteFix481.scales(entry);
++        assertArrayEquals(new double[]{1.3, 1, 1.18}, scales.lamp, 0);
++        assertArrayEquals(new double[]{1.55, 1, 1.18}, scales.daylight, 0);
++        entry.getJSONObject(M10RWhiteFix481.NUMBERS).put(M10RWhiteFix481.DAYLIGHT_BLUE, 1.25);
++        assertArrayEquals(new double[]{1.3, 1, 1.18}, M10RWhiteFix481.scales(entry).lamp, 0);
++        assertArrayEquals(new double[]{1.55, 1, 1.25}, M10RWhiteFix481.scales(entry).daylight, 0);
++        for (double bad : new double[]{0, -1}) {
++            entry.getJSONObject(M10RWhiteFix481.NUMBERS).put(M10RWhiteFix481.DAYLIGHT_BLUE, bad);
++            assertThrows(IllegalArgumentException.class, () -> M10RWhiteFix481.scales(entry));
++        }
++    }
++
++    // On the user's photos, seen as from an unknown lens, a white came out 11 to 14 units green on Tungsten and Daylight.
++    @Test public void aPresetNoLongerTurnsWhiteGreen() throws Exception {
++        var right = camera(NONE);
++        for (double[] error : new double[][]{ERROR, OTHER}) for (int light : new int[]{DAY, LAMP})
++            for (String preset : new String[]{"TUNGSTEN", "DAYLIGHT", "KELVIN:3000"}) {
++                var chosen = M10RWhiteBalance510.decode(preset).white();
++                var c = camera(error);
++                float[] w = white(light);
++                double[] truth = cast(M10RNativeRenderer.leicaWhite510(right, null, chosen, w, 1000, 7, new JSONObject(), new JSONObject()), w),
++                        now = cast(M10RNativeRenderer.leicaWhite510(c, chosen, w, 1000, 7, new JSONObject(), new JSONObject()), w),
++                        before = cast(M10RNativeRenderer.leicaWhite510(c, null, chosen, w, 1000, 7, new JSONObject(), new JSONObject()), w);
++                String name = preset + " row " + light + " error " + error[0];
++                // Green to magenta is how far red and blue miss together.
++                assertEquals(name, 0, green(now, truth), .02);
++                assertTrue(name + " was " + green(before, truth), Math.abs(green(before, truth)) > 2 * Math.abs(green(now, truth)));
++            }
++    }
++
++    private static double green(double[] cast, double[] truth) {
++        return (Math.log(cast[0] / truth[0]) + Math.log(cast[1] / truth[1])) / 2;
++    }
++
++    @Test public void theAnswerMayMoveFartherToTheCoolerSideThanToTheWarmer() {
++        assertEquals(1, M10RLens517.share(300, 300), 0);
++        assertEquals(1, M10RLens517.share(300, 300 + M10RLens517.COOLER), 0);
++        assertEquals(1, M10RLens517.share(300, 300 - M10RLens517.WARMER), 0);
++        assertEquals(.5, M10RLens517.share(300, 300 + 2 * M10RLens517.COOLER), 1e-12);
++        assertEquals(.25, M10RLens517.share(300, 300 - 4 * M10RLens517.WARMER), 1e-12);
++        assertTrue(M10RLens517.COOLER > M10RLens517.WARMER);
++        double[] phone = {.64, .36};
++        float[] answer = {.81f, 1, .25f};
++        assertArrayEquals(new float[]{.64f, 1, .36f}, M10RLens517.between(phone, answer, 0), 1e-6f);
++        assertArrayEquals(answer, M10RLens517.between(phone, answer, 1), 1e-6f);
++        assertArrayEquals(new float[]{.72f, 1, .3f}, M10RLens517.between(phone, answer, .5), 1e-6f);
++    }
++
++    @Test public void theViewfinderKeepsItsTranslationThroughUnconfirmedRecords() {
++        var c = camera(ERROR);
++        Object owner = new Object();
++        var first = M10RLens517.forView(seen(owner, "lens", c, white(LAMP), true, 1000));
++        assertNotNull(first);
++        assertSame("nothing seen", first, M10RLens517.forView(seen(owner, "lens", c, null, false, 1050)));
++        assertSame("another light, but not confirmed", first, M10RLens517.forView(seen(owner, "lens", c, white(DAY), false, 1100)));
++        assertSame("still the same light", first, M10RLens517.forView(seen(owner, "lens", c, white(LAMP), true, 1150)));
++        var day = M10RLens517.forView(seen(owner, "lens", c, white(DAY), true, 1200));
++        assertNotSame(first, day);
++        assertArrayEquals(M10RLens517.forLight(c, white(DAY)).lamp, day.lamp, 1e-5);
++        assertNull("another camera starts afresh", M10RLens517.forView(seen(new Object(), "lens", c, null, false, 1250)));
++        assertNull("another lens too", M10RLens517.forView(seen(owner, "other", c, null, false, 1300)));
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPresetLight514Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPresetLight514Test.java
+index 5b75486f0187aa1addb171ab4a68570792baa84b..ebbf5073b628f140dcd38bc75321cb43ff56dbaa 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPresetLight514Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPresetLight514Test.java
+@@ -119,12 +119,19 @@ public class M10RPresetLight514Test {
+ 
+     private static M10RNativeRenderer.PreparedColour chosen(CameraCharacteristics c, String white, float[] light, JSONObject info)
+             throws Exception {
+-        return M10RNativeRenderer.leicaWhite510(c, M10RWhiteBalance510.decode(white).white(), light, 1000, 7, new JSONObject(), info);
++        // A lens whose translation is settled, as a registered one's is. LENS517 gives others one per light (M10RLens517Test).
++        return M10RNativeRenderer.leicaWhite510(c, null, M10RWhiteBalance510.decode(white).white(), light, 1000, 7, new JSONObject(), info);
+     }
+ 
+     /** What a photo on Auto makes of this phone white: the conversion that belongs to the light itself. */
+     private static M10RNativeRenderer.PreparedColour auto(CameraCharacteristics c, float[] light) throws Exception {
+-        return M10RNativeRenderer.prepareColour(c, M10RSourceWhite3N.fromMeasuredRaw(light, new double[]{1, 1, 1}, 1000, 7), new JSONObject());
++        return auto(c, light, new M10RWhiteFix481.Scales(new double[]{1, 1, 1}, new double[]{1, 1, 1}));
++    }
++
++    private static M10RNativeRenderer.PreparedColour auto(CameraCharacteristics c, float[] light, M10RWhiteFix481.Scales lens)
++            throws Exception {
++        return M10RNativeRenderer.prepareColour(c, M10RSourceWhite3N.fromMeasuredRaw(light, lens.lamp, 1000, 7)
++                .withDaylight481(lens.daylight), new JSONObject());
+     }
+ 
+     private static double[] raw(M10RNativeRenderer.PreparedColour colour, float[] phone) {
+@@ -238,7 +245,9 @@ public class M10RPresetLight514Test {
+         var colour = (M10RNativeRenderer.PreparedColour) m.invoke(null,
+                 ImageFrame.borrowedRaw16(java.nio.ByteBuffer.allocateDirect(2 * 64 * 48), 64, 48, 1000L), c,
+                 result(request, LAMP, AUTO), request, d, new M10RStageTiming3E("test", System.nanoTime()), null);
+-        assertArrayEquals(auto(c, LAMP).copyDisplaySourceToTargetCamera(), colour.copyDisplaySourceToTargetCamera(), 1e-6);
++        // LENS517: nobody calibrated this made-up lens, so its translation comes from the same light.
++        assertArrayEquals(auto(c, LAMP, M10RLens517.forLight(c, LAMP)).copyDisplaySourceToTargetCamera(),
++                colour.copyDisplaySourceToTargetCamera(), 1e-6);
+         JSONObject info = d.getJSONObject("m10rPhotoWhiteBalance").getJSONObject("leicaWhite510"), light = info.getJSONObject("light514");
+         assertEquals("APPLIED", light.getString("status"));
+         assertEquals(LAMP[0], light.getJSONArray("phoneWhite").getDouble(0), 1e-6);
+@@ -304,7 +313,9 @@ public class M10RPresetLight514Test {
+ 
+     @Test public void theViewfinderIsDrawnInThePhotosLight() throws Exception {
+         var o = seen(LAMP, AUTO, 1000);
+-        var photo = chosen(o.characteristics, "TUNGSTEN", LAMP, new JSONObject());
++        // The route a photo takes, with the translation LENS517 gives this unknown lens.
++        var photo = M10RNativeRenderer.leicaWhite510(o.characteristics, M10RWhiteBalance510.decode("TUNGSTEN").white(), LAMP,
++                1000, 7, new JSONObject(), new JSONObject());
+         var live = M10RNativeRenderer.previewFallback449(o, LAMP);
+         assertArrayEquals(photo.sourceWhite().copySourceNeutral(), live.sourceWhite.copySourceNeutral(), 0);
+         assertArrayEquals(photo.sourceWhite().copySourceNeutral(), M10RNativeRenderer.previewFallback449(o).sourceWhite.copySourceNeutral(), 1e-5f);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWhiteBalance510Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWhiteBalance510Test.java
+index 3d16915fd6f11aa5dd989b5f755cfa8d43c48cbe..838534e1a51c2cc6bd5e15c82107c906fdd1ae58 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWhiteBalance510Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWhiteBalance510Test.java
+@@ -320,7 +320,8 @@ public class M10RWhiteBalance510Test {
+             var colour = photo(c, result(request, 123, phone[0], phone[1]), request, d);
+             assertArrayEquals(new int[]{840, 256, 392}, colour.copyCa9());
+             if (first == null) first = colour.copyTargetToWorking();
+-            assertArrayEquals("everything after the gains", first, colour.copyTargetToWorking(), 0);
++            // LENS517: solved through another translation of this unknown lens each time, so rounding may differ.
++            assertArrayEquals("everything after the gains", first, colour.copyTargetToWorking(), 1e-6);
+             var wb = d.getJSONObject("m10rPhotoWhiteBalance");
+             assertEquals("APPLIED", wb.getString("status"));
+             assertEquals("LEICA_WHITE_510", wb.getString("route449"));
