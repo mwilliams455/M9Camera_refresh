@@ -94,6 +94,9 @@ import java.util.TreeSet;
  * <p>The pins older than 5.06 are taken with M10RSKINLOOK506 switched off, so they still say that nothing else moved.
  * The cases named skin506 leave the switch alone, as a new installation does, which has it on, and "liveViewSkin506"
  * pins the live view that way. The meter is rendered both ways against one pin: the look must not reach it.
+ *
+ * <p>The cases named colour519, and "liveViewColour519", have M10RPHONECOLOUR519 switched on, for a registered lens with
+ * measured colours. In lamp light it must give the picture without it, and it must not reach the meter either.
  */
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 35, application = Application.class)
@@ -138,6 +141,8 @@ public class M10RGoldenRenderTest {
         String skin506;
         /** WHITE510's setting with the photo, or null for none, as when it was never touched. */
         String white510;
+        /** M10RPHONECOLOUR519's setting with the photo, or null for none, as when it was never touched, which is off. */
+        String colour519;
         /** COLOURSPECKLE515's setting with the photo; null for none, as when it was never touched. Off for the earlier pins. */
         String speckle515 = "0";
 
@@ -152,6 +157,7 @@ public class M10RGoldenRenderTest {
         Case saturation(String s) { saturation = s; return this; }
         Case sharpness(String s) { sharpness = s; return this; }
         Case skin506(String s) { skin506 = s; return this; }
+        Case colour519() { colour519 = "1"; return this; }
         Case white510(String s) { white510 = s; auto449 = true; return this; }
         Case speckle515(String s) { speckle515 = s; return this; }
         Case unknown517(boolean matricesOff) {
@@ -221,6 +227,15 @@ public class M10RGoldenRenderTest {
             c.add(new Case(name + "-tungsten").tungsten().unknown517(off).speckle515(null));
             c.add(new Case(name + "-white-daylight-in-tungsten").tungsten().unknown517(off).white510("DAYLIGHT").speckle515(null));
         }
+        // M10RPHONECOLOUR519. Every case above leaves its switch alone, so their pins show that it is off by default.
+        c.add(new Case("colour519-patches").colour519());
+        c.add(new Case("colour519-highcontrast").scene("highcontrast").iso(100, 2_000_000L).colour519());
+        c.add(new Case("colour519-saturation-high").saturation("high").colour519());
+        c.add(new Case("colour519-lowlight").scene("lowlight").iso(3200, 33_000_000L).colour519());
+        c.add(new Case("colour519-tungsten").tungsten().colour519());
+        c.add(new Case("colour519-tungsten-lowlight").scene("lowlight").tungsten().iso(3200, 33_000_000L).colour519());
+        c.add(new Case("colour519-patches-50mp").size(W50, H50).colour519());
+        c.add(new Case("colour519-white-tungsten-in-daylight").white510("TUNGSTEN").colour519());
         return c;
     }
 
@@ -313,6 +328,9 @@ public class M10RGoldenRenderTest {
             // M10RSKINLOOK506: on unless switched off.
             assertEquals(c.name + ": skin look", !"0".equals(c.skin506),
                     r.diagnostics.getJSONObject("skinLook506").getBoolean("applied"));
+            // M10RPHONECOLOUR519: off unless switched on, and never in lamp light.
+            assertEquals(c.name + ": the lens's colours", c.colour519 != null && c.neutral != TUNGSTEN,
+                    r.diagnostics.getJSONObject("phoneColour519").getBoolean("applied"));
             // COLOURSPECKLE515: on unless switched off, and it ran.
             String speckle = r.diagnostics.getJSONObject("colourSpeckle515").getString("status");
             assertTrue(c.name + ": colour speckle " + speckle, "0".equals(c.speckle515) ? speckle.equals("OFF")
@@ -359,6 +377,12 @@ public class M10RGoldenRenderTest {
             if (c.name.startsWith("m10r/speckle515-") && !c.name.endsWith("switched-on")) {
                 String without = c.name.replace("speckle515-", "skin506-");
                 assertNotEquals(c.name + ": the speckle step had no effect", actual.get(without), actual.get(c.name));
+            }
+            if (c.name.startsWith("m10r/colour519-") && c.white510 == null) {
+                String without = c.name.replace("colour519-", "skin506-");
+                if (c.neutral == TUNGSTEN) assertEquals(c.name + ": the lens's colours changed a lamp-lit photo", actual.get(without), actual.get(c.name));
+                else assertNotEquals(c.name + ": the lens's colours had no effect", actual.get(without), actual.get(c.name));
+                assertEquals(c.name + ": the lens's colours changed the white balance", whites.get(without), whites.get(c.name));
             }
             if (c.name.startsWith("m10r/skin506-") && !c.name.endsWith("switched-on")) {
                 String without = c.name.replace("skin506-", "");
@@ -464,9 +488,12 @@ public class M10RGoldenRenderTest {
                 CameraCharacteristics.class, CaptureResult.class, String.class, levelClass);
         meter.setAccessible(true);
         preview.setAccessible(true);
-        Map<String, String> meterHashes = new TreeMap<>(), liveHashes = new TreeMap<>(), skinHashes = new TreeMap<>();
-        for (boolean skin506 : new boolean[] {false, true}) for (String contrast : new String[] {"LOW", "STANDARD", "HIGH"}) {
+        Map<String, String> meterHashes = new TreeMap<>(), liveHashes = new TreeMap<>(), skinHashes = new TreeMap<>(),
+                lensHashes = new TreeMap<>();
+        for (int looks = 0; looks < 3; looks++) for (String contrast : new String[] {"LOW", "STANDARD", "HIGH"}) {
+            boolean skin506 = looks > 0, colour519 = looks > 1;
             liveSkin506(skin506 ? null : "0");
+            live("pref_m10r_phone_colour519", colour519 ? "1" : null);
             @SuppressWarnings({"unchecked", "rawtypes"})
             Object level = Enum.valueOf((Class) levelClass, contrast);
             for (Method m : new Method[] {meter, preview}) {
@@ -482,9 +509,9 @@ public class M10RGoldenRenderTest {
                     long sum = 0;
                     for (int x : out) sum += ((x >> 16) & 255) + ((x >> 8) & 255) + (x & 255);
                     String key = contrast.toLowerCase(Locale.ROOT) + "-contrast/" + sat.name().toLowerCase(Locale.ROOT) + "-saturation";
-                    String before = (m == meter ? meterHashes : skin506 ? skinHashes : liveHashes).put(key, hex.toString());
-                    if (m == meter && skin506) assertEquals("the skin look reached the exposure meter " + key, before, hex.toString());
-                    System.out.println(REVISION + " " + (m == meter ? "meter" : "live view") + (skin506 ? " skin506 " : " ") + key + " " + hex
+                    String before = (m == meter ? meterHashes : colour519 ? lensHashes : skin506 ? skinHashes : liveHashes).put(key, hex.toString());
+                    if (m == meter && skin506) assertEquals((colour519 ? "the lens's colours" : "the skin look") + " reached the exposure meter " + key, before, hex.toString());
+                    System.out.println(REVISION + " " + (m == meter ? "meter" : "live view") + (colour519 ? " colour519 " : skin506 ? " skin506 " : " ") + key + " " + hex
                             + String.format(Locale.ROOT, " mean code %.3f", sum / (3.0 * out.length)));
                 }
             }
@@ -493,13 +520,19 @@ public class M10RGoldenRenderTest {
                 meterHashes.get("standard-contrast/standard-saturation"), liveHashes.get("standard-contrast/standard-saturation"));
         for (String key : liveHashes.keySet())
             assertNotEquals("the skin look did not reach the live view " + key, liveHashes.get(key), skinHashes.get(key));
+        for (String key : liveHashes.keySet())
+            assertNotEquals("the lens's colours did not reach the live view " + key, skinHashes.get(key), lensHashes.get(key));
+        System.out.println(REVISION + " the lens's colours and the skin look by every route: "
+                + com.particlesdevs.photoncamera.m10r.M10RSkinRoutes506.check(chars, result, request, true));
+        live("pref_m10r_phone_colour519", null);
         System.out.println(REVISION + " skin look by every route: "
                 + com.particlesdevs.photoncamera.m10r.M10RSkinRoutes506.check(chars, result, request));
 
         String recordPath = System.getenv("M10R_GOLDEN_RECORD");
         if (recordPath != null) {
             JSONObject record = new JSONObject().put("revision", REVISION).put("meter", new JSONObject(meterHashes))
-                    .put("liveView", new JSONObject(liveHashes)).put("liveViewSkin506", new JSONObject(skinHashes));
+                    .put("liveView", new JSONObject(liveHashes)).put("liveViewSkin506", new JSONObject(skinHashes))
+                    .put("liveViewColour519", new JSONObject(lensHashes));
             File out = new File(new File(recordPath).getAbsoluteFile().getParentFile(), "actual-meter.json");
             Files.write(out.toPath(), (record.toString(2) + "\n").getBytes(StandardCharsets.UTF_8));
         }
@@ -510,6 +543,7 @@ public class M10RGoldenRenderTest {
             compare(pinned.getJSONObject("meter"), meterHashes, "exposure meter ", problems);
             compare(pinned.getJSONObject("liveView"), liveHashes, "live view ", problems);
             compare(pinned.getJSONObject("liveViewSkin506"), skinHashes, "live view with the skin look ", problems);
+            compare(pinned.getJSONObject("liveViewColour519"), lensHashes, "live view with the lens's colours ", problems);
             assertTrue("M10-R exposure meter or live view changed:\n" + String.join("\n", problems), problems.isEmpty());
         }
     }
@@ -865,6 +899,7 @@ public class M10RGoldenRenderTest {
         settings.put("pref_m10r_perspective", "off");
         if (c.skin506 != null) settings.put("pref_m10r_skin_look506", c.skin506);
         if (c.white510 != null) settings.put("pref_m10r_white_balance", c.white510);
+        if (c.colour519 != null) settings.put("pref_m10r_phone_colour519", c.colour519);
         if (c.speckle515 != null) settings.put("pref_colour_speckle515", c.speckle515);
         ProfileCapture.Snapshot snapshot = new ProfileCapture.Snapshot(RenderProfile.M10R, settings);
         if (c.auto449) {

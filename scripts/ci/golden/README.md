@@ -222,6 +222,12 @@ From 5.17 every case is of a lens the app knows, with matrices that are right as
 moved. The six `lens517` cases are of a lens it does not know (`patches/lenswhite517/README.md`), three of them with wrong matrices, and
 report neither pixel mode nor binning. A test of its own compares the greys through right and wrong matrices, on Auto and on two of the camera's own whites.
 
+From 5.19 the known lens also has measured colours (M10RPHONECOLOUR519, `patches/lenscolour519/README.md`). Every earlier case leaves that switch
+alone, so the pins show that it is off by default and that the numbers alone change nothing. Eight `colour519` cases have it on. Each in
+daylight must differ from its twin without it, and the two under a lamp must be identical to theirs; the white balance never moves. The
+second test renders the live view a third time with it on (`liveViewColour519`), expects the meter not to see it, and compares the
+photo, the viewfinder and the RAW's look with each other.
+
 ### Exposure meter and live view
 
 A second test, added in 4.11, renders a grid of 64,000 colours (40 levels per channel) through the

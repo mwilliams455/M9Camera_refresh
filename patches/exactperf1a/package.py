@@ -741,6 +741,12 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # M9PRESETLIGHT518 and M9LAMPCEILING518: M9 presets in the light that is there, and a limit on lamp readings.
         for marker in (b'm9/M9PresetLight518;', b'M9PRESETLIGHT518', b'm10r/M10RLensReading518;', b'M9LAMPCEILING518', b'MEASURED_LENS'):
             assert marker in dex, marker
+    if version_number(version) >= 519:
+        # M10RPHONECOLOUR519: a measured lens's own colour error taken out of M10-R mode, with a switch that starts off.
+        for marker in (b'm10r/M10RPhoneColour519;', b'M10RPHONECOLOUR519', b'pref_m10r_phone_colour519', b'measuredLens'):
+            assert marker in dex, marker
+        registry = json.loads(new.read('assets/m10r_wbselector3y/peer_stream_profiles.json'))
+        assert '"phoneColour519"' in json.dumps(registry), 'the lens registry has no measured colours'
     if version_number(version) >= 506:
         # M10RSKINLOOK506: skin, reds and greens as a real M10-R's sensor records them, with a switch.
         for marker in (b'm10r/M10RSkinLook506;', b'm10r/M10RSkinTable506;', b'M10RSKINLOOK506', b'pref_m10r_skin_look506',
@@ -795,7 +801,7 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                    '5.11-mono-colour-filters', '5.12-near-dark-limit',
                    '5.13-steady-live-view', '5.14-preset-light', '5.15-colour-speckle',
                    '5.16-softer-grain', '5.17-other-phones-white',
-                   '5.18-m9-white'):
+                   '5.18-m9-white', '5.19-lens-colour'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',
