@@ -24,6 +24,7 @@ g++ "${flags[@]}" -fopenmp -I"$cpp/colourtrial1c/upstream/include" -shared -o "$
     "$cpp/m9noisecancel1b.cpp" "$cpp/colourtrial1c/reconstruct.cpp" "$cpp/colourtrial1c/phase_noise.cpp" \
     "$cpp/colourtrial1c/chroma.cpp" "$cpp/colourtrial1c/upstream/amaze.cc" "$cpp/colourtrial1c/upstream/border.cc" \
     $(test -f "$cpp/colourtrial1c/phase_noise_gpu.cpp" && echo "$cpp/colourtrial1c/phase_noise_gpu.cpp") \
+    $(test -f "$cpp/colourspeckle515/jni.cpp" && echo "$cpp/colourspeckle515/jni.cpp") \
     "$out/bitmap_host.o" -lpthread "${gpu_libs[@]}"
 g++ "${flags[@]}" -shared -o "$out/libmonocolor.so" "$cpp/monochrom/monocolor_jni.cpp" "$out/bitmap_host.o" -lpthread
 g++ "${flags[@]}" -I"$cpp" -shared -o "$out/libm9sharpness.so" "$cpp/m9_sharpness.cpp" "$out/bitmap_host.o" -lpthread

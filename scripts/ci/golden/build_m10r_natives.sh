@@ -14,7 +14,8 @@ base=(-march=x86-64 -ffp-contract=off -fno-fast-math -fPIC -std=c++17 -pthread -
 g++ -O3 "${base[@]}" -c "$here/bitmap_host.cpp" -o "$out/bitmap_host.o"
 lib() { local name=$1 opt=$2; shift 2; g++ "$opt" "${base[@]}" -shared -o "$out/lib$name.so" "$@" "$out/bitmap_host.o"; }
 skinlook=(); [ -f "$m10r/m10rSkinLook506.cpp" ] && skinlook=("$m10r/m10rSkinLook506.cpp")
-lib m10rjpeg170 -O3 "$m10r/m10rRender.cpp" "$m10r/m10rExposure1B.cpp" "${skinlook[@]}"
+speckle=(); [ -f "$m10r/../colourspeckle515/jni.cpp" ] && speckle=("$m10r/../colourspeckle515/jni.cpp")
+lib m10rjpeg170 -O3 "$m10r/m10rRender.cpp" "$m10r/m10rExposure1B.cpp" "${skinlook[@]}" "${speckle[@]}"
 lib m10rcolour3h -O3 "$m10r/m10rColour3H.cpp"
 lib m10rcolour3i -O3 "$m10r/m10rColour3I.cpp"
 lib m10rsaturation159 -O3 -DM10R_SATURATION_TILES_ONLY "$m10r/m10rRender.cpp" "$m10r/m10rColour3H.cpp" "$m10r/m10rColour3I.cpp"

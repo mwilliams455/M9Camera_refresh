@@ -262,6 +262,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
             if version_number(version) >= 497:
                 # M9ONEPASS497: likewise the M9 photo and its three separate steps.
                 assert b'M9ColourTrial1C_renderWholeNative' in new.read(f'lib/{abi}/libm9color.so'), abi
+            if version_number(version) >= 515:
+                # COLOURSPECKLE515: each colour mode finds the step in the library it has loaded.
+                for library in ('m9color', 'm10rjpeg170'):
+                    assert b'ColourSpeckle515_nativeClean' in new.read(f'lib/{abi}/lib{library}.so'), (abi, library)
     unexpected, missing = actual_assets - required_assets - profile_assets, required_assets - actual_assets
     assert not unexpected and not missing, f'Asset set changed: unexpected={sorted(unexpected)} missing={sorted(missing)}'
     packaged_profile_assets = sorted(actual_assets & profile_assets)
@@ -718,6 +722,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'm10r/M10RPreviewColour1A$Light514;', b'M10R_PRESETLIGHT514_PHONE_WHITE', b'light514', b'underLight514',
                        b'NO_PHONE_WHITE', b'UNUSABLE_LIGHT', b'lightKelvin'):
             assert marker in dex, marker
+    if version_number(version) >= 515:
+        # COLOURSPECKLE515: M9 and M10-R photos without colour speckle, with a switch.
+        for marker in (b'processing/ColourSpeckle515;', b'COLOURSPECKLE515', b'pref_colour_speckle515', b'colourSpeckle515'):
+            assert marker in dex, marker
     if version_number(version) >= 506:
         # M10RSKINLOOK506: skin, reds and greens as a real M10-R's sensor records them, with a switch.
         for marker in (b'm10r/M10RSkinLook506;', b'm10r/M10RSkinTable506;', b'M10RSKINLOOK506', b'pref_m10r_skin_look506',
@@ -770,7 +778,7 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                    '5.04-green-cast', '5.05-green-in-the-dark', '5.06-m10r-skin',
                    '5.07-green-in-noise', '5.08-dark-viewfinder', '5.09-m9-side-by-side', '5.10-m10r-white-presets',
                    '5.11-mono-colour-filters', '5.12-near-dark-limit',
-                   '5.13-steady-live-view', '5.14-preset-light'):
+                   '5.13-steady-live-view', '5.14-preset-light', '5.15-colour-speckle'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',

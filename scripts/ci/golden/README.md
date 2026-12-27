@@ -172,6 +172,11 @@ A fourth test, `aChosenLeicaWhiteIsTheSameEverywhereAndLeavesAutoAlone`, compare
 saved alone and the viewfinder for three settings, each with two different opinions of the phone about the light, and
 checks that Auto and a measured white give the same pixels as without the setting.
 
+From 5.15 all the cases above are rendered with COLOURSPECKLE515 switched off (`patches/colourspeckle515/README.md`) and keep their
+pins. Seven `speckle515` cases pin its default, on. In M9 mode the step comes after the renderer, so the M9 pins are the picture
+before it, and two `+speckle515` names (`m9/lowlight`, `m9/patches-50mp`) pin the picture after it. There the test also checks
+that no chart colour moves by more than half a code value, or 1.5 where a channel is cut off at black or white.
+
 `expected-m10r.json` also pins which white-balance path each case takes and why, for example
 `APPLIED/tintGuard` or `BASELINE/VENDOR_CAPTURE_RESULT/OUTSIDE_REFERENCE_RANGE`. The selector
 measures some scenes as outside its reference range or without a usable candidate and falls

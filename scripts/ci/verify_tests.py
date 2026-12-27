@@ -543,6 +543,9 @@ if __name__ == "__main__":
     # PRESETLIGHT514: M10-R presets in the light that is there.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPresetLight514Test.java").is_file():
         SUITES.update(M10RPresetLight514Test=13)
+    # COLOURSPECKLE515: colour speckle taken out of M9 and M10-R photos.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/processing/ColourSpeckle515Test.java").is_file():
+        SUITES.update(ColourSpeckle515Test=7)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

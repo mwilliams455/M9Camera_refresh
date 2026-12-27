@@ -130,6 +130,8 @@ public class M10RGoldenRenderTest {
         String skin506;
         /** WHITE510's setting with the photo, or null for none, as when it was never touched. */
         String white510;
+        /** COLOURSPECKLE515's setting with the photo; null for none, as when it was never touched. Off for the earlier pins. */
+        String speckle515 = "0";
 
         Case(String name) { this.name = "m10r/" + name; }
         Case scene(String s) { scene = s; return this; }
@@ -143,6 +145,7 @@ public class M10RGoldenRenderTest {
         Case sharpness(String s) { sharpness = s; return this; }
         Case skin506(String s) { skin506 = s; return this; }
         Case white510(String s) { white510 = s; auto449 = true; return this; }
+        Case speckle515(String s) { speckle515 = s; return this; }
     }
 
     static List<Case> cases() {
@@ -183,11 +186,20 @@ public class M10RGoldenRenderTest {
         c.add(new Case("skin506-saturation-high").saturation("high"));
         c.add(new Case("skin506-rotate270").rotation(270));
         c.add(new Case("skin506-tungsten").tungsten());
+        c.add(new Case("skin506-lowlight").scene("lowlight").iso(3200, 33_000_000L));
         c.add(new Case("skin506-tungsten-lowlight").scene("lowlight").tungsten().iso(3200, 33_000_000L));
         c.add(new Case("skin506-patches-50mp").size(W50, H50));
         c.add(new Case("white510-daylight-in-tungsten").tungsten().white510("DAYLIGHT"));
         c.add(new Case("white510-tungsten-in-tungsten").tungsten().white510("TUNGSTEN"));
         c.add(new Case("white510-7000k-highcontrast").scene("highcontrast").iso(100, 2_000_000L).white510("KELVIN:7000"));
+        // COLOURSPECKLE515. Every case above has it off, so their pins show that the switch gives the picture before 5.15.
+        c.add(new Case("speckle515-patches").speckle515(null));
+        c.add(new Case("speckle515-switched-on").speckle515("1"));
+        c.add(new Case("speckle515-lowlight").scene("lowlight").iso(3200, 33_000_000L).speckle515(null));
+        c.add(new Case("speckle515-tungsten-lowlight").scene("lowlight").tungsten().iso(3200, 33_000_000L).speckle515(null));
+        c.add(new Case("speckle515-saturation-high").saturation("high").speckle515(null));
+        c.add(new Case("speckle515-rotate270").rotation(270).speckle515(null));
+        c.add(new Case("speckle515-patches-50mp").size(W50, H50).speckle515(null));
         return c;
     }
 
@@ -272,6 +284,10 @@ public class M10RGoldenRenderTest {
             // M10RSKINLOOK506: on unless switched off.
             assertEquals(c.name + ": skin look", !"0".equals(c.skin506),
                     r.diagnostics.getJSONObject("skinLook506").getBoolean("applied"));
+            // COLOURSPECKLE515: on unless switched off, and it ran.
+            String speckle = r.diagnostics.getJSONObject("colourSpeckle515").getString("status");
+            assertTrue(c.name + ": colour speckle " + speckle, "0".equals(c.speckle515) ? speckle.equals("OFF")
+                    : speckle.equals("CLEANED") || speckle.equals("ALREADY_CLEAN"));
             // M10RTILES502: the noise step says which tiles it went through.
             assertTrue(c.name + ": noise step in tiles", r.diagnostics.getJSONObject("detail4A").getInt("tiles502") > 0);
             if (c.name.startsWith("m10r/white-manual")) patchMeans.put(c.name, M9GoldenRenderTest.patchMeans(r.bitmap));
@@ -307,7 +323,12 @@ public class M10RGoldenRenderTest {
         // Each setting and condition reaches the picture.
         String base = actual.get("m10r/patches");
         assertEquals("the skin look's default is on", actual.get("m10r/skin506-switched-on"), actual.get("m10r/skin506-patches"));
+        assertEquals("the speckle step's default is on", actual.get("m10r/speckle515-switched-on"), actual.get("m10r/speckle515-patches"));
         for (Case c : cases()) {
+            if (c.name.startsWith("m10r/speckle515-") && !c.name.endsWith("switched-on")) {
+                String without = c.name.replace("speckle515-", "skin506-");
+                assertNotEquals(c.name + ": the speckle step had no effect", actual.get(without), actual.get(c.name));
+            }
             if (c.name.startsWith("m10r/skin506-") && !c.name.endsWith("switched-on")) {
                 String without = c.name.replace("skin506-", "");
                 assertNotEquals(c.name + ": the skin look had no effect", actual.get(without), actual.get(c.name));
@@ -741,6 +762,7 @@ public class M10RGoldenRenderTest {
         settings.put("pref_m10r_perspective", "off");
         if (c.skin506 != null) settings.put("pref_m10r_skin_look506", c.skin506);
         if (c.white510 != null) settings.put("pref_m10r_white_balance", c.white510);
+        if (c.speckle515 != null) settings.put("pref_colour_speckle515", c.speckle515);
         ProfileCapture.Snapshot snapshot = new ProfileCapture.Snapshot(RenderProfile.M10R, settings);
         if (c.auto449) {
             snapshot = com.particlesdevs.photoncamera.m10r.M10RAutoWhite449.freeze(snapshot,session,owner,"0");

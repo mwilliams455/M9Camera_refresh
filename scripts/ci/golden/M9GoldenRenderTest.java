@@ -205,6 +205,7 @@ public class M9GoldenRenderTest {
             if (c.scene.equals("highcontrast") && c.renderer.equals(MONO))
                 sun.put(c.name, bitmap.getPixel((int) (0.72 * bitmap.getWidth()), (int) (0.18 * bitmap.getHeight())) & 255);
             if (c.renderer.equals(MONO)) greyJpeg498(c, bitmap);
+            else if (c.scene.equals("lowlight") || c.name.equals("m9/patches-50mp")) speckle515(c, bitmap, actual, sizes);
             bitmap.recycle();
             System.out.println(REVISION + " " + c.name + " " + sizes.get(c.name) + " " + actual.get(c.name)
                     + " (" + c.width + "x" + c.height + " RAW, " + renderMs + " ms)");
@@ -327,6 +328,56 @@ public class M9GoldenRenderTest {
             }
             assertTrue("Golden render changed:\n" + String.join("\n", problems), problems.isEmpty());
         }
+    }
+
+    /**
+     * COLOURSPECKLE515: the step an M9 photo takes after its colour, from the library M9 mode has loaded. The pins without
+     * "+speckle515" are the picture before it, so they show that the M9 look itself has not moved.
+     */
+    private static void speckle515(Case c, Bitmap bitmap, Map<String, String> actual, Map<String, String> sizes) throws Exception {
+        double[][] before = c.scene.equals("patches") ? patchMeans(bitmap) : null;
+        double[][] cutOff = before == null ? null : patchCutOff(bitmap);
+        JSONObject record = com.particlesdevs.photoncamera.processing.ColourSpeckle515.apply(bitmap, null);
+        System.out.println(REVISION + " " + c.name + " speckle515 " + record);
+        assertEquals(c.name + ": speckle step", "CLEANED", record.getString("status"));
+        String name = c.name + "+speckle515";
+        actual.put(name, hash(bitmap));
+        sizes.put(name, bitmap.getWidth() + "x" + bitmap.getHeight());
+        preview(name, bitmap);
+        assertTrue(name + " is the picture before it", !actual.get(name).equals(actual.get(c.name)));
+        if (before == null) return;
+        // Where a channel is cut off at black or white, its noise reaches one way only, so evening it out moves the mean a little.
+        double[][] after = patchMeans(bitmap);
+        double worst = 0, worstCutOff = 0;
+        for (int p = 0; p < 24; p++) for (int k = 0; k < 3; k++) {
+            double moved = Math.abs(after[p][k] - before[p][k]);
+            if (cutOff[p][k] < 0.01) worst = Math.max(worst, moved); else worstCutOff = Math.max(worstCutOff, moved);
+        }
+        System.out.println(REVISION + " " + name + String.format(java.util.Locale.ROOT,
+                " largest patch change %.3f code values, %.3f where a channel is cut off", worst, worstCutOff));
+        assertTrue(name + ": a chart colour moved by " + worst, worst <= 0.5);
+        assertTrue(name + ": a cut-off chart colour moved by " + worstCutOff, worstCutOff <= 1.5);
+    }
+
+    /** The share of each channel of each patch that is at 0 or 255, over the same pixels as {@link #patchMeans}. */
+    private static double[][] patchCutOff(Bitmap b) {
+        int w = b.getWidth(), h = b.getHeight();
+        double[][] share = new double[24][3];
+        int[] row = new int[w];
+        for (int p = 0; p < 24; p++) {
+            int col = p % 6, rowIndex = p / 6;
+            int x0 = (int) Math.ceil((col + 0.25) * w / 6.0), x1 = (int) Math.floor((col + 0.75) * w / 6.0);
+            int y0 = (int) Math.ceil((rowIndex + 0.25) * h / 4.0), y1 = (int) Math.floor((rowIndex + 0.75) * h / 4.0);
+            for (int y = y0; y < y1; y++) {
+                b.getPixels(row, 0, w, 0, y, w, 1);
+                for (int x = x0; x < x1; x++) for (int k = 0; k < 3; k++) {
+                    int v = row[x] >> (16 - 8 * k) & 255;
+                    if (v == 0 || v == 255) share[p][k]++;
+                }
+            }
+            for (int k = 0; k < 3; k++) share[p][k] /= (double) (x1 - x0) * (y1 - y0);
+        }
+        return share;
     }
 
     /**

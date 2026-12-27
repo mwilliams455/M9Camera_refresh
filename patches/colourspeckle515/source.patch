@@ -1,0 +1,732 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index c89ce6131ebcbe07dbc873e9f4955ed09c179f54..3d41958e8db5d94ecdf17b5727b1be50b0a83dc1 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27527
++        versionCode 27528
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '5.14-preset-light'
++        versionName '5.15-colour-speckle'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_5.14_PresetLight-${variant.name}.apk"
++            outputFileName = "M9Cam_5.15_ColourSpeckle-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/cpp/CMakeLists.txt b/app/src/main/cpp/CMakeLists.txt
+index 1b170062de61ed2b5ab124585af59081a85e23eb..ded3fecde4afafbf89be9fab0f1165f2b866c1ef 100644
+--- a/app/src/main/cpp/CMakeLists.txt
++++ b/app/src/main/cpp/CMakeLists.txt
+@@ -256,6 +256,7 @@ add_library(m9color SHARED
+     ${CMAKE_CURRENT_SOURCE_DIR}/m9detail1h_rb.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/m9detail1h_guard.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/m9noisecancel1b.cpp
++    ${CMAKE_CURRENT_SOURCE_DIR}/colourspeckle515/jni.cpp
+ )
+ set_target_properties(m9color PROPERTIES
+     CXX_STANDARD 17
+diff --git a/app/src/main/cpp/colourspeckle515/colourSpeckle515.h b/app/src/main/cpp/colourspeckle515/colourSpeckle515.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..132d412069a3d89c5efeab7ed2b332584ec32c82
+--- /dev/null
++++ b/app/src/main/cpp/colourspeckle515/colourSpeckle515.h
+@@ -0,0 +1,317 @@
++// COLOURSPECKLE515 (5.15): take colour speckle out of a finished picture. M9 and M10-R photos share this step.
++//
++// A phone's sensor gathers far less light than a full-frame one, so in dim light its colours differ from pixel to pixel.
++// After the demosaic that is not single-pixel noise but coarse grain, several pixels across, in yellow, green and pink.
++// This is not Leica firmware arithmetic: it removes a fault of the phone's picture that a Leica file does not have.
++//
++//   1. A copy at 1/k size (k = 4 from 24 MP, otherwise 2) holds the coarse grain. Its strength is measured per
++//      brightness from the picture itself, so no camera, lens or ISO table is needed.
++//   2. Two guided filters, steered by light and dark, find each place's colour without crossing an edge.
++//   3. Where the picture differs from that by more than its own speckle would, the colour is real and stays.
++//   4. Grain finer than the copy goes the same way at full size.
++//
++// Only colour (Cb, Cr) moves. A pixel's light and dark (BT.601 Y) stays, so sharpness and grain structure do too.
++// A clean picture measures below the gates and is returned untouched. The result does not depend on the thread count.
++#pragma once
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <thread>
++#include <vector>
++
++namespace colourspeckle515 {
++
++constexpr int BINS = 16, HIST = 1024;     // brightness bins; buckets of 1/64 level
++// Speckle is measured in tiles of the small copy, and the calmest quarter of the tiles of a brightness speaks for it: speckle is
++// in every tile, a colourful subject is not. Where all of one brightness is colourful (lit glass in a dark room), the limit
++// is a multiple of the speckle at the photo's most common brightness: noise alone changes little with brightness.
++constexpr int TILE = 8, ENOUGH = 24;
++constexpr float CALM = .25f, ABOVE_USUAL = 1.5f;
++constexpr float COARSE_MOST = 8.f, FINE_MOST = 4.5f;       // stronger than this is a pattern all over the picture, not speckle
++constexpr float GATE_LO = .25f, GATE_HI = .60f;            // coarse speckle, in 8-bit levels: from none to full strength
++constexpr float FINE_LO = .25f, FINE_HI = .50f;            // the same for grain within a k x k block
++// A colour counts as real where the 3 x 3 pixels around it differ from the filtered colour by more than speckle would: all
++// one way (a patch: speckle averages out, so little is enough), or in size alone (an edge, whose two sides cancel out).
++constexpr float KEEP_LO = 1.1f, KEEP_SPAN = 1.1f, EDGE_LO = 1.7f, EDGE_SPAN = 1.f;
++constexpr float EPS = 30.f;                                // light and dark steps this small (squared) do not steer
++
++struct Stats {
++    float coarse[2][BINS] = {}, fine[2][BINS] = {};
++    int block = 0;
++    bool applied = false;
++    double ms = 0;
++};
++
++template <typename F> void parallel(int threads, int jobs, F&& f) {
++    std::atomic<int> next{0};
++    auto work = [&] { for (int j; (j = next.fetch_add(1)) < jobs;) f(j); };
++    std::vector<std::thread> pool;
++    for (int t = 1; t < std::min(threads, jobs); ++t) {
++        try { pool.emplace_back(work); } catch (...) { break; }
++    }
++    work();
++    for (auto& t : pool) t.join();
++}
++
++inline float ramp(float v, float lo, float span) { const float t = (v - lo) / span; return t < 0 ? 0 : t > 1 ? 1 : t; }
++
++struct Plane {
++    int w = 0, h = 0;
++    std::vector<float> v;
++    Plane(int w_, int h_) : w(w_), h(h_), v(size_t(w_) * h_) {}
++    float* row(int y) { return v.data() + size_t(y) * w; }
++    const float* row(int y) const { return v.data() + size_t(y) * w; }
++};
++
++/** Mean over (2r+1)^2, the edge repeated. Each row is summed afresh from its own rows, so bands do not matter. */
++inline void box(const Plane& in, Plane& out, int r, int y0, int y1) {
++    const int w = in.w, h = in.h;
++    const float k = 1.f / float((2 * r + 1) * (2 * r + 1));
++    std::vector<float> line(size_t(w) + 2 * r);
++    float* s = line.data() + r;
++    for (int y = y0; y < y1; ++y) {
++        std::fill(line.begin(), line.end(), 0.f);
++        for (int d = -r; d <= r; ++d) {
++            const float* p = in.row(std::max(0, std::min(h - 1, y + d)));
++            for (int x = 0; x < w; ++x) s[x] += p[x];
++        }
++        for (int i = 1; i <= r; ++i) { s[-i] = s[0]; s[w - 1 + i] = s[w - 1]; }
++        float* o = out.row(y);
++        std::fill(o, o + w, 0.f);
++        for (int d = -r; d <= r; ++d) { const float* q = s + d; for (int x = 0; x < w; ++x) o[x] += q[x]; }
++        for (int x = 0; x < w; ++x) o[x] *= k;
++    }
++}
++
++/** Robust spread per brightness bin; bins without enough samples take their neighbours'. */
++inline void spread(const std::vector<int64_t>& hist, float ceiling, float* out) {
++    bool have[BINS]; bool any = false; int64_t most = 0; float usual = 0;
++    for (int b = 0; b < BINS; ++b) {
++        int64_t n = 0;
++        for (int i = 0; i < HIST; ++i) n += hist[size_t(b) * HIST + i];
++        have[b] = n >= ENOUGH; any |= have[b];
++        if (!have[b]) continue;
++        const int64_t calm = std::max<int64_t>(1, int64_t(float(n) * CALM)); int64_t sum = 0; int i = 0;
++        for (; i < HIST - 1; ++i) { sum += hist[size_t(b) * HIST + i]; if (sum >= calm) break; }
++        out[b] = 1.2533f * (float(i) + .5f) / 64.f;         // from the mean size to the spread
++        if (b > 0 && n > most) { most = n; usual = out[b]; } // the darkest bin is partly cut off at black
++    }
++    if (most == 0) usual = out[0];
++    for (int b = 0; b < BINS; ++b) if (have[b]) out[b] = std::min(ceiling, std::min(out[b], ABOVE_USUAL * usual));
++    for (int b = 0; b < BINS; ++b) if (!have[b]) {
++        out[b] = 0;
++        int lo = b, hi = b;
++        while (any && lo >= 0 && !have[lo]) --lo;
++        while (any && hi < BINS && !have[hi]) ++hi;
++        if (!any) continue;
++        out[b] = lo < 0 ? out[hi] : hi >= BINS ? out[lo] : out[lo] + (out[hi] - out[lo]) * float(b - lo) / float(hi - lo);
++    }
++    // out[] of a filled bin never feeds another: only measured bins (have) are read above.
++}
++
++inline void byBrightness(const float* s, float lo, float hi, float* reciprocal, float* on) {
++    for (int y = 0; y < 256; ++y) {
++        const float p = std::max(0.f, std::min(BINS - 1.f, (y - 8.f) / 16.f)); const int i = std::min(BINS - 2, int(p));
++        const float v = s[i] + (s[i + 1] - s[i]) * (p - i);
++        reciprocal[y] = 1.f / std::max(v, .05f); on[y] = ramp(v, lo, hi - lo);
++    }
++}
++inline int level(float y) { const int v = int(y + .5f); return v < 0 ? 0 : v > 255 ? 255 : v; }
++/** One tile: its mean brightness and the mean size of its speckle. A blown or black tile has none and says nothing. */
++inline void tally(std::vector<int64_t>& h, float y, float d) {
++    if (d > 0) h[size_t(level(y) >> 4) * HIST + std::min(HIST - 1, int(d * 64.f))]++;
++}
++
++/** One row of the small plane between two of its rows, widened to the full size. */
++struct Widen {
++    int k, w, sw; float weight[8];
++    std::vector<float> line;
++    Widen(int k_, int w_, int sw_) : k(k_), w(w_), sw(sw_), line(size_t(sw_) + 2) { for (int j = 0; j < k; ++j) weight[j] = (j + .5f) / k; }
++    void run(const Plane& p, int y, float* out) {
++        const int up = y - k / 2, i = up < 0 ? -1 : up / k; const float f = weight[(up + k) % k];
++        const float* a = p.row(std::max(0, std::min(p.h - 1, i))); const float* b = p.row(std::max(0, std::min(p.h - 1, i + 1)));
++        float* s = line.data() + 1;
++        for (int x = 0; x < sw; ++x) s[x] = a[x] + (b[x] - a[x]) * f;
++        s[-1] = s[0]; s[sw] = s[sw - 1];
++        for (int c = -1; c < sw; ++c) {
++            const int x0 = c * k + k / 2; const float l = s[c], d = s[c + 1] - l;
++            if (x0 >= 0 && x0 + k <= w) for (int j = 0; j < k; ++j) out[x0 + j] = l + d * weight[j];
++            else for (int j = 0; j < k; ++j) if (x0 + j >= 0 && x0 + j < w) out[x0 + j] = l + d * weight[j];
++        }
++        for (int x = (sw - 1) * k + k / 2 + k; x < w; ++x) out[x] = s[sw - 1];
++    }
++};
++
++/** 0: done or nothing to do (see Stats::applied); negative: refused before a pixel was touched. */
++inline int run(uint8_t* base, int w, int h, int stride, int threads, Stats& st) {
++    const auto begun = std::chrono::steady_clock::now();
++    auto stop = [&] { st.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begun).count(); return 0; };
++    if (!base || w < 1 || h < 1 || stride < w * 4) return -2;
++    threads = std::max(1, std::min(8, threads));
++    const int k = st.block = int64_t(w) * h >= 24000000 ? 4 : 2, sw = w / k, sh = h / k;
++    if (sw < 16 || sh < 16) return stop();
++    const int band = 32, bands = (sh + band - 1) / band;
++    try {
++        Plane Y(sw, sh), C[2] = {Plane(sw, sh), Plane(sw, sh)};
++        const size_t cells = size_t(BINS) * HIST;
++        std::vector<int64_t> coarse[2] = {std::vector<int64_t>(cells), std::vector<int64_t>(cells)}, fine[2] = {coarse[0], coarse[0]};
++        std::vector<std::vector<int64_t>> part(size_t(bands) * 2);
++        for (auto& p : part) p.resize(cells);
++        auto gather = [&](std::vector<int64_t>* to) {
++            for (int b = 0; b < bands; ++b) for (int c = 0; c < 2; ++c) {
++                auto& p = part[size_t(b) * 2 + c];
++                for (size_t i = 0; i < cells; ++i) to[c][i] += p[i];
++                std::fill(p.begin(), p.end(), 0);
++            }
++        };
++        parallel(threads, bands, [&](int b) {
++            const float n = 1.f / float(k * k);
++            const int tiles = sw / TILE; std::vector<float> sum(size_t(tiles + 1) * 3);
++            for (int y = b * band; y < std::min(sh, b * band + band); ++y) {
++                if (y % TILE == 0) std::fill(sum.begin(), sum.end(), 0.f);
++                float *py = Y.row(y), *pb = C[0].row(y), *pr = C[1].row(y);
++                for (int x = 0; x < sw; ++x) {
++                    int s[3] = {};
++                    for (int j = 0; j < k; ++j) {
++                        const uint8_t* q = base + size_t(y * k + j) * stride + size_t(x) * k * 4;
++                        for (int i = 0; i < k; ++i) for (int c = 0; c < 3; ++c) s[c] += q[i * 4 + c];
++                    }
++                    const float r = s[0] * n, g = s[1] * n, bl = s[2] * n, l = .299f * r + .587f * g + .114f * bl;
++                    py[x] = l; pb[x] = (bl - l) * .564f; pr[x] = (r - l) * .713f;
++                    float* tile = &sum[size_t(std::min(tiles, x / TILE)) * 3]; tile[0] += l;
++                    if (((x ^ y) & 3) == 0) for (int j = 0; j < k; ++j) {
++                        const uint8_t* q = base + size_t(y * k + j) * stride + size_t(x * k + j) * 4;
++                        const float yy = .299f * q[0] + .587f * q[1] + .114f * q[2];
++                        tile[1] += std::fabs((q[2] - yy) * .564f - pb[x]); tile[2] += std::fabs((q[0] - yy) * .713f - pr[x]);
++                    }
++                }
++                if (y % TILE == TILE - 1) for (int i = 0; i < tiles; ++i) for (int c = 0; c < 2; ++c)
++                    tally(part[size_t(b) * 2 + c], sum[size_t(i) * 3] / (TILE * TILE), sum[size_t(i) * 3 + 1 + c] / (TILE * TILE / 4 * k));
++            }
++        });
++        gather(fine);
++        Plane t0(sw, sh), t1(sw, sh), t2(sw, sh), t3(sw, sh), T[2] = {Plane(sw, sh), Plane(sw, sh)};
++        auto rows = [&](auto f) { parallel(threads, bands, [&](int b) { f(b * band, std::min(sh, b * band + band)); }); };
++        auto smooth = [&](const Plane& in, Plane& out, int r) { rows([&](int a, int z) { box(in, out, r, a, z); }); };
++        for (int c = 0; c < 2; ++c) {
++            smooth(C[c], t0, 2);
++            parallel(threads, bands, [&](int b) {
++                for (int y = b * band; y + TILE <= std::min(sh, b * band + band); y += TILE) for (int x = 0; x + TILE <= sw; x += TILE) {
++                    float l = 0, d = 0;
++                    for (int j = y; j < y + TILE; ++j) { const float *py = Y.row(j), *pc = C[c].row(j), *pm = t0.row(j);
++                        for (int i = x; i < x + TILE; ++i) { l += py[i]; d += std::fabs(pc[i] - pm[i]); } }
++                    tally(part[size_t(b) * 2 + c], l / (TILE * TILE), d / (TILE * TILE));
++                }
++            });
++        }
++        gather(coarse);
++        for (int c = 0; c < 2; ++c) { spread(coarse[c], COARSE_MOST, st.coarse[c]); spread(fine[c], FINE_MOST, st.fine[c]); }
++        float rc[2][256], on[2][256], rf[2][256], onf[2][256]; bool any = false;
++        for (int c = 0; c < 2; ++c) {
++            byBrightness(st.coarse[c], GATE_LO, GATE_HI, rc[c], on[c]); byBrightness(st.fine[c], FINE_LO, FINE_HI, rf[c], onf[c]);
++            for (int y = 0; y < 256; ++y) any |= on[c][y] > 0 || onf[c][y] > 0;
++        }
++        if (!any) return stop();
++
++        // Guided by light and dark. The guide's own means are shared by both colours.
++        for (int c = 0; c < 2; ++c) T[c].v = C[c].v;
++        for (const int r : {2, 5}) {
++            Plane mean(sw, sh), var(sw, sh);
++            smooth(Y, mean, r);
++            rows([&](int a, int z) { for (size_t i = size_t(a) * sw; i < size_t(z) * sw; ++i) t0.v[i] = Y.v[i] * Y.v[i]; });
++            smooth(t0, var, r);
++            rows([&](int a, int z) { for (size_t i = size_t(a) * sw; i < size_t(z) * sw; ++i) var.v[i] = var.v[i] - mean.v[i] * mean.v[i] + EPS; });
++            for (int c = 0; c < 2; ++c) {
++                smooth(T[c], t1, r);
++                rows([&](int a, int z) { for (size_t i = size_t(a) * sw; i < size_t(z) * sw; ++i) t0.v[i] = Y.v[i] * T[c].v[i]; });
++                smooth(t0, t2, r);
++                rows([&](int a, int z) { for (size_t i = size_t(a) * sw; i < size_t(z) * sw; ++i) {
++                    t2.v[i] = (t2.v[i] - mean.v[i] * t1.v[i]) / var.v[i]; t1.v[i] -= t2.v[i] * mean.v[i]; } });
++                smooth(t2, t0, r); smooth(t1, t3, r);
++                rows([&](int a, int z) { for (size_t i = size_t(a) * sw; i < size_t(z) * sw; ++i) T[c].v[i] = t0.v[i] * Y.v[i] + t3.v[i]; });
++            }
++        }
++        // Real colour stays. T becomes what the small copy moves by.
++        for (int c = 0; c < 2; ++c) {
++            rows([&](int a, int z) { for (size_t i = size_t(a) * sw; i < size_t(z) * sw; ++i) t0.v[i] = C[c].v[i] - T[c].v[i]; });
++            smooth(t0, t1, 1);
++            rows([&](int a, int z) { for (size_t i = size_t(a) * sw; i < size_t(z) * sw; ++i) t0.v[i] = std::fabs(t0.v[i]); });
++            smooth(t0, t2, 1);
++            rows([&](int a, int z) { for (size_t i = size_t(a) * sw; i < size_t(z) * sw; ++i) {
++                const float k = rc[c][level(Y.v[i])];
++                t0.v[i] = std::max(ramp(std::fabs(t1.v[i]) * k, KEEP_LO, KEEP_SPAN), ramp(t2.v[i] * k, EDGE_LO, EDGE_SPAN)); } });
++            smooth(t0, t1, 1);
++            rows([&](int a, int z) { for (size_t i = size_t(a) * sw; i < size_t(z) * sw; ++i)
++                T[c].v[i] = (T[c].v[i] - C[c].v[i]) * (1.f - t1.v[i]) * on[c][level(Y.v[i])]; });
++        }
++        // Full size. A band reads one row beyond itself, so those rows are taken before any is written.
++        const int big = 64, jobs = (h + big - 1) / big;
++        std::vector<uint8_t> edge(size_t(jobs + 1) * 2 * w * 4);
++        for (int j = 0; j <= jobs; ++j) for (int s = 0; s < 2; ++s) {
++            const int y = std::max(0, std::min(h - 1, j * big - 1 + s));
++            std::memcpy(edge.data() + (size_t(j) * 2 + s) * w * 4, base + size_t(y) * stride, size_t(w) * 4);
++        }
++        std::atomic<int> failed{0};
++        parallel(threads, jobs, [&](int job) {
++            try {
++                const int y0 = job * big, y1 = std::min(h, y0 + big);
++                Widen widen(k, w, sw);
++                std::vector<float> f(size_t(w) * 11 + 16), size(size_t(w) + 2);
++                float* fineRow[2][3]; for (int c = 0; c < 2; ++c) for (int i = 0; i < 3; ++i) fineRow[c][i] = f.data() + size_t(c * 3 + i) * w;
++                float *mean = f.data() + size_t(6) * w, *target[2] = {mean + w, mean + size_t(2) * w}, *sum = mean + size_t(3) * w + 1, *all = size.data() + 1;
++                std::vector<float> keep(w), scale(w), most(w); std::vector<uint8_t> bright(w);
++                auto source = [&](int y) -> const uint8_t* {
++                    if (y < y0) return edge.data() + size_t(job) * 2 * w * 4;
++                    if (y >= y1) return edge.data() + (size_t(job + 1) * 2 + 1) * w * 4;
++                    return base + size_t(y) * stride;
++                };
++                auto load = [&](int y, int slot) {
++                    const uint8_t* q = source(y); const int at = std::max(0, std::min(h - 1, y));
++                    float *fb = fineRow[0][slot], *fr = fineRow[1][slot];
++                    for (int x = 0; x < w; ++x) {
++                        const float r = q[4 * x], g = q[4 * x + 1], b = q[4 * x + 2], l = .299f * r + .587f * g + .114f * b;
++                        fb[x] = (b - l) * .564f; fr[x] = (r - l) * .713f;
++                    }
++                    for (int c = 0; c < 2; ++c) { widen.run(C[c], at, mean); float* d = fineRow[c][slot]; for (int x = 0; x < w; ++x) d[x] -= mean[x]; }
++                };
++                for (int y = y0 - 1; y <= y0; ++y) load(y, (y + 3) % 3);
++                for (int y = y0; y < y1; ++y) {
++                    load(y + 1, (y + 4) % 3);
++                    uint8_t* q = base + size_t(y) * stride;
++                    uint8_t* l = bright.data();
++                    for (int x = 0; x < w; ++x) l[x] = uint8_t((77 * q[4 * x] + 150 * q[4 * x + 1] + 29 * q[4 * x + 2] + 128) >> 8);
++                    for (int c = 0; c < 2; ++c) {
++                        const float *a = fineRow[c][0], *b = fineRow[c][1], *d = fineRow[c][2], *own = fineRow[c][(y + 3) % 3];
++                        float *k0 = keep.data(), *k1 = scale.data(), *k2 = most.data(), *t = target[c];
++                        for (int x = 0; x < w; ++x) { sum[x] = a[x] + b[x] + d[x]; all[x] = std::fabs(a[x]) + std::fabs(b[x]) + std::fabs(d[x]); }
++                        sum[-1] = sum[0]; sum[w] = sum[w - 1]; all[-1] = all[0]; all[w] = all[w - 1];
++                        for (int x = 0; x < w; ++x) { k1[x] = rf[c][l[x]]; k2[x] = onf[c][l[x]]; }
++                        for (int x = 0; x < w; ++x) {
++                            const float r = (std::fabs(sum[x - 1] + sum[x] + sum[x + 1]) * (1.f / 9.f) * k1[x] - KEEP_LO) * (1.f / KEEP_SPAN);
++                            const float e = ((all[x - 1] + all[x] + all[x + 1]) * (1.f / 9.f) * k1[x] - EDGE_LO) * (1.f / EDGE_SPAN);
++                            const float m = r > e ? r : e, low = m < 0.f ? 0.f : m, real = low > 1.f ? 1.f : low;
++                            k0[x] = (1.f - real) * k2[x];                             // how much of the fine grain goes
++                        }
++                        widen.run(T[c], y, t);
++                        for (int x = 0; x < w; ++x) t[x] -= own[x] * k0[x];           // what the colour moves by
++                    }
++                    const float *db = target[0], *dr = target[1];
++                    for (int x = 0; x < w; ++x) {
++                        const float r = float(q[4 * x]) + dr[x] * (1.f / .713f), b = float(q[4 * x + 2]) + db[x] * (1.f / .564f);
++                        const float g = float(q[4 * x + 1]) - dr[x] * (.299f / .713f / .587f) - db[x] * (.114f / .564f / .587f);
++                        const auto code = [](float v) { v += .5f; v = v < 0.f ? 0.f : v; return uint8_t(int(v > 255.f ? 255.f : v)); };
++                        q[4 * x] = code(r); q[4 * x + 1] = code(g); q[4 * x + 2] = code(b);
++                    }
++                }
++            } catch (...) { failed++; }
++        });
++        if (failed) return -5;
++        st.applied = true;
++    } catch (...) { return -4; }
++    return stop();
++}
++
++}  // namespace colourspeckle515
+diff --git a/app/src/main/cpp/colourspeckle515/jni.cpp b/app/src/main/cpp/colourspeckle515/jni.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a15c50421ffb27168c9e06250864f4e83a2c19d
+--- /dev/null
++++ b/app/src/main/cpp/colourspeckle515/jni.cpp
+@@ -0,0 +1,30 @@
++// COLOURSPECKLE515: see colourSpeckle515.h. Built into libm9color.so and libm10rjpeg170.so, so each mode finds it in the
++// library it has loaded already.
++#include "colourSpeckle515.h"
++
++#include <android/bitmap.h>
++#include <jni.h>
++
++// Returns 0, or a negative error with the picture as it was (-5: a band of it). result: applied, block, milliseconds,
++// coarse Cb and Cr per brightness, fine Cb and Cr per brightness.
++extern "C" JNIEXPORT jint JNICALL
++Java_com_particlesdevs_photoncamera_processing_ColourSpeckle515_nativeClean(JNIEnv* env, jclass, jobject bitmap, jint threads,
++                                                                            jfloatArray result) {
++    using namespace colourspeckle515;
++    constexpr int SIZE = 3 + 4 * BINS;
++    if (!bitmap || !result || env->GetArrayLength(result) != SIZE) return -1;
++    AndroidBitmapInfo info{};
++    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) return -1;
++    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) return -2;
++    void* pixels = nullptr;
++    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS || !pixels) return -3;
++    Stats st;
++    const int status = run(static_cast<uint8_t*>(pixels), int(info.width), int(info.height), int(info.stride), threads, st);
++    AndroidBitmap_unlockPixels(env, bitmap);
++    jfloat out[SIZE] = {st.applied ? 1.f : 0.f, float(st.block), float(st.ms)};
++    for (int c = 0; c < 2; ++c) for (int b = 0; b < BINS; ++b) {
++        out[3 + c * BINS + b] = st.coarse[c][b]; out[3 + (2 + c) * BINS + b] = st.fine[c][b];
++    }
++    env->SetFloatArrayRegion(result, 0, SIZE, out);
++    return status;
++}
+diff --git a/app/src/main/cpp/m10r/CMakeLists.txt b/app/src/main/cpp/m10r/CMakeLists.txt
+index 4341e227374d951344891293491e2fb76cfc287d..e8e1141d3aac8c022c25838dfa070714fc440145 100644
+--- a/app/src/main/cpp/m10r/CMakeLists.txt
++++ b/app/src/main/cpp/m10r/CMakeLists.txt
+@@ -1,5 +1,5 @@
+ # The M10-R has its own JNI targets alongside the M9 and Monochrom kernels.
+-add_library(m10rjpeg170 SHARED m10rRender.cpp m10rExposure1B.cpp m10rSkinLook506.cpp)
++add_library(m10rjpeg170 SHARED m10rRender.cpp m10rExposure1B.cpp m10rSkinLook506.cpp ../colourspeckle515/jni.cpp)
+ target_link_libraries(m10rjpeg170 PRIVATE jnigraphics)
+ add_library(m10rcolour3h SHARED m10rColour3H.cpp)
+ add_library(m10rcolour3i SHARED m10rColour3I.cpp)
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+index 5cfc3f91494a0bc54c2916883e1b555f2ab9ba15..5d7239d132507aaf99f820cd815b2f788dbe3612 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -1079,6 +1079,9 @@ public final class M10RNativeRenderer {
+             // experimental; no native coefficients or colour stages change.
+             timing3E.next("detail3D");
+             final Bitmap detailBitmap = bitmap;
++            // COLOURSPECKLE515: before the detail step, which then sharpens a picture without the coarse colour grain.
++            if (!jpeg.monochrome) d.put("colourSpeckle515",
++                    com.particlesdevs.photoncamera.processing.ColourSpeckle515.apply(detailBitmap, captureRequest));
+             // DETAIL4A: measure this frame's noise, reduce it in proportion and
+             // core the unchanged DETAIL3D edge arithmetic above the residual.
+             final boolean detail4ARequested = BuildConfig.M10R_DETAIL3D && BuildConfig.M10R_DETAIL4A;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java
+index 48da0d690e26c0f5dbffac62a82d2ae3fba1bdf7..fdc670e63fdef072343afdf90182bcea5b9a4a22 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java
+@@ -901,6 +901,9 @@ public final class M9R35Renderer {
+             out.diagnostics.put("photonCfaPatternBeforeAuthority", photonCfaPatternBeforeAuthority);
+             out.diagnostics.put("resolvedSourceCfaPattern", sourceCfaPattern);
+             bitmap = out.bitmap;
++            // COLOURSPECKLE515: the same step as M10-R photos. The picture is complete here and not yet being encoded.
++            if (!m9LiveWysiwyg1ALiveRoute) out.diagnostics.put("colourSpeckle515",
++                    com.particlesdevs.photoncamera.processing.ColourSpeckle515.apply(bitmap, captureRequest));
+             // JPEGPERF346: with a shared exposure plan the edge-placement selector below is
+             // forced to HOLD, so the finished bitmap cannot change after this point. Encode the
+             // same quality-95 JPEG payload on a separate thread while the read-only post-render
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/ColourSpeckle515.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/ColourSpeckle515.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc532f3a1ce4b46e7909251950ee49a0e45fd1c3
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/ColourSpeckle515.java
+@@ -0,0 +1,68 @@
++package com.particlesdevs.photoncamera.processing;
++
++import android.graphics.Bitmap;
++import android.hardware.camera2.CaptureRequest;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.renderprofile.ProfileCapture;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/**
++ * COLOURSPECKLE515: takes colour speckle out of the finished JPEG picture, in M9 and M10-R mode. On by default; {@link #SWITCH}
++ * compares.
++ *
++ * <p>In dim light a phone's small sensor leaves coarse grain in yellow, green and pink that a full-frame Leica's does not.
++ * The step measures that grain in the picture itself, so it needs no table for a camera, lens or ISO, and moves colour
++ * only: light and dark, and with them sharpness, stay. A clean picture is returned untouched. The arithmetic is in
++ * cpp/colourspeckle515; patches/colourspeckle515 has the measurements.
++ *
++ * <p>Monochrom pictures have no colour, and RAWs and the viewfinder do not pass through here.
++ */
++public final class ColourSpeckle515 {
++    public static final String SWITCH = "pref_colour_speckle515";
++    public static final String REVISION = "COLOURSPECKLE515";
++    static final boolean DEFAULT = true;
++    private static final int BINS = 16, SIZE = 3 + 4 * BINS;
++
++    private ColourSpeckle515() {}
++
++    /** The setting when the photo was taken; the setting now if the photo carries none. */
++    static boolean enabled(CaptureRequest request) {
++        ProfileCapture.Snapshot shutter = ProfileCapture.bound(request);
++        if (shutter != null) return shutter.bool(SWITCH, DEFAULT);
++        try {
++            SettingsManager settings = PhotonCamera.getSettingsManagerStatic();
++            return settings == null ? DEFAULT : settings.getBoolean(SettingsManager.SCOPE_GLOBAL, SWITCH, DEFAULT);
++        } catch (RuntimeException unavailable) {
++            return DEFAULT;
++        }
++    }
++
++    /** Cleans the picture if the photo asks for it. Never fails a photo. Returns the record for its JSON. */
++    public static JSONObject apply(Bitmap picture, CaptureRequest request) throws JSONException {
++        JSONObject record = new JSONObject().put("revision", REVISION);
++        if (!enabled(request)) return record.put("status", "OFF");
++        float[] result = new float[SIZE];
++        int status;
++        try {
++            status = nativeClean(picture, Math.max(1, Math.min(8, Runtime.getRuntime().availableProcessors())), result);
++        } catch (UnsatisfiedLinkError missing) {
++            return record.put("status", "UNAVAILABLE");
++        }
++        if (status != 0) return record.put("status", "FAILED").put("error", status);
++        record.put("status", result[0] != 0 ? "CLEANED" : "ALREADY_CLEAN").put("block", (int) result[1]).put("ms", round(result[2]));
++        String[] names = {"coarseBlue", "coarseRed", "fineBlue", "fineRed"};
++        for (int i = 0; i < names.length; i++) {
++            JSONArray levels = new JSONArray();
++            for (int b = 0; b < BINS; b++) levels.put(round(result[3 + i * BINS + b]));
++            record.put(names[i], levels);
++        }
++        return record;
++    }
++
++    private static double round(float v) { return Float.isFinite(v) ? Math.round(v * 100.0) / 100.0 : -1; }
++
++    private static native int nativeClean(Bitmap picture, int threads, float[] result);
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+index 261b8593ba86b689ba5b347f88f6d58e702b927e..c9524c762e9e94c91dbd14c58541a38ae8e89eec 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+@@ -85,6 +85,7 @@ public class PreferenceKeys {
+         COMMON_KEYS.add(com.particlesdevs.photoncamera.m10r.M10RBacklight483.SWITCH);
+         COMMON_KEYS.add(com.particlesdevs.photoncamera.m10r.M10RLatePair484.SWITCH);
+         COMMON_KEYS.add(com.particlesdevs.photoncamera.m10r.M10RSkinLook506.SWITCH);
++        COMMON_KEYS.add(com.particlesdevs.photoncamera.processing.ColourSpeckle515.SWITCH);
+         COMMON_KEYS.add(Key.KEY_AUTO_ZOOM_SWITCH.mValue);
+         // Video settings are global: per-lens copies would resurrect another
+         // lens's resolution/bitrate/codec when switching lenses.
+@@ -255,7 +256,8 @@ public class PreferenceKeys {
+             if (Key.KEY_COUNTDOWN_TIMER.mValue.equals(key)) continue;
+             if (com.particlesdevs.photoncamera.m10r.M10RBacklight483.SWITCH.equals(key)
+                     || com.particlesdevs.photoncamera.m10r.M10RLatePair484.SWITCH.equals(key)
+-                    || com.particlesdevs.photoncamera.m10r.M10RSkinLook506.SWITCH.equals(key)) continue;
++                    || com.particlesdevs.photoncamera.m10r.M10RSkinLook506.SWITCH.equals(key)
++                    || com.particlesdevs.photoncamera.processing.ColourSpeckle515.SWITCH.equals(key)) continue;
+             // A camera change must not restore the previous lens's private zoom range or units.
+             if (Key.KEY_ZOOM_LOCK.mValue.equals(key) || Key.KEY_AUTO_ZOOM_SWITCH.mValue.equals(key)
+                     || com.particlesdevs.photoncamera.m9.M9Zoom1A.KEY.equals(key)
+diff --git a/app/src/main/res/values/colour_speckle515.xml b/app/src/main/res/values/colour_speckle515.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..61064abe55c58b5b283edadb316cba72668e5ad2
+--- /dev/null
++++ b/app/src/main/res/values/colour_speckle515.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <!-- COLOURSPECKLE515 -->
++    <string name="colour_speckle515_title">Clean colour speckle</string>
++    <string name="colour_speckle515_summary">Removes the yellow, green and pink grain a phone sensor leaves in dim light. Sharpness, and grain in light and dark, stay. Applies to JPEGs in M9 and M10-R mode; RAWs and the viewfinder do not change. Turn it off to compare.</string>
++</resources>
+diff --git a/app/src/main/res/xml/preferences_m10r.xml b/app/src/main/res/xml/preferences_m10r.xml
+index 1520d48479c5f516c0196d4f9175dccbd1a46c3a..e7bd9f36b74620938994d410c1e500644e912dd6 100644
+--- a/app/src/main/res/xml/preferences_m10r.xml
++++ b/app/src/main/res/xml/preferences_m10r.xml
+@@ -56,6 +56,7 @@
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m10r_backlight483" android:title="@string/m10r_backlight483_title" android:summary="@string/m10r_backlight483_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m10r_fullres_meter484" android:title="@string/m10r_fullres_meter484_title" android:summary="@string/m10r_fullres_meter484_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m10r_skin_look506" android:title="@string/m10r_skin_look506_title" android:summary="@string/m10r_skin_look506_summary" android:defaultValue="true" android:layout="@layout/preference_with_margin" />
++      <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_colour_speckle515" android:title="@string/colour_speckle515_title" android:summary="@string/colour_speckle515_summary" android:defaultValue="true" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_m10r_save_benchmark" android:title="@string/m10r_save_benchmark" android:summary="@string/m10r_benchmark_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_m10r_jpeg_benchmark" android:title="@string/m10r_jpeg_benchmark" android:summary="@string/m10r_jpeg_benchmark_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_m10r_preview_benchmark" android:title="@string/m10r_preview_benchmark" android:summary="@string/m10r_preview_benchmark_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+diff --git a/app/src/main/res/xml/preferences_m9.xml b/app/src/main/res/xml/preferences_m9.xml
+index 2b29bc9e46ede310796313c35115dba15a50b620..d67980fc52564c3e2ad4fd178a97a3eb6ff20db8 100644
+--- a/app/src/main/res/xml/preferences_m9.xml
++++ b/app/src/main/res/xml/preferences_m9.xml
+@@ -139,6 +139,7 @@
+         <PreferenceCategory android:key="pref_m9_diagnostics_category" android:title="@string/m9_menu_diagnostics" android:layout="@layout/preference_category_layout">
+             <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_save_diagnostic_files" android:title="@string/m9_save_diagnostic_files_title" android:summary="@string/m9_save_diagnostic_files_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
+             <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_green_lean504" android:title="@string/m9_green_lean504_title" android:summary="@string/m9_green_lean504_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
++            <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_colour_speckle515" android:title="@string/colour_speckle515_title" android:summary="@string/colour_speckle515_summary" android:defaultValue="true" android:layout="@layout/preference_with_margin" />
+             <ListPreference android:key="pref_m9_gpu_noise_test476" android:title="@string/m9_gpu_noise_test476_title" android:summary="@string/m9_gpu_noise_test476_summary" android:dialogTitle="@string/m9_gpu_noise_test476_title" android:entries="@array/m9_gpu_noise_test476_entries" android:entryValues="@array/m9_gpu_noise_test476_values" android:defaultValue="1" android:layout="@layout/preference_with_margin" />
+             <Preference android:key="pref_logical_raw_448d" android:title="@string/m9_logical_raw_test" android:summary="@string/m9_logical_raw_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+             <Preference android:key="pref_share_recent_logs" android:title="@string/m9_share_recent_logs" android:summary="@string/m9_share_recent_logs_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/processing/ColourSpeckle515Test.java b/app/src/test/java/com/particlesdevs/photoncamera/processing/ColourSpeckle515Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ccb5613606822c526b87770856c110e1c7ba22d
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/processing/ColourSpeckle515Test.java
+@@ -0,0 +1,153 @@
++package com.particlesdevs.photoncamera.processing;
++
++import android.app.Application;
++import android.content.res.XmlResourceParser;
++import android.graphics.Bitmap;
++import android.hardware.camera2.CaptureRequest;
++import com.particlesdevs.photoncamera.R;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.renderprofile.ProfileCapture;
++import com.particlesdevs.photoncamera.renderprofile.RenderProfile;
++import com.particlesdevs.photoncamera.settings.PreferenceKeys;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import java.lang.reflect.Method;
++import java.lang.reflect.Modifier;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.Paths;
++import java.util.HashMap;
++import java.util.Map;
++import org.json.JSONObject;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.mockito.MockedStatic;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.annotation.Config;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++/**
++ * COLOURSPECKLE515: the switch, and where the step sits in each mode. What it does to a picture is checked by
++ * patches/colourspeckle515/host, and with whole photos by the golden renders of both colour modes.
++ */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class ColourSpeckle515Test {
++    private static final String KEY = "pref_colour_speckle515";
++
++    private static CaptureRequest photo(RenderProfile mode, String value) {
++        Map<String, Object> settings = new HashMap<>();
++        if (value != null) settings.put(KEY, value);
++        CaptureRequest request = mock(CaptureRequest.class);
++        when(request.getTag()).thenReturn(new ProfileCapture.Snapshot(mode, settings));
++        return request;
++    }
++
++    @Test public void onUnlessSwitchedOffAndFrozenWithThePhoto() {
++        assertEquals(KEY, ColourSpeckle515.SWITCH);
++        try (MockedStatic<PhotonCamera> app = mockStatic(PhotonCamera.class)) {
++            SettingsManager live = mock(SettingsManager.class);
++            app.when(PhotonCamera::getSettingsManagerStatic).thenReturn(live);
++            for (RenderProfile mode : new RenderProfile[] {RenderProfile.M9, RenderProfile.M10R}) {
++                when(live.getBoolean(SettingsManager.SCOPE_GLOBAL, KEY, true)).thenReturn(false);
++                assertTrue(mode + ": never touched", ColourSpeckle515.enabled(photo(mode, null)));
++                assertTrue(mode + ": switched on", ColourSpeckle515.enabled(photo(mode, "1")));
++                when(live.getBoolean(SettingsManager.SCOPE_GLOBAL, KEY, true)).thenReturn(true);
++                assertFalse(mode + ": switched off, and on again since", ColourSpeckle515.enabled(photo(mode, "0")));
++            }
++            assertTrue("no photo settings: the live switch", ColourSpeckle515.enabled(null));
++            when(live.getBoolean(SettingsManager.SCOPE_GLOBAL, KEY, true)).thenReturn(false);
++            assertFalse("no photo settings: the live switch", ColourSpeckle515.enabled(null));
++            app.when(PhotonCamera::getSettingsManagerStatic).thenReturn(null);
++            assertTrue(ColourSpeckle515.enabled(null));
++            app.when(PhotonCamera::getSettingsManagerStatic).thenThrow(new IllegalStateException("no app"));
++            assertTrue(ColourSpeckle515.enabled(null));
++        }
++    }
++
++    @Test public void aPhotoIsNeverLostToIt() throws Exception {
++        Bitmap picture = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888);
++        picture.eraseColor(0xff806040);
++        JSONObject off = ColourSpeckle515.apply(picture, photo(RenderProfile.M9, "0"));
++        assertEquals("OFF", off.getString("status"));
++        assertEquals("COLOURSPECKLE515", off.getString("revision"));
++        // No native library here, as when one fails to load on a phone.
++        JSONObject missing = ColourSpeckle515.apply(picture, photo(RenderProfile.M9, "1"));
++        assertEquals("UNAVAILABLE", missing.getString("status"));
++        assertEquals(0xff806040, picture.getPixel(3, 3));
++        assertFalse(picture.isRecycled());
++    }
++
++    @Test public void theNativeStepHasTheNameBothLibrariesExport() throws Exception {
++        Method step = ColourSpeckle515.class.getDeclaredMethod("nativeClean", Bitmap.class, int.class, float[].class);
++        assertTrue(Modifier.isNative(step.getModifiers()) && Modifier.isStatic(step.getModifiers()));
++        assertTrue(read("cpp/colourspeckle515/jni.cpp").contains(
++                "Java_com_particlesdevs_photoncamera_processing_ColourSpeckle515_nativeClean(JNIEnv* env, jclass, jobject bitmap, jint threads,"));
++        // Both sides count the brightness steps of the record; a difference would refuse every photo.
++        java.lang.reflect.Field bins = ColourSpeckle515.class.getDeclaredField("BINS");
++        bins.setAccessible(true);
++        assertTrue(read("cpp/colourspeckle515/colourSpeckle515.h").contains("constexpr int BINS = " + bins.getInt(null) + ","));
++        String m9 = read("cpp/CMakeLists.txt");
++        String colour = m9.substring(m9.indexOf("add_library(m9color SHARED"));
++        assertTrue(colour.substring(0, colour.indexOf(")\n")).contains("colourspeckle515/jni.cpp"));
++        assertTrue(read("cpp/m10r/CMakeLists.txt").contains(
++                "add_library(m10rjpeg170 SHARED m10rRender.cpp m10rExposure1B.cpp m10rSkinLook506.cpp ../colourspeckle515/jni.cpp)"));
++    }
++
++    /** M9: after the last change to the picture and before its JPEG is started on another thread; never in the viewfinder. */
++    @Test public void m9PhotosAreCleanedBeforeTheJpegStarts() throws Exception {
++        String s = read("java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java").replaceAll("\\s+", " ");
++        String call = "if (!m9LiveWysiwyg1ALiveRoute) out.diagnostics.put(\"colourSpeckle515\", "
++                + "com.particlesdevs.photoncamera.processing.ColourSpeckle515.apply(bitmap, captureRequest));";
++        int at = s.indexOf(call), picture = s.indexOf("bitmap = out.bitmap;"), jpeg = s.indexOf("overlapJpeg346 = JPEG_OVERLAP_346.submit(");
++        assertTrue("the step is not where the picture is complete", picture > 0 && at > picture && at - picture < 400);
++        assertTrue("the JPEG starts first", jpeg > at);
++        assertEquals("once per photo", at, s.lastIndexOf("ColourSpeckle515.apply(") - call.indexOf("ColourSpeckle515.apply("));
++    }
++
++    /** M10-R: before the detail step, and not for its black-and-white JPEGs. */
++    @Test public void m10rPhotosAreCleanedBeforeTheyAreSharpened() throws Exception {
++        String s = read("java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java").replaceAll("\\s+", " ");
++        String call = "if (!jpeg.monochrome) d.put(\"colourSpeckle515\", "
++                + "com.particlesdevs.photoncamera.processing.ColourSpeckle515.apply(detailBitmap, captureRequest));";
++        int at = s.indexOf(call), detail = s.indexOf("M10RDetail3D.Result detail3D = M10RDetail3D.run(");
++        assertTrue(at > 0 && detail > at);
++        assertEquals("once per photo", at, s.lastIndexOf("ColourSpeckle515.apply(") - call.indexOf("ColourSpeckle515.apply("));
++    }
++
++    @Test public void bothColourModesHaveTheSwitchOnAndMonochromHasNone() throws Exception {
++        var resources = RuntimeEnvironment.getApplication().getResources();
++        String ns = "http://schemas.android.com/apk/res/android";
++        for (int screen : new int[] {R.xml.preferences_m9, R.xml.preferences_m10r, R.xml.preferences_monochrom}) {
++            int found = 0;
++            try (var p = resources.getXml(screen)) {
++                for (int e = p.next(); e != XmlResourceParser.END_DOCUMENT; e = p.next()) {
++                    if (e != XmlResourceParser.START_TAG || !KEY.equals(p.getAttributeValue(ns, "key"))) continue;
++                    found++;
++                    assertTrue(p.getAttributeBooleanValue(ns, "defaultValue", false));
++                    assertEquals("Clean colour speckle", resources.getString(p.getAttributeResourceValue(ns, "title", 0)));
++                    assertTrue(resources.getString(p.getAttributeResourceValue(ns, "summary", 0)).contains("Turn it off to compare"));
++                }
++            }
++            assertEquals(screen == R.xml.preferences_monochrom ? 0 : 1, found);
++        }
++    }
++
++    /** One setting for every lens: a camera change must not bring back an earlier lens's copy. */
++    @Test public void oneSettingForEveryLens() throws Exception {
++        String keys = read("java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java").replaceAll("\\s+", " ");
++        assertTrue(keys.contains("COMMON_KEYS.add(com.particlesdevs.photoncamera.processing.ColourSpeckle515.SWITCH);"));
++        assertTrue(keys.contains("|| com.particlesdevs.photoncamera.processing.ColourSpeckle515.SWITCH.equals(key)) continue;"));
++        assertNotNull(PreferenceKeys.class);
++    }
++
++    private static String read(String file) throws Exception {
++        for (String root : new String[] {"src/main/", "app/src/main/"}) {
++            Path path = Paths.get(root + file);
++            if (Files.isRegularFile(path)) return new String(Files.readAllBytes(path), StandardCharsets.UTF_8);
++        }
++        throw new AssertionError(file + " not found");
++    }
++}
