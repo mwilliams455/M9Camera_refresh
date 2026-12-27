@@ -41,6 +41,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -114,6 +115,9 @@ public class M9GoldenRenderTest {
         /** MONOFILTER511: the colour filter a Monochrom photo is taken with, frozen with the photo's settings. */
         String filter;
         Case filter(String name) { filter = name; return this; }
+        /** Settings a Monochrom photo is taken with, frozen with it in the same way. */
+        Map<String, Object> settings = Collections.emptyMap();
+        Case settings(Map<String, Object> values) { settings = values; return this; }
     }
 
     static final String COLOUR = "com.particlesdevs.photoncamera.m9.render.M9R35Renderer";
@@ -204,7 +208,10 @@ public class M9GoldenRenderTest {
             if (c.scene.equals("patches") && c.rotation == 0 && c.zoom == 1.0) patchMeans.put(c.name, patchMeans(bitmap));
             if (c.scene.equals("highcontrast") && c.renderer.equals(MONO))
                 sun.put(c.name, bitmap.getPixel((int) (0.72 * bitmap.getWidth()), (int) (0.18 * bitmap.getHeight())) & 255);
-            if (c.renderer.equals(MONO)) greyJpeg498(c, bitmap);
+            if (c.renderer.equals(MONO)) {
+                greyJpeg498(c, bitmap);
+                if (c.scene.equals("lowlight") || c.name.equals("monochrom/patches-50mp")) softGrain516(c, bitmap, actual, sizes);
+            }
             else if (c.scene.equals("lowlight") || c.name.equals("m9/patches-50mp")) speckle515(c, bitmap, actual, sizes);
             bitmap.recycle();
             System.out.println(REVISION + " " + c.name + " " + sizes.get(c.name) + " " + actual.get(c.name)
@@ -212,6 +219,7 @@ public class M9GoldenRenderTest {
         }
 
         if (colourFilters511()) colourFilters511(patchMeans, sun);
+        softGrainOnEveryTone516();
 
         // The 50 MP readout renders the chart with the same colour and tone as 12.5 MP.
         for (String camera : new String[] {"m9", "monochrom"}) {
@@ -380,6 +388,88 @@ public class M9GoldenRenderTest {
         return share;
     }
 
+    private static com.particlesdevs.photoncamera.renderprofile.ProfileCapture.Snapshot monochrom516(Map<String, Object> settings) {
+        return new com.particlesdevs.photoncamera.renderprofile.ProfileCapture.Snapshot(
+                com.particlesdevs.photoncamera.renderprofile.RenderProfile.MONOCHROM, settings);
+    }
+
+    /** MONOGRAIN516: the step a finished Monochrom photo takes when "Softer grain" is on, and only then. */
+    private static JSONObject softGrain516(Bitmap bitmap, boolean on) throws Exception {
+        android.hardware.camera2.CaptureRequest photo = mock(android.hardware.camera2.CaptureRequest.class);
+        when(photo.getTag()).thenReturn(monochrom516(on ? Collections.singletonMap("pref_mono_soft_grain516", "1") : Collections.emptyMap()));
+        return com.particlesdevs.photoncamera.monochrom.render.MonoGrain516.apply(bitmap, photo);
+    }
+
+    /**
+     * MONOGRAIN516: the pins without "+softgrain516" are the picture before the step, which is also the picture of everyone who
+     * leaves the switch off.
+     */
+    private static void softGrain516(Case c, Bitmap bitmap, Map<String, String> actual, Map<String, String> sizes) throws Exception {
+        assertEquals("OFF", softGrain516(bitmap, false).getString("status"));
+        assertEquals(c.name + ": changed with the switch off", actual.get(c.name), hash(bitmap));
+        double[][] before = c.scene.equals("patches") ? patchMeans(bitmap) : null;
+        double[][] cutOff = before == null ? null : patchCutOff(bitmap);
+        JSONObject record = softGrain516(bitmap, true);
+        System.out.println(REVISION + " " + c.name + " softgrain516 " + record);
+        assertEquals(c.name + ": softer grain", "SOFTENED", record.getString("status"));
+        String name = c.name + "+softgrain516";
+        actual.put(name, hash(bitmap));
+        sizes.put(name, bitmap.getWidth() + "x" + bitmap.getHeight());
+        preview(name, bitmap);
+        assertTrue(name + " is the picture before it", !actual.get(name).equals(actual.get(c.name)));
+        if (before == null) return;
+        double[][] after = patchMeans(bitmap);
+        double worst = 0, worstCutOff = 0;
+        for (int p = 0; p < 24; p++) for (int k = 0; k < 3; k++) {
+            double moved = Math.abs(after[p][k] - before[p][k]);
+            if (cutOff[p][k] < 0.01) worst = Math.max(worst, moved); else worstCutOff = Math.max(worstCutOff, moved);
+        }
+        System.out.println(REVISION + " " + name + String.format(java.util.Locale.ROOT,
+                " largest patch change %.3f code values, %.3f where it is cut off", worst, worstCutOff));
+        assertTrue(name + ": a chart grey moved by " + worst, worst <= 0.1);
+        assertTrue(name + ": a cut-off chart grey moved by " + worstCutOff, worstCutOff <= 0.5);
+    }
+
+    /** MONOGRAIN516: a toned photo, as the renderer really tones it, gets the softer grain of the untoned one in its own tone. */
+    private static void softGrainOnEveryTone516() throws Exception {
+        ByteBuffer raw = scene("lowlight", -1, W, H);
+        Bitmap plain = render(new Case("monochrom/lowlight", MONO, "lowlight", 0, 1.0), raw);
+        int[] was = pixels516(plain);
+        assertEquals("SOFTENED", softGrain516(plain, true).getString("status"));
+        int[] is = pixels516(plain);
+        plain.recycle();
+        for (int hue = 0; hue < 3; hue++) for (int strength = 1; strength <= 2; strength++) {
+            Map<String, Object> tone = new TreeMap<>();
+            tone.put("pref_mono_toning_hue_key", String.valueOf(hue));
+            tone.put("pref_mono_toning_strength_key", String.valueOf(strength));
+            String name = "monochrom/lowlight tone " + hue + "/" + strength;
+            Bitmap toned = render(new Case(name, MONO, "lowlight", 0, 1.0).settings(tone), scene("lowlight", -1, W, H));
+            int[] before = pixels516(toned);
+            assertEquals(name, "SOFTENED", softGrain516(toned, true).getString("status"));
+            int[] after = pixels516(toned);
+            toned.recycle();
+            // The colour this tone gives each brightness, read from the two pictures before the step.
+            int[] colour = new int[256];
+            for (int i = 0; i < was.length; i++) colour[was[i] & 255] = before[i];
+            int coloured = 0;
+            for (int i = 0; i < was.length; i++) {
+                int expected = colour[is[i] & 255];
+                if (expected == 0) continue; // a brightness only the softer picture has
+                if (expected != after[i]) throw new AssertionError(name + ": pixel " + i + " is " + Integer.toHexString(after[i])
+                        + ", not " + Integer.toHexString(expected));
+                if ((expected >> 16 & 255) != (expected & 255)) coloured++;
+            }
+            assertTrue(name + ": not toned", coloured > was.length / 2);
+        }
+        System.out.println(REVISION + " softgrain516 is the same on all six tones");
+    }
+
+    private static int[] pixels516(Bitmap b) {
+        int[] all = new int[b.getWidth() * b.getHeight()];
+        b.getPixels(all, 0, b.getWidth(), 0, 0, b.getWidth(), b.getHeight());
+        return all;
+    }
+
     /**
      * DARKSAVE388: six in ten samples exactly on the black level, the rest one to three codes
      * above it, and a dimly lit window in the middle.
@@ -476,9 +566,9 @@ public class M9GoldenRenderTest {
             }
         } else {
             Method m = method(renderer, "renderNativeSourceProduction1P", 12);
-            try (AutoCloseable settings = c.filter == null ? () -> { } : new com.particlesdevs.photoncamera.renderprofile
-                    .ProfileCapture.Snapshot(com.particlesdevs.photoncamera.renderprofile.RenderProfile.MONOCHROM,
-                    java.util.Collections.singletonMap("pref_mono_colour_filter", c.filter)).open()) {
+            Map<String, Object> taken = new TreeMap<>(c.settings);
+            if (c.filter != null) taken.put("pref_mono_colour_filter", c.filter);
+            try (AutoCloseable settings = taken.isEmpty() ? () -> { } : monochrom516(taken).open()) {
                 core = m.invoke(null, raw, c.width, c.height, black, WHITE, NEUTRAL.clone(), c.rotation, 0.0,
                         chars, result, RGGB, c.zoom);
             }

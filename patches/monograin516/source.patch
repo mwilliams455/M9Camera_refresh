@@ -1,0 +1,778 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 3d41958e8db5d94ecdf17b5727b1be50b0a83dc1..38dcdbb556bb266c6c062fbc80a2e29db7b0327b 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27528
++        versionCode 27529
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '5.15-colour-speckle'
++        versionName '5.16-softer-grain'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_5.15_ColourSpeckle-${variant.name}.apk"
++            outputFileName = "M9Cam_5.16_SofterGrain-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/cpp/monochrom/monocolor_jni.cpp b/app/src/main/cpp/monochrom/monocolor_jni.cpp
+index 6b9895ee560f6e30a34577d0aa7e963fa5dcf442..1d822f3e757254a5c3f3914f4123c28439b12732 100644
+--- a/app/src/main/cpp/monochrom/monocolor_jni.cpp
++++ b/app/src/main/cpp/monochrom/monocolor_jni.cpp
+@@ -3224,3 +3224,6 @@ Java_com_particlesdevs_photoncamera_monochrom_render_M9NativeColorCore_renderMon
+ 
+ // JPEGGREY498: compresses finished grey pictures for the JPEG (GreyStrips498).
+ #include "jpegstrip498_jni.inc"
++
++// MONOGRAIN516: softer grain in the finished picture, for those who switch it on (MonoGrain516).
++#include "../monograin516/jni.inc"
+diff --git a/app/src/main/cpp/monograin516/jni.inc b/app/src/main/cpp/monograin516/jni.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..b41accdf1a9e400c360bb82ab710a349b4353770
+--- /dev/null
++++ b/app/src/main/cpp/monograin516/jni.inc
+@@ -0,0 +1,31 @@
++// MONOGRAIN516: see monoGrain516.h. Built into libmonocolor.so, which Monochrom mode has loaded already.
++#include "monoGrain516.h"
++
++// Returns 0, or a negative error with the picture as it was. tones: Cr and Cb of every tone the picture may have, "none" first.
++// result: applied, milliseconds, tiles measured, tiles that are grain, dots, then the grain per size and brightness.
++extern "C" JNIEXPORT jint JNICALL
++Java_com_particlesdevs_photoncamera_monochrom_render_MonoGrain516_nativeSoften(JNIEnv* env, jclass, jobject bitmap, jint threads,
++                                                                               jintArray tones, jfloatArray result) {
++    using namespace monograin516;
++    constexpr int SIZE = 5 + BANDS * BINS, MOST_TONES = 16;
++    if (!bitmap || !tones || !result || env->GetArrayLength(result) != SIZE) return -1;
++    const jsize count = env->GetArrayLength(tones);
++    if (count < 2 || count > 2 * MOST_TONES || count % 2) return -1;
++    jint pairs[2 * MOST_TONES];
++    env->GetIntArrayRegion(tones, 0, count, pairs);
++    if (env->ExceptionCheck()) return -1;
++    int tone[MOST_TONES][2];
++    for (int i = 0; i < count; ++i) tone[i / 2][i % 2] = pairs[i];
++    AndroidBitmapInfo info{};
++    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) return -1;
++    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) return -5;
++    void* pixels = nullptr;
++    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS) return -6;
++    Stats st;
++    const int status = run(static_cast<uint8_t*>(pixels), int(info.width), int(info.height), int(info.stride), threads, tone, int(count / 2), st);
++    AndroidBitmap_unlockPixels(env, bitmap);
++    jfloat out[SIZE] = {st.applied ? 1.f : 0.f, float(st.ms), float(st.tiles), float(st.asked), float(st.dots)};
++    for (int b = 0; b < BANDS; ++b) for (int i = 0; i < BINS; ++i) out[5 + b * BINS + i] = st.grain[b][i];
++    env->SetFloatArrayRegion(result, 0, SIZE, out);
++    return status;
++}
+diff --git a/app/src/main/cpp/monograin516/monoGrain516.h b/app/src/main/cpp/monograin516/monoGrain516.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..615512da7e3751bc6b0516f7063a94a576077aac
+--- /dev/null
++++ b/app/src/main/cpp/monograin516/monoGrain516.h
+@@ -0,0 +1,383 @@
++// MONOGRAIN516 (5.16): softer grain in a finished Monochrom picture, for those who switch it on.
++//
++// A phone's sensor gathers far less light than a full-frame one, so indoors its black-and-white pictures carry more grain.
++// This is not Leica firmware arithmetic. It lowers the grain by about a third and does not remove it.
++//
++//   1. The picture is taken apart into four sizes of grain, from single pixels to about eight across.
++//   2. How strong the grain of each size is comes from the picture itself, per brightness, so no camera, lens or ISO table
++//      is needed. Only places whose mix of sizes is that of grain are asked: real texture has more of the larger sizes.
++//   3. Where a place is no busier than its grain, a fixed share of each size stays (STAYS). Edges and texture are left alone.
++//   4. A lone bright or dark dot (a sensor fault) in a calm place counts as grain, or it would stand out from the softer grain.
++//
++// Grain too fine to see is left alone. The picture may be toned: the step works on its brightness and tones the result the same
++// way. The result does not depend on the thread count, nor on the processor.
++#pragma once
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <new>
++#include <thread>
++#include <utility>
++#include <vector>
++
++namespace monograin516 {
++
++constexpr int BANDS = 4, BINS = 16;
++constexpr float STAYS[BANDS] = {.60f, .60f, .65f, .75f};    // the share of the grain that stays, finest first
++constexpr int TILE = 32, ENOUGH = 24;                       // grain is measured in tiles; so many must speak for a brightness
++constexpr float CALM = .25f;                                // the calmest quarter of them does
++constexpr float CALMEST = .05f, EVEN[BANDS] = {1.5f, 1.5f, 3.f, 3.f};  // unless that is this much above the calmest few: grain is even, texture
++                                                            // is not. A tile holds little of the larger sizes, so they vary more
++constexpr float MIX = 2.f, MIX_MOST = .8f;                  // second size against the finest: grain's own mix, and no more than this
++constexpr float LIKE = 1.5f;                                // a size may be this much stronger at one brightness than in the whole picture
++constexpr float SEEN_LO = .5f, SEEN_SPAN = .5f;             // finest grain in 8-bit levels: from no step to the full step
++constexpr float MOST = 6.f;                                 // one pixel counts for no more than this many times the usual energy
++constexpr float BUSY_LO = 1.35f, BUSY_SPAN = .75f;          // energy around a pixel against the grain's: from grain to detail
++constexpr float DOT = 16.f, AROUND_DOT = 6.f;               // a dot is this strong (energy), and its surroundings no busier than this
++constexpr int BW = 512, BH = 128, M = 20;                   // blocks, and the margin their filters read
++
++struct Stats {
++    bool applied = false;
++    int tiles = 0, asked = 0;                               // measured, and of these the ones whose mix is grain's
++    int64_t dots = 0;
++    float grain[BANDS][BINS] = {};                          // spread in 8-bit levels, per size and brightness
++    double ms = 0;
++};
++
++/** f(job, worker). Jobs do not depend on each other. */
++template <typename F> void parallel(int threads, int jobs, F&& f) {
++    std::atomic<int> next{0};
++    auto work = [&](int worker) { for (int j; (j = next.fetch_add(1)) < jobs;) f(j, worker); };
++    std::vector<std::thread> pool;
++    for (int t = 1; t < std::min(threads, jobs); ++t) {
++        try { pool.emplace_back(work, t); } catch (...) { break; }
++    }
++    work(0);
++    for (auto& t : pool) t.join();
++}
++
++inline float ramp(float v, float lo, float span) { const float t = (v - lo) / span; return t < 0 ? 0 : t > 1 ? 1 : t; }
++inline int level(float y) { const int v = int(y + .5f); return v < 0 ? 0 : v > 255 ? 255 : v; }
++inline int limited(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
++
++/** Brightness at full, half and quarter size. A smaller plane holds sums, not means, so it is exact. */
++template <typename T> struct Plane {
++    int w = 0, h = 0;
++    std::vector<T> v;
++    void size(int w_, int h_) { w = w_; h = h_; v.assign(size_t(w) * h, T(0)); }
++    T* row(int y) { return v.data() + size_t(y) * w; }
++    const T* row(int y) const { return v.data() + size_t(y) * w; }
++};
++
++constexpr int W = BW + 2 * M, H = BH + 2 * M;
++
++/** What one worker needs. */
++struct Work {
++    std::vector<float> all;
++    float *src, *fine, *soft, *line, *r[2], *busy[2];
++    Work() : all(size_t(W) * H * 8) {
++        float* p = all.data(); for (float** q : {&src, &fine, &soft, &line, &r[0], &r[1], &busy[0], &busy[1]}) { *q = p; p += size_t(W) * H; }
++    }
++};
++
++/** Weights of a normal curve, its middle first. */
++template <int R> struct Bell {
++    float k[R + 1];
++    explicit Bell(const double* e) { double s = e[0]; for (int i = 1; i <= R; ++i) s += 2 * e[i]; for (int i = 0; i <= R; ++i) k[i] = float(e[i] / s); }
++};
++// Spread .8, and 1.3856, which after the first makes 1.6. Written out, so that no processor's exp() has a say.
++inline const Bell<3>& narrow() { static const double e[] = {1, .45783336177161427, .04393693362340742, .00088382630693505};
++    static const Bell<3> b(e); return b; }
++inline const Bell<5>& wide() { static const double e[] = {1, .7707303812317476, .35286608145884896, .09596708604499851, .015503853599009328, .0014878596523651886};
++    static const Bell<5> b(e); return b; }
++
++/** in -> out by the weights both ways, valid from margin m of in to margin m + R of out. */
++template <int R> inline void blur(const float* in, float* out, float* line, const Bell<R>& b, int m, int w, int h) {
++    for (int y = m + R; y < h - m - R; ++y) {
++        const float* p = in + size_t(y) * W; float* t = line;
++        for (int x = m; x < w - m; ++x) t[x] = p[x] * b.k[0];
++        for (int i = 1; i <= R; ++i) { const float *u = p - size_t(i) * W, *d = p + size_t(i) * W; const float k = b.k[i];
++            for (int x = m; x < w - m; ++x) t[x] += (u[x] + d[x]) * k; }
++        float* o = out + size_t(y) * W;
++        for (int x = m + R; x < w - m - R; ++x) o[x] = t[x] * b.k[0];
++        for (int i = 1; i <= R; ++i) { const float k = b.k[i]; for (int x = m + R; x < w - m - R; ++x) o[x] += (t[x - i] + t[x + i]) * k; }
++    }
++}
++
++/** Mean over (2R+1)^2. */
++template <int R> inline void box(const float* in, float* out, float* line, int m, int w, int h) {
++    constexpr float n = 1.f / float((2 * R + 1) * (2 * R + 1));
++    for (int y = m + R; y < h - m - R; ++y) {
++        const float* p = in + size_t(y) * W; float* t = line;
++        for (int x = m; x < w - m; ++x) t[x] = p[x];
++        for (int i = 1; i <= R; ++i) { const float *u = p - size_t(i) * W, *d = p + size_t(i) * W; for (int x = m; x < w - m; ++x) t[x] += u[x] + d[x]; }
++        float* o = out + size_t(y) * W;
++        for (int x = m + R; x < w - m - R; ++x) o[x] = t[x];
++        for (int i = 1; i <= R; ++i) for (int x = m + R; x < w - m - R; ++x) o[x] += t[x - i] + t[x + i];
++        for (int x = m + R; x < w - m - R; ++x) o[x] *= n;
++    }
++}
++
++/** A block with its margin, the picture's edge repeated; then the picture without its finest size, and without the next. */
++template <typename T> inline void open(const Plane<T>& p, float scale, int x0, int y0, int w, int h, Work& k) {
++    const int inside0 = std::max(0, M - x0), inside1 = std::max(inside0, std::min(w, p.w + M - x0));
++    for (int y = 0; y < h; ++y) {
++        const T* q = p.row(std::max(0, std::min(p.h - 1, y0 - M + y))); float* s = k.src + size_t(y) * W;
++        for (int x = 0; x < inside0; ++x) s[x] = float(q[0]) * scale;
++        for (int x = inside0; x < inside1; ++x) s[x] = float(q[x0 - M + x]) * scale;
++        for (int x = inside1; x < w; ++x) s[x] = float(q[p.w - 1]) * scale;
++    }
++    blur<3>(k.src, k.fine, k.line, narrow(), 0, w, h);
++    blur<5>(k.fine, k.soft, k.line, wide(), 3, w, h);
++}
++
++/** Per brightness: one over the grain's energy, and how much of the size goes. */
++struct Curve { float inverse[256], energy[256], goes[256]; };
++
++struct Tile { float light = -1, energy[BANDS] = {}; };
++
++/** The grain of every size at every brightness. False if too little of the picture is grain. */
++inline bool measure(std::vector<Tile>& tiles, Stats& st, Curve* curve) {
++    std::vector<float> mix; mix.reserve(tiles.size());
++    for (const Tile& t : tiles) if (t.light >= 0) { ++st.tiles; if (t.energy[0] > .02f) mix.push_back(t.energy[1] / t.energy[0]); }
++    if (int(mix.size()) < ENOUGH) return false;
++    const size_t tenth = mix.size() / 10;
++    std::nth_element(mix.begin(), mix.begin() + tenth, mix.end());
++    const float most = std::min(MIX_MOST, MIX * mix[tenth]);
++    std::vector<float> bin[BINS][BANDS];
++    for (const Tile& t : tiles) if (t.light >= 0 && t.energy[0] > 1e-4f && t.energy[1] <= most * t.energy[0]) {
++        ++st.asked;
++        for (int b = 0; b < BANDS; ++b) bin[std::min(BINS - 1, int(t.light) >> 4)][b].push_back(t.energy[b]);
++    }
++    bool have[BINS], any = false;
++    for (int i = 0; i < BINS; ++i) { have[i] = int(bin[i][0].size()) >= ENOUGH; any |= have[i]; }
++    if (!any) return false;
++    bool on = false;
++    float finest[BINS] = {};
++    for (int b = 0; b < BANDS; ++b) {
++        float e[BINS] = {};
++        for (int i = 0; i < BINS; ++i) if (have[i]) {
++            auto& v = bin[i][b]; const size_t at = size_t(float(v.size()) * CALM);
++            std::nth_element(v.begin(), v.begin() + at, v.end()); e[i] = v[at];
++            const size_t few = size_t(float(v.size()) * CALMEST);
++            std::nth_element(v.begin(), v.begin() + few, v.begin() + at + 1); e[i] = std::min(e[i], EVEN[b] * v[few]);
++        }
++        if (b == 0) std::copy(e, e + BINS, finest);
++        else {
++            // The larger sizes are more easily mistaken for the picture itself. Grain keeps its mix of sizes at every brightness.
++            std::vector<std::pair<float, int>> ratio; int all = 0, half = 0;
++            for (int i = 0; i < BINS; ++i) if (have[i]) { ratio.emplace_back(e[i] / finest[i], int(bin[i][0].size())); all += ratio.back().second; }
++            std::sort(ratio.begin(), ratio.end());
++            float usual = 0; for (const auto& r : ratio) { usual = r.first; half += r.second; if (2 * half >= all) break; }
++            for (int i = 0; i < BINS; ++i) if (have[i]) e[i] = std::min(e[i], LIKE * usual * finest[i]);
++        }
++        for (int i = 0; i < BINS; ++i) if (!have[i]) {
++            int lo = i, hi = i; while (lo >= 0 && !have[lo]) --lo; while (hi < BINS && !have[hi]) ++hi;
++            e[i] = lo < 0 ? e[hi] : hi >= BINS ? e[lo] : e[lo] + (e[hi] - e[lo]) * float(i - lo) / float(hi - lo);
++        }
++        for (int i = 0; i < BINS; ++i) st.grain[b][i] = std::sqrt(e[i]);
++        for (int y = 0; y < 256; ++y) {
++            const float p = std::max(0.f, std::min(BINS - 1.f, (float(y) - 8.f) / 16.f)); const int i = std::min(BINS - 2, int(p));
++            const float v = e[i] + (e[i + 1] - e[i]) * (p - float(i));
++            curve[b].energy[y] = v; curve[b].inverse[y] = 1.f / std::max(v, 1e-3f);
++            // Whether grain is seen is decided on its finest size, for all sizes alike.
++            curve[b].goes[y] = b == 0 ? ramp(std::sqrt(v), SEEN_LO, SEEN_SPAN) : curve[0].goes[y];
++            on |= curve[b].goes[y] > 0;
++        }
++    }
++    for (int b = BANDS - 1; b >= 0; --b) for (int y = 0; y < 256; ++y) curve[b].goes[y] *= 1.f - STAYS[b];
++    return on;
++}
++
++/** Lone dots count as grain: their energy is taken out of what tells grain from detail. Returns the dots inside the block. */
++inline int64_t dots(Work& k, const Curve* c, int w, int h) {
++    int64_t found = 0;
++    constexpr int FROM = M - 9;                             // the farthest a dot reaches into the block's result
++    for (int y = FROM; y < h - FROM; ++y) for (int x = FROM; x < w - FROM; ++x) {
++        const size_t at = size_t(y) * W + x;
++        const float d = k.src[at] - k.fine[at], size = std::fabs(d); const int l = level(k.soft[at]);
++        if (d * d * c[0].inverse[l] < DOT) continue;
++        bool top = true;
++        for (int j = -2; j <= 2 && top; ++j) for (int i = -2; i <= 2; ++i) {
++            const size_t q = at + ptrdiff_t(j) * W + i;
++            const float o = std::fabs(k.src[q] - k.fine[q]);
++            if (o > size || (o == size && (j < 0 || (j == 0 && i < 0)))) { top = false; break; }
++        }
++        if (!top) continue;
++        float sum = 0, square = 0; const float middle = k.fine[at + 4];
++        for (int j = -4; j <= 4; ++j) for (int i = -4; i <= 4; i += (j == -4 || j == 4) ? 1 : 8) {
++            const float v = k.fine[at + ptrdiff_t(j) * W + i] - middle; sum += v; square += v * v;
++        }
++        sum /= 32.f; square = square / 32.f - sum * sum;
++        const int around = level(middle + sum);
++        if (square > AROUND_DOT * (c[1].energy[around] + c[2].energy[around] + c[3].energy[around])) continue;
++        for (int j = -4; j <= 4; ++j) for (int i = -4; i <= 4; ++i) {
++            const size_t q = at + ptrdiff_t(j) * W + i;
++            if (std::abs(i) < 4 && std::abs(j) < 4) k.r[0][q] = std::min(k.r[0][q], 1.f);
++            k.r[1][q] = std::min(k.r[1][q], 1.f);
++        }
++        if (y >= M && y < h - M && x >= M && x < w - M) ++found;
++    }
++    return found;
++}
++
++/** How the inside of a block moves, left in k.busy[0], for count sizes of grain from the first. Returns the lone dots in it. */
++inline int64_t soften(Work& k, const Curve* c, int first, int count, int w, int h) {
++    const float* from[2] = {k.src, k.fine};
++    // A smaller plane holds one size, the difference of its two blurs; the full one holds two.
++    const float* to[2] = {k.fine, k.soft};
++    if (count == 1) from[0] = k.fine, to[0] = k.soft;
++    for (int b = 0; b < count; ++b) for (int y = 8; y < h - 8; ++y) {
++        const float *a = from[b] + size_t(y) * W, *z = to[b] + size_t(y) * W, *l = k.soft + size_t(y) * W; float* r = k.r[b] + size_t(y) * W;
++        for (int x = 8; x < w - 8; ++x) { const float d = a[x] - z[x]; r[x] = std::min(MOST, d * d * c[first + b].inverse[level(l[x])]); }
++    }
++    const int64_t found = count == 2 ? dots(k, c, w, h) : 0;
++    for (int b = 0; b < count; ++b) {
++        if (b == 0) box<3>(k.r[b], k.busy[b], k.line, 8, w, h); else box<4>(k.r[b], k.busy[b], k.line, 8, w, h);
++        for (int y = 12; y < h - 12; ++y) { float* p = k.busy[b] + size_t(y) * W; for (int x = 12; x < w - 12; ++x) p[x] = 1.f - ramp(p[x], BUSY_LO, BUSY_SPAN); }
++        box<1>(k.busy[b], k.r[b], k.line, 12, w, h);
++    }
++    for (int y = M; y < h - M; ++y) {
++        const float* l = k.soft + size_t(y) * W; float* o = k.busy[0] + size_t(y) * W;
++        for (int x = M; x < w - M; ++x) o[x] = 0;
++        for (int b = 0; b < count; ++b) {
++            const float *a = from[b] + size_t(y) * W, *z = to[b] + size_t(y) * W, *calm = k.r[b] + size_t(y) * W;
++            for (int x = M; x < w - M; ++x) o[x] -= (a[x] - z[x]) * calm[x] * c[first + b].goes[level(l[x])];
++        }
++    }
++    return found;
++}
++
++constexpr float FIX = 128.f;                                // a smaller plane's movement is kept in 1/128 level
++
++/** Adds the next smaller plane's movement, widened to twice its size, to n of the values from (x0, y). In sixteenths of 1/128. */
++inline void widen(const Plane<int16_t>& p, int x0, int y, int n, int* pair, int* out) {
++    const int up = (y + 1) / 2 - 1, near = std::max(0, std::min(p.h - 1, y & 1 ? up : up + 1)), far = std::max(0, std::min(p.h - 1, y & 1 ? up + 1 : up));
++    const int16_t *a = p.row(near), *b = p.row(far);
++    const int first = x0 / 2 - 1, cells = n / 2 + 3;
++    for (int i = 0; i < cells; ++i) { const int x = std::max(0, std::min(p.w - 1, first + i)); pair[i] = 3 * a[x] + b[x]; }
++    for (int x = 0; x < n; ++x) { const int i = x / 2 + 1; out[x] = 3 * pair[i] + pair[x & 1 ? i + 1 : i - 1]; }
++}
++
++/** How a tone makes a pixel of a brightness: added to red, green and blue. As the Monochrom render does it. */
++struct Tone { int r = 0, g = 0, b = 0;
++    static Tone of(int cr, int cb) {
++        const auto rounded = [](int x) { return x >= 0 ? ((x + 32768) >> 16) : -(((-x) + 32768) >> 16); };
++        cr -= 128; cb -= 128; return {rounded(91881 * cr), -rounded(22554 * cb + 46802 * cr), rounded(116130 * cb)};
++    }
++    /** The brightness behind a pixel, or -1 if this tone does not make it. */
++    int behind(const uint8_t* q) const {
++        const int y = q[0] > 0 && q[0] < 255 ? q[0] - r : q[1] > 0 && q[1] < 255 ? q[1] - g : q[2] > 0 && q[2] < 255 ? q[2] - b : q[0];
++        return y >= 0 && y <= 255 && q[0] == limited(y + r) && q[1] == limited(y + g) && q[2] == limited(y + b) ? y : -1;
++    }
++};
++
++/**
++ * RGBA, 8 bits. tones: pairs (Cr, Cb) the picture may be toned with, the first being none.
++ * 0: done or nothing to do (Stats::applied); negative: refused before a pixel was touched.
++ */
++inline int run(uint8_t* base, int w, int h, int stride, int threads, const int (*tones)[2], int toneCount, Stats& st) {
++    const auto begun = std::chrono::steady_clock::now();
++    auto stop = [&](int status) { st.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begun).count(); return status; };
++    if (!base || w < 1 || h < 1 || stride < w * 4 || !tones || toneCount < 1) return -2;
++    if (w < 8 * TILE || h < 8 * TILE) return stop(0);
++    threads = std::max(1, std::min(8, threads));
++    try {
++        Plane<uint8_t> full; full.size(w, h);
++        Plane<uint16_t> small[2]; small[0].size((w + 1) / 2, (h + 1) / 2); small[1].size((small[0].w + 1) / 2, (small[0].h + 1) / 2);
++        Plane<int16_t> moved[2]; for (int i = 0; i < 2; ++i) moved[i].size(small[i].w, small[i].h);
++        std::vector<Work> works(static_cast<size_t>(threads));
++        std::vector<std::vector<int>> rows(static_cast<size_t>(threads)); for (auto& r : rows) r.resize(size_t(BW) * 3 + 64);
++
++        // The tone is the one that makes every pixel of the picture.
++        constexpr int BAND = 64; const int bands = (h + BAND - 1) / BAND;
++        Tone tone; bool toned = false;
++        for (int t = 0; t < toneCount && !toned; ++t) {
++            tone = Tone::of(tones[t][0], tones[t][1]);
++            std::atomic<bool> wrong{false};
++            parallel(threads, bands, [&](int band, int) {
++                for (int y = band * BAND; y < std::min(h, (band + 1) * BAND) && !wrong.load(std::memory_order_relaxed); ++y) {
++                    const uint8_t* q = base + size_t(y) * stride; uint8_t* o = full.row(y); int bad = 0;
++                    if (tone.r == 0 && tone.g == 0 && tone.b == 0) for (int x = 0; x < w; ++x) { o[x] = q[4 * x]; bad |= (q[4 * x] ^ q[4 * x + 1]) | (q[4 * x] ^ q[4 * x + 2]); }
++                    else for (int x = 0; x < w; ++x) { const int v = tone.behind(q + 4 * x); o[x] = uint8_t(v); bad |= v < 0; }
++                    if (bad) wrong = true;
++                }
++            });
++            toned = !wrong;
++        }
++        if (!toned) return stop(-3);
++        auto halve = [&](const auto& p, Plane<uint16_t>& to) {
++            parallel(threads, (to.h + BAND - 1) / BAND, [&](int band, int) {
++                for (int y = band * BAND; y < std::min(to.h, (band + 1) * BAND); ++y) {
++                    const auto *a = p.row(2 * y), *b = p.row(std::min(p.h - 1, 2 * y + 1)); uint16_t* o = to.row(y); const int whole = p.w / 2;
++                    for (int x = 0; x < whole; ++x) o[x] = uint16_t(a[2 * x] + a[2 * x + 1] + b[2 * x] + b[2 * x + 1]);
++                    if (whole < to.w) o[whole] = uint16_t(2 * (a[p.w - 1] + b[p.w - 1]));
++                }
++            });
++        };
++        halve(full, small[0]); halve(small[0], small[1]);
++
++        // Measure. A large picture has tiles to spare, so every other block of it is enough.
++        const int across = w / TILE, down = h / TILE, every = int64_t(w) * h >= 24000000 ? 2 : 1;
++        std::vector<Tile> tiles(size_t(across) * down);
++        auto tally = [&](const auto& p, float scale, int shift, int first, int count) {
++            const int tile = TILE >> shift, bw = (BW >> shift), bh = (BH >> shift), nx = (across * tile + bw - 1) / bw, ny = (down * tile + bh - 1) / bh;
++            parallel(threads, nx * ny, [&](int job, int worker) {
++                const int bx = job % nx, by = job / nx; if ((bx + by) % every) return;
++                const int x0 = bx * bw, y0 = by * bh, tx = std::min(bw / tile, across - x0 / tile), ty = std::min(bh / tile, down - y0 / tile);
++                Work& k = works[size_t(worker)]; open(p, scale, x0, y0, tx * tile + 2 * M, ty * tile + 2 * M, k);
++                const float *from[2] = {count == 2 ? k.src : k.fine, k.fine}, *to[2] = {count == 2 ? k.fine : k.soft, k.soft}; const float n = 1.f / float(tile * tile);
++                for (int j = 0; j < ty; ++j) for (int i = 0; i < tx; ++i) {
++                    float light = 0, e[2] = {};
++                    for (int y = M + j * tile; y < M + (j + 1) * tile; ++y) for (int x = M + i * tile; x < M + (i + 1) * tile; ++x) {
++                        const size_t at = size_t(y) * W + x; light += k.src[at];
++                        for (int b = 0; b < count; ++b) { const float d = from[b][at] - to[b][at]; e[b] += d * d; }
++                    }
++                    Tile& t = tiles[size_t(y0 / tile + j) * across + x0 / tile + i];
++                    if (first == 0) t.light = light * n;
++                    for (int b = 0; b < count; ++b) t.energy[first + b] = e[b] * n;
++                }
++            });
++        };
++        tally(full, 1.f, 0, 0, 2); tally(small[0], 1.f / 4, 1, 2, 1); tally(small[1], 1.f / 16, 2, 3, 1);
++        Curve curve[BANDS];
++        if (!measure(tiles, st, curve)) return stop(0);
++
++        // The larger sizes, on the smaller planes; each takes the movement of the one below along.
++        auto each = [&](int pw, int ph, auto f) {
++            const int nx = (pw + BW - 1) / BW, ny = (ph + BH - 1) / BH;
++            parallel(threads, nx * ny, [&](int job, int worker) {
++                const int x0 = job % nx * BW, y0 = job / nx * BH; f(x0, y0, std::min(BW, pw - x0), std::min(BH, ph - y0), size_t(worker)); });
++        };
++        for (int s = 1; s >= 0; --s) each(small[s].w, small[s].h, [&](int x0, int y0, int bw, int bh, size_t worker) {
++            Work& k = works[worker]; int *pair = rows[worker].data(), *more = pair + BW + 32;
++            open(small[s], s ? 1.f / 16 : 1.f / 4, x0, y0, bw + 2 * M, bh + 2 * M, k); soften(k, curve, 2 + s, 1, bw + 2 * M, bh + 2 * M);
++            for (int y = 0; y < bh; ++y) {
++                const float* d = k.busy[0] + size_t(y + M) * W + M; int16_t* o = moved[s].row(y0 + y) + x0;
++                if (s == 0) widen(moved[1], x0, y0 + y, bw, pair, more); else std::fill(more, more + bw, 0);
++                for (int x = 0; x < bw; ++x) o[x] = int16_t(std::floor(std::max(-32000.f, std::min(32000.f, d[x] * FIX + float(more[x]) / 16.f)) + .5f));
++            }
++        });
++        std::atomic<int64_t> found{0};
++        each(w, h, [&](int x0, int y0, int bw, int bh, size_t worker) {
++            Work& k = works[worker]; int *pair = rows[worker].data(), *more = pair + BW + 32;
++            open(full, 1.f, x0, y0, bw + 2 * M, bh + 2 * M, k); found += soften(k, curve, 0, 2, bw + 2 * M, bh + 2 * M);
++            for (int y = 0; y < bh; ++y) {
++                const float* d = k.busy[0] + size_t(y + M) * W + M; const uint8_t* s = full.row(y0 + y) + x0; uint8_t* q = base + size_t(y0 + y) * stride + size_t(x0) * 4;
++                widen(moved[0], x0, y0 + y, bw, pair, more);
++                for (int x = 0; x < bw; ++x) {
++                    const int v = level(float(s[x]) + d[x] + float(more[x]) / (16.f * FIX));
++                    q[4 * x] = uint8_t(limited(v + tone.r)); q[4 * x + 1] = uint8_t(limited(v + tone.g)); q[4 * x + 2] = uint8_t(limited(v + tone.b));
++                }
++            }
++        });
++        st.dots = found; st.applied = true;
++        return stop(0);
++    } catch (const std::bad_alloc&) {
++        return stop(-4);
++    }
++}
++
++}  // namespace monograin516
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java
+index ade9128cc6b75484ca6bdfc32b9cb78397d9eeb9..7554e7a4ba223ae8de23580ed381f2a462bd3cff 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java
+@@ -598,6 +598,8 @@ public final class M9R35Renderer {
+                     frame == null ? 1.0 : frame.m9DigitalZoom361);
+             final boolean jpegRequested1L=com.particlesdevs.photoncamera.settings.PreferenceKeys.isMonoJpegRequested();
+             final boolean monoDngRequested1L=com.particlesdevs.photoncamera.settings.PreferenceKeys.isMonoLinearDngRequested();
++            // MONOGRAIN516: the picture is complete here and not yet being encoded. A photo saved as RAW alone has no use for it.
++            if(jpegRequested1L) out.diagnostics.put("monoGrain516", MonoGrain516.apply(bitmap, captureRequest));
+             long jpegStartedNs=System.nanoTime();
+             long jpegEncodeWriteElapsedMs=-1L;
+             ImageSaver.Util.M9JpegSaveTiming jpegTiming=null;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoGrain516.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoGrain516.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..da0afa705e22df28f5dee710248fe87db9065ff8
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/MonoGrain516.java
+@@ -0,0 +1,78 @@
++package com.particlesdevs.photoncamera.monochrom.render;
++
++import android.graphics.Bitmap;
++import android.hardware.camera2.CaptureRequest;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.renderprofile.ProfileCapture;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/**
++ * MONOGRAIN516: softer grain in the finished Monochrom JPEG. Off unless {@link #SWITCH} is on: grain is a matter of taste.
++ *
++ * <p>In dim light a phone's small sensor leaves more grain than a full-frame one. The step measures it in the picture itself,
++ * so it needs no table for a camera, lens or ISO, and takes about a third of it away where a place is no busier than its own
++ * grain. Edges and texture stay, and a picture without visible grain is returned untouched. The arithmetic is in
++ * cpp/monograin516; patches/monograin516 has the measurements.
++ *
++ * <p>RAWs, the viewfinder, and M9 and M10-R photos do not pass through here.
++ */
++public final class MonoGrain516 {
++    public static final String SWITCH = "pref_mono_soft_grain516";
++    public static final String REVISION = "MONOGRAIN516";
++    static final boolean DEFAULT = false;
++    private static final int BANDS = 4, BINS = 16, HEAD = 5, SIZE = HEAD + BANDS * BINS;
++
++    private MonoGrain516() {}
++
++    /** The setting when the photo was taken; the setting now if the photo carries none. */
++    static boolean enabled(CaptureRequest request) {
++        ProfileCapture.Snapshot shutter = ProfileCapture.bound(request);
++        if (shutter != null) return shutter.bool(SWITCH, DEFAULT);
++        try {
++            SettingsManager settings = PhotonCamera.getSettingsManagerStatic();
++            return settings == null ? DEFAULT : settings.getBoolean(SettingsManager.SCOPE_GLOBAL, SWITCH, DEFAULT);
++        } catch (RuntimeException unavailable) {
++            return DEFAULT;
++        }
++    }
++
++    /** Softens the picture if the photo asks for it. Never fails a photo. Returns the record for its JSON. */
++    public static JSONObject apply(Bitmap picture, CaptureRequest request) throws JSONException {
++        JSONObject record = new JSONObject().put("revision", REVISION);
++        if (!enabled(request)) return record.put("status", "OFF");
++        float[] result = new float[SIZE];
++        int status;
++        try {
++            status = nativeSoften(picture, Math.max(1, Math.min(8, Runtime.getRuntime().availableProcessors())), tones(), result);
++        } catch (UnsatisfiedLinkError missing) {
++            return record.put("status", "UNAVAILABLE");
++        }
++        if (status != 0) return record.put("status", "FAILED").put("error", status);
++        record.put("status", result[0] != 0 ? "SOFTENED" : "NO_VISIBLE_GRAIN").put("ms", round(result[1]))
++                .put("tiles", (int) result[2]).put("tilesOfGrain", (int) result[3]).put("dots", (long) result[4]);
++        JSONArray sizes = new JSONArray();
++        for (int b = 0; b < BANDS; b++) {
++            JSONArray levels = new JSONArray();
++            for (int i = 0; i < BINS; i++) levels.put(round(result[HEAD + b * BINS + i]));
++            sizes.put(levels);
++        }
++        return record.put("grainFinestFirst", sizes);
++    }
++
++    /** Every tone a Monochrom picture can have, as Cr and Cb, "Off" first. The step finds the one this picture has. */
++    static int[] tones() {
++        int[] pairs = new int[2 * MonoToning1A.CR.length];
++        for (int i = 0; i < MonoToning1A.CR.length; i++) {
++            pairs[2 * i] = MonoToning1A.CR[i];
++            pairs[2 * i + 1] = MonoToning1A.CB[i];
++        }
++        return pairs;
++    }
++
++    private static double round(float v) { return Float.isFinite(v) ? Math.round(v * 100.0) / 100.0 : -1; }
++
++    private static native int nativeSoften(Bitmap picture, int threads, int[] tones, float[] result);
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+index c9524c762e9e94c91dbd14c58541a38ae8e89eec..3d37d102825bbc210631b09cbaa8949bd8e60e5a 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+@@ -86,6 +86,7 @@ public class PreferenceKeys {
+         COMMON_KEYS.add(com.particlesdevs.photoncamera.m10r.M10RLatePair484.SWITCH);
+         COMMON_KEYS.add(com.particlesdevs.photoncamera.m10r.M10RSkinLook506.SWITCH);
+         COMMON_KEYS.add(com.particlesdevs.photoncamera.processing.ColourSpeckle515.SWITCH);
++        COMMON_KEYS.add(com.particlesdevs.photoncamera.monochrom.render.MonoGrain516.SWITCH);
+         COMMON_KEYS.add(Key.KEY_AUTO_ZOOM_SWITCH.mValue);
+         // Video settings are global: per-lens copies would resurrect another
+         // lens's resolution/bitrate/codec when switching lenses.
+@@ -257,6 +258,7 @@ public class PreferenceKeys {
+             if (com.particlesdevs.photoncamera.m10r.M10RBacklight483.SWITCH.equals(key)
+                     || com.particlesdevs.photoncamera.m10r.M10RLatePair484.SWITCH.equals(key)
+                     || com.particlesdevs.photoncamera.m10r.M10RSkinLook506.SWITCH.equals(key)
++                    || com.particlesdevs.photoncamera.monochrom.render.MonoGrain516.SWITCH.equals(key)
+                     || com.particlesdevs.photoncamera.processing.ColourSpeckle515.SWITCH.equals(key)) continue;
+             // A camera change must not restore the previous lens's private zoom range or units.
+             if (Key.KEY_ZOOM_LOCK.mValue.equals(key) || Key.KEY_AUTO_ZOOM_SWITCH.mValue.equals(key)
+diff --git a/app/src/main/res/values/strings_mono_grain516.xml b/app/src/main/res/values/strings_mono_grain516.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..53e8e84d7775556e0601d7d24470644ea4423299
+--- /dev/null
++++ b/app/src/main/res/values/strings_mono_grain516.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <!-- MONOGRAIN516 -->
++    <string name="mono_soft_grain516_title">Softer grain</string>
++    <string name="mono_soft_grain516_summary">Takes about a third off the grain in Monochrom JPEGs. Edges and clear detail stay; the faintest texture softens a little. RAWs and the viewfinder do not change.</string>
++</resources>
+diff --git a/app/src/main/res/xml/preferences_monochrom.xml b/app/src/main/res/xml/preferences_monochrom.xml
+index 2c89df4ae56b9162daedf1b638c862996e3f51df..a370681d64cb4ac05120e4e56c09bc2b27436a9d 100644
+--- a/app/src/main/res/xml/preferences_monochrom.xml
++++ b/app/src/main/res/xml/preferences_monochrom.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android" xmlns:app="http://schemas.android.com/apk/res-auto" android:orderingFromXml="true" android:title="@string/settings" android:key="prefscreen">
+-  <PreferenceScreen android:key="pref_m9_image_screen" android:title="@string/port_image_settings" android:summary="Monochrom contrast, sharpness and toning" android:layout="@layout/preference_with_margin" android:icon="@drawable/ic_saturation" android:orderingFromXml="true">
++  <PreferenceScreen android:key="pref_m9_image_screen" android:title="@string/port_image_settings" android:summary="Monochrom contrast, sharpness, toning and grain" android:layout="@layout/preference_with_margin" android:icon="@drawable/ic_saturation" android:orderingFromXml="true">
+     <PreferenceScreen android:key="pref_mono_profiles_screen" android:title="@string/mono_profiles_title" android:summary="@string/m9_profiles_summary" android:layout="@layout/preference_m9_profile" android:icon="@drawable/ic_save">
+       <Preference android:key="mono_profile_current" android:title="@string/m9_profile_custom" android:layout="@layout/preference_m9_profile" android:selectable="false" android:persistent="false" />
+       <Preference android:key="mono_profile_info" android:summary="@string/mono_profiles_info" android:layout="@layout/preference_m9_profile" android:selectable="false" android:persistent="false" />
+@@ -12,6 +12,7 @@
+     <ListPreference android:layout="@layout/preference_with_margin" android:key="@string/pref_mono_sharpness_key" android:title="@string/mono_sharpness" android:summary="@string/mono_sharpness_summary" android:icon="@drawable/ic_gradient_black_24dp" android:entries="@array/mono_sharpness_entries" android:entryValues="@array/mono_sharpness_entryvalues" android:defaultValue="2" app:useSimpleSummaryProvider="true" />
+     <ListPreference android:layout="@layout/preference_with_margin" android:key="@string/pref_mono_toning_hue_key" android:title="@string/mono_toning" android:summary="@string/mono_toning_summary" android:icon="@drawable/ic_saturation" android:entries="@array/mono_toning_hue_entries" android:entryValues="@array/mono_toning_hue_entryvalues" android:defaultValue="0" app:useSimpleSummaryProvider="true" />
+     <ListPreference android:layout="@layout/preference_with_margin" android:key="@string/pref_mono_toning_strength_key" android:title="@string/mono_toning_strength" android:summary="@string/mono_toning_strength_summary" android:icon="@drawable/ic_saturation" android:entries="@array/mono_toning_strength_entries" android:entryValues="@array/mono_toning_strength_entryvalues" android:defaultValue="0" app:useSimpleSummaryProvider="true" />
++    <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_mono_soft_grain516" android:title="@string/mono_soft_grain516_title" android:summary="@string/mono_soft_grain516_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" android:icon="@drawable/ic_gradient_black_24dp" />
+   </PreferenceScreen>
+   <PreferenceScreen android:key="pref_m9_capture_screen" android:title="@string/m9_menu_capture" android:summary="@string/m9_menu_capture_summary" android:layout="@layout/preference_with_margin" android:icon="@drawable/ic_focus" android:orderingFromXml="true">
+         <ListPreference android:key="pref_focus_area_mode" android:title="@string/focus_area_mode_title" android:summary="@string/focus_area_mode_summary" android:entries="@array/focus_area_mode_labels" android:entryValues="@array/focus_area_mode_values" android:defaultValue="WIDE" app:useSimpleSummaryProvider="true" android:layout="@layout/preference_with_margin" android:icon="@drawable/ic_focus" />\n        <ListPreference android:key="pref_focus_area_custom_width" android:title="@string/focus_area_width_title" android:entries="@array/focus_area_size_labels" android:entryValues="@array/focus_area_size_values" android:defaultValue="0.20" app:useSimpleSummaryProvider="true" android:layout="@layout/preference_with_margin" />\n        <ListPreference android:key="pref_focus_area_custom_height" android:title="@string/focus_area_height_title" android:entries="@array/focus_area_size_labels" android:entryValues="@array/focus_area_size_values" android:defaultValue="0.20" app:useSimpleSummaryProvider="true" android:layout="@layout/preference_with_margin" />\n        <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_focus_af_state_feedback" android:title="@string/focus_af_feedback_title" android:summary="@string/focus_af_feedback_summary" android:defaultValue="true" android:layout="@layout/preference_with_margin" android:icon="@drawable/ic_focus" />\n        <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_focus_subject_pet_eye" android:title="@string/focus_subject_pet_eye_title" android:summary="@string/focus_subject_pet_eye_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" android:icon="@drawable/ic_focus" />
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/monochrom/render/MonoGrain516Test.java b/app/src/test/java/com/particlesdevs/photoncamera/monochrom/render/MonoGrain516Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1d4d7dfd863a552ccc1934f443057086c7f1fa99
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/monochrom/render/MonoGrain516Test.java
+@@ -0,0 +1,155 @@
++package com.particlesdevs.photoncamera.monochrom.render;
++
++import android.app.Application;
++import android.content.res.XmlResourceParser;
++import android.graphics.Bitmap;
++import android.hardware.camera2.CaptureRequest;
++import com.particlesdevs.photoncamera.R;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.renderprofile.ProfileCapture;
++import com.particlesdevs.photoncamera.renderprofile.RenderProfile;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import java.lang.reflect.Field;
++import java.lang.reflect.Method;
++import java.lang.reflect.Modifier;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.Paths;
++import java.util.HashMap;
++import java.util.Map;
++import org.json.JSONObject;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.mockito.MockedStatic;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.annotation.Config;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++/**
++ * MONOGRAIN516: the switch, and where the step sits. What it does to a picture is checked by patches/monograin516/host, and
++ * with whole photos, toned ones included, by the golden renders.
++ */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class MonoGrain516Test {
++    private static final String KEY = "pref_mono_soft_grain516";
++
++    private static CaptureRequest photo(String value) {
++        Map<String, Object> settings = new HashMap<>();
++        if (value != null) settings.put(KEY, value);
++        CaptureRequest request = mock(CaptureRequest.class);
++        when(request.getTag()).thenReturn(new ProfileCapture.Snapshot(RenderProfile.MONOCHROM, settings));
++        return request;
++    }
++
++    @Test public void offUnlessSwitchedOnAndFrozenWithThePhoto() {
++        assertEquals(KEY, MonoGrain516.SWITCH);
++        try (MockedStatic<PhotonCamera> app = mockStatic(PhotonCamera.class)) {
++            SettingsManager live = mock(SettingsManager.class);
++            app.when(PhotonCamera::getSettingsManagerStatic).thenReturn(live);
++            when(live.getBoolean(SettingsManager.SCOPE_GLOBAL, KEY, false)).thenReturn(true);
++            assertFalse("never touched", MonoGrain516.enabled(photo(null)));
++            assertFalse("switched off, and on since", MonoGrain516.enabled(photo("0")));
++            assertTrue("no photo settings: the live switch", MonoGrain516.enabled(null));
++            when(live.getBoolean(SettingsManager.SCOPE_GLOBAL, KEY, false)).thenReturn(false);
++            assertTrue("switched on, and off since", MonoGrain516.enabled(photo("1")));
++            assertFalse("no photo settings: the live switch", MonoGrain516.enabled(null));
++            app.when(PhotonCamera::getSettingsManagerStatic).thenReturn(null);
++            assertFalse(MonoGrain516.enabled(null));
++            app.when(PhotonCamera::getSettingsManagerStatic).thenThrow(new IllegalStateException("no app"));
++            assertFalse(MonoGrain516.enabled(null));
++        }
++    }
++
++    @Test public void aPhotoIsNeverLostToIt() throws Exception {
++        Bitmap picture = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888);
++        picture.eraseColor(0xff606060);
++        JSONObject off = MonoGrain516.apply(picture, photo(null));
++        assertEquals("OFF", off.getString("status"));
++        assertEquals("MONOGRAIN516", off.getString("revision"));
++        // No native library here, as when one fails to load on a phone.
++        assertEquals("UNAVAILABLE", MonoGrain516.apply(picture, photo("1")).getString("status"));
++        assertEquals(0xff606060, picture.getPixel(3, 3));
++        assertFalse(picture.isRecycled());
++    }
++
++    @Test public void theNativeStepHasTheNameAndTheRecordTheLibraryKnows() throws Exception {
++        Method step = MonoGrain516.class.getDeclaredMethod("nativeSoften", Bitmap.class, int.class, int[].class, float[].class);
++        assertTrue(Modifier.isNative(step.getModifiers()) && Modifier.isStatic(step.getModifiers()));
++        String jni = read("cpp/monograin516/jni.inc");
++        assertTrue(jni.contains("Java_com_particlesdevs_photoncamera_monochrom_render_MonoGrain516_nativeSoften(JNIEnv* env, jclass, jobject bitmap, jint threads,"));
++        // Both sides count the record; a difference would refuse every photo.
++        assertTrue(read("cpp/monograin516/monoGrain516.h").contains("constexpr int BANDS = " + number("BANDS") + ", BINS = " + number("BINS") + ";"));
++        assertTrue(jni.contains("SIZE = " + number("HEAD") + " + BANDS * BINS"));
++        assertTrue(read("cpp/monochrom/monocolor_jni.cpp").contains("#include \"../monograin516/jni.inc\""));
++    }
++
++    private static int number(String name) throws Exception {
++        Field f = MonoGrain516.class.getDeclaredField(name);
++        f.setAccessible(true);
++        return f.getInt(null);
++    }
++
++    /** The step is told every tone a photo can have, "Off" first, or it would refuse a toned one. */
++    @Test public void everyToneIsKnownToIt() {
++        assertArrayEquals(new int[] {128, 128, 130, 125, 131, 123, 127, 130, 126, 132, 128, 129, 128, 131}, MonoGrain516.tones());
++        for (int hue = 0; hue < 3; hue++) for (int strength = 0; strength < 3; strength++) {
++            int at = 2 * MonoToning1A.state(hue, strength);
++            assertEquals(MonoToning1A.cr(hue, strength), MonoGrain516.tones()[at]);
++            assertEquals(MonoToning1A.cb(hue, strength), MonoGrain516.tones()[at + 1]);
++        }
++    }
++
++    /** Once per photo, after the picture is complete and before its JPEG is written; not for a photo saved as RAW alone. */
++    @Test public void onlyTheFinishedJpegPictureIsSoftened() throws Exception {
++        String s = read("java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java").replaceAll("\\s+", " ");
++        String call = "if(jpegRequested1L) out.diagnostics.put(\"monoGrain516\", MonoGrain516.apply(bitmap, captureRequest));";
++        int at = s.indexOf(call), picture = s.indexOf("bitmap = out.bitmap;"), jpeg = s.indexOf("jpegTiming=ImageSaver.Util.saveGreyJpeg498(jpgPath,bitmap,");
++        assertTrue("the step is not between the picture and its JPEG", picture > 0 && at > picture && jpeg > at);
++        assertTrue("the choice of files is not known yet", s.indexOf("final boolean jpegRequested1L=") > 0 && s.indexOf("final boolean jpegRequested1L=") < at);
++        assertEquals("once per photo", at, s.lastIndexOf("MonoGrain516.apply(") - call.indexOf("MonoGrain516.apply("));
++    }
++
++    @Test public void onlyMonochromHasTheSwitchAndItIsOff() throws Exception {
++        var resources = RuntimeEnvironment.getApplication().getResources();
++        String ns = "http://schemas.android.com/apk/res/android";
++        for (int screen : new int[] {R.xml.preferences_m9, R.xml.preferences_m10r, R.xml.preferences_monochrom}) {
++            int found = 0;
++            java.util.ArrayDeque<String> menus = new java.util.ArrayDeque<>();
++            try (var p = resources.getXml(screen)) {
++                for (int e = p.next(); e != XmlResourceParser.END_DOCUMENT; e = p.next()) {
++                    if (p.getName() != null && p.getName().equals("PreferenceScreen")) {
++                        if (e == XmlResourceParser.START_TAG) menus.push(String.valueOf(p.getAttributeValue(ns, "key")));
++                        else if (e == XmlResourceParser.END_TAG) menus.pop();
++                    }
++                    if (e != XmlResourceParser.START_TAG) continue;
++                    if (!KEY.equals(p.getAttributeValue(ns, "key"))) continue;
++                    found++;
++                    assertEquals("with contrast, sharpness and toning", "pref_m9_image_screen", menus.peek());
++                    assertFalse(p.getAttributeBooleanValue(ns, "defaultValue", true));
++                    assertEquals("Softer grain", resources.getString(p.getAttributeResourceValue(ns, "title", 0)));
++                    assertTrue(resources.getString(p.getAttributeResourceValue(ns, "summary", 0)).contains("RAWs and the viewfinder do not change"));
++                }
++            }
++            assertEquals(screen == R.xml.preferences_monochrom ? 1 : 0, found);
++        }
++    }
++
++    /** One setting for every lens: a camera change must not bring back an earlier lens's copy. */
++    @Test public void oneSettingForEveryLens() throws Exception {
++        String keys = read("java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java").replaceAll("\\s+", " ");
++        assertTrue(keys.contains("COMMON_KEYS.add(com.particlesdevs.photoncamera.monochrom.render.MonoGrain516.SWITCH);"));
++        assertTrue(keys.contains("|| com.particlesdevs.photoncamera.monochrom.render.MonoGrain516.SWITCH.equals(key) "));
++    }
++
++    private static String read(String file) throws Exception {
++        for (String root : new String[] {"src/main/", "app/src/main/"}) {
++            Path path = Paths.get(root + file);
++            if (Files.isRegularFile(path)) return new String(Files.readAllBytes(path), StandardCharsets.UTF_8);
++        }
++        throw new AssertionError(file + " not found");
++    }
++}

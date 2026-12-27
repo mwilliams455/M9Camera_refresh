@@ -546,6 +546,9 @@ if __name__ == "__main__":
     # COLOURSPECKLE515: colour speckle taken out of M9 and M10-R photos.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/processing/ColourSpeckle515Test.java").is_file():
         SUITES.update(ColourSpeckle515Test=7)
+    # MONOGRAIN516: softer grain in Monochrom photos, with a switch.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/monochrom/render/MonoGrain516Test.java").is_file():
+        SUITES.update(MonoGrain516Test=7)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

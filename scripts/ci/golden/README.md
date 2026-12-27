@@ -177,6 +177,10 @@ pins. Seven `speckle515` cases pin its default, on. In M9 mode the step comes af
 before it, and two `+speckle515` names (`m9/lowlight`, `m9/patches-50mp`) pin the picture after it. There the test also checks
 that no chart colour moves by more than half a code value, or 1.5 where a channel is cut off at black or white.
 
+From 5.16 two `+softgrain516` names (`monochrom/lowlight`, `monochrom/patches-50mp`) pin a Monochrom photo with **Softer grain** switched
+on (`patches/monograin516/README.md`). The test first applies the step with the switch off and expects the pinned picture. It also renders
+`monochrom/lowlight` in all six tones: each must give the softened untoned picture in its own tone.
+
 `expected-m10r.json` also pins which white-balance path each case takes and why, for example
 `APPLIED/tintGuard` or `BASELINE/VENDOR_CAPTURE_RESULT/OUTSIDE_REFERENCE_RANGE`. The selector
 measures some scenes as outside its reference range or without a usable candidate and falls
