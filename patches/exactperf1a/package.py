@@ -297,8 +297,11 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # 4.23 adds the optional oranges turn; 4.29 halves the golden browns turn;
         # 4.71 removes the preview's black floor on the display draw (uM9Floor471);
         # 4.74 adds the daylight yellow lift (uM9YellowLift468);
-        # 5.21 lets that lift start earlier (uM9YellowReach521).
-        shader_hash = ('bc7907b9aca6baca14ed96c5a0c8924c38ebba4fb47daf6b84bc16c2d8e440fb'
+        # 5.21 lets that lift start earlier (uM9YellowReach521);
+        # 5.24 takes the Tungsten guard out (uM9Tungsten2A).
+        shader_hash = ('3b8b576027841bec41aa75e749916f5ff36282e1691566ed73ef35af1fe87d75'
+                       if version_number(version) >= 524 else
+                       'bc7907b9aca6baca14ed96c5a0c8924c38ebba4fb47daf6b84bc16c2d8e440fb'
                        if version_number(version) >= 521 else
                        '66c2823421fc096d9179b5ea57716a5b1987664fe2c9c650db1f83f38d9d37a8'
                        if version_number(version) >= 474 else
@@ -324,8 +327,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
             assert expected.get(name) == digest, f'Accepted APK payload changed: {name}'
     dex = b''.join(new.read(n) for n in new_names if n.endswith('.dex'))
     if integrated:
-        for marker in ('M9DngPublication', 'M9SubjectMeterFrames', 'M9TungstenGuardSettings', 'M9TargetFalloff1A'):
+        for marker in ('M9DngPublication', 'M9SubjectMeterFrames', 'M9TargetFalloff1A'):
             assert marker.encode() in dex, marker
+        # M9NOGUARD524: the Tungsten guard is gone.
+        assert (b'M9TungstenGuardSettings' in dex) == (version_number(version) < 524), 'M9TungstenGuardSettings'
     if jpegperf:
         for marker in ('M9JPEGPERF346_GATE_ROWBANDS_EXACT', 'M9JpegOverlap346', 'jpegOverlapMode',
                        'JPEGPERF346_dynamic_rows', ('JPEGPERF349_bounded_rows_work_queue_42_row_floor' if jpeg349 else 'JPEGPERF347_bounded_rows_work_queue' if jpeg347 else 'JPEGPERF346_up_to_64_preloaded_bands_work_queue'),
@@ -759,8 +764,9 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         assert b'M9TRUELIGHT522' in dex
     if version_number(version) >= 523:
         # M9TRUEDEFAULT523: that is on and the Tungsten guard off by default, under names that no phone has stored yet.
-        for marker in (b'pref_m9_phone_colour521_v523', b'pref_m9_tungsten_guard_v523', b'M9LAMPDAYLIGHT523', b'daylight_by_measured_lens'):
+        for marker in (b'pref_m9_phone_colour521_v523', b'M9LAMPDAYLIGHT523', b'daylight_by_measured_lens'):
             assert marker in dex, marker
+        assert (b'pref_m9_tungsten_guard' in dex) == (version_number(version) < 524), 'pref_m9_tungsten_guard'
     if version_number(version) >= 520:
         # SKINDEFAULT520: M10RSKINLOOK506 starts off, under a name that no phone has stored yet.
         assert b'pref_m10r_skin_look506_v520' in dex
@@ -819,7 +825,7 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                    '5.13-steady-live-view', '5.14-preset-light', '5.15-colour-speckle',
                    '5.16-softer-grain', '5.17-other-phones-white',
                    '5.18-m9-white', '5.19-lens-colour', '5.20-skin-default', '5.21-m9-phone-colour',
-                   '5.22-m9-true-light', '5.23-m9-true-default'):
+                   '5.22-m9-true-light', '5.23-m9-true-default', '5.24-m9-no-guard'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',
@@ -1118,9 +1124,9 @@ for profile in ('m9', 'monochrom'):
     menu = subprocess.check_output([str(bt / 'aapt2'), 'dump', 'xmltree', '--file',
                                     menu_files[profile], str(final)], text=True)
     if integrated:
-        for control in ('pref_m9_lens_falloff', 'pref_m9_tungsten_guard'):
-            assert (control in menu) == (profile == 'm9'), (profile, control)
-        if version_number(version) >= 523:
+        assert ('pref_m9_lens_falloff' in menu) == (profile == 'm9'), (profile, 'pref_m9_lens_falloff')
+        assert ('pref_m9_tungsten_guard' in menu) == (profile == 'm9' and version_number(version) < 524), (profile, 'pref_m9_tungsten_guard')
+        if version_number(version) == 523:
             assert ('pref_m9_tungsten_guard_v523' in menu) == (profile == 'm9'), (profile, 'pref_m9_tungsten_guard_v523')
     if centre351:
         assert ('pref_m9_centre_metering' in menu) == (profile == 'm9'), (profile, 'pref_m9_centre_metering')

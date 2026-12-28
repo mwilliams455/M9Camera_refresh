@@ -124,7 +124,7 @@ public class M9GoldenRenderTest {
          */
         float[] light521;
         Case light521(float... white) { light521 = white; return this; }
-        /** M9TRUEDEFAULT523: both switches left alone, as on a new installation. Otherwise the Tungsten guard is on, as it was up to 5.22. */
+        /** M9TRUEDEFAULT523: the switch left alone, as on a new installation. */
         boolean untouched523;
         Case untouched523() { untouched523 = true; return this; }
         /** That light, but on a lens nobody measured. */
@@ -195,46 +195,26 @@ public class M9GoldenRenderTest {
         }
     }
 
-    /** 5.23 and later: the lens's colours are corrected and the Tungsten guard is off unless somebody says otherwise (patches/m9truedefault523). */
+    /**
+     * 5.23 and later: the lens's colours are corrected and the Tungsten guard is off unless somebody says otherwise (patches/m9truedefault523).
+     * From 5.24 there is no guard (patches/m9noguard524).
+     */
     private static boolean defaults523() {
         try {
             Field f = Class.forName("com.particlesdevs.photoncamera.m9.render.M9TungstenGuardSettings").getDeclaredField("DEFAULT");
             f.setAccessible(true);
             return !f.getBoolean(null);
+        } catch (ClassNotFoundException since524) {
+            return phoneColour521();
         } catch (ReflectiveOperationException before523) {
             return false;
         }
     }
 
-    /** The settings a render without any takes, but with the Tungsten guard on, as every photo here had it before 5.23. */
-    private static AutoCloseable guard523() throws Exception {
-        Class<?> renderer = Class.forName(COLOUR), state = Class.forName(COLOUR + "$SaturationState");
-        Field standard = renderer.getDeclaredField("STANDARD_SATURATION"), slot = renderer.getDeclaredField("RENDER_SATURATION");
-        standard.setAccessible(true);
-        slot.setAccessible(true);
-        Object given = standard.get(null);
-        Object[] values = new Object[5];
-        String[] names = {"bank", "contrast", "sharpness", "tungstenGuardEnabled", "falloffStrength"};
-        for (int i = 0; i < 5; i++) {
-            Field f = state.getDeclaredField(names[i]);
-            f.setAccessible(true);
-            values[i] = f.get(given);
-        }
-        assertEquals("a render without settings has no guard", false, values[3]);
-        values[3] = true;
-        java.lang.reflect.Constructor<?> make = state.getDeclaredConstructor(int.class, int.class, int.class, boolean.class, int.class);
-        make.setAccessible(true);
-        @SuppressWarnings("unchecked") ThreadLocal<Object> settings = (ThreadLocal<Object>) slot.get(null);
-        settings.set(make.newInstance(values));
-        return settings::remove;
-    }
-
-    private static void defaults523(Map<String, String> actual) throws Exception {
-        assertEquals("the guard does nothing in daylight", actual.get("m9/colour521-daylight"), actual.get("m9/default523-daylight"));
-        assertNotEquals("the guard is off under a lamp", actual.get("m9/colour521-lamp"), actual.get("m9/default523-lamp"));
-        Bitmap guarded = render(new Case("m9/default523-other-lens", COLOUR, "patches", 0, 1.0).light521(LAMP_521).otherLens523(), scene("patches", -1, W, H));
-        assertNotEquals("the guard is off on any lens", hash(guarded), actual.get("m9/default523-other-lens"));
-        guarded.recycle();
+    /** A new installation takes the photo that the switch gives when it is on, in every light. */
+    private static void defaults523(Map<String, String> actual) {
+        for (String light : new String[] {"patches", "daylight", "lamp"})
+            assertEquals("a new installation, " + light, actual.get("m9/colour521-" + light), actual.get("m9/default523-" + light));
         assertNotEquals("the lamp is read through the measured lens", actual.get("m9/default523-other-lens"), actual.get("m9/default523-lamp"));
         assertNotEquals("the lens's colours are corrected", actual.get("m9/patches"), actual.get("m9/default523-patches"));
     }
@@ -684,8 +664,7 @@ public class M9GoldenRenderTest {
             float[] neutral = c.light521 == null ? NEUTRAL.clone() : c.light521.clone();
             if (c.light521 != null && c.light521 != NEUTRAL) result = captureResult(200, c.light521);
             try (org.mockito.MockedStatic<?> chosen = c.white == null && c.light521 == null ? null : white518(c, result);
-                    AutoCloseable lens = c.light521 == null || other521 || c.otherLens523 ? null : lens521();
-                    AutoCloseable guard = c.untouched523 || !defaults523() ? null : guard523()) {
+                    AutoCloseable lens = c.light521 == null || other521 || c.otherLens523 ? null : lens521()) {
                 core = m.invoke(null, raw, c.width, c.height, black, WHITE, neutral, c.rotation, 0.0,
                         chars, result, RGGB, c.plan ? exposurePlan() : null, c.zoom);
             }

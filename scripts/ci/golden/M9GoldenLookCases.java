@@ -106,9 +106,9 @@ public final class M9GoldenLookCases {
         ThreadLocal<Object> state = (ThreadLocal<Object>) slot.get(null);
         Object prior = state.get();
         Constructor<?> settings = Class.forName(COLOUR + "$SaturationState").getDeclaredConstructor(
-                int.class, int.class, int.class, boolean.class, int.class);
+                int.class, int.class, int.class, int.class);
         settings.setAccessible(true);
-        state.set(settings.newInstance(look, look, look, true, 0)); // saturation, contrast, sharpness
+        state.set(settings.newInstance(look, look, look, 0)); // saturation, contrast, sharpness, lens falloff
         try {
             Object core = method(renderer, "renderNativeSourceProduction1P", 13).invoke(null,
                     raw.duplicate().order(ByteOrder.LITTLE_ENDIAN), width, height, new float[] {BLACK, BLACK, BLACK, BLACK},

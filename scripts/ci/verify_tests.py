@@ -568,6 +568,10 @@ if __name__ == "__main__":
     # M9LAMPDAYLIGHT523: no lamp warmth in light that a measured lens knows to be daylight.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9LampDaylight523Test.java").is_file():
         SUITES.update(M9LampDaylight523Test=8, M9TungstenGuardTest=4)
+    # M9NOGUARD524: the Tungsten guard and its tests are gone.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9NoGuard524Test.java").is_file():
+        SUITES.update(M9NoGuard524Test=4)
+        del SUITES["M9TungstenGuardTest"]
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
