@@ -577,6 +577,10 @@ if __name__ == "__main__":
     # LENSCOLOUR525 and LENSMODEL525: one lens correction for all modes, other phones of a measured model, and the estimate.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensColour525Test.java").is_file():
         SUITES.update(LensColour525Test=13, LensModel525Test=6)
+    # LENSMATCH526: matching one lens to another. Laying the two photos over each other needs more of OpenCV than CI's machines have
+    # and is not covered here (patches/lensmatch526/README.md).
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensMatch526Test.java").is_file():
+        SUITES.update(LensMatcher526Test=8, LensMatch526Test=14, LensMatchSession526Test=11, LensMatchFeedback526Test=6, M10RLensMatch526Test=11)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

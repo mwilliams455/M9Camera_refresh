@@ -204,6 +204,11 @@ Six `monochrom/colour525-` names pin Monochrom photos on the measured lens. `m9/
 from a made-up report of the phone's own JPEG colours that stands for the measured numbers. The test also renders them with the switch off and, for Monochrom,
 on another lens: that must give the earlier pins, and in the light those were taken in no grey may move. The earlier Monochrom cases leave the switch alone on a lens nobody measured.
 
+From 5.26 a lens can be matched to another one (LENSMATCH526, `patches/lensmatch526/README.md`). The four `match526` names pin the chart taken with a made-up
+second lens, which mixes the colours differently and has a slightly wrong calibration, after a match to this one (`LensMatchGolden526.java` makes it from twenty-one
+other colours, through the app's code). The test also renders the chart with this lens, on the same setting: no patch may differ by more than 7 code
+values and no grey by more than 3, and without the match some must differ by more than four times what is left.
+
 `expected-m10r.json` also pins which white-balance path each case takes and why, for example
 `APPLIED/tintGuard` or `BASELINE/VENDOR_CAPTURE_RESULT/OUTSIDE_REFERENCE_RANGE`. The selector
 measures some scenes as outside its reference range or without a usable candidate and falls
@@ -254,6 +259,9 @@ phone's colours of 5.19. The untouched live view must equal `liveView`.
 From 5.25 the measured colours are on by default (LENSCOLOUR525). `lens525-patches` leaves the switch alone and must equal `skin520-colour519`.
 `skin520-new-installation` leaves it alone too and was pinned again. Three more are of a lens the app does not know: without the estimate, with it, and with it
 under a lamp, where nothing may change. The estimate must not move the white balance.
+
+From 5.26 there are three `match526` cases, as above, with the second lens matched to the known one: on Auto, and on a white of the camera's own in daylight and under
+a lamp. Those two are compared with the known lens's pictures. Auto is not, since the selector moves with the noise of a frame.
 
 ### Exposure meter and live view
 

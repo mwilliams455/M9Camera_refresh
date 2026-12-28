@@ -774,6 +774,11 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'lens/LensColour525;', b'LENSCOLOUR525', b'LENSMODEL525_V1', b'pref_lens_estimate525', b'SAME_MODEL'):
             assert marker in dex, marker
         assert all(entry.get('modelFingerprint') for entry in registry.values()), 'the lens registry has no model'
+    if version_number(version) >= 526:
+        # LENSMATCH526: a lens is matched to another one from two photos of the same thing, for all three modes.
+        for marker in (b'lens/LensMatch526;', b'lens/LensMatchSession526;', b'lens/LensMatcher526;', b'lens/LensLineup526;', b'LENSMATCH526', b'pref_lens_match526',
+                       b'MATCHED_LENS'):
+            assert marker in dex, marker
     if version_number(version) >= 520:
         # SKINDEFAULT520: M10RSKINLOOK506 starts off, under a name that no phone has stored yet.
         assert b'pref_m10r_skin_look506_v520' in dex
@@ -833,7 +838,7 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                    '5.16-softer-grain', '5.17-other-phones-white',
                    '5.18-m9-white', '5.19-lens-colour', '5.20-skin-default', '5.21-m9-phone-colour',
                    '5.22-m9-true-light', '5.23-m9-true-default', '5.24-m9-no-guard',
-                   '5.25-any-lens-colour'):
+                   '5.25-any-lens-colour', '5.26-match-a-lens'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',
@@ -1138,6 +1143,7 @@ for profile in ('m9', 'monochrom'):
             # LENSCOLOUR525: in every mode from 5.25, with the estimate below it.
             assert ('pref_m9_phone_colour521_v523' in menu) == (profile == 'm9' or version_number(version) >= 525), (profile, 'pref_m9_phone_colour521_v523')
             assert ('pref_lens_estimate525' in menu) == (version_number(version) >= 525), (profile, 'pref_lens_estimate525')
+            assert ('pref_lens_match526' in menu) == (version_number(version) >= 526), (profile, 'pref_lens_match526')
         if version_number(version) == 523:
             assert ('pref_m9_tungsten_guard_v523' in menu) == (profile == 'm9'), (profile, 'pref_m9_tungsten_guard_v523')
     if centre351:

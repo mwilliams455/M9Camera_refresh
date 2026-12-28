@@ -20,6 +20,11 @@ test_dir="$tree/app/src/test/java/com/particlesdevs/photoncamera/golden"
 mkdir -p "$test_dir"
 # The M10-R test shares the M9 check's scenes and camera calibration.
 cp "$here/M9GoldenRenderTest.java" "$here/M9GoldenLookCases.java" "$here/M10RGoldenRenderTest.java" "$test_dir/"
+# 5.26 and later: a lens matched to another one.
+if [ -f "$tree/app/src/main/java/com/particlesdevs/photoncamera/lens/LensMatch526.java" ]; then
+    mkdir -p "$test_dir/../lens"
+    cp "$here/LensMatchGolden526.java" "$test_dir/../lens/"
+fi
 
 xml="$tree/app/build/test-results/testDebugUnitTest/TEST-com.particlesdevs.photoncamera.golden.M10RGoldenRenderTest.xml"
 # As run.sh: later attempts fetch Robolectric's Android runtime from Google's mirror of Maven Central.

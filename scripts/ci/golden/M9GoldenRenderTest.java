@@ -133,6 +133,9 @@ public class M9GoldenRenderTest {
         /** LENSCOLOUR525: on such a lens, the estimate is switched on, and the phone reports the colours of its own JPEGs. */
         boolean estimate525;
         Case estimate525() { otherLens523 = estimate525 = true; return this; }
+        /** LENSMATCH526: taken with a second lens that sees colours differently, and that its owner has matched to this one. */
+        boolean matched526;
+        Case matched526() { light521(NEUTRAL); otherLens523 = matched526 = true; return this; }
         /** Settings a Monochrom photo is taken with, frozen with it in the same way. */
         Map<String, Object> settings = Collections.emptyMap();
         Case settings(Map<String, Object> values) { settings = values; return this; }
@@ -186,6 +189,12 @@ public class M9GoldenRenderTest {
             out.add(new Case("monochrom/colour525-lamp", MONO, "patches", 0, 1.0).light521(LAMP_521));
             out.add(new Case("monochrom/colour525-patches-50mp", MONO, "patches", 0, 1.0, false, W50, H50).light521(NEUTRAL));
             out.add(new Case("monochrom/estimate525", MONO, "patches", 0, 1.0).light521(NEUTRAL).estimate525());
+        }
+        if (lensMatch526()) {
+            out.add(new Case("m9/match526", COLOUR, "patches", 0, 1.0).matched526());
+            out.add(new Case("m9/match526-white-tungsten", COLOUR, "patches", 0, 1.0).matched526().white("TUNGSTEN"));
+            out.add(new Case("monochrom/match526", MONO, "patches", 0, 1.0).matched526());
+            out.add(new Case("monochrom/match526-filter-red", MONO, "patches", 0, 1.0).matched526().filter("RED"));
         }
         if (colourFilters511()) {
             for (String filter : FILTERS_511)
@@ -255,6 +264,103 @@ public class M9GoldenRenderTest {
         return lens::close;
     }
 
+    /** 5.26 and later: a lens can be matched to another one (patches/lensmatch526). */
+    static boolean lensMatch526() {
+        try {
+            Class.forName("com.particlesdevs.photoncamera.lens.LensMatch526");
+            return true;
+        } catch (ClassNotFoundException before526) {
+            return false;
+        }
+    }
+    /** What the second lens's red, green and blue hold of this one's, and how far its maker's matrices (CM1 and CM2) are off. */
+    static final double[] SEES_526 = {.94, .11, -.05, -.08, 1.12, -.04, .02, .06, .92}, ROWS_526 = {1.06, 1, .94};
+    static double[] second526(double[] rgb) {
+        double[] out = new double[3];
+        for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) out[r] += SEES_526[3 * r + c] * rgb[c];
+        return out;
+    }
+    /** The white of the second lens where this one has this white. Its exposure is the one that gives greens the same level. */
+    static float[] second526(float[] white) {
+        double[] w = second526(new double[] {white[0], white[1], white[2]});
+        return new float[] {(float) (w[0] / w[1]), 1, (float) (w[2] / w[1])};
+    }
+    /** A scene in the light of this white, taken with the second lens. Everything else is as in {@link #scene}. */
+    static ByteBuffer scene526(String name, float[] neutral, int flip, int width, int height) {
+        Scene s = sceneFor(name);
+        Random noise = new Random(0x9C3D_0000L + name.hashCode());
+        ByteBuffer raw = ByteBuffer.allocateDirect(width * height * 2).order(ByteOrder.LITTLE_ENDIAN);
+        double green = second526(new double[] {neutral[0], neutral[1], neutral[2]})[1];
+        for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) {
+            int channel = (y & 1) * 2 + (x & 1);
+            double[] rgb = s.rgb((double) x / width, (double) y / height).clone();
+            for (int c = 0; c < 3; c++) rgb[c] *= neutral[c];
+            double v = second526(rgb)[channel == 0 ? 0 : channel == 3 ? 2 : 1] / green;
+            if (v < 0) throw new AssertionError("no lens records less than nothing");
+            v = v / shadingGain(2.0 * x / (width - 1) - 1, 2.0 * y / (height - 1) - 1, channel) + .004 * noise.nextGaussian();
+            int q = (int) Math.round(BLACK + Math.max(0, Math.min(1, v)) * (WHITE - BLACK));
+            if (y * width + x == flip) q ^= 1;
+            raw.putShort((short) q);
+        }
+        raw.rewind();
+        return raw;
+    }
+    private static CameraCharacteristics characteristics526(int width, int height) {
+        CameraCharacteristics first = characteristics(width, height), chars = mock(CameraCharacteristics.class);
+        double[][] rows = {CM1.clone(), CM2.clone()};
+        for (double[] m : rows) for (int k = 0; k < 9; k++) m[k] *= ROWS_526[k / 3];
+        android.hardware.camera2.params.ColorSpaceTransform one = transform(rows[0]), two = transform(rows[1]);
+        when(chars.get(any())).thenAnswer(inv -> inv.getArgument(0) == CameraCharacteristics.SENSOR_COLOR_TRANSFORM1 ? one
+                : inv.getArgument(0) == CameraCharacteristics.SENSOR_COLOR_TRANSFORM2 ? two : first.get((CameraCharacteristics.Key<?>) inv.getArgument(0)));
+        return chars;
+    }
+    /** As if the owner had photographed something colourful with both lenses and kept the match (LensMatchGolden526). */
+    static AutoCloseable match526(CameraCharacteristics first, CaptureResult one, float[] white, CameraCharacteristics second, CaptureResult two) throws Exception {
+        return (AutoCloseable) Class.forName("com.particlesdevs.photoncamera.lens.LensMatchGolden526").getMethod("match", CameraCharacteristics.class,
+                CaptureResult.class, float[].class, CameraCharacteristics.class, CaptureResult.class, float[].class, double[].class)
+                .invoke(null, first, one, white, second, two, second526(white), SEES_526);
+    }
+    static boolean unmatched526;
+    /** This test has no lens registry: neither of the two lenses is in it. */
+    private static AutoCloseable twoLenses526(Case c, CameraCharacteristics second, CaptureResult two) throws Exception {
+        AutoCloseable unknown = unknownLens525();
+        Class<?> reading = Class.forName("com.particlesdevs.photoncamera.m10r.M10RLensReading518");
+        Method registered = reading.getMethod("registered", String.class, String.class);
+        org.mockito.MockedStatic<?> none = org.mockito.Mockito.mockStatic(reading, org.mockito.Mockito.CALLS_REAL_METHODS);
+        none.when(() -> registered.invoke(null, (Object) any(), any())).thenReturn(null);
+        AutoCloseable match = unmatched526 ? () -> { } : match526(characteristics(c.width, c.height), captureResult(200, NEUTRAL), NEUTRAL, second, two);
+        return () -> { match.close(); none.close(); unknown.close(); };
+    }
+    /** The matched lens's pictures are this lens's pictures, and without the match they are not. */
+    private static void lensMatch526(Map<String, double[][]> means) throws Exception {
+        for (Case c : cases()) {
+            if (!c.matched526) continue;
+            Case reference = new Case("reference", c.renderer, c.scene, 0, 1.0).light521(NEUTRAL).otherLens523().white(c.white).filter(c.filter);
+            Bitmap own = render(reference, scene(c.scene, -1, c.width, c.height)), without;
+            unmatched526 = true;
+            try {
+                without = render(c, scene526(c.scene, NEUTRAL, -1, c.width, c.height));
+            } finally {
+                unmatched526 = false;
+            }
+            double[][] is = patchMeans(own);
+            double before = maxPatchDifference(is, patchMeans(without)), after = maxPatchDifference(is, means.get(c.name));
+            System.out.println(REVISION + " " + c.name + String.format(java.util.Locale.ROOT,
+                    ": largest patch difference between the two lenses %.2f code values, %.2f without the match", after, before));
+            assertTrue(c.name + ": " + before + " to " + after, after <= MATCH_TOLERANCE_526 && before > 4 * after);
+            greys526(c.name, is, means.get(c.name));
+            own.recycle();
+            without.recycle();
+        }
+    }
+    /** Measured: 6.1 in the red of the strongest green in M10-R mode, 4.9 in M9 mode. The weakest channel of a strong colour is where a look is steepest. */
+    static final double MATCH_TOLERANCE_526 = 7;
+    /** Measured: 2.5. A preset's grey moves with the light as each lens reads it, which agrees to about 0.0002 Duv. */
+    static final double GREY_TOLERANCE_526 = 3;
+    static void greys526(String name, double[][] is, double[][] matched) {
+        for (int p = 18; p < 23; p++) for (int k = 0; k < 3; k++) assertEquals(name + ": grey " + p, is[p][k], matched[p][k], GREY_TOLERANCE_526);
+    }
+
     /** 5.25 and later: one correction of a lens's colours in all three modes, and an estimate (patches/lenscolour525). */
     private static boolean lensColour525() {
         try {
@@ -279,7 +385,7 @@ public class M9GoldenRenderTest {
     /** Monochrom with the switch off, on another lens, and the estimate with its own switch off, in either mode. */
     private static void lensColour525(Map<String, String> actual, Map<String, double[][]> means) throws Exception {
         for (Case c : cases()) {
-            if (c.width == W50 || !(c.renderer.equals(MONO) && c.light521 != null || c.estimate525)) continue;
+            if (c.width == W50 || c.matched526 || !(c.renderer.equals(MONO) && c.light521 != null || c.estimate525)) continue;
             off521 = true;
             try {
                 Bitmap off = render(c, scene(c.scene, -1, c.width, c.height));
@@ -312,7 +418,7 @@ public class M9GoldenRenderTest {
     /** The same light and lens with the switch off, and the switch on another lens. */
     private static void phoneColour521(Map<String, String> actual, Map<String, double[][]> means) throws Exception {
         for (Case c : cases()) {
-            if (c.light521 == null || c.width == W50 || c.untouched523 || c.renderer.equals(MONO) || c.estimate525) continue;
+            if (c.light521 == null || c.width == W50 || c.untouched523 || c.renderer.equals(MONO) || c.estimate525 || c.matched526) continue;
             off521 = true;
             try {
                 Bitmap off = render(c, scene(c.scene, -1, c.width, c.height));
@@ -393,7 +499,7 @@ public class M9GoldenRenderTest {
         Map<String, double[][]> patchMeans = new TreeMap<>();
         Map<String, Integer> sun = new TreeMap<>();
         for (Case c : cases()) {
-            ByteBuffer raw = scene(c.scene, -1, c.width, c.height);
+            ByteBuffer raw = c.matched526 ? scene526(c.scene, NEUTRAL, -1, c.width, c.height) : scene(c.scene, -1, c.width, c.height);
             long started = System.nanoTime();
             Bitmap bitmap = render(c, raw);
             long renderMs = (System.nanoTime() - started) / 1_000_000L;
@@ -423,6 +529,7 @@ public class M9GoldenRenderTest {
         if (phoneColour521()) phoneColour521(actual, patchMeans);
         if (defaults523()) defaults523(actual);
         if (lensColour525()) lensColour525(actual, patchMeans);
+        if (lensMatch526()) lensMatch526(patchMeans);
         softGrainOnEveryTone516();
 
         // The 50 MP readout renders the chart with the same colour and tone as 12.5 MP.
@@ -742,8 +849,13 @@ public class M9GoldenRenderTest {
             float[] neutral = c.light521 == null ? NEUTRAL.clone() : c.light521.clone();
             if (c.light521 != null && c.light521 != NEUTRAL) result = captureResult(200, c.light521);
             if (c.estimate525) result = withJpegColours525(result);
+            if (c.matched526) {
+                neutral = second526(NEUTRAL);
+                chars = characteristics526(c.width, c.height);
+                result = captureResult(200, neutral);
+            }
             try (org.mockito.MockedStatic<?> chosen = c.white == null && c.light521 == null ? null : white518(c, result);
-                    AutoCloseable lens = c.estimate525 ? unknownLens525() : c.light521 == null || other521 || c.otherLens523 ? null : lens521()) {
+                    AutoCloseable lens = c.matched526 ? twoLenses526(c, chars, result) : c.estimate525 ? unknownLens525() : c.light521 == null || other521 || c.otherLens523 ? null : lens521()) {
                 core = m.invoke(null, raw, c.width, c.height, black, WHITE, neutral, c.rotation, 0.0,
                         chars, result, RGGB, c.plan ? exposurePlan() : null, c.zoom);
             }
@@ -754,6 +866,7 @@ public class M9GoldenRenderTest {
                 assertEquals(c.name, !off521, record.getBoolean("on"));
                 assertEquals(c.name, !off521 && !other521 && !c.otherLens523, record.getBoolean("measuredLens"));
                 if (c.estimate525) assertEquals(c.name, off521 ? "OFF" : "USED", off521 ? "OFF" : record.getJSONObject("estimate525").getString("status"));
+                if (c.matched526 && !unmatched526) assertEquals(c.name, "MATCHED", record.getJSONObject("estimate525").getString("status"));
                 if (!off521 && !other521 && !c.otherLens523) {
                     assertEquals(c.name, c.light521 == DAY_521 ? 1 : c.light521 == LAMP_521 ? 0 : 0.6, record.getDouble("colourShare"), 0.1);
                     // M9TRUELIGHT522: the light that is there, in daylight too; 5.21 had it only where a lamp took part.
@@ -798,8 +911,13 @@ public class M9GoldenRenderTest {
             float[] neutral = c.light521 == null ? NEUTRAL.clone() : c.light521.clone();
             if (c.light521 != null && c.light521 != NEUTRAL) result = captureResult(200, c.light521);
             if (c.estimate525) result = withJpegColours525(result);
+            if (c.matched526) {
+                neutral = second526(NEUTRAL);
+                chars = characteristics526(c.width, c.height);
+                result = captureResult(200, neutral);
+            }
             try (AutoCloseable settings = taken.isEmpty() ? () -> { } : monochrom516(taken).open();
-                    AutoCloseable lens = c.estimate525 ? unknownLens525() : c.light521 == null || other521 || c.otherLens523 ? null : lens521()) {
+                    AutoCloseable lens = c.matched526 ? twoLenses526(c, chars, result) : c.estimate525 ? unknownLens525() : c.light521 == null || other521 || c.otherLens523 ? null : lens521()) {
                 core = m.invoke(null, raw, c.width, c.height, black, WHITE, neutral, c.rotation, 0.0,
                         chars, result, RGGB, c.zoom);
             }
@@ -812,6 +930,7 @@ public class M9GoldenRenderTest {
                 assertEquals(c.name, !off521, step.getBoolean("on"));
                 assertEquals(c.name, !off521 && !other521 && !c.otherLens523, step.getBoolean("measuredLens"));
                 if (c.estimate525 && !off521) assertEquals(c.name, "USED", step.getJSONObject("estimate525").getString("status"));
+                if (c.matched526 && !unmatched526) assertEquals(c.name, "MATCHED", step.getJSONObject("estimate525").getString("status"));
             }
             if (c.filter != null) {
                 Field notes = core.getClass().getDeclaredField("diagnostics");

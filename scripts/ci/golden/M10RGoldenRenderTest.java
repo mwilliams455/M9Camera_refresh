@@ -151,6 +151,9 @@ public class M10RGoldenRenderTest {
         String colour519 = "0";
         /** LENSCOLOUR525: the estimate is switched on, and the phone reports the colours of its own JPEGs. */
         boolean estimate525;
+        /** LENSMATCH526: taken with a second lens that sees colours differently, and that its owner has matched to the registered one. */
+        boolean matched526;
+        Case matched526() { matched526 = auto449 = true; lensError = M9GoldenRenderTest.ROWS_526; return skin506(null).untouched525(); }
         /** COLOURSPECKLE515's setting with the photo; null for none, as when it was never touched. Off for the earlier pins. */
         String speckle515 = "0";
 
@@ -169,7 +172,7 @@ public class M10RGoldenRenderTest {
         Case untouched525() { colour519 = null; return this; }
         Case estimate525() { estimate525 = true; return this; }
         /** Whether the lens's colours are corrected in this photo. */
-        boolean corrected525() { return !"0".equals(colour519) && (!unknown517 || estimate525) && neutral != TUNGSTEN; }
+        boolean corrected525() { return !"0".equals(colour519) && (!unknown517 || estimate525) && (neutral != TUNGSTEN || matched526); }
         Case white510(String s) { white510 = s; auto449 = true; return this; }
         Case speckle515(String s) { speckle515 = s; return this; }
         Case unknown517(boolean matricesOff) {
@@ -260,6 +263,12 @@ public class M10RGoldenRenderTest {
         c.add(new Case("lens525-unknown").skin506(null).unknown517(false).untouched525());
         c.add(new Case("lens525-estimate").skin506(null).unknown517(false).untouched525().estimate525());
         c.add(new Case("lens525-estimate-tungsten").tungsten().skin506(null).unknown517(false).untouched525().estimate525());
+        // LENSMATCH526.
+        if (M9GoldenRenderTest.lensMatch526()) {
+            c.add(new Case("match526").matched526());
+            c.add(new Case("match526-white-daylight").matched526().white510("DAYLIGHT"));
+            c.add(new Case("match526-tungsten-white-tungsten").tungsten().matched526().white510("TUNGSTEN"));
+        }
         return c;
     }
 
@@ -361,7 +370,7 @@ public class M10RGoldenRenderTest {
                     : speckle.equals("CLEANED") || speckle.equals("ALREADY_CLEAN"));
             // M10RTILES502: the noise step says which tiles it went through.
             assertTrue(c.name + ": noise step in tiles", r.diagnostics.getJSONObject("detail4A").getInt("tiles502") > 0);
-            if (c.name.startsWith("m10r/white-manual")) patchMeans.put(c.name, M9GoldenRenderTest.patchMeans(r.bitmap));
+            if (c.name.startsWith("m10r/white-manual") || c.matched526) patchMeans.put(c.name, M9GoldenRenderTest.patchMeans(r.bitmap));
             r.bitmap.recycle();
             System.out.println(REVISION + " " + c.name + " " + sizes.get(c.name) + " " + actual.get(c.name)
                     + " white " + r.white + " (" + c.width + "x" + c.height + " RAW, " + renderMs + " ms)");
@@ -372,7 +381,7 @@ public class M10RGoldenRenderTest {
         // because the binding was missing; the chart must always take the same-frame path.
         for (Case c : cases()) {
             String w = whites.get(c.name);
-            if (c.unknown517 && c.white510 == null) {
+            if ((c.unknown517 || c.matched526) && c.white510 == null) { // The app's own Auto, which has no tint guard on any lens.
                 assertEquals(c.name + ": no white balance of its own", "APPLIED/unguarded", w);
             } else if (c.white510 != null) { // One of the camera's own whites: Auto is not asked.
                 assertTrue(c.name + ": the chosen white was not used: " + w, w.startsWith("APPLIED/leica/["));
@@ -426,6 +435,27 @@ public class M10RGoldenRenderTest {
             if (!c.name.equals("m10r/patches") && !c.name.equals("m10r/skin520-patches") && c.scene.equals("patches") && c.width == W) {
                 assertNotEquals(c.name + " renders the same as m10r/patches: its setting had no effect", base, actual.get(c.name));
             }
+        }
+
+        // LENSMATCH526: the matched lens's pictures are the registered lens's pictures, and without the match they are not. On a
+        // white of the camera's own, for the reason given below.
+        for (Case c : cases()) {
+            if (!c.matched526 || c.white510 == null) continue;
+            Case one = new Case("reference").skin506(null).untouched525().white510(c.white510);
+            if (c.neutral == TUNGSTEN) one.tungsten();
+            double[][] is = M9GoldenRenderTest.patchMeans(render(one, -1).bitmap);
+            M9GoldenRenderTest.unmatched526 = true;
+            double before;
+            try {
+                before = M9GoldenRenderTest.maxPatchDifference(is, M9GoldenRenderTest.patchMeans(render(c, -1).bitmap));
+            } finally {
+                M9GoldenRenderTest.unmatched526 = false;
+            }
+            double after = M9GoldenRenderTest.maxPatchDifference(is, patchMeans.get(c.name));
+            System.out.println(REVISION + " " + c.name + String.format(Locale.ROOT,
+                    ": largest patch difference between the two lenses %.2f code values, %.2f without the match", after, before));
+            assertTrue(c.name + ": " + before + " to " + after, after <= M9GoldenRenderTest.MATCH_TOLERANCE_526 && before > 4 * after);
+            M9GoldenRenderTest.greys526(c.name, is, patchMeans.get(c.name));
         }
 
         // The 50 MP readout renders the chart with the same colour and tone as 12.5 MP. The white is
@@ -851,11 +881,19 @@ public class M10RGoldenRenderTest {
     }
 
     static Rendered render(Case c, int flip) throws Exception {
+        if (c.matched526) return render(c, M9GoldenRenderTest.scene526(c.scene, c.neutral, flip, c.width, c.height));
         return render(c, c.neutral == DAYLIGHT ? M9GoldenRenderTest.scene(c.scene, flip, c.width, c.height)
                 : scene(c.scene, c.neutral, flip, c.width, c.height));
     }
 
+    private static AutoCloseable match526;
     static Rendered render(Case c, ByteBuffer raw) throws Exception {
+        if (c.matched526) try {
+            return renderOnItsLens(c, raw);
+        } finally {
+            if (match526 != null) match526.close();
+            match526 = null;
+        }
         if (!c.unknown517) return renderOnItsLens(c, raw);
         try (AutoCloseable none = M10RLens517Test.registered()) { return renderOnItsLens(c, raw); }
     }
@@ -870,7 +908,7 @@ public class M10RGoldenRenderTest {
         // Manual gains that put a daylight grey at about 5000 K rather than at the scene's own white.
         RggbChannelVector gains = new RggbChannelVector(1.85f, 1.0f, 1.0f, 1.75f);
         Map<CaptureResult.Key<?>, Object> v = new LinkedHashMap<>();
-        float[] reported = c.reportedNeutral == null ? c.neutral : c.reportedNeutral;
+        float[] reported = c.matched526 ? M9GoldenRenderTest.second526(c.neutral) : c.reportedNeutral == null ? c.neutral : c.reportedNeutral;
         v.put(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT, new Rational[] {
                 rational(reported[0]), new Rational(1, 1), rational(reported[2])});
         v.put(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP,
@@ -895,6 +933,8 @@ public class M10RGoldenRenderTest {
         when(result.getFrameNumber()).thenReturn(7L);
         when(result.getRequest()).thenReturn(request);
         when(request.get(CaptureRequest.CONTROL_AWB_MODE)).thenReturn(awb);
+        if (c.matched526) match526 = M9GoldenRenderTest.unmatched526 ? null : M9GoldenRenderTest.match526(characteristics(w, h),
+                M9GoldenRenderTest.captureResult(200, c.neutral), c.neutral, chars, result);
         if (manual) when(request.get(CaptureRequest.COLOR_CORRECTION_GAINS)).thenReturn(gains);
 
         // RAW binding: a direct (non-logical) camera "0" whose image, result and request agree. The

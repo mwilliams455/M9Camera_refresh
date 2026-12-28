@@ -18,6 +18,11 @@ bash "$here/build_natives.sh" "$tree" "$opencv" "$natives"
 test_dir="$tree/app/src/test/java/com/particlesdevs/photoncamera/golden"
 mkdir -p "$test_dir"
 cp "$here/M9GoldenRenderTest.java" "$here/M9GoldenLookCases.java" "$here/M9GoldenGpuTest.java" "$test_dir/"
+# 5.26 and later: a lens matched to another one.
+if [ -f "$tree/app/src/main/java/com/particlesdevs/photoncamera/lens/LensMatch526.java" ]; then
+    mkdir -p "$test_dir/../lens"
+    cp "$here/LensMatchGolden526.java" "$test_dir/../lens/"
+fi
 
 xml="$tree/app/build/test-results/testDebugUnitTest/TEST-com.particlesdevs.photoncamera.golden.$test.xml"
 # Robolectric downloads its Android runtime from Maven Central the first time it runs. Later
