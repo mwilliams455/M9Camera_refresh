@@ -267,6 +267,9 @@ a lamp. Those two are compared with the known lens's pictures. Auto is not, sinc
 
 From 5.27 there are two `even527` cases: the same lens with an automatic white of its own, on Auto and on a white of the camera's own in daylight.
 
+From 5.28 there are two `meter528` cases: the photo's RAW is averaged as the save does it (M10RMETER528, `patches/m10rmeter528/README.md`). One comes out darker than the meter wanted and is developed
+1.9 stops brighter, the other is bright enough and must be the same picture as `lens525-patches`.
+
 ### Exposure meter and live view
 
 A second test, added in 4.11, renders a grid of 64,000 colours (40 levels per channel) through the

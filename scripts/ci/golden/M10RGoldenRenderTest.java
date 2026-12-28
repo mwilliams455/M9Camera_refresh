@@ -157,6 +157,11 @@ public class M10RGoldenRenderTest {
         /** LENSEVEN527: the second lens's automatic white is off as well. */
         boolean ownWhite527;
         Case ownWhite527() { ownWhite527 = true; return matched526(); }
+        /** M10RMETER528: how bright this mode's own meter wanted the RAW's middle, 0 to 1 of full scale; 0 for a photo without it. */
+        double wanted528;
+        /** What the meter adds is kept by the photo's time, and every case shares one RAW time but these. */
+        long time = TIMESTAMP;
+        Case wanted528(double level) { wanted528 = level; time = TIMESTAMP + 528 + Math.round(1000 * level); return skin506(null).untouched525(); }
         /** COLOURSPECKLE515's setting with the photo; null for none, as when it was never touched. Off for the earlier pins. */
         String speckle515 = "0";
 
@@ -184,6 +189,29 @@ public class M10RGoldenRenderTest {
             if (matricesOff) lensError = new double[] {1.3, 1, 1.2};
             return this;
         }
+    }
+
+    /** M10-R mode's own meter; null in the versions before 5.28. */
+    static Class<?> meter528() {
+        try {
+            return Class.forName("com.particlesdevs.photoncamera.m10r.M10RMeter528");
+        } catch (ClassNotFoundException before528) {
+            return null;
+        }
+    }
+
+    /** What the save does before it develops a photo, with what the meter had asked for in the photo's record. */
+    private static void settle528(Case c, ByteBuffer raw, CameraCharacteristics chars, CaptureResult result) throws Exception {
+        JSONObject meter = new JSONObject().put("wantedRawLevel", c.wanted528);
+        meter528().getMethod("settle", JSONObject.class, ByteBuffer.class, int.class, int.class, CameraCharacteristics.class, CaptureResult.class, double.class)
+                .invoke(null, new JSONObject().put("meter528", meter), raw, c.width, c.height, chars, result, 1.0);
+        JSONObject photo = meter.getJSONObject("photo");
+        System.out.println(REVISION + " " + c.name + " " + photo);
+        double own = photo.getDouble("centreLevelAsExposed"), added = photo.getDouble("addedEv");
+        if (c.wanted528 > own) {
+            assertTrue(c.name + ": this photo should need a lift one can see " + photo, added > .5 && added < 2);
+            assertEquals(c.name + ": the level the meter wanted", c.wanted528, photo.getDouble("centreLevel"), .005);
+        } else assertEquals(c.name + ": the meter never darkens", 0, added, 0);
     }
 
     static List<Case> cases() {
@@ -275,6 +303,11 @@ public class M10RGoldenRenderTest {
                 c.add(new Case("even527").ownWhite527());
                 c.add(new Case("even527-white-daylight").ownWhite527().white510("DAYLIGHT"));
             }
+        }
+        // M10RMETER528: a photo whose RAW came out darker than the meter wanted, and one whose RAW is bright enough already.
+        if (meter528() != null) {
+            c.add(new Case("meter528-lifted").wanted528(.45));
+            c.add(new Case("meter528-bright-enough").wanted528(.02));
         }
         return c;
     }
@@ -418,6 +451,11 @@ public class M10RGoldenRenderTest {
         assertNotEquals("the lens's colours bring the skin look", actual.get("m10r/colour519-patches"), actual.get("m10r/skin520-colour519"));
         assertEquals("the lens's colours changed a lamp-lit photo", actual.get("m10r/tungsten"), actual.get("m10r/skin520-colour519-tungsten"));
         assertEquals("the correction's default is on", actual.get("m10r/skin520-colour519"), actual.get("m10r/lens525-patches"));
+        if (meter528() != null) {
+            assertEquals("a RAW that is bright enough stays as it is", actual.get("m10r/lens525-patches"), actual.get("m10r/meter528-bright-enough"));
+            assertNotEquals("the meter's lift did nothing", actual.get("m10r/lens525-patches"), actual.get("m10r/meter528-lifted"));
+            assertEquals("the meter changed the white balance", whites.get("m10r/lens525-patches"), whites.get("m10r/meter528-lifted"));
+        }
         assertNotEquals("the estimate did nothing", actual.get("m10r/lens525-unknown"), actual.get("m10r/lens525-estimate"));
         assertEquals("the estimate changed the white balance", whites.get("m10r/lens525-unknown"), whites.get("m10r/lens525-estimate"));
         for (String name : new String[] {"new-installation", "patches", "colour519"})
@@ -907,7 +945,7 @@ public class M10RGoldenRenderTest {
 
     private static Rendered renderOnItsLens(Case c, ByteBuffer raw) throws Exception {
         int w = c.width, h = c.height;
-        ImageFrame frame = ImageFrame.borrowedRaw16(raw, w, h, TIMESTAMP);
+        ImageFrame frame = ImageFrame.borrowedRaw16(raw, w, h, c.time);
         CameraCharacteristics chars = c.lensError == null ? characteristics(w, h) : characteristics(w, h, c.lensError);
 
         boolean manual = c.white == White.MANUAL;
@@ -922,7 +960,7 @@ public class M10RGoldenRenderTest {
                 c.flatLight453 ? uniformShading453() : M9GoldenRenderTest.shadingMap());
         v.put(CaptureResult.SENSOR_SENSITIVITY, c.iso);
         v.put(CaptureResult.SENSOR_EXPOSURE_TIME, c.exposureNs);
-        v.put(CaptureResult.SENSOR_TIMESTAMP, TIMESTAMP);
+        v.put(CaptureResult.SENSOR_TIMESTAMP, c.time);
         v.put(CaptureResult.LENS_APERTURE, 1.63f);
         v.put(CaptureResult.CONTROL_AWB_MODE, awb);
         v.put(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL, new float[] {M9GoldenRenderTest.BLACK, M9GoldenRenderTest.BLACK,
@@ -964,7 +1002,7 @@ public class M10RGoldenRenderTest {
         when(image.getFormat()).thenReturn(ImageFormat.RAW_SENSOR);
         when(image.getWidth()).thenReturn(w);
         when(image.getHeight()).thenReturn(h);
-        when(image.getTimestamp()).thenReturn(TIMESTAMP);
+        when(image.getTimestamp()).thenReturn(c.time);
         when(image.getCropRect()).thenReturn(new Rect(0, 0, w, h));
         when(image.getPlanes()).thenReturn(new Image.Plane[] {plane});
         when(plane.getRowStride()).thenReturn(w * 2);
@@ -991,6 +1029,7 @@ public class M10RGoldenRenderTest {
         }
         ProfileCapture.bind(request, snapshot);
 
+        if (c.wanted528 > 0) settle528(c, raw, chars, result);
         M10RNativeRenderer.Result r = M10RNativeRenderer.render(frame, chars, result, request, c.rotation);
         assertTrue(c.name + ": no picture", r.bitmap != null);
         sharedLook499(c, r.dngLook);
