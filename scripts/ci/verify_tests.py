@@ -556,8 +556,10 @@ if __name__ == "__main__":
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/M9PresetLight518Test.java").is_file():
         SUITES.update(M9PresetLight518Test=15, M9LampCeiling518Test=5, M10RLensReading518Test=2)
     # M10RPHONECOLOUR519: a measured lens's own colour error taken out of M10-R mode, off unless switched on.
-    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhoneColour519Test.java").is_file():
-        SUITES.update(M10RPhoneColour519Test=12)
+    lens_colour = args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhoneColour519Test.java"
+    if lens_colour.is_file():
+        # LENSCOLOUR525 adds one: the estimate for a lens nobody measured.
+        SUITES.update(M10RPhoneColour519Test=13 if "LENSCOLOUR525" in lens_colour.read_text() else 12)
     # M9PHONECOLOUR521: the same in M9 mode, and lamps read as what they are; off unless switched on.
     phone_colour = args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9PhoneColour521Test.java"
     if phone_colour.is_file():
@@ -572,6 +574,9 @@ if __name__ == "__main__":
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9NoGuard524Test.java").is_file():
         SUITES.update(M9NoGuard524Test=4)
         del SUITES["M9TungstenGuardTest"]
+    # LENSCOLOUR525 and LENSMODEL525: one lens correction for all modes, other phones of a measured model, and the estimate.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensColour525Test.java").is_file():
+        SUITES.update(LensColour525Test=13, LensModel525Test=6)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

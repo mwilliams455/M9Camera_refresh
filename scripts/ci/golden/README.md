@@ -199,6 +199,11 @@ that the switch gives when it is on.
 `m9/colour521-` cases with some lamp in their light and seven `m9/noise-` cases, whose made-up light reads as warm too. Those twelve were pinned again,
 from 5.23 with its guard off.
 
+From 5.25 the correction is one for all three modes, with an estimate for lenses that nobody measured (LENSCOLOUR525, `patches/lenscolour525/README.md`).
+Six `monochrom/colour525-` names pin Monochrom photos on the measured lens. `m9/estimate525` and `monochrom/estimate525` pin the estimate on another lens,
+from a made-up report of the phone's own JPEG colours that stands for the measured numbers. The test also renders them with the switch off and, for Monochrom,
+on another lens: that must give the earlier pins, and in the light those were taken in no grey may move. The earlier Monochrom cases leave the switch alone on a lens nobody measured.
+
 `expected-m10r.json` also pins which white-balance path each case takes and why, for example
 `APPLIED/tintGuard` or `BASELINE/VENDOR_CAPTURE_RESULT/OUTSIDE_REFERENCE_RANGE`. The selector
 measures some scenes as outside its reference range or without a usable candidate and falls
@@ -236,8 +241,8 @@ From 5.17 every case is of a lens the app knows, with matrices that are right as
 moved. The six `lens517` cases are of a lens it does not know (`patches/lenswhite517/README.md`), three of them with wrong matrices, and
 report neither pixel mode nor binning. A test of its own compares the greys through right and wrong matrices, on Auto and on two of the camera's own whites.
 
-From 5.19 the known lens also has measured colours (M10RPHONECOLOUR519, `patches/lenscolour519/README.md`). Every earlier case leaves that switch
-alone, so the pins show that it is off by default and that the numbers alone change nothing. Eight `colour519` cases have it on. Each in
+From 5.19 the known lens also has measured colours (M10RPHONECOLOUR519, `patches/lenscolour519/README.md`). Every earlier case has them off, as they were by
+default up to 5.24, so the pins show that the numbers alone change nothing. Eight `colour519` cases have it on. Each in
 daylight must differ from its twin without it, and the two under a lamp must be identical to theirs; the white balance never moves. The
 second test renders the live view a third time with it on (`liveViewColour519`), expects the meter not to see it, and compares the
 photo, the viewfinder and the RAW's look with each other.
@@ -245,6 +250,10 @@ photo, the viewfinder and the RAW's look with each other.
 From 5.20 M10RSKINLOOK506 is off by default (`patches/skindefault520/README.md`). The cases from 5.06 to 5.19 now switch it on themselves and keep
 their pins. Five `skin520` cases leave it alone: one as a new installation takes it, two that must equal the pins from before 5.06, and two with the
 phone's colours of 5.19. The untouched live view must equal `liveView`.
+
+From 5.25 the measured colours are on by default (LENSCOLOUR525). `lens525-patches` leaves the switch alone and must equal `skin520-colour519`.
+`skin520-new-installation` leaves it alone too and was pinned again. Three more are of a lens the app does not know: without the estimate, with it, and with it
+under a lamp, where nothing may change. The estimate must not move the white balance.
 
 ### Exposure meter and live view
 

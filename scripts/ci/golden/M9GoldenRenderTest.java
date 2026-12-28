@@ -130,6 +130,9 @@ public class M9GoldenRenderTest {
         /** That light, but on a lens nobody measured. */
         boolean otherLens523;
         Case otherLens523() { otherLens523 = true; return this; }
+        /** LENSCOLOUR525: on such a lens, the estimate is switched on, and the phone reports the colours of its own JPEGs. */
+        boolean estimate525;
+        Case estimate525() { otherLens523 = estimate525 = true; return this; }
         /** Settings a Monochrom photo is taken with, frozen with it in the same way. */
         Map<String, Object> settings = Collections.emptyMap();
         Case settings(Map<String, Object> values) { settings = values; return this; }
@@ -172,6 +175,17 @@ public class M9GoldenRenderTest {
             out.add(new Case("m9/default523-patches", COLOUR, "patches", 0, 1.0).light521(NEUTRAL).untouched523());
             out.add(new Case("m9/default523-daylight", COLOUR, "patches", 0, 1.0).light521(DAY_521).untouched523());
             out.add(new Case("m9/default523-lamp", COLOUR, "patches", 0, 1.0).light521(LAMP_521).untouched523());
+        }
+        if (lensColour525()) {
+            // One correction for all modes: Monochrom has it too, and there is an estimate for lenses nobody measured.
+            out.add(new Case("m9/estimate525", COLOUR, "patches", 0, 1.0).light521(NEUTRAL).estimate525());
+            out.add(new Case("monochrom/colour525-patches", MONO, "patches", 0, 1.0).light521(NEUTRAL));
+            out.add(new Case("monochrom/colour525-highcontrast", MONO, "highcontrast", 0, 1.0).light521(NEUTRAL));
+            out.add(new Case("monochrom/colour525-daylight", MONO, "patches", 0, 1.0).light521(DAY_521));
+            out.add(new Case("monochrom/colour525-daylight-filter-red", MONO, "patches", 0, 1.0).light521(DAY_521).filter("RED"));
+            out.add(new Case("monochrom/colour525-lamp", MONO, "patches", 0, 1.0).light521(LAMP_521));
+            out.add(new Case("monochrom/colour525-patches-50mp", MONO, "patches", 0, 1.0, false, W50, H50).light521(NEUTRAL));
+            out.add(new Case("monochrom/estimate525", MONO, "patches", 0, 1.0).light521(NEUTRAL).estimate525());
         }
         if (colourFilters511()) {
             for (String filter : FILTERS_511)
@@ -232,10 +246,73 @@ public class M9GoldenRenderTest {
         return () -> { b.close(); a.close(); };
     }
 
+    /** This test has no lens registry, and without one the app takes no estimate. Here it has one, and the lens is not in it. */
+    private static AutoCloseable unknownLens525() throws Exception {
+        Class<?> numbers = Class.forName("com.particlesdevs.photoncamera.m10r.M10RPhoneColour519");
+        Method known = numbers.getMethod("known", CameraCharacteristics.class);
+        org.mockito.MockedStatic<?> lens = org.mockito.Mockito.mockStatic(numbers, org.mockito.Mockito.CALLS_REAL_METHODS);
+        lens.when(() -> known.invoke(null, (Object) any())).thenReturn(false);
+        return lens::close;
+    }
+
+    /** 5.25 and later: one correction of a lens's colours in all three modes, and an estimate (patches/lenscolour525). */
+    private static boolean lensColour525() {
+        try {
+            Class.forName("com.particlesdevs.photoncamera.lens.LensColour525");
+            return true;
+        } catch (ClassNotFoundException before525) {
+            return false;
+        }
+    }
+    static final String LENS_SWITCH_525 = "pref_m9_phone_colour521_v523", ESTIMATE_SWITCH_525 = "pref_lens_estimate525";
+    /**
+     * What a phone with this camera would report as the conversion of its own JPEGs if those had LENS_521 taken out: the
+     * inverse of linear sRGB to XYZ (D50), times that step, times FM.
+     */
+    static final int[] JPEG_525 = {184, -39, -17, -24, 181, -29, 9, -95, 214};
+    static android.hardware.camera2.params.ColorSpaceTransform jpeg525() {
+        Rational[] r = new Rational[9];
+        for (int i = 0; i < 9; i++) r[i] = new Rational(JPEG_525[i], 128);
+        return new android.hardware.camera2.params.ColorSpaceTransform(r);
+    }
+
+    /** Monochrom with the switch off, on another lens, and the estimate with its own switch off, in either mode. */
+    private static void lensColour525(Map<String, String> actual, Map<String, double[][]> means) throws Exception {
+        for (Case c : cases()) {
+            if (c.width == W50 || !(c.renderer.equals(MONO) && c.light521 != null || c.estimate525)) continue;
+            off521 = true;
+            try {
+                Bitmap off = render(c, scene(c.scene, -1, c.width, c.height));
+                if (c.light521 != LAMP_521) assertNotEquals(c.name + ": the correction did nothing", actual.get(c.name), hash(off));
+                if (c.light521 == NEUTRAL) assertEquals(c.name + ": without the correction", actual.get(c.name.replace("colour525-", "").replace("estimate525", "patches")), hash(off));
+                if (means.containsKey(c.name)) {
+                    double[][] before = patchMeans(off), now = means.get(c.name);
+                    System.out.println(REVISION + " " + c.name + String.format(java.util.Locale.ROOT,
+                            ": grey patch %.1f, without the correction %.1f; orange-yellow %.1f, without %.1f; blue %.1f, without %.1f",
+                            now[21][0], before[21][0], now[11][0], before[11][0], now[12][0], before[12][0]));
+                    if (c.light521 == NEUTRAL) for (int k = 0; k < 3; k++) assertEquals(c.name + ": a grey moved", before[21][k], now[21][k], 0.6);
+                }
+                off.recycle();
+            } finally {
+                off521 = false;
+            }
+        }
+        other521 = true;
+        try {
+            Bitmap other = render(new Case("monochrom/colour525-patches", MONO, "patches", 0, 1.0).light521(NEUTRAL), scene("patches", -1, W, H));
+            assertEquals("a lens nobody measured", actual.get("monochrom/patches"), hash(other));
+            other.recycle();
+        } finally {
+            other521 = false;
+        }
+        double worst = maxPatchDifference(means.get("monochrom/colour525-patches"), means.get("monochrom/colour525-patches-50mp"));
+        assertTrue("50 MP chart with the lens's colours differs by " + worst, worst <= PATCH_TOLERANCE_50MP);
+    }
+
     /** The same light and lens with the switch off, and the switch on another lens. */
     private static void phoneColour521(Map<String, String> actual, Map<String, double[][]> means) throws Exception {
         for (Case c : cases()) {
-            if (c.light521 == null || c.width == W50 || c.untouched523) continue;
+            if (c.light521 == null || c.width == W50 || c.untouched523 || c.renderer.equals(MONO) || c.estimate525) continue;
             off521 = true;
             try {
                 Bitmap off = render(c, scene(c.scene, -1, c.width, c.height));
@@ -345,6 +422,7 @@ public class M9GoldenRenderTest {
         if (presets518()) presets518(patchMeans);
         if (phoneColour521()) phoneColour521(actual, patchMeans);
         if (defaults523()) defaults523(actual);
+        if (lensColour525()) lensColour525(actual, patchMeans);
         softGrainOnEveryTone516();
 
         // The 50 MP readout renders the chart with the same colour and tone as 12.5 MP.
@@ -663,8 +741,9 @@ public class M9GoldenRenderTest {
             Method m = method(renderer, "renderNativeSourceProduction1P", 13);
             float[] neutral = c.light521 == null ? NEUTRAL.clone() : c.light521.clone();
             if (c.light521 != null && c.light521 != NEUTRAL) result = captureResult(200, c.light521);
+            if (c.estimate525) result = withJpegColours525(result);
             try (org.mockito.MockedStatic<?> chosen = c.white == null && c.light521 == null ? null : white518(c, result);
-                    AutoCloseable lens = c.light521 == null || other521 || c.otherLens523 ? null : lens521()) {
+                    AutoCloseable lens = c.estimate525 ? unknownLens525() : c.light521 == null || other521 || c.otherLens523 ? null : lens521()) {
                 core = m.invoke(null, raw, c.width, c.height, black, WHITE, neutral, c.rotation, 0.0,
                         chars, result, RGGB, c.plan ? exposurePlan() : null, c.zoom);
             }
@@ -674,6 +753,7 @@ public class M9GoldenRenderTest {
                 JSONObject record = ((JSONObject) notes.get(core)).getJSONObject("m9PhoneColour521");
                 assertEquals(c.name, !off521, record.getBoolean("on"));
                 assertEquals(c.name, !off521 && !other521 && !c.otherLens523, record.getBoolean("measuredLens"));
+                if (c.estimate525) assertEquals(c.name, off521 ? "OFF" : "USED", off521 ? "OFF" : record.getJSONObject("estimate525").getString("status"));
                 if (!off521 && !other521 && !c.otherLens523) {
                     assertEquals(c.name, c.light521 == DAY_521 ? 1 : c.light521 == LAMP_521 ? 0 : 0.6, record.getDouble("colourShare"), 0.1);
                     // M9TRUELIGHT522: the light that is there, in daylight too; 5.21 had it only where a lamp took part.
@@ -712,9 +792,26 @@ public class M9GoldenRenderTest {
             Method m = method(renderer, "renderNativeSourceProduction1P", 12);
             Map<String, Object> taken = new TreeMap<>(c.settings);
             if (c.filter != null) taken.put("pref_mono_colour_filter", c.filter);
-            try (AutoCloseable settings = taken.isEmpty() ? () -> { } : monochrom516(taken).open()) {
-                core = m.invoke(null, raw, c.width, c.height, black, WHITE, NEUTRAL.clone(), c.rotation, 0.0,
+            // LENSCOLOUR525: untouched, the correction is on and the estimate off, as on a new installation.
+            if (off521) taken.put(LENS_SWITCH_525, "0");
+            if (c.estimate525) taken.put(ESTIMATE_SWITCH_525, "1");
+            float[] neutral = c.light521 == null ? NEUTRAL.clone() : c.light521.clone();
+            if (c.light521 != null && c.light521 != NEUTRAL) result = captureResult(200, c.light521);
+            if (c.estimate525) result = withJpegColours525(result);
+            try (AutoCloseable settings = taken.isEmpty() ? () -> { } : monochrom516(taken).open();
+                    AutoCloseable lens = c.estimate525 ? unknownLens525() : c.light521 == null || other521 || c.otherLens523 ? null : lens521()) {
+                core = m.invoke(null, raw, c.width, c.height, black, WHITE, neutral, c.rotation, 0.0,
                         chars, result, RGGB, c.zoom);
+            }
+            if (c.light521 != null) {
+                Field notes = core.getClass().getDeclaredField("diagnostics");
+                notes.setAccessible(true);
+                String record = notes.get(core).toString();
+                assertTrue(c.name + ": the correction is not in the photo's record", record.contains("\"lensColour525\":{"));
+                JSONObject step = new JSONObject(record.substring(record.indexOf("\"lensColour525\":{") + 16));
+                assertEquals(c.name, !off521, step.getBoolean("on"));
+                assertEquals(c.name, !off521 && !other521 && !c.otherLens523, step.getBoolean("measuredLens"));
+                if (c.estimate525 && !off521) assertEquals(c.name, "USED", step.getJSONObject("estimate525").getString("status"));
             }
             if (c.filter != null) {
                 Field notes = core.getClass().getDeclaredField("diagnostics");
@@ -761,8 +858,14 @@ public class M9GoldenRenderTest {
         capture.when(com.particlesdevs.photoncamera.processing.render.M9CaptureParameters::whiteBalance)
                 .thenReturn((com.particlesdevs.photoncamera.m9.M9WhiteBalance) lit);
         if (c.light521 != null && !c.untouched523) {
-            Method on = com.particlesdevs.photoncamera.processing.render.M9CaptureParameters.class.getMethod("phoneColour521");
-            capture.when(() -> on.invoke(null)).thenReturn(!off521);
+            if (lensColour525()) {
+                Object choice = Class.forName("com.particlesdevs.photoncamera.lens.LensColour525$Choice").getConstructor(boolean.class, boolean.class).newInstance(!off521, c.estimate525);
+                Method both = com.particlesdevs.photoncamera.processing.render.M9CaptureParameters.class.getMethod("lens525");
+                capture.when(() -> both.invoke(null)).thenReturn(choice);
+            } else {
+                Method on = com.particlesdevs.photoncamera.processing.render.M9CaptureParameters.class.getMethod("phoneColour521");
+                capture.when(() -> on.invoke(null)).thenReturn(!off521);
+            }
         }
         return capture;
     }
@@ -1033,6 +1136,14 @@ public class M9GoldenRenderTest {
         CameraCharacteristics chars = mock(CameraCharacteristics.class);
         when(chars.get(any())).thenAnswer(inv -> v.get(inv.getArgument(0)));
         return chars;
+    }
+
+    /** The same photo's record from a phone that reports the colours of its own JPEGs. */
+    private static CaptureResult withJpegColours525(CaptureResult photo) {
+        CaptureResult result = mock(CaptureResult.class);
+        android.hardware.camera2.params.ColorSpaceTransform jpeg = jpeg525();
+        when(result.get(any())).thenAnswer(inv -> inv.getArgument(0) == CaptureResult.COLOR_CORRECTION_TRANSFORM ? jpeg : photo.get((CaptureResult.Key<?>) inv.getArgument(0)));
+        return result;
     }
 
     static CaptureResult captureResult() throws Exception {

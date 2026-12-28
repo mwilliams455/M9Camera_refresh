@@ -96,12 +96,15 @@ import java.util.TreeSet;
  * way. From 5.20 it is off by default (SKINDEFAULT520): the cases named skin520 leave it alone, as a new installation does. The meter is rendered both ways against one pin: the look must not reach it.
  *
  * <p>The cases named colour519, and "liveViewColour519", have M10RPHONECOLOUR519 switched on, for a registered lens with
- * measured colours. In lamp light it must give the picture without it, and it must not reach the meter either.
+ * measured colours. In lamp light it must give the picture without it, and it must not reach the meter either. From 5.25 it
+ * is on by default (LENSCOLOUR525): the other cases have it off, as up to 5.24, except those named lens525, which leave it
+ * alone, and skin520-new-installation. Two of them have the estimate for lenses nobody measured.
  */
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 35, application = Application.class)
 public class M10RGoldenRenderTest {
     static final String REVISION = "M10RGOLDENRENDER410";
+    static final String LENS_SWITCH = com.particlesdevs.photoncamera.m10r.M10RPhoneColour519.SWITCH;
     static final int W = M9GoldenRenderTest.W, H = M9GoldenRenderTest.H;
     static final int W50 = M9GoldenRenderTest.W50, H50 = M9GoldenRenderTest.H50;
     /** Largest difference, in 8-bit code values, between the 50 MP and 12.5 MP chart patches. */
@@ -141,8 +144,13 @@ public class M10RGoldenRenderTest {
         String skin506 = "1";
         /** WHITE510's setting with the photo, or null for none, as when it was never touched. */
         String white510;
-        /** M10RPHONECOLOUR519's setting with the photo, or null for none, as when it was never touched, which is off. */
-        String colour519;
+        /**
+         * M10RPHONECOLOUR519's setting with the photo; null for none, as when it was never touched, which is on from 5.25
+         * (LENSCOLOUR525). Off for the earlier pins, which were taken when that was the default.
+         */
+        String colour519 = "0";
+        /** LENSCOLOUR525: the estimate is switched on, and the phone reports the colours of its own JPEGs. */
+        boolean estimate525;
         /** COLOURSPECKLE515's setting with the photo; null for none, as when it was never touched. Off for the earlier pins. */
         String speckle515 = "0";
 
@@ -158,6 +166,10 @@ public class M10RGoldenRenderTest {
         Case sharpness(String s) { sharpness = s; return this; }
         Case skin506(String s) { skin506 = s; return this; }
         Case colour519() { colour519 = "1"; return this; }
+        Case untouched525() { colour519 = null; return this; }
+        Case estimate525() { estimate525 = true; return this; }
+        /** Whether the lens's colours are corrected in this photo. */
+        boolean corrected525() { return !"0".equals(colour519) && (!unknown517 || estimate525) && neutral != TUNGSTEN; }
         Case white510(String s) { white510 = s; auto449 = true; return this; }
         Case speckle515(String s) { speckle515 = s; return this; }
         Case unknown517(boolean matricesOff) {
@@ -228,7 +240,7 @@ public class M10RGoldenRenderTest {
             c.add(new Case(name + "-tungsten").tungsten().unknown517(off).speckle515(null));
             c.add(new Case(name + "-white-daylight-in-tungsten").tungsten().unknown517(off).white510("DAYLIGHT").speckle515(null));
         }
-        // M10RPHONECOLOUR519. Every case above leaves its switch alone, so their pins show that it is off by default.
+        // M10RPHONECOLOUR519. Every case above has it switched off, as it was by default up to 5.24.
         c.add(new Case("colour519-patches").colour519());
         c.add(new Case("colour519-highcontrast").scene("highcontrast").iso(100, 2_000_000L).colour519());
         c.add(new Case("colour519-saturation-high").saturation("high").colour519());
@@ -238,11 +250,16 @@ public class M10RGoldenRenderTest {
         c.add(new Case("colour519-patches-50mp").size(W50, H50).colour519());
         c.add(new Case("colour519-white-tungsten-in-daylight").white510("TUNGSTEN").colour519());
         // SKINDEFAULT520. A new installation, the same with the speckle step off, and M10RPHONECOLOUR519 on top of that.
-        c.add(new Case("skin520-new-installation").skin506(null).speckle515(null));
+        c.add(new Case("skin520-new-installation").skin506(null).speckle515(null).untouched525());
         c.add(new Case("skin520-patches").skin506(null));
         c.add(new Case("skin520-tungsten").tungsten().skin506(null));
         c.add(new Case("skin520-colour519").skin506(null).colour519());
         c.add(new Case("skin520-colour519-tungsten").tungsten().skin506(null).colour519());
+        // LENSCOLOUR525. The correction left alone, and the estimate on a lens nobody measured, with and without a use for it.
+        c.add(new Case("lens525-patches").skin506(null).untouched525());
+        c.add(new Case("lens525-unknown").skin506(null).unknown517(false).untouched525());
+        c.add(new Case("lens525-estimate").skin506(null).unknown517(false).untouched525().estimate525());
+        c.add(new Case("lens525-estimate-tungsten").tungsten().skin506(null).unknown517(false).untouched525().estimate525());
         return c;
     }
 
@@ -335,8 +352,8 @@ public class M10RGoldenRenderTest {
             // M10RSKINLOOK506: off unless switched on, from 5.20.
             assertEquals(c.name + ": skin look", "1".equals(c.skin506),
                     r.diagnostics.getJSONObject("skinLook506").getBoolean("applied"));
-            // M10RPHONECOLOUR519: off unless switched on, and never in lamp light.
-            assertEquals(c.name + ": the lens's colours", c.colour519 != null && c.neutral != TUNGSTEN,
+            // M10RPHONECOLOUR519: on unless switched off, never in lamp light, and on another lens only by an estimate.
+            assertEquals(c.name + ": the lens's colours", c.corrected525(),
                     r.diagnostics.getJSONObject("phoneColour519").getBoolean("applied"));
             // COLOURSPECKLE515: on unless switched off, and it ran.
             String speckle = r.diagnostics.getJSONObject("colourSpeckle515").getString("status");
@@ -384,6 +401,9 @@ public class M10RGoldenRenderTest {
         assertNotEquals("the lens's colours need the skin look", base, actual.get("m10r/skin520-colour519"));
         assertNotEquals("the lens's colours bring the skin look", actual.get("m10r/colour519-patches"), actual.get("m10r/skin520-colour519"));
         assertEquals("the lens's colours changed a lamp-lit photo", actual.get("m10r/tungsten"), actual.get("m10r/skin520-colour519-tungsten"));
+        assertEquals("the correction's default is on", actual.get("m10r/skin520-colour519"), actual.get("m10r/lens525-patches"));
+        assertNotEquals("the estimate did nothing", actual.get("m10r/lens525-unknown"), actual.get("m10r/lens525-estimate"));
+        assertEquals("the estimate changed the white balance", whites.get("m10r/lens525-unknown"), whites.get("m10r/lens525-estimate"));
         for (String name : new String[] {"new-installation", "patches", "colour519"})
             assertEquals(name + ": white balance", whites.get("m10r/patches"), whites.get("m10r/skin520-" + name));
         assertEquals("the speckle step's default is on", actual.get("m10r/speckle515-switched-on"), actual.get("m10r/speckle515-patches"));
@@ -507,7 +527,7 @@ public class M10RGoldenRenderTest {
         for (int looks = 0; looks < 3; looks++) for (String contrast : new String[] {"LOW", "STANDARD", "HIGH"}) {
             boolean skin506 = looks > 0, colour519 = looks > 1;
             liveSkin506(skin506 ? "1" : null); // Untouched is off, and gives the pins from before 5.06.
-            live("pref_m10r_phone_colour519", colour519 ? "1" : null);
+            live(LENS_SWITCH, colour519 ? "1" : "0");
             @SuppressWarnings({"unchecked", "rawtypes"})
             Object level = Enum.valueOf((Class) levelClass, contrast);
             for (Method m : new Method[] {meter, preview}) {
@@ -538,7 +558,7 @@ public class M10RGoldenRenderTest {
             assertNotEquals("the lens's colours did not reach the live view " + key, skinHashes.get(key), lensHashes.get(key));
         System.out.println(REVISION + " the lens's colours and the skin look by every route: "
                 + com.particlesdevs.photoncamera.m10r.M10RSkinRoutes506.check(chars, result, request, true));
-        live("pref_m10r_phone_colour519", null);
+        live(LENS_SWITCH, "0");
         System.out.println(REVISION + " skin look by every route: "
                 + com.particlesdevs.photoncamera.m10r.M10RSkinRoutes506.check(chars, result, request));
 
@@ -868,6 +888,7 @@ public class M10RGoldenRenderTest {
             v.put(CaptureResult.SENSOR_RAW_BINNING_FACTOR_USED, true);
         }
         if (manual) v.put(CaptureResult.COLOR_CORRECTION_GAINS, gains);
+        if (c.estimate525) v.put(CaptureResult.COLOR_CORRECTION_TRANSFORM, M9GoldenRenderTest.jpeg525());
         CaptureResult result = mock(CaptureResult.class);
         CaptureRequest request = mock(CaptureRequest.class);
         when(result.get(any())).thenAnswer(inv -> v.get(inv.getArgument(0)));
@@ -913,7 +934,8 @@ public class M10RGoldenRenderTest {
         settings.put("pref_m10r_perspective", "off");
         if (c.skin506 != null) settings.put(com.particlesdevs.photoncamera.m10r.M10RSkinLook506.SWITCH, c.skin506);
         if (c.white510 != null) settings.put("pref_m10r_white_balance", c.white510);
-        if (c.colour519 != null) settings.put("pref_m10r_phone_colour519", c.colour519);
+        if (c.colour519 != null) settings.put(LENS_SWITCH, c.colour519);
+        if (c.estimate525) settings.put(M9GoldenRenderTest.ESTIMATE_SWITCH_525, "1");
         if (c.speckle515 != null) settings.put("pref_colour_speckle515", c.speckle515);
         ProfileCapture.Snapshot snapshot = new ProfileCapture.Snapshot(RenderProfile.M10R, settings);
         if (c.auto449) {

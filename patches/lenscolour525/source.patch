@@ -1,0 +1,2442 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index ff3b1100c252ef17400bfaa8c5f56db3d07eb71d..6fa536209c3742d00e066c877c0a40870243d46e 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27537
++        versionCode 27538
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '5.24-m9-no-guard'
++        versionName '5.25-any-lens-colour'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_5.24_M9NoGuard-${variant.name}.apk"
++            outputFileName = "M9Cam_5.25_AnyLensColour-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/assets/m10r_wbselector3y/peer_stream_profiles.json b/app/src/main/assets/m10r_wbselector3y/peer_stream_profiles.json
+index 3887dd1f0a745d44cdc8a8581b1527497135ea03..1a6b261db804e4508bfc641bf099b3bfa932bf34 100644
+--- a/app/src/main/assets/m10r_wbselector3y/peer_stream_profiles.json
++++ b/app/src/main/assets/m10r_wbselector3y/peer_stream_profiles.json
+@@ -2,6 +2,7 @@
+   "db8e13cbe00b884b2c2e3a2a4b65a78fa14f54da796fc8ffd30e93991f977dfe": {
+     "id": "october_peer_sequences_v1",
+     "physicalFingerprint": "a6f905f84034caa71ac1d765e4c5b4a180157535643b1346587f364ec2d93d26",
++    "modelFingerprint": "e9cf665209a071cb38539fa6830e2a6557956c39c7b1e9b30bf62fa1b3cdd290",
+     "sourceScaleRGB": [1.4546635714157108, 1.0, 1.18546551184976],
+     "whiteFix481": {"lampRed": 1.30, "daylightRed": 1.55},
+     "phoneColour519": [0.2499, -0.0654, -0.1110, -0.0706, 0.1413, -0.0260]
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/lens/LensColour525.java b/app/src/main/java/com/particlesdevs/photoncamera/lens/LensColour525.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..bdfbb569eec84ba224baac3d4a65132b6b4c1e51
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/lens/LensColour525.java
+@@ -0,0 +1,207 @@
++package com.particlesdevs.photoncamera.lens;
++
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureRequest;
++import android.hardware.camera2.CaptureResult;
++import android.hardware.camera2.params.ColorSpaceTransform;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.m10r.M10RPhoneColour519;
++import com.particlesdevs.photoncamera.m9.M9PhoneTint422;
++import com.particlesdevs.photoncamera.m9.M9PresetLight518;
++import com.particlesdevs.photoncamera.m9.M9WhiteBalance;
++import com.particlesdevs.photoncamera.processing.render.Converter;
++import com.particlesdevs.photoncamera.renderprofile.ProfileCapture;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/**
++ * LENSCOLOUR525: a phone lens's own colour error, taken out before the look of any of the three modes, so that a scene
++ * comes out alike whichever lens saw it.
++ *
++ * <p>What a phone's calibration says its RAW stands for is not quite what was there. Everything after it is the same for
++ * every phone, so this is the one place where lenses may differ. There are two sources for a lens's error, tried in
++ * this order:
++ *
++ * <ol>
++ * <li>Measured numbers from the lens registry. The registry knows a lens by its sensor's calibration, never by brand.
++ * From 5.25 other phones of the same model are known too: what the maker states for each single phone is left out of the
++ * comparison, and stays in that phone's own conversion, where it belongs.</li>
++ * <li>An estimate, for a lens nobody measured. Android hands over, with every picture, the conversion that the phone
++ * uses for its own JPEGs. Makers tune that by eye and with charts, more carefully than the RAW calibration. On the one
++ * lens that could be checked against a reference camera it was nearer the truth in daylight (mean colour error 3.3 to
++ * 2.1; measured numbers 0.4), and further from it under a lamp. So it is a test switch, off by default, and works in
++ * daylight only.</li>
++ * </ol>
++ *
++ * <p>Both come as the same six numbers ({@link M10RPhoneColour519#matrix}): how much of each of the other two is added
++ * to X, Y and Z. White and greys stay where they are, whatever the numbers.
++ */
++public final class LensColour525 {
++    public static final String REVISION = "LENSCOLOUR525";
++    /** One switch for all modes. The name is M9 mode's from 5.23, so that what was chosen there stays chosen. */
++    public static final String SWITCH = "pref_m9_phone_colour521_v523";
++    public static final String ESTIMATE_SWITCH = "pref_lens_estimate525";
++    static final boolean DEFAULT = true, ESTIMATE_DEFAULT = false;
++
++    /**
++     * The estimate's own two lights: nothing at 4200 K and warmer, all of it at 5000 K and cooler, as the phone's
++     * calibration reads the light. On the measured lens that reads lamps up to 4050 K and daylight from 5400 K.
++     */
++    static final double LAMP_MIRED = 1e6 / 4200, DAY_MIRED = 1e6 / 5000;
++    /** Daylight estimates of the measured lens stay within .15 and .82 to 1.07. Far beyond that it is no calibration error. */
++    static final double MOST_ADDED = .35, LEAST_KEPT = .6, MOST_KEPT = 1.5;
++    static final double[] SRGB_TO_XYZ_D50 = {.4360747, .3850649, .1430804, .2225045, .7168786, .0606169,
++            .0139322, .0971045, .7141733};
++
++    private LensColour525() {}
++
++    /** The two switches, as they are or as they were at the press. */
++    public static final class Choice {
++        public static final Choice OFF = new Choice(false, false);
++        public final boolean on, estimate;
++        public Choice(boolean on, boolean estimate) { this.on = on; this.estimate = on && estimate; }
++        /** Part of a viewfinder's key, so that nothing drawn the other way is used again. */
++        public String key() { return !on ? "" : estimate ? "/" + REVISION + "+ESTIMATE" : "/" + REVISION; }
++    }
++
++    /** The settings now, for the viewfinder. Never throws: without readable settings they are the defaults. */
++    public static Choice now() {
++        try {
++            SettingsManager s = PhotonCamera.getSettingsManagerStatic();
++            if (s != null) return new Choice(s.getBoolean(SettingsManager.SCOPE_GLOBAL, SWITCH, DEFAULT),
++                    s.getBoolean(SettingsManager.SCOPE_GLOBAL, ESTIMATE_SWITCH, ESTIMATE_DEFAULT));
++        } catch (RuntimeException unavailable) { /* the defaults */ }
++        return new Choice(DEFAULT, ESTIMATE_DEFAULT);
++    }
++    /** The settings as they were at the press. */
++    public static Choice captured(ProfileCapture.Snapshot shutter) {
++        return shutter == null ? new Choice(DEFAULT, ESTIMATE_DEFAULT)
++                : new Choice(shutter.bool(SWITCH, DEFAULT), shutter.bool(ESTIMATE_SWITCH, ESTIMATE_DEFAULT));
++    }
++    /** The photo's own while a photo is rendered, otherwise the settings now. */
++    public static Choice selected() {
++        ProfileCapture.Snapshot shutter = ProfileCapture.current();
++        return shutter == null ? now() : captured(shutter);
++    }
++
++    /** What the phone's JPEG conversion says about a lens nobody measured, in the light of one frame. */
++    public static final class Estimate {
++        public static final Estimate NONE = new Estimate(null, Double.NaN, 0, "OFF");
++        private final double[] numbers;
++        /** The light as the phone's calibration reads it. */
++        public final double kelvin;
++        /** 0 in lamp light, 1 in daylight. */
++        public final double share;
++        /** USED, or why there is none. */
++        public final String status;
++        private Estimate(double[] numbers, double kelvin, double share, String status) {
++            this.numbers = numbers; this.kelvin = kelvin; this.share = share; this.status = status;
++        }
++        private static Estimate none(String why) { return new Estimate(null, Double.NaN, 0, why); }
++        /** The six numbers; null when there is no estimate. */
++        public double[] numbers() { return numbers == null ? null : numbers.clone(); }
++
++        public JSONObject record() throws JSONException {
++            JSONObject record = new JSONObject().put("revision", REVISION).put("status", status);
++            if (numbers != null) {
++                org.json.JSONArray six = new org.json.JSONArray();
++                for (double v : numbers) six.put(v);
++                record.put("numbers", six).put("phoneKelvin", kelvin).put("share", share);
++            }
++            return record;
++        }
++    }
++
++    /** The estimate for one frame. A measured lens never gets one, nor does a lens whose registry cannot be read yet. */
++    public static Estimate estimate(Choice choice, CameraCharacteristics camera, CaptureResult result) {
++        if (!choice.estimate) return Estimate.NONE;
++        if (camera == null || result == null) return Estimate.none("NO_RECORD");
++        if (M10RPhoneColour519.known(camera)) return Estimate.none("MEASURED_LENS");
++        try {
++            float[] white = M9PresetLight518.phoneWhite(result);
++            if (white == null) return Estimate.none("NO_PHONE_WHITE");
++            ColorSpaceTransform given = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM);
++            if (given == null) return Estimate.none("NO_JPEG_COLOURS");
++            CaptureRequest request = result.getRequest();
++            if (request != null && given.equals(request.get(CaptureRequest.COLOR_CORRECTION_TRANSFORM)))
++                return Estimate.none("ONLY_WHAT_THE_APP_ASKED_FOR");
++            double[] numbers = numbers(matrix(given), toXyzD50(camera, white), white);
++            if (numbers == null) return Estimate.none("NOT_A_CALIBRATION");
++            M9WhiteBalance read = M9WhiteBalance.measure(camera, white);
++            double kelvin = M9PhoneTint422.cctDuv(read.x, read.y)[0], share = share(kelvin);
++            return share == 0 ? Estimate.none("LAMP_LIGHT") : new Estimate(numbers, kelvin, share, "USED");
++        } catch (RuntimeException unusable) {
++            return Estimate.none("UNREADABLE");
++        }
++    }
++
++    static double share(double kelvin) {
++        if (!(kelvin > 0) || !Double.isFinite(kelvin)) return 0;
++        return Math.max(0, Math.min(1, (LAMP_MIRED - 1e6 / kelvin) / (LAMP_MIRED - DAY_MIRED)));
++    }
++
++    /**
++     * The step from the RAW calibration's colours to the JPEG conversion's, as the six numbers.
++     * @param jpeg   white-balanced RAW to linear sRGB, by rows
++     * @param toXyz  RAW to XYZ (D50) by the phone's calibration, which sends the white to D50, at any level
++     * @return null when the conversion is none, or too far away to be a better calibration of the same lens
++     */
++    static double[] numbers(double[] jpeg, double[] toXyz, float[] white) {
++        double identity = 0, level = toXyz[3] * white[0] + toXyz[4] * white[1] + toXyz[5] * white[2];
++        double[] t = new double[9];
++        for (int r = 0; r < 3; r++) {
++            double sum = jpeg[3 * r] + jpeg[3 * r + 1] + jpeg[3 * r + 2];
++            // It must keep white white; phones round their entries.
++            if (!(Math.abs(sum - 1) < .1)) return null;
++            for (int c = 0; c < 3; c++) {
++                identity = Math.max(identity, Math.abs(jpeg[3 * r + c] - (r == c ? 1 : 0)));
++                t[3 * r + c] = jpeg[3 * r + c] / sum * level / white[c];
++            }
++        }
++        if (!(identity > .02)) return null;
++        double[] step = times(times(SRGB_TO_XYZ_D50, t), inverse(toXyz));
++        double[] six = new double[6];
++        for (int r = 0, n = 0; r < 3; r++) for (int c = 0; c < 3; c++) {
++            double v = step[3 * r + c];
++            if (r == c ? !(v >= LEAST_KEPT && v <= MOST_KEPT) : !(Math.abs(v) <= MOST_ADDED)) return null;
++            if (r != c) six[n++] = v;
++        }
++        return six;
++    }
++
++    /** RAW to XYZ (D50) as the renderers read it, for a frame with this white. */
++    static double[] toXyzD50(CameraCharacteristics camera, float[] white) {
++        int ref1 = camera.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1);
++        int ref2 = camera.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2);
++        float[] cal1 = floats(camera.get(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM1)),
++                cal2 = floats(camera.get(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM2)),
++                cm1 = floats(camera.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1)),
++                cm2 = floats(camera.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2)),
++                fm1 = floats(camera.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1)),
++                fm2 = floats(camera.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX2)), out = new float[9];
++        Converter.normalizeFM(fm1);
++        Converter.normalizeFM(fm2);
++        double weight = Converter.findDngInterpolationFactor(ref1, ref2, cal1, cal2, cm1, cm2, white);
++        Converter.calculateCameraToXYZD50Transform(fm1, fm2, cal1, cal2, white, weight, out);
++        return doubles(out);
++    }
++    private static float[] floats(ColorSpaceTransform m) {
++        float[] out = new float[9];
++        Converter.convertColorspaceTransform(m, out);
++        return out;
++    }
++    private static double[] matrix(ColorSpaceTransform m) { return doubles(floats(m)); }
++    private static double[] doubles(float[] m) {
++        double[] out = new double[9];
++        for (int i = 0; i < 9; i++) out[i] = m[i];
++        return out;
++    }
++    private static double[] times(double[] a, double[] b) {
++        double[] out = new double[9];
++        for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) for (int k = 0; k < 3; k++)
++            out[3 * r + c] += a[3 * r + k] * b[3 * k + c];
++        return out;
++    }
++    private static double[] inverse(double[] m) { return com.particlesdevs.photoncamera.m9.preview.M9PreviewMath2A.inverse(m); }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RHostPreview.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RHostPreview.java
+index 1dbd0a6c7386bc505f645c90dec8e05bf24b9da9..fa1d77ec3ea801f0cc583b5cc64f9dc410c52121 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RHostPreview.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RHostPreview.java
+@@ -33,7 +33,7 @@ public final class M10RHostPreview {
+                 + "/" + fixedIso + "/" + fixedTime + "/" + userEv
+                 + M10RChartColour417.controlKey(M10RChartColour417.enabled())
+                 + M10RSkinLook506.controlKey(M10RSkinLook506.current())
+-                + M10RPhoneColour519.controlKey(M10RPhoneColour519.current());
++                + com.particlesdevs.photoncamera.lens.LensColour525.now().key();
+         Integer comp = result.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION);
+         Rational step = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
+         double appliedEv = comp != null && step != null ? comp * step.doubleValue() : 0;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RMfm1DSourceProxy.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RMfm1DSourceProxy.java
+index b7398bf40b784841b9bc6f72c43e1687d516f2d9..c50e33a07267b4ebc946f7246fb9e96f4fddb44f 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RMfm1DSourceProxy.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RMfm1DSourceProxy.java
+@@ -24,21 +24,27 @@ import java.util.TreeSet;
+ public final class M10RMfm1DSourceProxy {
+     public static final double FALLBACK_EXPONENT = 1.00;
+     public static final String IDENTITY_VERSION = "SOURCEPROXY1C_STATIC_V1";
++    public static final String MODEL_VERSION = "LENSMODEL525_V1";
++    /** Phones that share their matrices differ by up to 5 % in the RAWs looked at; a fifth is no longer one model's spread. */
++    static final double MOST_APART = 1.2;
+     private static final String LEGACY_FP_A = "03d973b6411b4879";
+     private static final String LEGACY_FP_B = "f76d00db34b9480f";
+ 
+     public static final class Profile {
+         public final String id, fingerprint, canonicalDescriptor;
++        /** LENSMODEL525: the same for every phone of a model; empty when this phone's own part cannot be told apart. */
++        public final String modelFingerprint;
+         public final double exponent;
+         public final String calibrationStatus, calibrationEvidenceId, basis;
+         public final int activeWidth, activeHeight, cfa;
+         public final double sensorWidthMm, physicalFocalMm, aperture;
+         public final int whiteLevel, referenceIlluminant1, referenceIlluminant2;
+-        Profile(String fingerprint, String canonical, double exponent, String status,
++        Profile(String fingerprint, String modelFingerprint, String canonical, double exponent, String status,
+                 String evidence, String basis, int aw, int ah, int cfa, double sw,
+                 double focal, double aperture, int white, int i1, int i2) {
+             this.id = "FP1C_" + fingerprint.substring(0, 16);
+             this.fingerprint = fingerprint;
++            this.modelFingerprint = modelFingerprint;
+             this.canonicalDescriptor = canonical;
+             this.exponent = exponent;
+             this.calibrationStatus = status;
+@@ -70,23 +76,28 @@ public final class M10RMfm1DSourceProxy {
+         double sh = sensor != null ? sensor.getHeight() : Double.NaN;
+         String focals = opticalSet(get(c, CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS));
+         String apertures = opticalSet(get(c, CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES));
+-        String matrices = "cm1=" + matrix(get(c, CameraCharacteristics.SENSOR_COLOR_TRANSFORM1))
++        String modelMatrices = "cm1=" + matrix(get(c, CameraCharacteristics.SENSOR_COLOR_TRANSFORM1))
+                 + ";cm2=" + matrix(get(c, CameraCharacteristics.SENSOR_COLOR_TRANSFORM2))
+                 + ";fm1=" + matrix(get(c, CameraCharacteristics.SENSOR_FORWARD_MATRIX1))
+-                + ";fm2=" + matrix(get(c, CameraCharacteristics.SENSOR_FORWARD_MATRIX2))
++                + ";fm2=" + matrix(get(c, CameraCharacteristics.SENSOR_FORWARD_MATRIX2));
++        String matrices = modelMatrices
+                 + ";cc1=" + matrix(get(c, CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM1))
+                 + ";cc2=" + matrix(get(c, CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM2));
+-        String canonical = IDENTITY_VERSION
+-                + ";active=" + rect(active)
++        String sensorAndOptics = ";active=" + rect(active)
+                 + ";precorr=" + rect(get(c, CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE))
+                 + ";pixel=" + size(get(c, CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE))
+                 + ";cfa=" + cfa + ";swum=" + quantize(sw) + ";shum=" + quantize(sh)
+                 + ";wl=" + white + ";black=" + black(get(c, CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN))
+                 + ";i1=" + i1 + ";i2=" + i2
+-                + ";focals_um=" + focals + ";apertures_milli=" + apertures
++                + ";focals_um=" + focals + ";apertures_milli=" + apertures;
++        String canonical = IDENTITY_VERSION + sensorAndOptics
+                 + ";matrices_sha256=" + sha256(matrices)
+                 + ";matrix_presence=" + presence(c);
+         String fingerprint = sha256(canonical);
++        String model = !onePhonesPart(get(c, CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM1))
++                || !onePhonesPart(get(c, CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM2)) ? ""
++                : sha256(MODEL_VERSION + sensorAndOptics + ";matrices_sha256=" + sha256(modelMatrices)
++                        + ";matrix_presence=" + presence(c));
+ 
+         // Compatibility with the two previously shipped, empirical seeds. Only
+         // a fixed focal and a fixed aperture may use this bridge. It NEVER picks
+@@ -115,10 +126,28 @@ public final class M10RMfm1DSourceProxy {
+             basis = "legacy_static_singleton_alias:" + legacy
+                     + ";full_signature_validation_pending";
+         }
+-        return new Profile(fingerprint, canonical, exponent, status, evidence, basis,
++        return new Profile(fingerprint, model, canonical, exponent, status, evidence, basis,
+                 aw, ah, cfa, sw, currentFocalMm, currentAperture, white, i1, i2);
+     }
+ 
++    /**
++     * LENSMODEL525: whether a calibration transform is what Android describes, one phone's deviation from its model:
++     * the three channels a little stronger or weaker, not mixed. Then numbers measured on another phone of the model
++     * can stand beside it, because each phone's own part is taken out of its RAW separately.
++     */
++    private static boolean onePhonesPart(ColorSpaceTransform m) {
++        if (m == null) return false;
++        double[] own = new double[3];
++        for (int row = 0; row < 3; row++) for (int col = 0; col < 3; col++) {
++            Rational r = m.getElement(col, row);
++            double v = r.getDenominator() == 0 ? Double.NaN : r.getNumerator() / (double) r.getDenominator();
++            if (row == col) own[row] = v;
++            else if (!(Math.abs(v) < .001)) return false;
++        }
++        for (double v : own) if (!(v / own[1] > 1 / MOST_APART && v / own[1] < MOST_APART)) return false;
++        return own[1] > 0;
++    }
++
+     // Identical arithmetic and input handling to SOURCEPROXY1B.
+     public static double[] transform(double[] linearPreviewGrid, Profile profile) {
+         if (linearPreviewGrid == null) return null;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+index 8d1f84cd2bae52236a2b9e4934fcb1553fd60185..545960cd164dce9d66c749eff3c89889292b468d 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -1,6 +1,7 @@
+ package com.particlesdevs.photoncamera.m10r;
+ 
+ import android.graphics.Bitmap;
++import com.particlesdevs.photoncamera.lens.LensColour525;
+ import com.particlesdevs.photoncamera.processing.M10RDngLook;
+ import android.graphics.Matrix;
+ import android.graphics.Point;
+@@ -252,16 +253,18 @@ public final class M10RNativeRenderer {
+         }
+         boolean chartColour417() { return chartColour417; }
+         /** M10RPHONECOLOUR519: this colour with the lens's own error taken out of its looks, or as it was. */
+-        PreparedColour withPhoneColour519(boolean on) {
++        PreparedColour withPhoneColour519(boolean on) { return withPhoneColour519(on, LensColour525.Estimate.NONE); }
++        /** @param estimate what to use on a lens nobody measured (LENSCOLOUR525) */
++        PreparedColour withPhoneColour519(boolean on, LensColour525.Estimate estimate) {
+             double[] step = null;
+-            try { if (on) step = light519.step(); }
++            try { if (on) step = light519.step(estimate); }
+             catch (RuntimeException | LinkageError unusable) { /* the phone's own calibration, as when off */ }
+             return step == null && phoneColour519 == null ? this : new PreparedColour(source, targetAsn, ca9,
+                     sourceToTargetCamera, targetToWorking, workingToOutput, targetGreenAtUnitLuminance, chartColour417,
+                     light519, step);
+         }
+-        JSONObject phoneColour519(boolean on) throws org.json.JSONException {
+-            return M10RPhoneColour519.record(on, light519, phoneColour519 != null);
++        JSONObject phoneColour519(boolean on, LensColour525.Estimate estimate) throws org.json.JSONException {
++            return M10RPhoneColour519.record(on, light519, estimate, phoneColour519 != null);
+         }
+         /** M10RSKINLOOK506: the look's step on the source RAW, or null when it is off. Rendered looks only. */
+         M10RSkinLook506 skinLook506(boolean on) {
+@@ -320,11 +323,12 @@ public final class M10RNativeRenderer {
+     }
+ 
+     /** The photo's colour with M10RPHONECOLOUR519 as it was set at the shutter press, and its record. */
+-    private static PreparedColour phoneColour519(PreparedColour colour, CaptureRequest request, JSONObject d)
+-            throws org.json.JSONException {
+-        boolean on = M10RPhoneColour519.fromRequest(request);
+-        PreparedColour corrected = colour.withPhoneColour519(on);
+-        d.put("phoneColour519", corrected.phoneColour519(on));
++    private static PreparedColour phoneColour519(PreparedColour colour, CameraCharacteristics characteristics,
++            CaptureResult result, CaptureRequest request, JSONObject d) throws org.json.JSONException {
++        LensColour525.Choice choice = M10RPhoneColour519.fromRequest(request);
++        LensColour525.Estimate estimate = LensColour525.estimate(choice, characteristics, result);
++        PreparedColour corrected = colour.withPhoneColour519(choice.on, estimate);
++        d.put("phoneColour519", corrected.phoneColour519(choice.on, estimate));
+         return corrected;
+     }
+ 
+@@ -343,7 +347,7 @@ public final class M10RNativeRenderer {
+             timing3E.next("photographicSourceColour");
+             PreparedColour fixed = leicaPhoto510(characteristics, captureResult, chosen510, d);
+             if (fixed != null) {
+-                fixed = phoneColour519(fixed, captureRequest, d);
++                fixed = phoneColour519(fixed, characteristics, captureResult, captureRequest, d);
+                 M10RAutoWhite449.recordPhoto(d, captureRequest, fixed.sourceWhite());
+                 if (frame.perspectiveDng != null) frame.perspectiveDng.bindColour(frame, characteristics, captureResult, captureRequest, fixed, shading);
+                 return fixed;
+@@ -359,7 +363,7 @@ public final class M10RNativeRenderer {
+         PreparedColour colour = preparePhotoColour(BuildConfig.M10R_PEER_PHOTO_WB, characteristics, captureResult, captureRequest, d, shading);
+         colour = steadyWhite485(frame, characteristics, captureResult, captureRequest, d, shading, colour);
+         colour = nearPhone517(characteristics, captureResult, colour, white517(d), d);
+-        colour = phoneColour519(colour, captureRequest, d);
++        colour = phoneColour519(colour, characteristics, captureResult, captureRequest, d);
+         JSONObject selector = d.optJSONObject("m10rWbSelector3Y");
+         if (selector != null) selector.put("captureWhiteBalanceAuthority", colour.sourceWhite().authority().name());
+         M10RAutoWhite449.recordPhoto(d, captureRequest, colour.sourceWhite());
+@@ -3518,13 +3522,19 @@ public final class M10RNativeRenderer {
+     }
+ 
+     private static M10RExposureNative1B.Context displayContext449(M10RPreviewState1A.Observation o, PreparedColour colour) {
+-        return displayContext506(colour, o.key, o.timestamp, o.contrast4B);
++        return displayContext506(colour, o.characteristics, o.result, o.key, o.timestamp, o.contrast4B);
++    }
++
++    /** LENSCOLOUR525: the viewfinder's colour without the lens's own error, as the settings are now. */
++    private static PreparedColour lensColour525(PreparedColour colour, CameraCharacteristics characteristics, CaptureResult result) {
++        LensColour525.Choice choice = LensColour525.now();
++        return colour.withPhoneColour519(choice.on, LensColour525.estimate(choice, characteristics, result));
+     }
+ 
+     /** What the viewfinder is drawn with, whichever way its white was found. */
+-    private static M10RExposureNative1B.Context displayContext506(PreparedColour colour, String cameraKey, long timestampNs,
+-            M10RContrast4B.Level contrast) {
+-        colour = colour.withPhoneColour519(M10RPhoneColour519.current());
++    private static M10RExposureNative1B.Context displayContext506(PreparedColour colour, CameraCharacteristics characteristics,
++            CaptureResult result, String cameraKey, long timestampNs, M10RContrast4B.Level contrast) {
++        colour = lensColour525(colour, characteristics, result);
+         return new M10RExposureNative1B.Context(colour.copyDisplaySourceToTargetCamera(), colour.copyCa9(),
+                 colour.copyTargetToWorking(), colour.copyWorkingToOutput(), cameraKey, timestampNs, colour.sourceWhite())
+                 .withSkinLook506(colour.skinLook506(M10RSkinLook506.current()))
+@@ -3546,7 +3556,7 @@ public final class M10RNativeRenderer {
+         colour=steadyWhite485(frame,c,physical,request,d,null,colour);
+         colour=nearPhone517(c,physical,colour,white517(d),d);
+         if (!colour.sourceWhite().isPeer()) return null;
+-        return displayContext506(colour,cameraKey,frame.timestamp,contrast);
++        return displayContext506(colour,c,physical,cameraKey,frame.timestamp,contrast);
+     }
+ 
+     private static void appendRenderedColor(JSONObject d,M10RRenderedColor1A.Result r) throws Exception {
+@@ -3602,8 +3612,8 @@ public final class M10RNativeRenderer {
+         Long frameTimestamp = captureResult.get(CaptureResult.SENSOR_TIMESTAMP);
+         if(frameTimestamp==null||frameTimestamp<=0)throw new IllegalArgumentException("probe timestamp missing");
+         JSONObject d = new JSONObject();
+-        PreparedColour colour = prepareColourForFrame(characteristics, captureResult, captureResult.getRequest(), d)
+-                .withPhoneColour519(forDisplay && M10RPhoneColour519.current());
++        PreparedColour colour = prepareColourForFrame(characteristics, captureResult, captureResult.getRequest(), d);
++        if (forDisplay) colour = lensColour525(colour, characteristics, captureResult);
+         // Keep the RAW exposure probe on its calibrated scale. The preview uses the JPEG scale.
+         double[] matrix = forDisplay ? colour.copyDisplaySourceToTargetCamera() : colour.copySourceToTargetCamera();
+         return new M10RExposureNative1B.Context(matrix,colour.copyCa9(),
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhoneColour519.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhoneColour519.java
+index d89da34a6d64e5e3c049e559c9c147560b05a6f1..78d9a51849d6f6231d959569cfed707c0da8a937 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhoneColour519.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhoneColour519.java
+@@ -2,15 +2,15 @@ package com.particlesdevs.photoncamera.m10r;
+ 
+ import android.hardware.camera2.CameraCharacteristics;
+ import android.hardware.camera2.CaptureRequest;
+-import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.lens.LensColour525;
+ import com.particlesdevs.photoncamera.renderprofile.ProfileCapture;
+ import com.particlesdevs.photoncamera.renderprofile.RenderProfile;
+-import com.particlesdevs.photoncamera.settings.SettingsManager;
+ import org.json.JSONException;
+ import org.json.JSONObject;
+ 
+ /**
+- * M10RPHONECOLOUR519: a phone lens's own colour error, taken out before the M10-R look. A test switch, off by default.
++ * M10RPHONECOLOUR519: a phone lens's own colour error, taken out before the M10-R look. Until 5.24 a test switch, off by
++ * default; from 5.25 on by default, with one switch for all three modes (LENSCOLOUR525).
+  *
+  * <p>M10-R mode works in two steps. The phone's calibration says what colours its RAW stands for, and Leica's says what
+  * an M10-R would record for them. {@link M10RSkinLook506} corrects the second step with charts photographed by a real
+@@ -18,17 +18,17 @@ import org.json.JSONObject;
+  * minutes later in the same daylight, with a Leica SL3. The phone's calibration made reds and pinks about 10 degrees
+  * more orange than the SL3's and oranges and yellows about a third stronger, and one matrix accounts for nearly all of it.
+  *
+- * <p>The SL3 is a different Leica, so part of what is taken out may be its character and not the phone's error. That is
+- * why this is a test. patches/phonecolour519 has the measurements.
++ * <p>The SL3 is a different Leica, so part of what is taken out may be its character and not the phone's error.
++ * patches/lenscolour519 has the measurements.
+  *
+  * <p>The numbers belong to one lens and stand with its others in the lens registry, which knows a lens by its sensor's
+  * calibration, never by brand. They were measured in daylight and fade out towards lamp light. The light's own white
+- * does not move. Rendered looks only: the exposure meter and the white balance do not see it.
++ * does not move. Rendered looks only: the exposure meter and the white balance do not see it. A lens nobody measured can
++ * have an estimate instead ({@link LensColour525}), which comes with its own share of daylight.
+  */
+ public final class M10RPhoneColour519 {
+-    public static final String SWITCH = "pref_m10r_phone_colour519";
++    public static final String SWITCH = LensColour525.SWITCH;
+     public static final String REVISION = "M10RPHONECOLOUR519";
+-    static final boolean DEFAULT = false;
+     /**
+      * The lens's entry in the registry: how much of each of the other two is added to X, Y and Z (D50), in the order
+      * X from Y, X from Z, Y from X, Y from Z, Z from X, Z from Y. What stays of X, Y and Z itself follows from white.
+@@ -50,10 +50,11 @@ public final class M10RPhoneColour519 {
+             this.kelvin = kelvin;
+         }
+ 
+-        /** RAW values to the RAW values of the colour that was there; null for another lens or in lamp light. */
+-        double[] step() {
++        /** RAW values to the RAW values of the colour that was there; null for an unknown lens or in lamp light. */
++        double[] step(LensColour525.Estimate estimate) {
+             double[] others = M10RWbPeerProfile.phoneColour519(camera);
+             double share = others == null ? 0 : share(kelvin);
++            if (others == null && (others = estimate.numbers()) != null) share = estimate.share;
+             return share == 0 ? null : M10RPhoneColour519.step(others, share, toXyz, white);
+         }
+     }
+@@ -66,6 +67,12 @@ public final class M10RPhoneColour519 {
+         return numbers == null ? null : numbers.clone();
+     }
+ 
++    /** True for a lens with an entry in the registry, and while the registry cannot be read. */
++    public static boolean known(CameraCharacteristics camera) { return M10RWbPeerProfile.registered(camera); }
++
++    /** How a lens is known, for a photo's record: by its own sensor, by its model (LENSMODEL525), or not. */
++    public static String recognised(CameraCharacteristics camera) { return M10RWbPeerProfile.recognised(camera); }
++
+     /** How much of the correction a light of this temperature gets: 0 under lamps, 1 in daylight. */
+     public static double share(double kelvin) {
+         if (!(kelvin > 0) || !Double.isFinite(kelvin)) return 0;
+@@ -95,29 +102,18 @@ public final class M10RPhoneColour519 {
+         return m;
+     }
+ 
+-    /** The setting now, for the viewfinder. */
+-    static boolean current() {
+-        try {
+-            SettingsManager settings = PhotonCamera.getSettingsManagerStatic();
+-            return settings == null ? DEFAULT : settings.getBoolean(SettingsManager.SCOPE_GLOBAL, SWITCH, DEFAULT);
+-        } catch (RuntimeException unavailable) {
+-            return DEFAULT;
+-        }
+-    }
+-
+-    /** The setting when the photo was taken. */
+-    static boolean fromRequest(CaptureRequest request) {
++    /** The settings when the photo was taken. */
++    static LensColour525.Choice fromRequest(CaptureRequest request) {
+         ProfileCapture.Snapshot shutter = ProfileCapture.bound(request);
+-        return shutter != null && shutter.profile == RenderProfile.M10R ? shutter.bool(SWITCH, DEFAULT) : current();
++        return shutter != null && shutter.profile == RenderProfile.M10R ? LensColour525.captured(shutter) : LensColour525.now();
+     }
+ 
+-    /** Part of the viewfinder's settings key, so that a table drawn the other way is not used again. */
+-    static String controlKey(boolean on) { return on ? "/" + REVISION : ""; }
+-
+-    static JSONObject record(boolean on, Light light, boolean applied) throws JSONException {
++    static JSONObject record(boolean on, Light light, LensColour525.Estimate estimate, boolean applied) throws JSONException {
+         JSONObject record = new JSONObject().put("revision", REVISION).put("on", on).put("applied", applied);
+-        if (on) record.put("measuredLens", M10RWbPeerProfile.phoneColour519(light.camera) != null)
+-                .put("lightKelvin", light.kelvin).put("share", applied ? share(light.kelvin) : 0);
+-        return record;
++        if (!on) return record;
++        boolean measured = M10RWbPeerProfile.phoneColour519(light.camera) != null;
++        record.put("measuredLens", measured).put("recognised525", recognised(light.camera)).put("lightKelvin", light.kelvin)
++                .put("share", !applied ? 0 : measured ? share(light.kelvin) : estimate.share);
++        return measured ? record : record.put("estimate525", estimate.record());
+     }
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
+index 7f8b1b422864f537661c45381ba20de000aff87d..7aa12d3d707f3cd0e6ff9ac377324b0ec08753a6 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
+@@ -28,10 +28,17 @@ public final class M10RPreviewState1A {
+                 || a.saturation!=b.saturation || b.timestamp<=a.timestamp) return false;
+         return M10RDisplay455.onlyEv(a.controls,a.userEv,b.controls,b.userEv,"")
+                 || M10RDisplay455.onlyEv(a.controls,a.userEv,b.controls,b.userEv,M10RChartColour417.controlKey(true))
+-                || M10RDisplay455.onlyEv(a.controls,a.userEv,b.controls,b.userEv,M10RSkinLook506.controlKey(true))
+-                || M10RDisplay455.onlyEv(a.controls,a.userEv,b.controls,b.userEv,M10RPhoneColour519.controlKey(true))
+-                || M10RDisplay455.onlyEv(a.controls,a.userEv,b.controls,b.userEv,
+-                        M10RSkinLook506.controlKey(true)+M10RPhoneColour519.controlKey(true));
++                || onlyEvWithLooks525(a,b);
++    }
++    /** Every setting that can stand behind the exposure value in the controls: skin look, lens colours, or both. */
++    private static boolean onlyEvWithLooks525(Observation a,Observation b) {
++        for (String skin : new String[]{"",M10RSkinLook506.controlKey(true)})
++            for (var lens : new com.particlesdevs.photoncamera.lens.LensColour525.Choice[]{
++                    com.particlesdevs.photoncamera.lens.LensColour525.Choice.OFF,
++                    new com.particlesdevs.photoncamera.lens.LensColour525.Choice(true,false),
++                    new com.particlesdevs.photoncamera.lens.LensColour525.Choice(true,true)})
++                if (M10RDisplay455.onlyEv(a.controls,a.userEv,b.controls,b.userEv,skin+lens.key())) return true;
++        return false;
+     }
+     private static volatile M10RPreviewPlan1A plan;
+     // Display-only pairing tolerates a result arriving just after its texture. It is
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RRawResponse2S.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RRawResponse2S.java
+index 0f3f20ce645bb0b63236d26d97440b7f78354eea..f30edf32db5f61ef9680af4a4ce0e2f3dce108a9 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RRawResponse2S.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RRawResponse2S.java
+@@ -59,7 +59,7 @@ public final class M10RRawResponse2S {
+                 Float focal=r.get(CaptureResult.LENS_FOCAL_LENGTH),aperture=r.get(CaptureResult.LENS_APERTURE);
+                 var identity=M10RMfm1DSourceProxy.resolve(c,focal==null?Double.NaN:focal,
+                         aperture==null?Double.NaN:aperture);
+-                j.put("physicalFingerprint",identity.fingerprint)
++                j.put("physicalFingerprint",identity.fingerprint).put("modelFingerprint",identity.modelFingerprint)
+                         .put("physicalDescriptor",identity.canonicalDescriptor)
+                         .put("identityDoesNotEstablishCalibration",true)
+                         .put("phoneModel",android.os.Build.MANUFACTURER+" "+android.os.Build.MODEL)
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfile.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfile.java
+index fbca9f10a8b732ec031043b3a75d9c8ff0ee077e..76f1aba37a09e36fa6e985b8cb6bc51dab46e6c6 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfile.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfile.java
+@@ -13,7 +13,7 @@ import org.json.JSONObject;
+ final class M10RWbPeerProfile {
+     private static volatile JSONObject profiles;
+ 
+-    private static JSONObject registry() throws IOException, JSONException {
++    static JSONObject registry() throws IOException, JSONException {
+         JSONObject loaded = profiles;
+         if (loaded != null) return loaded;
+         synchronized (M10RWbPeerProfile.class) {
+@@ -101,9 +101,17 @@ final class M10RWbPeerProfile {
+         String fingerprint = raw.optString("physicalFingerprint", "");
+         JSONObject catalog = registry();
+         JSONObject entry = catalog.optJSONObject(key);
+-        if (entry != null)
+-            return !fingerprint.isEmpty() && fingerprint.equals(entry.optString("physicalFingerprint")) ? entry : null;
+-        return sensorProfile(catalog, fingerprint, binding.optJSONObject("deliveredStreamIdentity"));
++        if (entry != null) return covers(entry, fingerprint, raw.optString(MODEL, "")) ? entry : null;
++        return sensorProfile(catalog, fingerprint, raw.optString(MODEL, ""), binding.optJSONObject("deliveredStreamIdentity"));
++    }
++
++    /** LENSMODEL525: the model's fingerprint, in the registry and in a photo's record. */
++    static final String MODEL = "modelFingerprint";
++
++    /** Whether an entry was measured on this sensor, or on another phone of the same model (LENSMODEL525). */
++    static boolean covers(JSONObject entry, String fingerprint, String model) {
++        return !fingerprint.isEmpty() && fingerprint.equals(entry.optString("physicalFingerprint"))
++                || !model.isEmpty() && model.equals(entry.optString(MODEL));
+     }
+ 
+     // The legacy stream digest includes OS-supplied make, model and camera labels.
+@@ -121,11 +129,41 @@ final class M10RWbPeerProfile {
+         return found;
+     }
+ 
++    /** The entry of this sensor; without one, LENSMODEL525, that of another phone of the same model. */
++    static JSONObject uniqueSensor(JSONObject catalog, String fingerprint, String model) {
++        JSONObject own = uniqueSensor(catalog, fingerprint);
++        if (own != null || model == null || model.isEmpty()) return own;
++        JSONObject found = null;
++        for (java.util.Iterator<String> it = catalog.keys(); it.hasNext();) {
++            JSONObject p = catalog.optJSONObject(it.next());
++            if (p == null || !model.equals(p.optString(MODEL))) continue;
++            if (found != null) return null;
++            found = p;
++        }
++        return found;
++    }
++    private static JSONObject ofCamera(android.hardware.camera2.CameraCharacteristics c) throws IOException, JSONException {
++        M10RMfm1DSourceProxy.Profile lens = M10RMfm1DSourceProxy.resolve(c, Double.NaN, Double.NaN);
++        return uniqueSensor(registry(), lens.fingerprint, lens.modelFingerprint);
++    }
++
++    /** For a photo's record: how the lens is known. */
++    static String recognised(android.hardware.camera2.CameraCharacteristics c) {
++        try {
++            M10RMfm1DSourceProxy.Profile lens = M10RMfm1DSourceProxy.resolve(c, Double.NaN, Double.NaN);
++            return uniqueSensor(registry(), lens.fingerprint) != null ? "THIS_SENSOR"
++                    : uniqueSensor(registry(), lens.fingerprint, lens.modelFingerprint) != null ? "SAME_MODEL" : "NO";
++        } catch (Exception | LinkageError unavailable) { return "REGISTRY_UNREADABLE"; }
++    }
++
+     // Only for a proven full frame already admitted by streamKey and compatibleLayout.
+     // The ordinary and double-width binned RAW deliveries share the same static
+     // sensor fingerprint. The latter is a transfer estimate, not a new calibration.
+     static JSONObject sensorProfile(JSONObject catalog, String fingerprint, JSONObject id) throws JSONException {
+-        JSONObject matched = uniqueSensor(catalog, fingerprint);
++        return sensorProfile(catalog, fingerprint, "", id);
++    }
++    static JSONObject sensorProfile(JSONObject catalog, String fingerprint, String model, JSONObject id) throws JSONException {
++        JSONObject matched = uniqueSensor(catalog, fingerprint, model);
+         if (matched == null || id == null || id.optInt("originalFormat", -1) != android.graphics.ImageFormat.RAW_SENSOR
+                 || id.optInt("deliveredPixelMode", -1) != 0 || !id.optBoolean("deliveredRawBinningFactorUsed")) return null;
+         JSONObject geometry = id.optJSONObject("sensorGeometry");
+@@ -159,8 +197,7 @@ final class M10RWbPeerProfile {
+     /** WHITE485, live view: the registered lens's two translations; null for any other lens. */
+     static M10RWhiteFix481.Scales previewScales(android.hardware.camera2.CameraCharacteristics c) {
+         try {
+-            String fingerprint = M10RMfm1DSourceProxy.resolve(c, Double.NaN, Double.NaN).fingerprint;
+-            JSONObject matched = uniqueSensor(registry(), fingerprint);
++            JSONObject matched = ofCamera(c);
+             return matched == null ? null : M10RWhiteFix481.forLens(matched, M10RWbShadow3Y.cameraProfiles(c));
+         } catch (Exception | LinkageError unavailable) { return null; }
+     }
+@@ -182,8 +219,7 @@ final class M10RWbPeerProfile {
+         Known last = known;
+         if (last != null && last.camera == c) return last.registered;
+         try {
+-            boolean found = uniqueSensor(registry(),
+-                    M10RMfm1DSourceProxy.resolve(c, Double.NaN, Double.NaN).fingerprint) != null;
++            boolean found = ofCamera(c) != null;
+             known = new Known(c, found);
+             return found;
+         } catch (Exception | LinkageError unavailable) { return true; }
+@@ -203,8 +239,7 @@ final class M10RWbPeerProfile {
+         Colour519 last = colour519;
+         if (last != null && last.camera == c) return last.numbers;
+         try {
+-            JSONObject matched = uniqueSensor(registry(),
+-                    M10RMfm1DSourceProxy.resolve(c, Double.NaN, Double.NaN).fingerprint);
++            JSONObject matched = ofCamera(c);
+             JSONArray measured = matched == null ? null : matched.optJSONArray(M10RPhoneColour519.NUMBERS);
+             double[] numbers = measured == null ? null : M10RWbShadow3Y.doubles(measured, 6);
+             colour519 = new Colour519(c, numbers);
+@@ -214,8 +249,7 @@ final class M10RWbPeerProfile {
+ 
+     private static double[] registeredScale(android.hardware.camera2.CameraCharacteristics c) {
+         try {
+-            String fingerprint = M10RMfm1DSourceProxy.resolve(c, Double.NaN, Double.NaN).fingerprint;
+-            JSONObject matched = uniqueSensor(registry(), fingerprint);
++            JSONObject matched = ofCamera(c);
+             if (matched != null) return M10RWbShadow3Y.doubles(matched.getJSONArray("sourceScaleRGB"), 3);
+         } catch (Exception | LinkageError unavailable) { /* use this camera's own matrices */ }
+         return new double[]{1,1,1};
+@@ -268,8 +302,8 @@ final class M10RWbPeerProfile {
+     static JSONObject evaluate(JSONObject profile, JSONObject raw, M10RWbShadow3Y.Profile[] source,
+             M10RWbExposureTrial exposure, double[] targetA, double[] targetD65, M10RRenderedColor1A color,
+             byte[] config, byte[] table) throws JSONException {
+-        if (profile == null || !profile.getString("physicalFingerprint").equals(raw.optString("physicalFingerprint")))
+-            return null;
++        if (profile == null || !profile.getString("physicalFingerprint").equals(raw.optString("physicalFingerprint"))
++                && !covers(profile, "", raw.optString(MODEL))) return null;
+         // WHITE485: a lens with one number per calibration light always uses both.
+         M10RWhiteFix481.Scales pair = M10RWhiteFix481.forLens(profile, source);
+         if (pair != null)
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/M9PresetLight518.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/M9PresetLight518.java
+index 3cce9ce85bf23a63e12d14e1bb85f389893dd096..44f73e5c14a5795229e4bfd1cd744101578967c2 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/M9PresetLight518.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/M9PresetLight518.java
+@@ -49,7 +49,7 @@ public final class M9PresetLight518 {
+     }
+ 
+     /** The phone's automatic white (green 1); null when the record has none or automatic white was off. */
+-    static float[] phoneWhite(CaptureResult result) {
++    public static float[] phoneWhite(CaptureResult result) {
+         if (result == null) return null;
+         Integer mode = result.get(CaptureResult.CONTROL_AWB_MODE);
+         if (mode == null) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9GpuPreview2A.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9GpuPreview2A.java
+index df9ea724140f895d4530763966ab625372cffc4c..491e305a8af1466ae314be6a3290b942fad10587 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9GpuPreview2A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9GpuPreview2A.java
+@@ -127,7 +127,7 @@ public final class M9GpuPreview2A {
+             // Both greens are merged by demosaic. A materially different gain cannot be inverted from RGB.
+             if (Math.abs(gains.getGreenEven()-gains.getGreenOdd())>.01f)
+                 return Frame.fallback("unequal_green_gains");
+-            String key=selected.identity()+"|"+com.particlesdevs.photoncamera.processing.render.M9CaptureParameters.dataSheetColour416()+"|"+com.particlesdevs.photoncamera.processing.render.M9CaptureParameters.phoneColour521()+"|"+cameraId+"|"+System.identityHashCode(chars)+"|"+curve+"|"+transform+"|"+gains+"|"+Arrays.toString(neutral)+"|"+boost;
++            String key=selected.identity()+"|"+com.particlesdevs.photoncamera.processing.render.M9CaptureParameters.dataSheetColour416()+"|"+com.particlesdevs.photoncamera.processing.render.M9CaptureParameters.lens525().key()+"|"+cameraId+"|"+System.identityHashCode(chars)+"|"+curve+"|"+transform+"|"+gains+"|"+Arrays.toString(neutral)+"|"+boost;
+             if (key.equals(cachedKey)) return cachedFrame;
+             float[][] curves=new float[3][];
+             for (int c=0;c<3;c++) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PhoneColour521.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PhoneColour521.java
+index d88ee90f1df152ebd9c49cbe24d5c29ccc414d36..22bbdd7567c238f423526d42bfa18513c120835c 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PhoneColour521.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PhoneColour521.java
+@@ -1,20 +1,19 @@
+ package com.particlesdevs.photoncamera.m9.render;
+ 
+ import android.hardware.camera2.CameraCharacteristics;
+-import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.lens.LensColour525;
+ import com.particlesdevs.photoncamera.m10r.M10RPhoneColour519;
+ import com.particlesdevs.photoncamera.m9.M9PhoneTint422;
+ import com.particlesdevs.photoncamera.m9.M9PresetLight518;
+ import com.particlesdevs.photoncamera.m9.M9WhiteBalance;
+-import com.particlesdevs.photoncamera.renderprofile.ProfileCapture;
+-import com.particlesdevs.photoncamera.settings.SettingsManager;
+ import org.json.JSONException;
+ import org.json.JSONObject;
+ 
+ /**
+  * M9PHONECOLOUR521: a measured phone lens's own colour error, taken out before the M9 look. On by default since 5.23
+  * (M9TRUEDEFAULT523), with a switch to go back. M10-R mode has had the same since 5.19 ({@link M10RPhoneColour519});
+- * the numbers are the lens's, shared. A lens that has not been measured keeps its colours either way.
++ * the numbers are the lens's, shared. From 5.25 Monochrom mode has it too, one switch serves all three (LENSCOLOUR525),
++ * and a lens that has not been measured can have an estimate, with a second switch; without it, it keeps its colours.
+  *
+  * <p>M9 mode reads the phone's RAW through the same phone calibration as M10-R mode, so the same error enters. The M9
+  * steps that follow (the sensor model, its correction, golden browns, oranges, yellows) were fitted to charts from
+@@ -44,10 +43,9 @@ public final class M9PhoneColour521 {
+      * A new name since 5.23. Opening the settings screen stores every switch as it stands, so a phone that had 5.21 or
+      * 5.22 may hold "off" for the old one though nobody touched it, and would never get the new default.
+      */
+-    public static final String SWITCH = "pref_m9_phone_colour521_v523";
++    public static final String SWITCH = LensColour525.SWITCH;
+     public static final String REVISION = "M9PHONECOLOUR521";
+     public static final String LIGHT_REVISION = "M9TRUELIGHT522";
+-    static final boolean DEFAULT = true;
+     /** How far the yellow step's starting point moves down in daylight, in Cb/Cr codes. */
+     static final double YELLOW_REACH = 10;
+     /** Duv from the line of whites beyond which a light has no temperature. Lamps and daylight stay within .02. */
+@@ -55,24 +53,9 @@ public final class M9PhoneColour521 {
+ 
+     private M9PhoneColour521() {}
+ 
+-    /** The setting now, for the viewfinder. Never throws: without readable settings it is the default. */
+-    public static boolean enabled() {
+-        try {
+-            SettingsManager settings = PhotonCamera.getSettingsManagerStatic();
+-            return settings == null ? DEFAULT : settings.getBoolean(SettingsManager.SCOPE_GLOBAL, SWITCH, DEFAULT);
+-        } catch (RuntimeException unavailable) {
+-            return DEFAULT;
+-        }
+-    }
+-
+-    /** The setting as it was at the press. */
+-    public static boolean captured(ProfileCapture.Snapshot shutter) {
+-        return shutter == null ? DEFAULT : shutter.bool(SWITCH, DEFAULT);
+-    }
+-
+     /** What one photo or one viewfinder frame does. */
+-    static final class Step {
+-        static final Step OFF = new Step(false, null, Double.NaN, Double.NaN, 0, null);
++    public static final class Step {
++        public static final Step OFF = new Step(false, null, Double.NaN, Double.NaN, 0, null, null);
+         final boolean on;
+         private final double[] numbers;
+         /** The light as the phone's calibration reads it, and as it is; NaN when nothing was read. */
+@@ -81,11 +64,14 @@ public final class M9PhoneColour521 {
+         final double share;
+         /** The light that is there, CIE xy, which the M9 steps work with; null when nothing better than the phone's reading is known. */
+         private final double[] light;
+-        private Step(boolean on, double[] numbers, double phoneKelvin, double kelvin, double share, double[] light) {
++        /** LENSCOLOUR525: on a lens nobody measured, what its estimate says; null on a measured one. */
++        private final LensColour525.Estimate estimate;
++        private Step(boolean on, double[] numbers, double phoneKelvin, double kelvin, double share, double[] light,
++                LensColour525.Estimate estimate) {
+             this.on = on; this.numbers = numbers; this.phoneKelvin = phoneKelvin; this.kelvin = kelvin;
+-            this.share = share; this.light = light;
++            this.share = share; this.light = light; this.estimate = estimate;
+         }
+-        double[] light(double[] phoneLight) { return light == null ? phoneLight : light.clone(); }
++        public double[] light(double[] phoneLight) { return light == null ? phoneLight : light.clone(); }
+         double yellowReach() { return YELLOW_REACH * share; }
+ 
+         /**
+@@ -93,7 +79,7 @@ public final class M9PhoneColour521 {
+          * @param sensorToXyzD50 the phone calibration's conversion for this frame
+          * @param grey           the RAW colour the frame makes grey; it stays where it was
+          */
+-        float[] corrected(float[] sensorToXyzD50, float[] grey) {
++        public float[] corrected(float[] sensorToXyzD50, float[] grey) {
+             if (share == 0) return sensorToXyzD50;
+             double[] toXyz = new double[9], white = new double[3];
+             for (int i = 0; i < 9; i++) toXyz[i] = sensorToXyzD50[i];
+@@ -109,12 +95,17 @@ public final class M9PhoneColour521 {
+             return out;
+         }
+ 
++        public JSONObject record(CameraCharacteristics camera) throws JSONException {
++            JSONObject record = record();
++            return on ? record.put("recognised525", M10RPhoneColour519.recognised(camera)) : record;
++        }
+         JSONObject record() throws JSONException {
+-            JSONObject record = new JSONObject().put("revision", REVISION).put("on", on)
+-                    .put("measuredLens", numbers != null);
+-            if (numbers != null) record.put("phoneKelvin", phoneKelvin)
++            boolean measured = numbers != null && estimate == null;
++            JSONObject record = new JSONObject().put("revision", REVISION).put("on", on).put("measuredLens", measured);
++            if (measured) record.put("phoneKelvin", phoneKelvin)
+                     .put("lightKelvin", Double.isFinite(kelvin) ? kelvin : JSONObject.NULL)
+                     .put("trueLight", light != null).put("lightRevision", LIGHT_REVISION).put("colourShare", share).put("yellowReach", yellowReach());
++            else if (estimate != null) record.put("estimate525", estimate.record()).put("colourShare", share).put("yellowReach", yellowReach());
+             return record;
+         }
+     }
+@@ -126,23 +117,29 @@ public final class M9PhoneColour521 {
+      *                   taken at its word
+      */
+     static Step step(boolean on, CameraCharacteristics camera, float[] neutral, double[] phoneLight, boolean seen) {
++        return step(on, camera, LensColour525.Estimate.NONE, neutral, phoneLight, seen);
++    }
++
++    /** @param estimate what to use on a lens nobody measured; its light stays as the phone reads it */
++    public static Step step(boolean on, CameraCharacteristics camera, LensColour525.Estimate estimate, float[] neutral,
++            double[] phoneLight, boolean seen) {
+         if (!on) return Step.OFF;
+         double[] numbers = M10RPhoneColour519.measured(camera);
+-        if (numbers == null) return new Step(true, null, Double.NaN, Double.NaN, 0, null);
++        if (numbers == null) return new Step(true, estimate.numbers(), estimate.kelvin, Double.NaN, estimate.share, null, estimate);
+         double phoneKelvin = M9PhoneTint422.cctDuv(phoneLight[0], phoneLight[1])[0];
+-        if (!seen) return new Step(true, numbers, phoneKelvin, phoneKelvin, M10RPhoneColour519.share(phoneKelvin), null);
++        if (!seen) return new Step(true, numbers, phoneKelvin, phoneKelvin, M10RPhoneColour519.share(phoneKelvin), null, null);
+         M9PresetLight518.Light real;
+         double[] read;
+         try {
+             real = M9PresetLight518.light(camera, neutral, null);
+             read = M9PhoneTint422.cctDuv(real.x, real.y);
+         } catch (RuntimeException unreadable) {
+-            return new Step(true, numbers, phoneKelvin, Double.NaN, 0, null);
++            return new Step(true, numbers, phoneKelvin, Double.NaN, 0, null, null);
+         }
+         // Coloured light, or a misreading: it has no temperature, and the photo stays as the phone has it.
+         if (!(real.x > 0 && real.y > 0 && Math.abs(read[1]) <= MOST_COLOURED))
+-            return new Step(true, numbers, phoneKelvin, Double.NaN, 0, null);
++            return new Step(true, numbers, phoneKelvin, Double.NaN, 0, null, null);
+         double kelvin = read[0], share = M10RPhoneColour519.share(kelvin);
+-        return new Step(true, numbers, phoneKelvin, kelvin, share, new double[]{real.x, real.y});
++        return new Step(true, numbers, phoneKelvin, kelvin, share, new double[]{real.x, real.y}, null);
+     }
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
+index 6bc73a42abc7ef17492b8afa7468c204fea154dc..e793ff6367cc9ed5396af6dc17df49b2db046ce9 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9PrimaryRenderQueue.java
+@@ -396,7 +396,8 @@ public final class M9PrimaryRenderQueue {
+             // M9SETTINGSFIXED474: the lamp and yellow comparisons are gone; one JPEG per photo.
+             lampSettings467 = M9LampTest467.captured(shutter467);
+             captureParameters = M9CaptureParameters.freeze(characteristics, M9WhiteBalance.captured(shutter467),
+-                    M9GreenLean504.captured(shutter467), M9PhoneColour521.captured(shutter467));
++                    M9GreenLean504.captured(shutter467),
++                    com.particlesdevs.photoncamera.lens.LensColour525.captured(shutter467));
+         } catch (RuntimeException failedSnapshot) {
+             saveTicket.reason(M9SaveStatus.PROCESSING, failedSnapshot).fail(M9SaveStatus.PROCESSING);
+             throw failedSnapshot; // DefaultSaver retains and closes the rejected RAW.
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java
+index c9bc7da4521c30b81e385eb1810891e3a4f94fb3..5d00f83f1388015da7f0f717fc3147600207bc7a 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9R35Renderer.java
+@@ -1,5 +1,6 @@
+ package com.particlesdevs.photoncamera.m9.render;
+ 
++import com.particlesdevs.photoncamera.lens.LensColour525;
+ import com.particlesdevs.photoncamera.m9.M9WhiteBalance;
+ import com.particlesdevs.photoncamera.processing.render.M9CaptureParameters;
+ import com.particlesdevs.photoncamera.m9.M9OutputSettings;
+@@ -5451,7 +5452,7 @@ public final class M9R35Renderer {
+             d.put("m9PhoneTint422", phoneTintAudit == null ? false : new JSONObject(phoneTintAudit));
+             d.put("m9PhoneTintRevision", com.particlesdevs.photoncamera.m9.M9PhoneTint422.REVISION);
+             d.put("m9PresetLight518", presetAudit518(nativeCharacteristics));
+-            d.put("m9PhoneColour521", nativeSource.ctx.phoneColour521.record());
++            d.put("m9PhoneColour521", nativeSource.ctx.phoneColour521.record(nativeCharacteristics));
+             d.put("m9DataSheetColour416", nativeSource.ctx.dataSheetColour416);
+             d.put("m9DataSheetColourRevision", M9DataSheetColour416.REVISION);
+             d.put("m9GoldenBrowns418", nativeSource.ctx.goldenBrowns418);
+@@ -6645,7 +6646,7 @@ public final class M9R35Renderer {
+ 
+     /** The phone RAW colour (green 1) the preset makes grey; null when its light cannot be used. */
+     public static float[] presetNeutral518(CameraCharacteristics characteristics, M9WhiteBalance chosen) {
+-        PresetLight518 lit = presetLight518(characteristics, chosen);
++        PresetLight518 lit = presetLight518(characteristics, chosen, LensColour525.Estimate.NONE);
+         return lit == null ? null : lit.source.neutral.clone();
+     }
+ 
+@@ -6654,7 +6655,8 @@ public final class M9R35Renderer {
+      * divided by moves from the real light's to the chosen one's. The common scene space is centred on the
+      * colour that ends up grey, as it is on every other white, so highlights still clip to white.
+      */
+-    private static PresetLight518 presetLight518(CameraCharacteristics characteristics, M9WhiteBalance chosen) {
++    private static PresetLight518 presetLight518(CameraCharacteristics characteristics, M9WhiteBalance chosen,
++            LensColour525.Estimate estimate) {
+         float[] phone = chosen.light518();
+         if (phone == null) return null;
+         try {
+@@ -6684,7 +6686,7 @@ public final class M9R35Renderer {
+             }
+             if (M9CaptureParameters.phoneColour521()) {
+                 // M9PHONECOLOUR521 may read the light differently. What becomes grey is settled above and stays.
+-                base = nativeProspectiveSource(characteristics, seen, true, true);
++                base = nativeProspectiveSource(characteristics, seen, true, estimate, true);
+                 ctx = base.ctx;
+                 toM9 = matMul3(ctx.m9cm, matMul3(ctx.adapt50ToScene, sensorToXyz));
+                 for (int i = 0; i < 9; i++) toM9[i] /= ctx.mwhite[i / 3];
+@@ -6720,7 +6722,8 @@ public final class M9R35Renderer {
+         M9WhiteBalance chosen = M9CaptureParameters.whiteBalance();
+         if (chosen.mode == M9WhiteBalance.Mode.AUTO || chosen.mode == M9WhiteBalance.Mode.MEASURED) return false;
+         if (chosen.light518() == null) return "NO_PHONE_WHITE";
+-        PresetLight518 lit = presetLight518(characteristics, chosen);
++        // What becomes grey, the light and the gains do not depend on the lens's colours.
++        PresetLight518 lit = presetLight518(characteristics, chosen, LensColour525.Estimate.NONE);
+         return new JSONObject(com.particlesdevs.photoncamera.m9.M9PresetLight518.audit(chosen,
+                 lit == null ? null : lit.light, lit == null ? null : lit.source.neutral, lit == null ? null : lit.gains));
+     }
+@@ -6739,10 +6742,12 @@ public final class M9R35Renderer {
+         if (characteristics == null || captureResult == null) {
+             throw new IllegalStateException("native prospective requires physical CameraCharacteristics + CaptureResult");
+         }
+-        PresetLight518 lit = presetLight518(characteristics, selected);
++        LensColour525.Choice lens525 = M9CaptureParameters.lens525();
++        LensColour525.Estimate estimate = LensColour525.estimate(lens525, characteristics, captureResult);
++        PresetLight518 lit = presetLight518(characteristics, selected, estimate);
+         boolean seen = selected.mode == M9WhiteBalance.Mode.AUTO || selected.mode == M9WhiteBalance.Mode.MEASURED;
+         return phoneColour521(lit != null ? lit.source : nativeProspectiveSource(characteristics,
+-                selected.neutral(characteristics, captureResult), M9CaptureParameters.phoneColour521(), seen));
++                selected.neutral(characteristics, captureResult), lens525.on, estimate, seen));
+     }
+ 
+     /** M9PHONECOLOUR521: the same frame without the lens's own colour error. What it makes grey stays the same. */
+@@ -6760,11 +6765,14 @@ public final class M9R35Renderer {
+ 
+     private static NativeProspectiveSource nativeProspectiveSource(CameraCharacteristics characteristics,
+             Rational[] neutralR) throws Exception {
+-        return nativeProspectiveSource(characteristics, neutralR, false, true);
++        return nativeProspectiveSource(characteristics, neutralR, false, LensColour525.Estimate.NONE, true);
+     }
+-    /** @param phoneColour521 the test switch @param seen521 whether the neutral is a light the phone saw */
++    /**
++     * @param phoneColour521 the switch @param estimate what to use on a lens nobody measured
++     * @param seen521 whether the neutral is a light the phone saw
++     */
+     private static NativeProspectiveSource nativeProspectiveSource(CameraCharacteristics characteristics,
+-            Rational[] neutralR, boolean phoneColour521, boolean seen521) throws Exception {
++            Rational[] neutralR, boolean phoneColour521, LensColour525.Estimate estimate, boolean seen521) throws Exception {
+         Integer ref1Obj = characteristics.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1);
+         Byte ref2Obj = characteristics.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2);
+         if (ref1Obj == null || ref2Obj == null) {
+@@ -6829,7 +6837,7 @@ public final class M9R35Renderer {
+             throw new IllegalStateException("native prospective invalid scene-white XYZ");
+         }
+         double[] xy = {whiteXyz[0] / sum, whiteXyz[1] / sum};
+-        M9PhoneColour521.Step step521 = M9PhoneColour521.step(phoneColour521, characteristics, neutral, xy, seen521);
++        M9PhoneColour521.Step step521 = M9PhoneColour521.step(phoneColour521, characteristics, estimate, neutral, xy, seen521);
+         xy = step521.light(xy);
+ 
+         double[] sensorToXyzD = nativeProspectiveDouble(sensorToXyzD50);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/preview/MonoGpuPreview2A.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/preview/MonoGpuPreview2A.java
+index ffe4cb8609d49d4c1cce4e4394cd7ffc120922f8..69c294770c891e389fdce445097d5e4f57cba458 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/preview/MonoGpuPreview2A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/preview/MonoGpuPreview2A.java
+@@ -136,7 +136,7 @@ public final class MonoGpuPreview2A {
+         // MONOFILTER511: a colour filter is part of the photo's grey weights.
+         com.particlesdevs.photoncamera.monochrom.render.MonoFilter511 filter=
+                 com.particlesdevs.photoncamera.monochrom.render.MonoFilter511.selected();
+-        String key=filter+"|"+System.identityHashCode(chars)+"|"+maxPoints+"|"+requestTone+"|"+tone+"|"+transform+"|"+gains+"|"+Arrays.toString(neutral)+"|"+boost;
++        String key=filter+"|"+com.particlesdevs.photoncamera.lens.LensColour525.now().key()+"|"+System.identityHashCode(chars)+"|"+maxPoints+"|"+requestTone+"|"+tone+"|"+transform+"|"+gains+"|"+Arrays.toString(neutral)+"|"+boost;
+         if (key.equals(cachedKey) && cachedContext!=null) return cachedContext;
+         float[][] curves=new float[3][];
+         for(int c=0;c<3;c++) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java
+index 7554e7a4ba223ae8de23580ed381f2a462bd3cff..6d0eac9ab2e68e85a210168696faeec5f7d26393 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/render/M9R35Renderer.java
+@@ -1,6 +1,8 @@
+ package com.particlesdevs.photoncamera.monochrom.render;
+ 
+ import android.graphics.Bitmap;
++import com.particlesdevs.photoncamera.lens.LensColour525;
++import com.particlesdevs.photoncamera.m9.render.M9PhoneColour521;
+ import com.particlesdevs.photoncamera.monochrom.export.MonoDngExport1A;
+ import android.graphics.Point;
+ import android.hardware.camera2.CameraCharacteristics;
+@@ -3074,6 +3076,7 @@ public final class M9R35Renderer {
+                 source1dXyzY.put("weightG", source1dWeightG);
+                 source1dXyzY.put("weightB", source1dWeightB);
+                 source1dXyzY.put("monoGrey433", source1dGrey433.audit());
++                source1dXyzY.put("lensColour525", source1dNative.ctx.lens525.record(nativeCharacteristics));
+                 source1dXyzY.put("neutralR", source1dNative.neutral[0]);
+                 source1dXyzY.put("neutralG", source1dNative.neutral[1]);
+                 source1dXyzY.put("neutralB", source1dNative.neutral[2]);
+@@ -4332,6 +4335,8 @@ public final class M9R35Renderer {
+         double wA;
+         int hueDivisions;
+         int satDivisions;
++        /** LENSCOLOUR525: what was done about the lens's own colour error. */
++        M9PhoneColour521.Step lens525 = M9PhoneColour521.Step.OFF;
+     }
+ 
+     private static ColorContext buildColorContext(float[] neutralF, M9R35Calibration cal) {
+@@ -5127,10 +5132,18 @@ public final class M9R35Renderer {
+             throw new IllegalStateException("native prospective invalid scene-white XYZ");
+         }
+         double[] xy = {whiteXyz[0] / sum, whiteXyz[1] / sum};
++        // LENSCOLOUR525: the lens's own colour error is taken out before colours become grey, as in the other modes.
++        // The light is read through the lens's measured numbers, which decides how much of the daylight weights applies.
++        final LensColour525.Choice lens525 = LensColour525.selected();
++        final M9PhoneColour521.Step step525 = M9PhoneColour521.step(lens525.on, characteristics,
++                LensColour525.estimate(lens525, characteristics, captureResult), neutral, xy, true);
++        xy = step525.light(xy);
++        sensorToXyzD50 = step525.corrected(sensorToXyzD50, neutral);
+ 
+         double[] sensorToXyzD = nativeProspectiveDouble(sensorToXyzD50);
+         double[] cameraToProPhoto = matMul3(XYZ_TO_PP, sensorToXyzD);
+         ColorContext ctx = new ColorContext();
++        ctx.lens525 = step525;
+         // NATIVEWPCLIP1A: restore physical-camera channel clipping without
+         // applying a second white balance. sensorToXyzD50 already owns WB gain.
+         double nativeClipWhiteMax = Math.max(neutral[0], Math.max(neutral[1], neutral[2]));
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/render/M9CaptureParameters.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/render/M9CaptureParameters.java
+index b10c79394d03aab43ca9d0499d32d62a2cea4f3f..ece4ab7a967abef5f4df0d9befad317ed1a28b62 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/render/M9CaptureParameters.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/render/M9CaptureParameters.java
+@@ -40,15 +40,15 @@ public final class M9CaptureParameters {
+     private final String sceneWhite426Audit;
+     /** M9GREENLEAN504: the test switch as it was at the press. */
+     private final boolean greenLean504;
+-    /** M9PHONECOLOUR521: the test switch as it was at the press. */
+-    private final boolean phoneColour521;
++    /** M9PHONECOLOUR521 and LENSCOLOUR525: the switches as they were at the press. */
++    private final com.particlesdevs.photoncamera.lens.LensColour525.Choice lens525;
+     public final M9LampTest467 lampTest467;
+ 
+     private M9CaptureParameters(CameraCharacteristics characteristics, M9WhiteBalance wb, boolean greenLean504,
+-            boolean phoneColour521) {
++            com.particlesdevs.photoncamera.lens.LensColour525.Choice lens525) {
+         this.wb = wb;
+         this.greenLean504 = greenLean504;
+-        this.phoneColour521 = phoneColour521;
++        this.lens525 = lens525;
+         dataSheetColour416 = com.particlesdevs.photoncamera.m9.render.M9DataSheetColour416.enabled();
+         goldenBrowns418 = com.particlesdevs.photoncamera.m9.render.M9GoldenBrowns418.enabled();
+         oranges423 = com.particlesdevs.photoncamera.m9.render.M9Oranges423.enabled();
+@@ -96,7 +96,7 @@ public final class M9CaptureParameters {
+         sceneTint426 = base.sceneTint426;
+         sceneWhite426Audit = sceneAudit;
+         greenLean504 = base.greenLean504;
+-        phoneColour521 = base.phoneColour521;
++        lens525 = base.lens525;
+         characteristics = base.characteristics;
+         cameraId = base.cameraId;
+         compressor = base.compressor;
+@@ -187,7 +187,13 @@ public final class M9CaptureParameters {
+     /** M9PHONECOLOUR521: with both test switches as they were at the press. */
+     public static M9CaptureParameters freeze(CameraCharacteristics characteristics, M9WhiteBalance wb,
+             boolean greenLean504, boolean phoneColour521) {
+-        return new M9CaptureParameters(characteristics, wb, greenLean504, phoneColour521);
++        return freeze(characteristics, wb, greenLean504,
++                new com.particlesdevs.photoncamera.lens.LensColour525.Choice(phoneColour521, false));
++    }
++    /** LENSCOLOUR525: with the estimate's switch as well. */
++    public static M9CaptureParameters freeze(CameraCharacteristics characteristics, M9WhiteBalance wb,
++            boolean greenLean504, com.particlesdevs.photoncamera.lens.LensColour525.Choice lens525) {
++        return new M9CaptureParameters(characteristics, wb, greenLean504, lens525);
+     }
+ 
+     /** M9PHONETINT422 sidecar audit of the active capture's white, or null when the correction is off. */
+@@ -235,10 +241,12 @@ public final class M9CaptureParameters {
+     }
+ 
+     /** M9PHONECOLOUR521: frozen with the capture; the live setting when no capture is active. */
+-    public static boolean phoneColour521() {
++    public static boolean phoneColour521() { return lens525().on; }
++
++    /** LENSCOLOUR525: that switch and the estimate's, frozen with the capture. */
++    public static com.particlesdevs.photoncamera.lens.LensColour525.Choice lens525() {
+         M9CaptureParameters capture = ACTIVE.get();
+-        return capture == null ? com.particlesdevs.photoncamera.m9.render.M9PhoneColour521.enabled()
+-                : capture.phoneColour521;
++        return capture == null ? com.particlesdevs.photoncamera.lens.LensColour525.now() : capture.lens525;
+     }
+ 
+     static M9CaptureParameters current() { return ACTIVE.get(); }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+index 133f1174aa61c5b65c3aee087afe6d1a5c6ed890..ad1ccd4b4868512ab9800b02b44575e2458db75e 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+@@ -85,8 +85,8 @@ public class PreferenceKeys {
+         COMMON_KEYS.add(com.particlesdevs.photoncamera.m10r.M10RBacklight483.SWITCH);
+         COMMON_KEYS.add(com.particlesdevs.photoncamera.m10r.M10RLatePair484.SWITCH);
+         COMMON_KEYS.add(com.particlesdevs.photoncamera.m10r.M10RSkinLook506.SWITCH);
+-        COMMON_KEYS.add(com.particlesdevs.photoncamera.m10r.M10RPhoneColour519.SWITCH);
+-        COMMON_KEYS.add(com.particlesdevs.photoncamera.m9.render.M9PhoneColour521.SWITCH);
++        COMMON_KEYS.add(com.particlesdevs.photoncamera.lens.LensColour525.SWITCH);
++        COMMON_KEYS.add(com.particlesdevs.photoncamera.lens.LensColour525.ESTIMATE_SWITCH);
+         // Was missing: a change of lens could put this switch back to where it stood before.
+         COMMON_KEYS.add(com.particlesdevs.photoncamera.m9.render.M9GreenLean504.SWITCH);
+         COMMON_KEYS.add(com.particlesdevs.photoncamera.processing.ColourSpeckle515.SWITCH);
+@@ -262,8 +262,8 @@ public class PreferenceKeys {
+             if (com.particlesdevs.photoncamera.m10r.M10RBacklight483.SWITCH.equals(key)
+                     || com.particlesdevs.photoncamera.m10r.M10RLatePair484.SWITCH.equals(key)
+                     || com.particlesdevs.photoncamera.m10r.M10RSkinLook506.SWITCH.equals(key)
+-                    || com.particlesdevs.photoncamera.m10r.M10RPhoneColour519.SWITCH.equals(key)
+-                    || com.particlesdevs.photoncamera.m9.render.M9PhoneColour521.SWITCH.equals(key)
++                    || com.particlesdevs.photoncamera.lens.LensColour525.SWITCH.equals(key)
++                    || com.particlesdevs.photoncamera.lens.LensColour525.ESTIMATE_SWITCH.equals(key)
+                     || com.particlesdevs.photoncamera.m9.render.M9GreenLean504.SWITCH.equals(key)
+                     || com.particlesdevs.photoncamera.monochrom.render.MonoGrain516.SWITCH.equals(key)
+                     || com.particlesdevs.photoncamera.processing.ColourSpeckle515.SWITCH.equals(key)) continue;
+diff --git a/app/src/main/res/values/lens_colour525.xml b/app/src/main/res/values/lens_colour525.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..0963a2fc1eade10938da7120bef0ae3619038907
+--- /dev/null
++++ b/app/src/main/res/values/lens_colour525.xml
+@@ -0,0 +1,11 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <!-- LENSCOLOUR525: one switch in all three modes, with what it does in each -->
++    <string name="lens_colour525_title">Correct the main camera\'s colours</string>
++    <string name="m9_phone_colour521_summary">Takes out this phone\'s own colour error, so that the M9 look comes out as intended. In daylight, skin, reds and pinks become calmer and less orange, while greens become less blue. Under lamps, the light counts as the warm light it is, which makes yellows richer and greens less blue. Works only on a main camera that has been measured. Applies to JPEGs and the viewfinder; RAW files, exposure and white balance stay the same. One switch for all three modes. On by default.</string>
++    <string name="m10r_phone_colour519_summary">Takes out this phone\'s own colour error, so that the M10-R look comes out as intended. In daylight, reds, pinks and skin become less orange, and strong oranges and yellows calmer. No effect under lamps. Works only on a main camera that has been measured. Applies to JPEGs, RAWs and the viewfinder; exposure and white balance stay the same. One switch for all three modes. On by default.</string>
++    <string name="mono_lens_colour525_summary">Takes out this phone\'s own colour error before colours become grey. In daylight, yellows, oranges and greens become a little lighter, and blues and purples a little darker. With a red or orange filter, greens become lighter still, and reds and purples darker. Hardly any effect under lamps. Works only on a main camera that has been measured. Applies to JPEGs, DNGs and the viewfinder. One switch for all three modes. On by default.</string>
++    <!-- LENSCOLOUR525: the estimate -->
++    <string name="lens_estimate525_title">Estimate the colours of other lenses (test)</string>
++    <string name="lens_estimate525_summary">For lenses that have not been measured. In daylight, colours move towards those the phone uses for its own JPEGs. On the one lens this could be checked on, that took away about a third of the colour error. It can also make single colours worse. No effect on a measured main camera, under lamps, or when the phone\'s numbers look unusable. One switch for all three modes. Off by default.</string>
++</resources>
+diff --git a/app/src/main/res/values/m10r_phone_colour519.xml b/app/src/main/res/values/m10r_phone_colour519.xml
+deleted file mode 100644
+index 21822bce8fe47b83166afbcf0249e9cbfa8678d8..0000000000000000000000000000000000000000
+--- a/app/src/main/res/values/m10r_phone_colour519.xml
++++ /dev/null
+@@ -1,6 +0,0 @@
+-<?xml version="1.0" encoding="utf-8"?>
+-<resources>
+-    <!-- M10RPHONECOLOUR519 -->
+-    <string name="m10r_phone_colour519_title">Correct the main camera\'s colours (test)</string>
+-    <string name="m10r_phone_colour519_summary">For a main camera that was measured with a colour card against a Leica SL3. In daylight, reds, pinks and skin become less orange, and strong oranges and yellows calmer. No effect under lamps or on other cameras. Applies to JPEGs, RAWs and the viewfinder; exposure and white balance stay the same.</string>
+-</resources>
+diff --git a/app/src/main/res/values/m9_phone_colour521.xml b/app/src/main/res/values/m9_phone_colour521.xml
+deleted file mode 100644
+index d381ff87612c924d4d4113766005709035d140b4..0000000000000000000000000000000000000000
+--- a/app/src/main/res/values/m9_phone_colour521.xml
++++ /dev/null
+@@ -1,6 +0,0 @@
+-<?xml version="1.0" encoding="utf-8"?>
+-<resources>
+-    <!-- M9PHONECOLOUR521 -->
+-    <string name="m9_phone_colour521_title">Correct the main camera\'s colours</string>
+-    <string name="m9_phone_colour521_summary">Takes out this phone\'s own colour error, so that the M9 look comes out as intended. In daylight, skin, reds and pinks become calmer and less orange, while greens become less blue. Under lamps, the light counts as the warm light it is, which makes yellows richer and greens less blue. Works only on a main camera that has been measured. Applies to JPEGs and the viewfinder; RAW files, exposure and white balance stay the same. On by default.</string>
+-</resources>
+diff --git a/app/src/main/res/xml/preferences_m10r.xml b/app/src/main/res/xml/preferences_m10r.xml
+index 4f5aad6e648039835521993f2369dd692d8d2c7a..af69df8a8d1a6cd787746cabb42429d57c736532 100644
+--- a/app/src/main/res/xml/preferences_m10r.xml
++++ b/app/src/main/res/xml/preferences_m10r.xml
+@@ -56,7 +56,8 @@
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m10r_backlight483" android:title="@string/m10r_backlight483_title" android:summary="@string/m10r_backlight483_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m10r_fullres_meter484" android:title="@string/m10r_fullres_meter484_title" android:summary="@string/m10r_fullres_meter484_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m10r_skin_look506_v520" android:title="@string/m10r_skin_look506_title" android:summary="@string/m10r_skin_look506_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
+-      <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m10r_phone_colour519" android:title="@string/m10r_phone_colour519_title" android:summary="@string/m10r_phone_colour519_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
++      <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_phone_colour521_v523" android:title="@string/lens_colour525_title" android:summary="@string/m10r_phone_colour519_summary" android:defaultValue="true" android:layout="@layout/preference_with_margin" />
++      <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_lens_estimate525" android:title="@string/lens_estimate525_title" android:summary="@string/lens_estimate525_summary" android:defaultValue="false" android:dependency="pref_m9_phone_colour521_v523" android:layout="@layout/preference_with_margin" />
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_colour_speckle515" android:title="@string/colour_speckle515_title" android:summary="@string/colour_speckle515_summary" android:defaultValue="true" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_m10r_save_benchmark" android:title="@string/m10r_save_benchmark" android:summary="@string/m10r_benchmark_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_m10r_jpeg_benchmark" android:title="@string/m10r_jpeg_benchmark" android:summary="@string/m10r_jpeg_benchmark_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+diff --git a/app/src/main/res/xml/preferences_m9.xml b/app/src/main/res/xml/preferences_m9.xml
+index 110f060c0903b1490c644baa0433741b908150e2..279517e728f9a8246e424fdeed13791901b936a7 100644
+--- a/app/src/main/res/xml/preferences_m9.xml
++++ b/app/src/main/res/xml/preferences_m9.xml
+@@ -132,7 +132,8 @@
+         <PreferenceCategory android:key="pref_m9_diagnostics_category" android:title="@string/m9_menu_diagnostics" android:layout="@layout/preference_category_layout">
+             <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_save_diagnostic_files" android:title="@string/m9_save_diagnostic_files_title" android:summary="@string/m9_save_diagnostic_files_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
+             <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_green_lean504" android:title="@string/m9_green_lean504_title" android:summary="@string/m9_green_lean504_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
+-            <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_phone_colour521_v523" android:title="@string/m9_phone_colour521_title" android:summary="@string/m9_phone_colour521_summary" android:defaultValue="true" android:layout="@layout/preference_with_margin" />
++            <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_phone_colour521_v523" android:title="@string/lens_colour525_title" android:summary="@string/m9_phone_colour521_summary" android:defaultValue="true" android:layout="@layout/preference_with_margin" />
++            <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_lens_estimate525" android:title="@string/lens_estimate525_title" android:summary="@string/lens_estimate525_summary" android:defaultValue="false" android:dependency="pref_m9_phone_colour521_v523" android:layout="@layout/preference_with_margin" />
+             <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_colour_speckle515" android:title="@string/colour_speckle515_title" android:summary="@string/colour_speckle515_summary" android:defaultValue="true" android:layout="@layout/preference_with_margin" />
+             <ListPreference android:key="pref_m9_gpu_noise_test476" android:title="@string/m9_gpu_noise_test476_title" android:summary="@string/m9_gpu_noise_test476_summary" android:dialogTitle="@string/m9_gpu_noise_test476_title" android:entries="@array/m9_gpu_noise_test476_entries" android:entryValues="@array/m9_gpu_noise_test476_values" android:defaultValue="1" android:layout="@layout/preference_with_margin" />
+             <Preference android:key="pref_logical_raw_448d" android:title="@string/m9_logical_raw_test" android:summary="@string/m9_logical_raw_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+diff --git a/app/src/main/res/xml/preferences_monochrom.xml b/app/src/main/res/xml/preferences_monochrom.xml
+index a370681d64cb4ac05120e4e56c09bc2b27436a9d..cab491f1a123642eb89d0f2e8f67a0836af73a97 100644
+--- a/app/src/main/res/xml/preferences_monochrom.xml
++++ b/app/src/main/res/xml/preferences_monochrom.xml
+@@ -117,6 +117,8 @@
+     <PreferenceCategory android:key="pref_m9_diagnostics_category" android:title="@string/m9_menu_diagnostics" android:layout="@layout/preference_category_layout">
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_save_diagnostic_files" android:title="@string/m9_save_diagnostic_files_title" android:summary="@string/m9_save_diagnostic_files_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_mono_m9_meter503" android:title="@string/mono_m9_meter503_title" android:summary="@string/mono_m9_meter503_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
++      <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_phone_colour521_v523" android:title="@string/lens_colour525_title" android:summary="@string/mono_lens_colour525_summary" android:defaultValue="true" android:layout="@layout/preference_with_margin" />
++      <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_lens_estimate525" android:title="@string/lens_estimate525_title" android:summary="@string/lens_estimate525_summary" android:defaultValue="false" android:dependency="pref_m9_phone_colour521_v523" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_logical_raw_448d" android:title="@string/m9_logical_raw_test" android:summary="@string/m9_logical_raw_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_share_recent_logs" android:title="@string/m9_share_recent_logs" android:summary="@string/m9_share_recent_logs_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_export_tracking_trace" android:title="@string/m9_export_tracking_trace" android:persistent="false" android:layout="@layout/preference_with_margin" />
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/lens/LensColour525Test.java b/app/src/test/java/com/particlesdevs/photoncamera/lens/LensColour525Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..33b6e4d217f12bcfbbbe05e1760ab5abcaed7181
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/lens/LensColour525Test.java
+@@ -0,0 +1,502 @@
++package com.particlesdevs.photoncamera.lens;
++
++import android.app.Application;
++import android.content.res.XmlResourceParser;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureRequest;
++import android.hardware.camera2.CaptureResult;
++import android.hardware.camera2.params.ColorSpaceTransform;
++import android.util.Rational;
++import com.particlesdevs.photoncamera.R;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.m10r.M10RPhoneColour519;
++import com.particlesdevs.photoncamera.m9.M9WhiteBalance;
++import com.particlesdevs.photoncamera.m9.render.M9PhoneColour521;
++import com.particlesdevs.photoncamera.m9.render.M9R35Renderer;
++import com.particlesdevs.photoncamera.monochrom.render.MonoFilter511;
++import com.particlesdevs.photoncamera.processing.render.M9CaptureParameters;
++import com.particlesdevs.photoncamera.renderprofile.ProfileCapture;
++import com.particlesdevs.photoncamera.renderprofile.RenderProfile;
++import com.particlesdevs.photoncamera.settings.PreferenceKeys;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import com.particlesdevs.photoncamera.util.AssetLoader;
++import java.lang.reflect.Field;
++import java.lang.reflect.Method;
++import java.util.Arrays;
++import java.util.Collections;
++import java.util.HashMap;
++import java.util.Map;
++import org.json.JSONObject;
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.mockito.MockedStatic;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.annotation.Config;
++import static org.junit.Assert.*;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.Mockito.*;
++
++/** LENSCOLOUR525: the shared switch, the estimate for lenses nobody measured, and that all three modes do the same. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class LensColour525Test {
++    /** The phone's whites and its JPEG conversions in photos of the same card: daylight, and under a 2700 K lamp. */
++    private static final float[] DAY = {.36682f, 1, .55102f}, LAMP = {.61133f, 1, .30664f}, DUSK = {.4541f, 1, .46777f};
++    private static final double[] DAY_JPEG = {1.625, -.765625, .140625, -.1640625, 1.1484375, .015625, .0390625, -.828125, 1.7890625},
++            LAMP_JPEG = {1.65625, -.8828125, .2265625, -.0234375, .796875, .2265625, .15625, -.90625, 1.75};
++    private static final double[] GIVEN = {.2499, -.0654, -.1110, -.0706, .1413, -.0260};
++    private static final double[] D50 = {.9642, 1, .8249};
++    private static final LensColour525.Choice BOTH = new LensColour525.Choice(true, true);
++    private Object previousApp;
++    private SettingsManager settings;
++
++    @Before public void installApplication() throws Exception {
++        Field f = PhotonCamera.class.getDeclaredField("sPhotonCamera");
++        f.setAccessible(true);
++        previousApp = f.get(null);
++        PhotonCamera app = mock(PhotonCamera.class);
++        var resources = RuntimeEnvironment.getApplication().getResources();
++        when(app.getResources()).thenReturn(resources);
++        when(app.getAssets()).thenReturn(resources.getAssets());
++        settings = new SettingsManager(RuntimeEnvironment.getApplication());
++        for (Object[] one : new Object[][]{{"mAssetLoader", new AssetLoader(RuntimeEnvironment.getApplication())}, {"mSettingsManager", settings}}) {
++            Field own = PhotonCamera.class.getDeclaredField((String) one[0]);
++            own.setAccessible(true);
++            own.set(app, one[1]);
++        }
++        f.set(null, app);
++        settings.getDefaultPreferences().edit().clear().commit();
++    }
++    @After public void restoreApplication() throws Exception {
++        settings.getDefaultPreferences().edit().clear().commit();
++        Field f = PhotonCamera.class.getDeclaredField("sPhotonCamera");
++        f.setAccessible(true);
++        f.set(null, previousApp);
++    }
++    private void turn(boolean on, boolean estimate) {
++        settings.set(SettingsManager.SCOPE_GLOBAL, LensColour525.SWITCH, on);
++        settings.set(SettingsManager.SCOPE_GLOBAL, LensColour525.ESTIMATE_SWITCH, estimate);
++    }
++
++    /** The test phone's main camera, or the same sensor behind another lens, which nobody measured. */
++    private static CameraCharacteristics camera(boolean measured) throws Exception {
++        Method m = Class.forName("com.particlesdevs.photoncamera.m10r.M10RLensReading518Test").getDeclaredMethod("camera", float.class);
++        m.setAccessible(true);
++        return (CameraCharacteristics) m.invoke(null, measured ? 8.72f : 9.99f);
++    }
++    private static ColorSpaceTransform transform(double... v) {
++        Rational[] r = new Rational[9];
++        for (int i = 0; i < 9; i++) r[i] = new Rational((int) Math.round(v[i] * 1000000), 1000000);
++        return new ColorSpaceTransform(r);
++    }
++    private static CaptureResult seen(float[] white, ColorSpaceTransform jpeg, int awb, CaptureRequest request) {
++        Map<CaptureResult.Key<?>, Object> v = new HashMap<>();
++        if (white != null) {
++            Rational[] n = new Rational[3];
++            for (int i = 0; i < 3; i++) n[i] = new Rational(Math.round(white[i] * 1000000), 1000000);
++            v.put(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT, n);
++        }
++        v.put(CaptureResult.CONTROL_AWB_MODE, awb);
++        if (jpeg != null) v.put(CaptureResult.COLOR_CORRECTION_TRANSFORM, jpeg);
++        CaptureResult r = mock(CaptureResult.class);
++        when(r.get(any())).thenAnswer(call -> v.get(call.getArgument(0)));
++        when(r.getRequest()).thenReturn(request);
++        return r;
++    }
++    private static CaptureResult seen(float[] white, double... jpeg) {
++        return seen(white, transform(jpeg), CaptureRequest.CONTROL_AWB_MODE_AUTO, null);
++    }
++    private static double[] times(double[] m, double... v) {
++        double[] out = new double[3];
++        for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) out[r] += m[3 * r + c] * v[c];
++        return out;
++    }
++    private static double[] lab(double[] xyz) {
++        double[] f = new double[3];
++        for (int i = 0; i < 3; i++) {
++            double t = xyz[i] / D50[i];
++            f[i] = t > 216 / 24389. ? Math.cbrt(t) : (24389 / 27. * t + 16) / 116;
++        }
++        return new double[]{116 * f[1] - 16, 500 * (f[0] - f[1]), 200 * (f[1] - f[2])};
++    }
++
++    /** The card in the phone's RAW, white 1, and the SL3's a and b for the same patches minutes later. */
++    private static final String[][] CARD = {
++            {"blue", "0.1567 0.2699 0.3776", "-10.82 -25.23"}, {"indigo", "0.0630 0.0733 0.1968", "17.63 -45.72"},
++            {"orange", "0.6501 0.2582 0.1412", "38.31 39.76"}, {"brown", "0.3306 0.1716 0.1390", "23.32 13.43"},
++            {"dull green", "0.1472 0.2168 0.1367", "-20.76 25.07"}, {"green", "0.0939 0.2208 0.1197", "-35.70 34.12"},
++            {"cyan", "0.1174 0.3641 0.5045", "-27.52 -28.75"}, {"peach", "0.6812 0.3864 0.2932", "25.47 23.18"},
++            {"red", "0.3636 0.0729 0.0765", "59.58 9.32"}, {"pink", "0.4698 0.1423 0.1456", "51.44 7.87"},
++            {"yellow", "0.8425 0.5957 0.2815", "8.01 63.03"}, {"purple", "0.1047 0.0609 0.1232", "25.00 -24.31"}};
++
++    // ---------------------------------------------------------------- the estimate
++
++    @Test public void inDaylightTheCardComesOutNearerToTheReferenceCamera() throws Exception {
++        CameraCharacteristics c = camera(false);
++        LensColour525.Estimate estimate = LensColour525.estimate(BOTH, c, seen(DAY, DAY_JPEG));
++        assertEquals("USED", estimate.status);
++        assertEquals(1, estimate.share, 0);
++        // The JPEG conversion's own colours come out: it takes white-balanced RAW to linear sRGB.
++        double[] toXyz = LensColour525.toXyzD50(c, DAY);
++        double[] white = times(toXyz, DAY[0], DAY[1], DAY[2]), step = M10RPhoneColour519.matrix(estimate.numbers(), 1, white);
++        double before = 0, after = 0;
++        for (String[] patch : CARD) {
++            double[] card = Arrays.stream(patch[1].split(" ")).mapToDouble(Double::parseDouble).toArray();
++            double[] sl3 = Arrays.stream(patch[2].split(" ")).mapToDouble(Double::parseDouble).toArray();
++            double[] xyz = times(toXyz, card[0] * DAY[0], card[1], card[2] * DAY[2]), srgb = times(DAY_JPEG, card);
++            double[] jpeg = times(LensColour525.SRGB_TO_XYZ_D50, srgb), got = times(step, xyz);
++            for (int i = 0; i < 3; i++) assertEquals(patch[0], jpeg[i], got[i] / white[1], 4e-3);
++            double[] was = lab(xyz), is = lab(got);
++            before += Math.hypot(was[1] - sl3[0], was[2] - sl3[1]) / CARD.length;
++            after += Math.hypot(is[1] - sl3[0], is[2] - sl3[1]) / CARD.length;
++        }
++        assertTrue(before + " to " + after, after < .75 * before);
++        double[] grey = times(step, white);
++        for (int i = 0; i < 3; i++) assertEquals("white stays", white[i], grey[i], 1e-9);
++        // A copy: nobody changes it for the next one.
++        estimate.numbers()[0] = 9;
++        assertNotEquals(9, estimate.numbers()[0], 1);
++    }
++
++    @Test public void itIsForDaylightOnly() throws Exception {
++        CameraCharacteristics c = camera(false);
++        assertEquals("LAMP_LIGHT", LensColour525.estimate(BOTH, c, seen(LAMP, DAY_JPEG)).status);
++        LensColour525.Estimate dusk = LensColour525.estimate(BOTH, c, seen(DUSK, DAY_JPEG));
++        assertTrue("" + dusk.share, dusk.share > .1 && dusk.share < .9 && dusk.kelvin > 4200 && dusk.kelvin < 5000);
++        for (double lamp : new double[]{0, -1, Double.NaN, Double.POSITIVE_INFINITY, 1800, 2700, 4050, 4200}) assertEquals("" + lamp, 0, LensColour525.share(lamp), 1e-12);
++        for (double day : new double[]{5000, 5260, 6500, 25000}) assertEquals("" + day, 1, LensColour525.share(day), 1e-12);
++        double last = 0;
++        for (double k = 4200; k <= 5000; k += 10) {
++            double share = LensColour525.share(k);
++            assertTrue(share >= last && share - last < .02);
++            last = share;
++        }
++    }
++
++    @Test public void whatIsNoCalibrationIsLeftAlone() throws Exception {
++        CameraCharacteristics c = camera(false);
++        String none = "NOT_A_CALIBRATION";
++        assertEquals("identity", none, LensColour525.estimate(BOTH, c, seen(DAY, 1, 0, 0, 0, 1, 0, 0, 0, 1)).status);
++        assertEquals("all but identity", none, LensColour525.estimate(BOTH, c, seen(DAY, 1.01, -.01, 0, 0, 1, 0, 0, 0, 1)).status);
++        assertEquals("white does not stay white", none, LensColour525.estimate(BOTH, c, seen(DAY, 1.625, -.4, .14, -.164, 1.148, .0156, .039, -.828, 1.789)).status);
++        assertEquals("white upside down", none, LensColour525.estimate(BOTH, c, seen(DAY, -1.625, .765625, -.140625, -.1640625, 1.1484375, .015625, .0390625, -.828125, 1.7890625)).status);
++        // What the phone uses under a lamp mixes far too much, even if the light were read as daylight.
++        assertEquals("the lamp's", none, LensColour525.estimate(BOTH, c, seen(DAY, LAMP_JPEG)).status);
++        assertEquals("two channels swapped", none, LensColour525.estimate(BOTH, c, seen(DAY, -.1640625, 1.1484375, .015625, 1.625, -.765625, .140625, .0390625, -.828125, 1.7890625)).status);
++        assertEquals("grey only", none, LensColour525.estimate(BOTH, c, seen(DAY, .3, .6, .1, .3, .6, .1, .3, .6, .1)).status);
++        for (LensColour525.Estimate e : new LensColour525.Estimate[]{LensColour525.estimate(BOTH, c, seen(DAY, LAMP_JPEG)), LensColour525.Estimate.NONE}) {
++            assertNull(e.numbers());
++            assertEquals(0, e.share, 0);
++        }
++        Rational[] broken = new Rational[9];
++        Arrays.fill(broken, new Rational(0, 0));
++        assertNull(LensColour525.estimate(BOTH, c, seen(DAY, new ColorSpaceTransform(broken), CaptureRequest.CONTROL_AWB_MODE_AUTO, null)).numbers());
++    }
++
++    /** The JPEG conversion of a phone whose calibration is off by these six numbers, read at any level. */
++    private static double[] numbersOf(double level, double... six) throws Exception {
++        double[] toXyz = LensColour525.toXyzD50(camera(false), DAY), white = times(toXyz, DAY[0], DAY[1], DAY[2]);
++        double[] jpeg = times2(com.particlesdevs.photoncamera.m9.preview.M9PreviewMath2A.inverse(LensColour525.SRGB_TO_XYZ_D50),
++                times2(M10RPhoneColour519.matrix(six, 1, white), toXyz));
++        for (int i = 0; i < 9; i++) { jpeg[i] *= DAY[i % 3] / white[1]; toXyz[i] *= level; }
++        return LensColour525.numbers(jpeg, toXyz, DAY);
++    }
++    @Test public void theNumbersAreThoseOfTheErrorWithinLimits() throws Exception {
++        assertArrayEquals(GIVEN, numbersOf(1, GIVEN), 2e-3);
++        assertArrayEquals("whatever the level", GIVEN, numbersOf(2.5, GIVEN), 2e-3);
++        assertArrayEquals(GIVEN, numbersOf(.5, GIVEN), 2e-3);
++        // Little enough is added to each, but together it leaves too little of X, or too much of X, Y or Z.
++        assertNull(numbersOf(1, .3, .3, 0, 0, 0, 0));
++        assertNull(numbersOf(1, -.3, -.3, 0, 0, 0, 0));
++        assertNull(numbersOf(1, 0, 0, -.33, -.33, 0, 0));
++        assertNull(numbersOf(1, 0, 0, 0, 0, .3, .3));
++        assertNull("too much of one", numbersOf(1, .4, -.4, 0, 0, 0, 0));
++        assertNotNull(numbersOf(1, .3, -.3, 0, 0, 0, 0));
++        // An identity says that the phone reports no conversion, even for a sensor that would hardly need one.
++        double[] nearSrgb = LensColour525.SRGB_TO_XYZ_D50.clone();
++        for (int i = 0; i < 9; i++) nearSrgb[i] /= DAY[i % 3];
++        assertNull(LensColour525.numbers(new double[]{1, 0, 0, 0, 1, 0, 0, 0, 1}, nearSrgb, DAY));
++        assertNotNull(LensColour525.numbers(new double[]{1.1, -.1, 0, 0, 1, 0, 0, 0, 1}, nearSrgb, DAY));
++    }
++
++    @Test public void withoutThePhonesOwnReadingThereIsNone() throws Exception {
++        CameraCharacteristics c = camera(false);
++        ColorSpaceTransform jpeg = transform(DAY_JPEG);
++        int auto = CaptureRequest.CONTROL_AWB_MODE_AUTO;
++        assertEquals("NO_RECORD", LensColour525.estimate(BOTH, c, null).status);
++        assertEquals("NO_RECORD", LensColour525.estimate(BOTH, null, seen(DAY, DAY_JPEG)).status);
++        assertEquals("NO_PHONE_WHITE", LensColour525.estimate(BOTH, c, seen(null, jpeg, auto, null)).status);
++        assertEquals("NO_PHONE_WHITE", LensColour525.estimate(BOTH, c, seen(DAY, jpeg, CaptureRequest.CONTROL_AWB_MODE_OFF, null)).status);
++        assertEquals("NO_JPEG_COLOURS", LensColour525.estimate(BOTH, c, seen(DAY, null, auto, null)).status);
++        // The app asks for no conversion. Phones report their own all the same; one that repeats the request says nothing.
++        CaptureRequest request = mock(CaptureRequest.class);
++        when(request.get(CaptureRequest.COLOR_CORRECTION_TRANSFORM)).thenReturn(transform(DAY_JPEG));
++        assertEquals("ONLY_WHAT_THE_APP_ASKED_FOR", LensColour525.estimate(BOTH, c, seen(DAY, jpeg, auto, request)).status);
++        when(request.get(CaptureRequest.COLOR_CORRECTION_TRANSFORM)).thenReturn(transform(1, 0, 0, 0, 1, 0, 0, 0, 1));
++        assertEquals("USED", LensColour525.estimate(BOTH, c, seen(DAY, jpeg, auto, request)).status);
++        // Without calibration matrices the photo is taken all the same.
++        assertEquals("UNREADABLE", LensColour525.estimate(BOTH, mock(CameraCharacteristics.class), seen(DAY, jpeg, auto, null)).status);
++    }
++
++    @Test public void theMeasuredLensAndTheSwitchedOffOneAreNotEvenLookedAt() throws Exception {
++        CaptureResult result = seen(DAY, DAY_JPEG);
++        assertEquals("MEASURED_LENS", LensColour525.estimate(BOTH, camera(true), result).status);
++        for (LensColour525.Choice off : new LensColour525.Choice[]{LensColour525.Choice.OFF, new LensColour525.Choice(true, false), new LensColour525.Choice(false, true)}) {
++            assertFalse(off.estimate);
++            assertSame(LensColour525.Estimate.NONE, LensColour525.estimate(off, camera(false), result));
++        }
++        verifyNoInteractions(result);
++    }
++
++    // ---------------------------------------------------------------- the three modes
++
++    private static double[][] m9(CameraCharacteristics c, CaptureResult r) throws Exception { return M9R35Renderer.exportPreviewContext2A(c, r, M9WhiteBalance.AUTO); }
++    private static float[] mono(CameraCharacteristics c, CaptureResult r, MonoFilter511 filter) throws Exception {
++        return com.particlesdevs.photoncamera.monochrom.render.M9R35Renderer.exportMonoPreviewY2A(c, r, filter);
++    }
++    private static Object context(Class<?> renderer, CameraCharacteristics c, CaptureResult r, Object... more) throws Exception {
++        Method m = more.length == 0 ? renderer.getDeclaredMethod("buildNativeProspectiveSource", CameraCharacteristics.class, CaptureResult.class)
++                : renderer.getDeclaredMethod("buildNativeProspectiveSource", CameraCharacteristics.class, CaptureResult.class, M9WhiteBalance.class);
++        m.setAccessible(true);
++        Object source = more.length == 0 ? m.invoke(null, c, r) : m.invoke(null, c, r, more[0]);
++        Field f = source.getClass().getDeclaredField("ctx"); f.setAccessible(true);
++        return f.get(source);
++    }
++    private static double kelvin(Class<?> renderer, CameraCharacteristics c, CaptureResult r, Object... more) throws Exception {
++        Object ctx = context(renderer, c, r, more);
++        Field cct = ctx.getClass().getDeclaredField("cct"); cct.setAccessible(true);
++        return ((Number) cct.get(ctx)).doubleValue();
++    }
++    private static JSONObject step(Class<?> renderer, CameraCharacteristics c, CaptureResult r, Object... more) throws Exception {
++        Object ctx = context(renderer, c, r, more);
++        Field s = ctx.getClass().getDeclaredField(more.length == 0 ? "lens525" : "phoneColour521"); s.setAccessible(true);
++        return ((M9PhoneColour521.Step) s.get(ctx)).record(c);
++    }
++
++    @Test public void monochromTakesOutTheMeasuredErrorAsM9ModeDoes() throws Exception {
++        CameraCharacteristics c = camera(true);
++        CaptureResult day = seen(DAY, DAY_JPEG);
++        turn(false, false);
++        float[] before = mono(c, day, MonoFilter511.NONE);
++        assertFalse(step(com.particlesdevs.photoncamera.monochrom.render.M9R35Renderer.class, c, day).getBoolean("on"));
++        turn(true, false);
++        float[] after = mono(c, day, MonoFilter511.NONE);
++        JSONObject own = step(com.particlesdevs.photoncamera.monochrom.render.M9R35Renderer.class, c, day), m9 = step(M9R35Renderer.class, c, day, M9WhiteBalance.AUTO);
++        assertEquals("one and the same step", m9.toString(), own.toString());
++        assertEquals("THIS_SENSOR", own.getString("recognised525"));
++        assertEquals(1, own.getDouble("colourShare"), 0);
++        // White keeps its brightness, and the card's greys come nearer to those the reference camera's colours give.
++        assertEquals(1, after[0] * DAY[0] + after[1] * DAY[1] + after[2] * DAY[2], 1e-4);
++        assertEquals(before[0] * DAY[0] + before[1] * DAY[1] + before[2] * DAY[2], after[0] * DAY[0] + after[1] * DAY[1] + after[2] * DAY[2], 1e-5);
++        double yellow = 0, indigo = 0;
++        for (String[] patch : CARD) {
++            double[] raw = Arrays.stream(patch[1].split(" ")).mapToDouble(Double::parseDouble).toArray();
++            double was = 0, is = 0;
++            for (int i = 0; i < 3; i++) { was += before[i] * raw[i] * DAY[i]; is += after[i] * raw[i] * DAY[i]; }
++            double change = 116 * (Math.cbrt(is) - Math.cbrt(was));
++            if (patch[0].equals("yellow")) yellow = change;
++            if (patch[0].equals("indigo")) indigo = change;
++            assertTrue(patch[0] + " " + change, Math.abs(change) < 5);
++        }
++        assertTrue(yellow + " " + indigo, yellow > 1.5 && indigo < -1.5);
++        // Behind a filter too, where the error weighs more.
++        float[] red = mono(c, day, MonoFilter511.RED);
++        turn(false, false);
++        assertFalse(Arrays.equals(red, mono(c, day, MonoFilter511.RED)));
++        // The light decides how much of the daylight weights applies, and it is the one M9 mode works with.
++        for (float[] white : new float[][]{DAY, DUSK, LAMP}) {
++            turn(true, false);
++            double there = kelvin(com.particlesdevs.photoncamera.monochrom.render.M9R35Renderer.class, c, seen(white, DAY_JPEG));
++            assertEquals(kelvin(M9R35Renderer.class, c, seen(white, DAY_JPEG), M9WhiteBalance.AUTO), there, 1e-6);
++            turn(false, false);
++            assertTrue(there + "", kelvin(com.particlesdevs.photoncamera.monochrom.render.M9R35Renderer.class, c, seen(white, DAY_JPEG)) > there + 200);
++        }
++        // Under a lamp only the light is read better, and without a filter the greys are the eye's in any lamp.
++        turn(true, false);
++        JSONObject lamp = step(com.particlesdevs.photoncamera.monochrom.render.M9R35Renderer.class, c, seen(LAMP, LAMP_JPEG));
++        assertEquals(0, lamp.getDouble("colourShare"), 0);
++        assertTrue(lamp.getBoolean("trueLight"));
++    }
++
++    @Test public void anUnknownLensKeepsItsColoursInEveryModeUntilTheEstimateIsSwitchedOn() throws Exception {
++        CameraCharacteristics c = camera(false);
++        CaptureResult day = seen(DAY, DAY_JPEG);
++        turn(false, false);
++        double[][] m9 = m9(c, day);
++        float[] mono = mono(c, day, MonoFilter511.NONE);
++        turn(true, false);
++        for (int i = 0; i < m9.length; i++) assertArrayEquals(m9[i], m9(c, day)[i], 0);
++        assertArrayEquals(mono, mono(c, day, MonoFilter511.NONE), 0);
++        turn(true, true);
++        double[][] m9After = m9(c, day);
++        float[] monoAfter = mono(c, day, MonoFilter511.NONE);
++        LensColour525.Estimate estimate = LensColour525.estimate(BOTH, c, day);
++        double[] toXyz = LensColour525.toXyzD50(c, DAY), step = M10RPhoneColour519.matrix(estimate.numbers(), 1, times(toXyz, DAY[0], DAY[1], DAY[2]));
++        double[] raw = {.2, .15, .06}, xyz = times(toXyz, raw);
++        // Monochrom's brightness and M9 mode's colours are those of the corrected scene; the light is still the phone's.
++        assertArrayEquals("the light, and what is clipped", m9[2], m9After[2], 0);
++        assertArrayEquals("everything after the common space", m9[1], m9After[1], 0);
++        double[] expected = times(times2(m9[0], com.particlesdevs.photoncamera.m9.preview.M9PreviewMath2A.inverse(toXyz)), times(step, xyz));
++        assertArrayEquals(expected, times(m9After[0], raw), 1e-5);
++        assertFalse(Arrays.equals(mono, monoAfter));
++        for (MonoFilter511 filter : MonoFilter511.values()) {
++            float[] w = mono(c, day, filter);
++            assertEquals(filter + " white", 1, w[0] * DAY[0] + w[1] * DAY[1] + w[2] * DAY[2], 1e-4);
++        }
++        JSONObject a = step(M9R35Renderer.class, c, day, M9WhiteBalance.AUTO), b = step(com.particlesdevs.photoncamera.monochrom.render.M9R35Renderer.class, c, day);
++        assertEquals(a.toString(), b.toString());
++        assertFalse(a.getBoolean("measuredLens"));
++        assertEquals("NO", a.getString("recognised525"));
++        assertEquals("USED", a.getJSONObject("estimate525").getString("status"));
++        assertEquals(6, a.getJSONObject("estimate525").getJSONArray("numbers").length());
++        // Between lamp light and daylight only part of it, as much in either mode.
++        CaptureResult dusk = seen(DUSK, DAY_JPEG);
++        double share = LensColour525.estimate(BOTH, c, dusk).share;
++        a = step(M9R35Renderer.class, c, dusk, M9WhiteBalance.AUTO);
++        b = step(com.particlesdevs.photoncamera.monochrom.render.M9R35Renderer.class, c, dusk);
++        assertEquals(a.toString(), b.toString());
++        assertTrue("" + share, share > .1 && share < .9);
++        assertEquals(share, a.getDouble("colourShare"), 1e-12);
++        // Without the main switch there is no estimate either.
++        turn(false, true);
++        assertArrayEquals(mono, mono(c, day, MonoFilter511.NONE), 0);
++        for (int i = 0; i < m9.length; i++) assertArrayEquals(m9[i], m9(c, day)[i], 0);
++    }
++    private static double[] times2(double[] a, double[] b) {
++        double[] o = new double[9];
++        for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) for (int k = 0; k < 3; k++) o[r * 3 + c] += a[r * 3 + k] * b[k * 3 + c];
++        return o;
++    }
++
++    /** On a preset the photo looks as the chosen white asks; the lens's error is that of the light that is there. */
++    @Test public void aPresetUsesTheEstimateOfTheLightThatIsThere() throws Exception {
++        CameraCharacteristics c = camera(false);
++        CaptureResult day = seen(DAY, DAY_JPEG);
++        M9WhiteBalance preset = M9WhiteBalance.preset(M9WhiteBalance.Mode.CLOUDY).inLight518(DAY);
++        turn(true, false);
++        JSONObject without = step(M9R35Renderer.class, c, day, preset);
++        double[][] before = M9R35Renderer.exportPreviewContext2A(c, day, preset);
++        turn(true, true);
++        JSONObject with = step(M9R35Renderer.class, c, day, preset);
++        double[][] after = M9R35Renderer.exportPreviewContext2A(c, day, preset);
++        assertEquals("OFF", without.getJSONObject("estimate525").getString("status"));
++        assertEquals("USED", with.getJSONObject("estimate525").getString("status"));
++        assertFalse(Arrays.equals(before[0], after[0]));
++        assertArrayEquals(before[1], after[1], 0);
++        assertArrayEquals(before[2], after[2], 0);
++    }
++
++    // ---------------------------------------------------------------- the settings
++
++    @Test public void theCorrectionIsOnAndTheEstimateOffUnlessChanged() {
++        assertTrue(LensColour525.now().on);
++        assertFalse(LensColour525.now().estimate);
++        LensColour525.Choice fresh = LensColour525.captured(new ProfileCapture.Snapshot(RenderProfile.MONOCHROM, Collections.emptyMap()));
++        assertTrue(fresh.on && !fresh.estimate);
++        assertTrue(LensColour525.captured(null).on && !LensColour525.captured(null).estimate);
++        // One name for all modes, and it is 5.23's: whoever switched it off in M9 mode has it off.
++        assertEquals("pref_m9_phone_colour521_v523", LensColour525.SWITCH);
++        assertEquals(LensColour525.SWITCH, M9PhoneColour521.SWITCH);
++        assertEquals(LensColour525.SWITCH, M10RPhoneColour519.SWITCH);
++        turn(true, true);
++        assertTrue(LensColour525.now().on && LensColour525.now().estimate);
++        turn(false, true);
++        assertFalse(LensColour525.now().on || LensColour525.now().estimate);
++        try (MockedStatic<PhotonCamera> p = mockStatic(PhotonCamera.class)) {
++            p.when(PhotonCamera::getSettingsManagerStatic).thenReturn(null);
++            assertTrue(LensColour525.now().on && !LensColour525.now().estimate);
++            p.when(PhotonCamera::getSettingsManagerStatic).thenThrow(new IllegalStateException("no app"));
++            assertTrue(LensColour525.now().on && !LensColour525.now().estimate);
++        }
++    }
++
++    @Test public void aPhotoKeepsTheSettingsOfItsPress() throws Exception {
++        turn(false, false);
++        ProfileCapture.Snapshot press = new ProfileCapture.Snapshot(RenderProfile.MONOCHROM, Map.of(LensColour525.SWITCH, "1", LensColour525.ESTIMATE_SWITCH, "1"));
++        CameraCharacteristics c = camera(false);
++        CaptureResult day = seen(DAY, DAY_JPEG);
++        float[] off = mono(c, day, MonoFilter511.NONE), photo;
++        try (MockedStatic<ProfileCapture> p = mockStatic(ProfileCapture.class, CALLS_REAL_METHODS)) {
++            p.when(ProfileCapture::current).thenReturn(press);
++            assertTrue(LensColour525.selected().on && LensColour525.selected().estimate);
++            assertFalse("the viewfinder follows the setting", LensColour525.now().on);
++            photo = mono(c, day, MonoFilter511.NONE);
++        }
++        assertFalse(LensColour525.selected().on);
++        assertFalse(Arrays.equals(off, photo));
++        // M9 mode freezes both with the rest of a photo's settings.
++        M9CaptureParameters frozen = mock(M9CaptureParameters.class, CALLS_REAL_METHODS);
++        Field f = M9CaptureParameters.class.getDeclaredField("lens525"), active = M9CaptureParameters.class.getDeclaredField("ACTIVE");
++        f.setAccessible(true);
++        active.setAccessible(true);
++        f.set(frozen, LensColour525.captured(press));
++        @SuppressWarnings("unchecked") ThreadLocal<Object> slot = (ThreadLocal<Object>) active.get(null);
++        try {
++            slot.set(frozen);
++            assertTrue(M9CaptureParameters.lens525().on && M9CaptureParameters.lens525().estimate && M9CaptureParameters.phoneColour521());
++        } finally {
++            slot.remove();
++        }
++        assertFalse(M9CaptureParameters.lens525().on);
++    }
++
++    @Test public void everyViewfinderKeyTellsTheSettingsApart() throws Exception {
++        assertEquals(3, new java.util.HashSet<>(Arrays.asList(LensColour525.Choice.OFF.key(), new LensColour525.Choice(true, false).key(), BOTH.key())).size());
++        assertEquals("", LensColour525.Choice.OFF.key());
++        assertEquals("", new LensColour525.Choice(false, true).key());
++        // Every viewfinder keeps what it worked out until something in its key changes.
++        String now = "com.particlesdevs.photoncamera.lens.LensColour525.now().key()";
++        assertTrue(source("monochrom/preview/MonoGpuPreview2A.java").contains("String key=filter+\"|\"+" + now + "+\"|\"+"));
++        assertTrue(source("m10r/M10RHostPreview.java").contains("+ " + now + ";"));
++        assertTrue(source("m9/preview/M9GpuPreview2A.java").contains("M9CaptureParameters.lens525().key()+\"|\""));
++        assertTrue(source("m9/render/M9PrimaryRenderQueue.java").replaceAll("\\s+", " ").contains("com.particlesdevs.photoncamera.lens.LensColour525.captured(shutter467));"));
++    }
++    private static String source(String file) throws Exception {
++        for (String root : new String[]{"src/main/", "app/src/main/"}) {
++            java.nio.file.Path path = java.nio.file.Paths.get(root + "java/com/particlesdevs/photoncamera/" + file);
++            if (java.nio.file.Files.isRegularFile(path)) return new String(java.nio.file.Files.readAllBytes(path), java.nio.charset.StandardCharsets.UTF_8);
++        }
++        throw new AssertionError(file + " not found");
++    }
++
++    @Test public void theEstimateIsOnEveryScreenOffAndTheSameForEveryLens() throws Exception {
++        String ns = "http://schemas.android.com/apk/res/android";
++        for (int screen : new int[]{R.xml.preferences_m9, R.xml.preferences_monochrom, R.xml.preferences_m10r}) {
++            int found = 0;
++            String before = null;
++            try (XmlResourceParser p = RuntimeEnvironment.getApplication().getResources().getXml(screen)) {
++                for (int e = p.next(); e != XmlResourceParser.END_DOCUMENT; e = p.next()) {
++                    if (e != XmlResourceParser.START_TAG) continue;
++                    String key = p.getAttributeValue(ns, "key");
++                    assertNotEquals("one switch for all modes", "pref_m10r_phone_colour519", key);
++                    if (LensColour525.ESTIMATE_SWITCH.equals(key)) {
++                        found++;
++                        assertFalse(p.getAttributeBooleanValue(ns, "defaultValue", true));
++                        assertEquals(LensColour525.SWITCH, p.getAttributeValue(ns, "dependency"));
++                        assertEquals("right under the correction", LensColour525.SWITCH, before);
++                    }
++                    before = key;
++                }
++            }
++            assertEquals(1, found);
++        }
++        Field common = PreferenceKeys.class.getDeclaredField("COMMON_KEYS"), keys = PreferenceKeys.class.getDeclaredField("preferenceKeys");
++        common.setAccessible(true);
++        keys.setAccessible(true);
++        Object previous = keys.get(null);
++        try {
++            PreferenceKeys.initialise(settings);
++            assertTrue(((java.util.Set<?>) common.get(null)).contains(LensColour525.ESTIMATE_SWITCH));
++            // A change of lens loads that lens's copy of the settings. This one must not come back from it.
++            settings.set(SettingsManager.SCOPE_GLOBAL, LensColour525.ESTIMATE_SWITCH, true);
++            settings.set(PreferenceKeys.Key.PER_LENS_FILE_NAME.mValue, "settings_for_camera_7", "{\"" + LensColour525.ESTIMATE_SWITCH + "\":\"0\"}");
++            PreferenceKeys.loadSettingsForCamera("7");
++            assertTrue(settings.getBoolean(SettingsManager.SCOPE_GLOBAL, LensColour525.ESTIMATE_SWITCH, false));
++        } finally {
++            keys.set(null, previous);
++        }
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/LensModel525Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/LensModel525Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..bac21c4e9c9de5b489910e7860564270192a1650
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/LensModel525Test.java
+@@ -0,0 +1,299 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.app.Application;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureRequest;
++import android.hardware.camera2.CaptureResult;
++import android.hardware.camera2.params.ColorSpaceTransform;
++import android.util.Rational;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.lens.LensColour525;
++import com.particlesdevs.photoncamera.m9.M9WhiteBalance;
++import com.particlesdevs.photoncamera.m9.render.M9R35Renderer;
++import com.particlesdevs.photoncamera.monochrom.render.MonoFilter511;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import com.particlesdevs.photoncamera.util.AssetLoader;
++import java.lang.reflect.Field;
++import java.lang.reflect.Method;
++import java.util.HashMap;
++import java.util.Map;
++import org.json.JSONArray;
++import org.json.JSONObject;
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.mockito.MockedStatic;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.annotation.Config;
++import static org.junit.Assert.*;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.mockStatic;
++import static org.mockito.Mockito.when;
++
++/**
++ * LENSMODEL525: numbers measured on one phone serve every phone of its model. What the maker states for each single
++ * phone (the calibration transforms) differs between them, and so do their RAWs, by exactly that much.
++ */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class LensModel525Test {
++    private static final float[] DAY = {.36682f, 1, .55102f}, LAMP = {.61133f, 1, .30664f};
++    /** In 128ths: the measured phone's own part, and another phone's. */
++    private static final int[] MEASURED = {132, 128, 130}, SECOND = {126, 128, 135};
++    private Object previousApp;
++    private SettingsManager settings;
++
++    @Before public void installApplication() throws Exception {
++        forget();
++        Field f = PhotonCamera.class.getDeclaredField("sPhotonCamera");
++        f.setAccessible(true);
++        previousApp = f.get(null);
++        PhotonCamera app = mock(PhotonCamera.class);
++        var resources = RuntimeEnvironment.getApplication().getResources();
++        when(app.getResources()).thenReturn(resources);
++        when(app.getAssets()).thenReturn(resources.getAssets());
++        settings = new SettingsManager(RuntimeEnvironment.getApplication());
++        for (Object[] one : new Object[][]{{"mAssetLoader", new AssetLoader(RuntimeEnvironment.getApplication())}, {"mSettingsManager", settings}}) {
++            Field own = PhotonCamera.class.getDeclaredField((String) one[0]);
++            own.setAccessible(true);
++            own.set(app, one[1]);
++        }
++        f.set(null, app);
++        settings.getDefaultPreferences().edit().clear().commit();
++    }
++    @After public void restoreApplication() throws Exception {
++        settings.getDefaultPreferences().edit().clear().commit();
++        Field f = PhotonCamera.class.getDeclaredField("sPhotonCamera");
++        f.setAccessible(true);
++        f.set(null, previousApp);
++        forget();
++    }
++    private static void forget() throws Exception { catalog(null); }
++    private static void catalog(JSONObject registry) throws Exception {
++        for (String name : new String[]{"profiles", "colour519", "known"}) {
++            Field f = M10RWbPeerProfile.class.getDeclaredField(name);
++            f.setAccessible(true);
++            f.set(null, name.equals("profiles") ? registry : null);
++        }
++    }
++
++    private static ColorSpaceTransform own(int... per128) {
++        Rational[] r = new Rational[9];
++        for (int i = 0; i < 9; i++) r[i] = new Rational(per128.length == 9 ? per128[i] : i % 4 == 0 ? per128[i / 4] : 0, 128);
++        return new ColorSpaceTransform(r);
++    }
++    /** The measured model, with the given parts of its calibration replaced. */
++    private static CameraCharacteristics phone(Object... changes) throws Exception {
++        CameraCharacteristics model = M10RLensReading518Test.camera(8.72f), c = mock(CameraCharacteristics.class);
++        Map<Object, Object> own = new HashMap<>();
++        for (int i = 0; i < changes.length; i += 2) own.put(changes[i], changes[i + 1]);
++        when(c.get(any())).thenAnswer(call -> {
++            CameraCharacteristics.Key<?> key = call.getArgument(0);
++            return own.containsKey(key) ? own.get(key) : model.get(key);
++        });
++        return c;
++    }
++    private static CameraCharacteristics withOwnPart(ColorSpaceTransform one, ColorSpaceTransform two) throws Exception {
++        return phone(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM1, one, CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM2, two);
++    }
++    private static CameraCharacteristics second() throws Exception { return withOwnPart(own(SECOND), own(SECOND)); }
++    private static M10RMfm1DSourceProxy.Profile lens(CameraCharacteristics c) { return M10RMfm1DSourceProxy.resolve(c, Double.NaN, Double.NaN); }
++
++    /** What the second phone's sensor gives for light that gives this on the measured one. */
++    private static double[] there(double... raw) {
++        double[] out = new double[3];
++        for (int i = 0; i < 3; i++) out[i] = raw[i] * SECOND[i] / MEASURED[i];
++        return out;
++    }
++    private static float[] there(float[] raw) {
++        double[] v = there(raw[0], raw[1], raw[2]);
++        return new float[]{(float) v[0], (float) v[1], (float) v[2]};
++    }
++    private static CaptureResult seen(float[] white) {
++        Rational[] n = new Rational[3];
++        for (int i = 0; i < 3; i++) n[i] = new Rational(Math.round(white[i] * 1000000), 1000000);
++        CaptureResult r = mock(CaptureResult.class);
++        when(r.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)).thenReturn(n);
++        when(r.get(CaptureResult.CONTROL_AWB_MODE)).thenReturn(CaptureRequest.CONTROL_AWB_MODE_AUTO);
++        return r;
++    }
++    private static double[] times(double[] m, double... v) {
++        double[] out = new double[3];
++        for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) out[r] += m[3 * r + c] * v[c];
++        return out;
++    }
++
++    // ---------------------------------------------------------------- who is recognised
++
++    @Test public void anotherPhoneOfTheModelIsKnownByTheModel() throws Exception {
++        CameraCharacteristics first = M10RLensReading518Test.camera(8.72f), second = second();
++        assertNotEquals(lens(first).fingerprint, lens(second).fingerprint);
++        assertEquals(lens(first).modelFingerprint, lens(second).modelFingerprint);
++        assertTrue(lens(first).modelFingerprint.matches("[0-9a-f]{64}"));
++        assertNotEquals(lens(first).fingerprint, lens(first).modelFingerprint);
++        assertEquals("THIS_SENSOR", M10RPhoneColour519.recognised(first));
++        assertEquals("SAME_MODEL", M10RPhoneColour519.recognised(second));
++        assertTrue(M10RPhoneColour519.known(second));
++        assertArrayEquals(M10RWbPeerProfile.phoneColour519(first), M10RWbPeerProfile.phoneColour519(second), 0);
++        assertArrayEquals(M10RWbPeerProfile.previewScales(first).lamp, M10RWbPeerProfile.previewScales(second).lamp, 0);
++        assertArrayEquals(M10RWbPeerProfile.previewScales(first).daylight, M10RWbPeerProfile.previewScales(second).daylight, 0);
++        assertArrayEquals(M10RLensReading518.lampAndDaylight(first)[1], M10RLensReading518.lampAndDaylight(second)[1], 0);
++    }
++
++    @Test public void anythingElseIsAnotherLens() throws Exception {
++        CameraCharacteristics first = M10RLensReading518Test.camera(8.72f);
++        CameraCharacteristics[] others = {M10RLensReading518Test.camera(8.73f),
++                phone(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL, 4095),
++                phone(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1, 23),
++                phone(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES, new float[]{1.8f}),
++                phone(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1, first.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2)),
++                phone(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2, first.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1)),
++                phone(CameraCharacteristics.SENSOR_FORWARD_MATRIX1, own(128, 128, 128)),
++                phone(CameraCharacteristics.SENSOR_FORWARD_MATRIX2, own(128, 128, 128))};
++        for (int i = 0; i < others.length; i++) {
++            assertNotEquals("" + i, lens(first).modelFingerprint, lens(others[i]).modelFingerprint);
++            assertEquals("" + i, "NO", M10RPhoneColour519.recognised(others[i]));
++            assertNull("" + i, M10RWbPeerProfile.phoneColour519(others[i]));
++            assertFalse("" + i, M10RPhoneColour519.known(others[i]));
++        }
++    }
++
++    /** Its own part has to be what Android describes: three channels, each a little stronger or weaker. */
++    @Test public void aPhoneWhoseOwnPartCannotBeToldApartIsNotTakenForTheModel() throws Exception {
++        ColorSpaceTransform fine = own(SECOND);
++        Rational[] broken = new Rational[9];
++        java.util.Arrays.fill(broken, new Rational(0, 0));
++        ColorSpaceTransform[] bad = {null, own(132, 0, 0, 4, 128, 0, 0, 0, 130), own(160, 128, 128), own(128, 128, 100), own(0, 0, 0),
++                own(-128, -128, -128), new ColorSpaceTransform(broken)};
++        for (int i = 0; i < bad.length; i++) for (CameraCharacteristics c : new CameraCharacteristics[]{withOwnPart(bad[i], fine), withOwnPart(fine, bad[i])}) {
++            assertEquals("" + i, "", lens(c).modelFingerprint);
++            assertEquals("" + i, "NO", M10RPhoneColour519.recognised(c));
++            assertNull("" + i, M10RWbPeerProfile.phoneColour519(c));
++        }
++        // The same strength everywhere is only a brighter sensor.
++        assertEquals("SAME_MODEL", M10RPhoneColour519.recognised(withOwnPart(own(190, 192, 195), own(190, 192, 195))));
++        assertEquals("SAME_MODEL", M10RPhoneColour519.recognised(withOwnPart(own(128, 128, 128), own(126, 128, 135))));
++    }
++
++    @Test public void itsOwnNumbersComeFirstAndTwoOfOneModelSettleNothing() throws Exception {
++        CameraCharacteristics first = M10RLensReading518Test.camera(8.72f), second = second(), third = withOwnPart(own(125, 128, 126), own(125, 128, 126));
++        String model = lens(first).modelFingerprint;
++        JSONObject a = entry(lens(first).fingerprint, model, 1), b = entry(lens(second).fingerprint, model, 2);
++        JSONObject both = new JSONObject().put("a", a).put("b", b);
++        assertSame(a, M10RWbPeerProfile.uniqueSensor(both, lens(first).fingerprint, model));
++        assertSame(b, M10RWbPeerProfile.uniqueSensor(both, lens(second).fingerprint, model));
++        assertNull("two answers are none", M10RWbPeerProfile.uniqueSensor(both, lens(third).fingerprint, model));
++        JSONObject one = new JSONObject().put("a", a).put("x", new JSONObject().put("physicalFingerprint", "x"));
++        assertSame(a, M10RWbPeerProfile.uniqueSensor(one, lens(third).fingerprint, model));
++        // Neither an unknown model nor an entry without one matches.
++        assertNull(M10RWbPeerProfile.uniqueSensor(one, "y", ""));
++        assertNull(M10RWbPeerProfile.uniqueSensor(one, "y", null));
++        assertNull(M10RWbPeerProfile.uniqueSensor(new JSONObject().put("x", new JSONObject().put("physicalFingerprint", "x").put("modelFingerprint", "")), "y", ""));
++        catalog(both);
++        assertArrayEquals(new double[]{.2, 0, 0, 0, 0, 0}, M10RWbPeerProfile.phoneColour519(second), 0);
++        assertNull(M10RWbPeerProfile.phoneColour519(third));
++        catalog(one);
++        assertArrayEquals(new double[]{.1, 0, 0, 0, 0, 0}, M10RWbPeerProfile.phoneColour519(third), 0);
++    }
++    private static JSONObject entry(String sensor, String model, int number) throws Exception {
++        return new JSONObject().put("id", "one").put("physicalFingerprint", sensor).put("modelFingerprint", model)
++                .put("sourceScaleRGB", new JSONArray("[1,1,1]")).put(M10RPhoneColour519.NUMBERS, new JSONArray("[" + number / 10. + ",0,0,0,0,0]"));
++    }
++
++    /** Auto's own run finds its entry through the photo's record. */
++    @Test public void theSelectorFindsTheModelsEntryThroughThePhotosRecord() throws Exception {
++        String key = M10RWbPeerProfile.registry().keys().next();
++        JSONObject full = M10RWbPeerProfile.registry().getJSONObject(key);
++        for (String stream : new String[]{key, "another stream"}) {
++            JSONObject binding = binding(stream);
++            for (CameraCharacteristics c : new CameraCharacteristics[]{M10RLensReading518Test.camera(8.72f), second()}) {
++                JSONObject found = M10RWbPeerProfile.registeredForFrame(binding, raw(lens(c).fingerprint, lens(c).modelFingerprint), 1000L, 7);
++                assertNotNull(stream, found);
++                assertEquals(full.getString("id"), found.getString("id"));
++                assertEquals(full.getJSONArray("sourceScaleRGB").toString(), found.getJSONArray("sourceScaleRGB").toString());
++            }
++            CameraCharacteristics other = M10RLensReading518Test.camera(8.73f);
++            assertNull(stream, M10RWbPeerProfile.registeredForFrame(binding, raw(lens(other).fingerprint, lens(other).modelFingerprint), 1000L, 7));
++            assertNull(stream, M10RWbPeerProfile.registeredForFrame(binding, raw(lens(other).fingerprint, ""), 1000L, 7));
++            assertNull(stream, M10RWbPeerProfile.registeredForFrame(binding, raw(lens(second()).fingerprint, lens(second()).modelFingerprint), 1000L, 8));
++        }
++        // The photo's record carries both fingerprints.
++        String source = "java/com/particlesdevs/photoncamera/m10r/M10RRawResponse2S.java";
++        java.nio.file.Path path = java.nio.file.Paths.get("src/main/" + source);
++        if (!java.nio.file.Files.isRegularFile(path)) path = java.nio.file.Paths.get("app/src/main/" + source);
++        assertTrue(new String(java.nio.file.Files.readAllBytes(path), java.nio.charset.StandardCharsets.UTF_8)
++                .contains("j.put(\"physicalFingerprint\",identity.fingerprint).put(\"modelFingerprint\",identity.modelFingerprint)"));
++        assertTrue(M10RWbPeerProfile.covers(full, lens(second()).fingerprint, lens(second()).modelFingerprint));
++        assertFalse(M10RWbPeerProfile.covers(full, "", ""));
++        // The run itself checks once more: it does its work for either phone, and for no other lens.
++        try (MockedStatic<M10RWhiteFix481> numbers = mockStatic(M10RWhiteFix481.class); MockedStatic<M10RWbReferenceTrial> run = mockStatic(M10RWbReferenceTrial.class);
++                MockedStatic<M10RLeica464> answer = mockStatic(M10RLeica464.class)) {
++            run.when(() -> M10RWbReferenceTrial.peerTrial(any(), any(), any(), any(), any(), any(), any(), any())).thenReturn(new JSONObject());
++            answer.when(() -> M10RLeica464.resolve(any(), any(), any(), any(), any(), any(), any(), any(), any(), any())).thenAnswer(call -> new JSONObject().put("answer", 1));
++            for (CameraCharacteristics c : new CameraCharacteristics[]{M10RLensReading518Test.camera(8.72f), second()}) {
++                JSONObject got = M10RWbPeerProfile.evaluate(full, raw(lens(c).fingerprint, lens(c).modelFingerprint), new M10RWbShadow3Y.Profile[0], null, null, null, null, null, null);
++                assertNotNull(got);
++                assertEquals(full.getString("id"), got.getString("profileId"));
++            }
++            CameraCharacteristics other = M10RLensReading518Test.camera(8.73f);
++            assertNull(M10RWbPeerProfile.evaluate(full, raw(lens(other).fingerprint, lens(other).modelFingerprint), new M10RWbShadow3Y.Profile[0], null, null, null, null, null, null));
++            assertNull(M10RWbPeerProfile.evaluate(full, raw("someone else", ""), new M10RWbShadow3Y.Profile[0], null, null, null, null, null, null));
++        }
++    }
++    private static JSONObject raw(String sensor, String model) throws Exception {
++        return new JSONObject().put("rawWidth", 4096).put("rawHeight", 3072).put("physicalFingerprint", sensor).put("modelFingerprint", model)
++                .put("frameTimestampMatched", true).put("imageTimestampNs", 1000).put("resultTimestampNs", 1000).put("frameNumber", 7);
++    }
++    private static JSONObject binding(String stream) throws Exception {
++        return new JSONObject().put("streamIdentityComplete", true).put("status", "IMAGE_AND_SOURCE_RESULT_BOUND")
++                .put("sourceIdentityProvenByOutputAndMetadata", true).put("sourceMatchesRendererCharacteristicsId", true)
++                .put("imageTimestampMatchesSourceResult", true).put("deliveredStreamIdentitySha256", stream)
++                .put("geometry", new JSONObject().put("appCropInOriginalImagePixels", new JSONArray("[0,0,4096,3072]")))
++                .put("deliveredStreamIdentity", new JSONObject().put("originalWidth", 4096).put("originalHeight", 3072)
++                        .put("originalFormat", android.graphics.ImageFormat.RAW_SENSOR).put("deliveredPixelMode", 0).put("deliveredRawBinningFactorUsed", true)
++                        .put("sensorGeometry", new JSONObject().put("android.sensor.info.pixelArraySize",
++                                new JSONObject().put("status", "available").put("value", new JSONArray("[4096,3072]")))))
++                .put("workingFrameCompatibility", new JSONObject().put("appCropEvenOrigin", true)
++                        .put("appCropWithinOriginalLogicalImage", true).put("workingStorageWiderThanLogicalCrop", false))
++                .put("workingFrameAtRender", new JSONObject().put("timestampNs", 1000));
++    }
++
++    // ---------------------------------------------------------------- and what it is good for
++
++    /** The same scene in front of both phones: their RAWs differ, their pictures do not, in any mode. */
++    @Test public void bothPhonesGiveTheSamePictureOfTheSameScene() throws Exception {
++        CameraCharacteristics first = M10RLensReading518Test.camera(8.72f), second = second();
++        double[][] scene = {{.2, .15, .06}, {.04, .11, .08}, {.02, .03, .07}, {.36682, 1, .55102}};
++        for (float[] white : new float[][]{DAY, LAMP}) {
++            float[] whiteThere = there(white);
++            var one = leica(first, white);
++            var two = leica(second, whiteThere);
++            double[][] m9One = M9R35Renderer.exportPreviewContext2A(first, seen(white), M9WhiteBalance.AUTO), m9Two = M9R35Renderer.exportPreviewContext2A(second, seen(whiteThere), M9WhiteBalance.AUTO);
++            assertArrayEquals("M9's light", m9One[1], m9Two[1], 2e-4);
++            assertArrayEquals("M9's yellows", m9One[3], m9Two[3], 1e-3);
++            for (double[] raw : scene) {
++                double[] a = times(one.copyDisplaySourceToTargetCamera(), raw), b = times(two.copyDisplaySourceToTargetCamera(), there(raw));
++                for (int i = 0; i < 3; i++) assertEquals("M10-R", a[i], b[i], 1e-3 * a[1]);
++                a = times(m9One[0], raw);
++                b = times(m9Two[0], there(raw));
++                for (int i = 0; i < 3; i++) assertEquals("M9", a[i], b[i], 1e-3 * a[1]);
++                for (MonoFilter511 filter : new MonoFilter511[]{MonoFilter511.NONE, MonoFilter511.RED})
++                    assertEquals("Monochrom", grey(first, white, filter, raw), grey(second, whiteThere, filter, there(raw)), 1e-3 * grey(first, white, filter, raw));
++            }
++        }
++        // It is the correction that makes them alike, not the lack of one.
++        assertNotNull(M10RPhoneColour519.measured(second));
++        assertTrue(LensColour525.now().on);
++    }
++    private static M10RNativeRenderer.PreparedColour leica(CameraCharacteristics c, float[] white) throws Exception {
++        var scales = M10RWbPeerProfile.previewScales(c);
++        return M10RNativeRenderer.prepareColour(c, M10RSourceWhite3N.fromMeasuredRaw(white, scales.lamp, 1000, 7).withDaylight481(scales.daylight), new JSONObject()).withPhoneColour519(true);
++    }
++    private static double grey(CameraCharacteristics c, float[] white, MonoFilter511 filter, double[] raw) throws Exception {
++        float[] w = com.particlesdevs.photoncamera.monochrom.render.M9R35Renderer.exportMonoPreviewY2A(c, seen(white), filter);
++        return w[0] * raw[0] + w[1] * raw[1] + w[2] * raw[2];
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLens517Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLens517Test.java
+index b21e8db0bc7f38a69c1d71ad24101d984fff4190..9ccb943c219bba7c95d12e6156d1e685dfd83e04 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLens517Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLens517Test.java
+@@ -80,7 +80,7 @@ public class M10RLens517Test {
+         for (int i = 0; i < cameras.length; i++) catalog.put("golden-" + i, new JSONObject().put("id", "golden")
+                 .put("physicalFingerprint", M10RMfm1DSourceProxy.resolve(cameras[i], Double.NaN, Double.NaN).fingerprint)
+                 .put("sourceScaleRGB", new JSONArray(NONE))
+-                // M10RPHONECOLOUR519: with measured colours, which nothing uses until its switch is on.
++                // M10RPHONECOLOUR519: with measured colours. Nothing uses them while the switch is off.
+                 .put(M10RPhoneColour519.NUMBERS, new JSONArray("[0.2499, -0.0654, -0.1110, -0.0706, 0.1413, -0.0260]")));
+         profiles.set(null, catalog);
+         return () -> profiles.set(null, previous);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhoneColour519Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhoneColour519Test.java
+index add939dd0bd6c7f676bd74a7b1154e69c73c3e32..f9ecd1b50b634911099fc40e447ddcda177177d7 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhoneColour519Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhoneColour519Test.java
+@@ -5,6 +5,7 @@ import android.content.res.XmlResourceParser;
+ import android.hardware.camera2.CameraCharacteristics;
+ import android.hardware.camera2.CaptureRequest;
+ import android.hardware.camera2.CaptureResult;
++import com.particlesdevs.photoncamera.lens.LensColour525;
+ import com.particlesdevs.photoncamera.R;
+ import com.particlesdevs.photoncamera.app.PhotonCamera;
+ import com.particlesdevs.photoncamera.renderprofile.ProfileCapture;
+@@ -158,7 +159,7 @@ public class M10RPhoneColour519Test {
+         var other = colour(M10RLensReading518Test.camera(8.7f), DAY, new JSONObject());
+         assertSame("a lens nobody measured", other, other.withPhoneColour519(true));
+         var lamp = colour(measured(), LAMP, new JSONObject());
+-        double kelvin = lamp.phoneColour519(true).getDouble("lightKelvin");
++        double kelvin = lamp.phoneColour519(true, LensColour525.Estimate.NONE).getDouble("lightKelvin");
+         assertTrue("this has to be a lamp: " + kelvin, kelvin > 2000 && kelvin < 3300);
+         assertSame("lamp light", lamp, lamp.withPhoneColour519(true));
+         // A phone that is not known does not keep the known one from its numbers, nor get them.
+@@ -199,7 +200,7 @@ public class M10RPhoneColour519Test {
+         register(measured(), new JSONArray("[1e308, 1e308, 1e308, 1e308, 1e308, 1e308]"));
+         var other = colour(measured(), DAY, new JSONObject());
+         assertSame(other, other.withPhoneColour519(true));
+-        assertFalse(other.withPhoneColour519(true).phoneColour519(true).getBoolean("applied"));
++        assertFalse(other.withPhoneColour519(true).phoneColour519(true, LensColour525.Estimate.NONE).getBoolean("applied"));
+     }
+     private static void register(CameraCharacteristics c, JSONArray numbers) throws Exception {
+         forget();
+@@ -254,23 +255,72 @@ public class M10RPhoneColour519Test {
+ 
+     @Test public void thePhotoRecordsWhatWasDone() throws Exception {
+         var day = colour(measured(), DAY, new JSONObject());
+-        JSONObject off = day.phoneColour519(false), on = day.withPhoneColour519(true).phoneColour519(true);
++        JSONObject off = day.phoneColour519(false, LensColour525.Estimate.NONE), on = day.withPhoneColour519(true).phoneColour519(true, LensColour525.Estimate.NONE);
+         assertEquals("M10RPHONECOLOUR519", off.getString("revision"));
+         assertFalse(off.getBoolean("on") || off.getBoolean("applied") || off.has("measuredLens"));
+         assertTrue(on.getBoolean("on") && on.getBoolean("applied") && on.getBoolean("measuredLens"));
+         assertEquals(1, on.getDouble("share"), 0);
+         assertEquals(5194, on.getDouble("lightKelvin"), 60);
+-        JSONObject lamp = colour(measured(), LAMP, new JSONObject()).withPhoneColour519(true).phoneColour519(true);
++        JSONObject lamp = colour(measured(), LAMP, new JSONObject()).withPhoneColour519(true).phoneColour519(true, LensColour525.Estimate.NONE);
+         assertTrue(lamp.getBoolean("on") && lamp.getBoolean("measuredLens"));
+         assertFalse(lamp.getBoolean("applied"));
+         assertEquals(0, lamp.getDouble("share"), 0);
+-        JSONObject other = colour(M10RLensReading518Test.camera(8.7f), DAY, new JSONObject()).withPhoneColour519(true).phoneColour519(true);
++        JSONObject other = colour(M10RLensReading518Test.camera(8.7f), DAY, new JSONObject()).withPhoneColour519(true).phoneColour519(true, LensColour525.Estimate.NONE);
+         assertFalse(other.getBoolean("measuredLens") || other.getBoolean("applied"));
+         assertEquals(0, other.getDouble("share"), 0);
+     }
+ 
+-    @Test public void offUnlessSwitchedOnAndFrozenWithThePhoto() {
+-        assertFalse("never touched", M10RPhoneColour519.current());
++    /** LENSCOLOUR525: on a lens nobody measured, the estimate, the same in the photo and the viewfinder. */
++    @Test public void theEstimateReachesThePhotoTheViewfinderAndTheRecord() throws Exception {
++        CameraCharacteristics c = M10RLensReading518Test.camera(8.7f);
++        android.util.Rational[] jpeg = new android.util.Rational[9], white = new android.util.Rational[3];
++        int[] per128 = {208, -98, 18, -21, 147, 2, 5, -106, 229};
++        for (int i = 0; i < 9; i++) jpeg[i] = new android.util.Rational(per128[i], 128);
++        for (int i = 0; i < 3; i++) white[i] = new android.util.Rational(Math.round(DAY[i] * 1000000), 1000000);
++        CaptureResult result = mock(CaptureResult.class);
++        when(result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)).thenReturn(white);
++        when(result.get(CaptureResult.CONTROL_AWB_MODE)).thenReturn(CaptureRequest.CONTROL_AWB_MODE_AUTO);
++        when(result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)).thenReturn(new android.hardware.camera2.params.ColorSpaceTransform(jpeg));
++        var plain = colour(c, DAY, new JSONObject());
++        Class<?> renderer = M10RNativeRenderer.class;
++        Method photo = renderer.getDeclaredMethod("phoneColour519", M10RNativeRenderer.PreparedColour.class, CameraCharacteristics.class, CaptureResult.class, CaptureRequest.class, JSONObject.class);
++        Method live = renderer.getDeclaredMethod("lensColour525", M10RNativeRenderer.PreparedColour.class, CameraCharacteristics.class, CaptureResult.class);
++        photo.setAccessible(true);
++        live.setAccessible(true);
++        for (boolean on : new boolean[]{true, false}) {
++            settings.set(SettingsManager.SCOPE_GLOBAL, LensColour525.ESTIMATE_SWITCH, on);
++            JSONObject d = new JSONObject();
++            CaptureRequest request = photo(RenderProfile.M10R, Collections.singletonMap(LensColour525.ESTIMATE_SWITCH, on ? "1" : "0"));
++            var taken = (M10RNativeRenderer.PreparedColour) photo.invoke(null, plain, c, result, request, d);
++            var seen = (M10RNativeRenderer.PreparedColour) live.invoke(null, plain, c, result);
++            assertArrayEquals(taken.copyDisplaySourceToTargetCamera(), seen.copyDisplaySourceToTargetCamera(), 0);
++            JSONObject record = d.getJSONObject("phoneColour519");
++            assertEquals(on, record.getBoolean("applied"));
++            assertEquals(on ? "USED" : "OFF", record.getJSONObject("estimate525").getString("status"));
++            assertEquals(on ? 1 : 0, record.getDouble("share"), 0);
++            assertFalse(record.getBoolean("measuredLens"));
++            if (!on) { assertSame(plain, taken); assertSame(plain, seen); continue; }
++            double[] raw = {.6 * DAY[0], .25, .14 * DAY[2]}, numbers = LensColour525.estimate(new LensColour525.Choice(true, true), c, result).numbers();
++            double[] step = M10RPhoneColour519.step(numbers, 1, xyz(plain), new double[]{DAY[0], 1, DAY[2]});
++            assertArrayEquals(times(step, raw), corrected(plain, taken, raw), 1e-6);
++            assertTrue(Math.abs(corrected(plain, taken, raw)[0] / raw[0] - 1) > .02);
++        }
++        // The measured lens has its own numbers, whatever the phone's JPEGs look like.
++        settings.set(SettingsManager.SCOPE_GLOBAL, LensColour525.ESTIMATE_SWITCH, true);
++        var known = colour(measured(), DAY, new JSONObject());
++        assertArrayEquals(known.withPhoneColour519(true).copyDisplaySourceToTargetCamera(),
++                ((M10RNativeRenderer.PreparedColour) live.invoke(null, known, measured(), result)).copyDisplaySourceToTargetCamera(), 0);
++    }
++    private static double[] xyz(M10RNativeRenderer.PreparedColour colour) throws Exception {
++        Field f = colour.getClass().getDeclaredField("light519");
++        f.setAccessible(true);
++        Field m = f.get(colour).getClass().getDeclaredField("toXyz");
++        m.setAccessible(true);
++        return (double[]) m.get(f.get(colour));
++    }
++
++    @Test public void onUnlessSwitchedOffAndFrozenWithThePhoto() {
++        assertTrue("never touched", LensColour525.now().on);
+         for (boolean on : new boolean[]{true, false, true}) {
+             var control = new com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference(RuntimeEnvironment.getApplication()) {
+                 @Override public boolean persistBoolean(boolean value) { return super.persistBoolean(value); }
+@@ -282,29 +332,29 @@ public class M10RPhoneColour519Test {
+                 app.when(() -> PhotonCamera.getInstance(org.mockito.ArgumentMatchers.any(android.content.Context.class))).thenReturn(instance);
+                 app.when(PhotonCamera::getSettingsManagerStatic).thenReturn(settings);
+                 assertTrue(control.persistBoolean(on));
+-                assertEquals(on, M10RPhoneColour519.current());
++                assertEquals(on, LensColour525.now().on);
+             }
+         }
+         // On now: a photo keeps the setting of its shutter press.
+-        assertTrue(M10RPhoneColour519.current());
+-        assertFalse(M10RPhoneColour519.fromRequest(photo(RenderProfile.M10R, Collections.emptyMap())));
+-        assertFalse(M10RPhoneColour519.fromRequest(photo(RenderProfile.M10R, Collections.singletonMap(M10RPhoneColour519.SWITCH, "0"))));
+-        assertTrue("without a record of the press, the setting now", M10RPhoneColour519.fromRequest(mock(CaptureRequest.class)));
+-        settings.getDefaultPreferences().edit().clear().commit();
+-        assertTrue(M10RPhoneColour519.fromRequest(photo(RenderProfile.M10R, Collections.singletonMap(M10RPhoneColour519.SWITCH, "1"))));
++        assertTrue(LensColour525.now().on);
++        assertTrue("a photo from before the switch, or never touched", M10RPhoneColour519.fromRequest(photo(RenderProfile.M10R, Collections.emptyMap())).on);
++        assertFalse(M10RPhoneColour519.fromRequest(photo(RenderProfile.M10R, Collections.singletonMap(M10RPhoneColour519.SWITCH, "0"))).on);
++        assertTrue("without a record of the press, the setting now", M10RPhoneColour519.fromRequest(mock(CaptureRequest.class)).on);
++        settings.set(SettingsManager.SCOPE_GLOBAL, M10RPhoneColour519.SWITCH, false);
++        assertTrue(M10RPhoneColour519.fromRequest(photo(RenderProfile.M10R, Collections.singletonMap(M10RPhoneColour519.SWITCH, "1"))).on);
+     }
+     private static CaptureRequest photo(RenderProfile profile, Map<String, ?> settings) {
+         return ProfileCapture.bind(mock(CaptureRequest.class), new ProfileCapture.Snapshot(profile, settings));
+     }
+ 
+-    @Test public void theSettingsScreenHasTheSwitchOffAndOneForEveryLens() throws Exception {
++    @Test public void theSettingsScreenHasTheSwitchOnAndOneForEveryLens() throws Exception {
+         final String android = "http://schemas.android.com/apk/res/android";
+         int found = 0;
+         try (XmlResourceParser p = RuntimeEnvironment.getApplication().getResources().getXml(R.xml.preferences_m10r)) {
+             for (int e = p.next(); e != XmlResourceParser.END_DOCUMENT; e = p.next()) {
+                 if (e != XmlResourceParser.START_TAG || !M10RPhoneColour519.SWITCH.equals(p.getAttributeValue(android, "key"))) continue;
+                 found++;
+-                assertFalse(p.getAttributeBooleanValue(android, "defaultValue", true));
++                assertTrue(p.getAttributeBooleanValue(android, "defaultValue", false));
+             }
+         }
+         assertEquals(1, found);
+@@ -314,12 +364,13 @@ public class M10RPhoneColour519Test {
+     }
+ 
+     @Test public void theViewfinderIsDrawnAgainWhenTheSwitchChanges() throws Exception {
+-        assertEquals("", M10RPhoneColour519.controlKey(false));
+-        String own = M10RPhoneColour519.controlKey(true), skin = M10RSkinLook506.controlKey(true);
++        assertEquals("", LensColour525.Choice.OFF.key());
++        String own = new LensColour525.Choice(true, false).key(), skin = M10RSkinLook506.controlKey(true);
+         assertNotEquals("", own);
+         Method evOnly = M10RPreviewState1A.class.getDeclaredMethod("evOnly455", M10RPreviewState1A.Observation.class, M10RPreviewState1A.Observation.class);
+         evOnly.setAccessible(true);
+-        String[] looks = {"", skin, own, skin + own};
++        String estimate = new LensColour525.Choice(true, true).key();
++        String[] looks = {"", skin, own, skin + own, estimate, skin + estimate};
+         for (String a : looks) for (String b : looks) assertEquals(a + " " + b, a.equals(b),
+                 evOnly.invoke(null, seen("S/auto/0/0/0.0" + a, 0, 1000), seen("S/auto/0/0/-0.5" + b, -.5, 1033)));
+     }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RSkinRoutes506.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RSkinRoutes506.java
+index b609043921b7b0b33ac7b3ce304944fed2e55c92..3d1a1293868ee0679defd2bbe734fb4979dd652a 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RSkinRoutes506.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RSkinRoutes506.java
+@@ -28,7 +28,7 @@ public final class M10RSkinRoutes506 {
+      */
+     public static String check(CameraCharacteristics c, CaptureResult result, CaptureRequest request, boolean lens) throws Exception {
+         assertTrue(M10RSkinLook506.current());
+-        assertEquals(lens, M10RPhoneColour519.current());
++        assertEquals(lens, com.particlesdevs.photoncamera.lens.LensColour525.now().on);
+         JSONObject d = new JSONObject();
+         var uncorrected = M10RNativeRenderer.prepareColourForFrame(c, result, request, d);
+         var colour = uncorrected.withPhoneColour519(lens);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/M9PresetLight518Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/M9PresetLight518Test.java
+index 771c2a32170ba40aed1f7e0015092aab9e50dffe..55d42dd3a17d1cf755f038bbabb99f70592b815a 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m9/M9PresetLight518Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/M9PresetLight518Test.java
+@@ -274,6 +274,8 @@ public class M9PresetLight518Test {
+         wb.set(capture, dial);
+         java.lang.reflect.Field chart = M9CaptureParameters.class.getDeclaredField("dataSheetColour416"); chart.setAccessible(true);
+         chart.set(capture, true);
++        java.lang.reflect.Field lens = M9CaptureParameters.class.getDeclaredField("lens525"); lens.setAccessible(true);
++        lens.set(capture, com.particlesdevs.photoncamera.lens.LensColour525.Choice.OFF);
+         M9CaptureParameters lit = capture.withSceneWhite(null, own);
+         assertNotSame(capture, lit);
+         assertSame(capture, capture.withSceneWhite(null, result(LAMP, OFF)));
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/M9WhiteBalance415Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/M9WhiteBalance415Test.java
+index 258f8bcf929e2eb2ea91c8448281cb89830bc2c4..fdfbc289add263267ab524881c87f0c231ec9063 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m9/M9WhiteBalance415Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/M9WhiteBalance415Test.java
+@@ -155,6 +155,7 @@ public class M9WhiteBalance415Test {
+             try (MockedStatic<M9WhiteBalance> live=mockStatic(M9WhiteBalance.class,CALLS_REAL_METHODS);
+                  MockedStatic<M9CaptureParameters> capture=mockStatic(M9CaptureParameters.class)) {
+                 live.when(M9WhiteBalance::selected).thenReturn(shutter);
++                capture.when(M9CaptureParameters::lens525).thenReturn(new com.particlesdevs.photoncamera.lens.LensColour525.Choice(true,true));
+                 M9GpuPreview2A.Frame preview=M9GpuPreview2A.from(c,result,"2");
+                 assertTrue(preview.reason,preview.ready);
+                 if (undo!=null) assertArrayEquals(undo,preview.matrix(0),0);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9GreenLean504Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9GreenLean504Test.java
+index c0de0a2fd9a271d1773b5beb281afd8def1455f5..b877fb3d437d9fe63b414c8fff1ea68d8ddad743 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9GreenLean504Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9GreenLean504Test.java
+@@ -410,7 +410,7 @@ public class M9GreenLean504Test {
+             assertFalse(M9GreenLean504.enabled());
+         }
+         assertTrue(source("m9/render/M9PrimaryRenderQueue.java").replaceAll("\\s+", " ").contains(
+-                "M9CaptureParameters.freeze(characteristics, M9WhiteBalance.captured(shutter467), M9GreenLean504.captured(shutter467), M9PhoneColour521.captured(shutter467));"));
++                "M9CaptureParameters.freeze(characteristics, M9WhiteBalance.captured(shutter467), M9GreenLean504.captured(shutter467), com.particlesdevs.photoncamera.lens.LensColour525.captured(shutter467));"));
+         String parameters = source("processing/render/M9CaptureParameters.java");
+         assertTrue(parameters.contains("dynamicWhite, whiteOverride, sceneTint426, greenLean504);"));
+         assertTrue(parameters.contains("greenLean504 = base.greenLean504;"));
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9PhoneColour521Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9PhoneColour521Test.java
+index f17384c527fb434f357452c2f5717fdab7890b96..aededaf83d6880be8baddde42ecb64c35aba694c 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9PhoneColour521Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9PhoneColour521Test.java
+@@ -5,6 +5,7 @@ import android.content.res.XmlResourceParser;
+ import android.hardware.camera2.CameraCharacteristics;
+ import android.hardware.camera2.CaptureResult;
+ import android.util.Rational;
++import com.particlesdevs.photoncamera.lens.LensColour525;
+ import com.particlesdevs.photoncamera.R;
+ import com.particlesdevs.photoncamera.app.PhotonCamera;
+ import com.particlesdevs.photoncamera.m10r.M10RLensReading518;
+@@ -267,7 +268,8 @@ public class M9PhoneColour521Test {
+             for (M9WhiteBalance wb : new M9WhiteBalance[]{M9WhiteBalance.AUTO, M9WhiteBalance.preset(M9WhiteBalance.Mode.TUNGSTEN), M9WhiteBalance.kelvin(5000)})
+                 same(wb.encode(), frame(false, other, white, wb), frame(true, other, white, wb));
+         turn(true);
+-        assertEquals("{\"revision\":\"M9PHONECOLOUR521\",\"on\":true,\"measuredLens\":false}", record(DAY, M9WhiteBalance.AUTO, other).toString());
++        assertEquals("{\"revision\":\"M9PHONECOLOUR521\",\"on\":true,\"measuredLens\":false,"
++                + "\"estimate525\":{\"revision\":\"LENSCOLOUR525\",\"status\":\"OFF\"},\"colourShare\":0,\"yellowReach\":0}", record(DAY, M9WhiteBalance.AUTO, other).toString());
+         turn(false);
+         assertEquals("{\"revision\":\"M9PHONECOLOUR521\",\"on\":false,\"measuredLens\":false}", record(DAY, M9WhiteBalance.AUTO, camera(true)).toString());
+     }
+@@ -374,7 +376,7 @@ public class M9PhoneColour521Test {
+         assertEquals(renderer.split("M9NativeColorCore\\.setYellowLift468\\(", -1).length, renderer.split("M9NativeColorCore\\.setYellowReach521\\(", -1).length);
+         String screen = source("java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MainRenderer.java");
+         assertTrue(screen.contains("glUniform1f(uYellowReach521, frame1W.source2A.ready ? frame1W.source2A.yellowReach : 0f);"));
+-        assertTrue(source("java/com/particlesdevs/photoncamera/m9/preview/M9GpuPreview2A.java").contains("M9CaptureParameters.phoneColour521()+\"|\""));
++        assertTrue(source("java/com/particlesdevs/photoncamera/m9/preview/M9GpuPreview2A.java").contains("M9CaptureParameters.lens525().key()+\"|\""));
+     }
+     private static String source(String file) throws Exception {
+         for (String root : new String[]{"src/main/", "app/src/main/"}) {
+@@ -387,29 +389,29 @@ public class M9PhoneColour521Test {
+     // ---------------------------------------------------------------- the setting
+ 
+     @Test public void onUnlessSwitchedOffAndFrozenWithThePhoto() throws Exception {
+-        assertTrue("never touched", M9PhoneColour521.enabled());
++        assertTrue("never touched", LensColour525.now().on);
+         assertTrue(M9CaptureParameters.phoneColour521());
+         turn(false);
+-        assertFalse(M9PhoneColour521.enabled());
++        assertFalse(LensColour525.now().on);
+         assertFalse("the viewfinder follows the setting", M9CaptureParameters.phoneColour521());
+         turn(true);
+-        assertTrue(M9PhoneColour521.enabled());
+-        assertTrue(M9PhoneColour521.captured(null));
+-        assertTrue(M9PhoneColour521.captured(new ProfileCapture.Snapshot(RenderProfile.M9, Collections.emptyMap())));
+-        assertTrue(M9PhoneColour521.captured(new ProfileCapture.Snapshot(RenderProfile.M9, Map.of(M9PhoneColour521.SWITCH, "1"))));
+-        assertFalse(M9PhoneColour521.captured(new ProfileCapture.Snapshot(RenderProfile.M9, Map.of(M9PhoneColour521.SWITCH, "0"))));
++        assertTrue(LensColour525.now().on);
++        assertTrue(LensColour525.captured(null).on);
++        assertTrue(LensColour525.captured(new ProfileCapture.Snapshot(RenderProfile.M9, Collections.emptyMap())).on);
++        assertTrue(LensColour525.captured(new ProfileCapture.Snapshot(RenderProfile.M9, Map.of(M9PhoneColour521.SWITCH, "1"))).on);
++        assertFalse(LensColour525.captured(new ProfileCapture.Snapshot(RenderProfile.M9, Map.of(M9PhoneColour521.SWITCH, "0"))).on);
+         try (MockedStatic<PhotonCamera> p = mockStatic(PhotonCamera.class)) {
+             p.when(PhotonCamera::getSettingsManagerStatic).thenReturn(null);
+-            assertTrue(M9PhoneColour521.enabled());
++            assertTrue(LensColour525.now().on);
+             p.when(PhotonCamera::getSettingsManagerStatic).thenThrow(new IllegalStateException("no app"));
+-            assertTrue(M9PhoneColour521.enabled());
++            assertTrue(LensColour525.now().on);
+         }
+     }
+ 
+     /** M9TRUEDEFAULT523: opening a settings screen of 5.22 or before had stored the switch as it stood. */
+     @Test public void whatOlderVersionsStoredDoesNotHoldTheNewDefaultsBack() throws Exception {
+         settings.set(SettingsManager.SCOPE_GLOBAL, "pref_m9_phone_colour521", false);
+-        assertTrue(M9PhoneColour521.enabled());
++        assertTrue(LensColour525.now().on);
+         // A new installation in a lamp-lit room: the same as with the colours corrected by hand.
+         double[][] fresh = M9R35Renderer.exportPreviewContext2A(camera(true), seen(LAMP), M9WhiteBalance.AUTO);
+         same("as switched on by hand", auto(true, LAMP), fresh);
+@@ -429,7 +431,7 @@ public class M9PhoneColour521Test {
+     /** A photo's frozen settings; the real ones load the phone's native library. */
+     private static M9CaptureParameters photo(M9WhiteBalance wb, boolean pressed) throws Exception {
+         M9CaptureParameters p = mock(M9CaptureParameters.class, CALLS_REAL_METHODS);
+-        for (Object[] one : new Object[][]{{"wb", wb}, {"phoneColour521", pressed}}) {
++        for (Object[] one : new Object[][]{{"wb", wb}, {"lens525", new LensColour525.Choice(pressed, false)}}) {
+             Field f = M9CaptureParameters.class.getDeclaredField((String) one[0]);
+             f.setAccessible(true);
+             f.set(p, one[1]);
+@@ -456,14 +458,16 @@ public class M9PhoneColour521Test {
+             slot.remove();
+         }
+         String parameters = source("java/com/particlesdevs/photoncamera/processing/render/M9CaptureParameters.java").replaceAll("\\s+", " ");
+-        assertTrue(parameters.contains("return new M9CaptureParameters(characteristics, wb, greenLean504, phoneColour521);"));
+-        assertTrue(parameters.contains("this.phoneColour521 = phoneColour521;"));
++        assertTrue(parameters.contains("return new M9CaptureParameters(characteristics, wb, greenLean504, lens525);"));
++        assertTrue(parameters.contains("this.lens525 = lens525;"));
+     }
+ 
+-    @Test public void theSwitchIsOnTheM9ScreenAloneAndTheSameForEveryLens() throws Exception {
++    @Test public void theSwitchIsOnEveryScreenAndTheSameForEveryLens() throws Exception {
+         var resources = RuntimeEnvironment.getApplication().getResources();
+         String ns = "http://schemas.android.com/apk/res/android";
+-        int[] screens = {R.xml.preferences_m9, R.xml.preferences_monochrom, R.xml.preferences_m10r};
++        int[] screens = {R.xml.preferences_m9, R.xml.preferences_monochrom, R.xml.preferences_m10r},
++                summaries = {R.string.m9_phone_colour521_summary, R.string.mono_lens_colour525_summary, R.string.m10r_phone_colour519_summary};
++        int screens1 = 0;
+         for (int screen : screens) {
+             int found = 0;
+             try (XmlResourceParser p = resources.getXml(screen)) {
+@@ -471,11 +475,12 @@ public class M9PhoneColour521Test {
+                     if (e != XmlResourceParser.START_TAG || !M9PhoneColour521.SWITCH.equals(p.getAttributeValue(ns, "key"))) continue;
+                     found++;
+                     assertTrue(p.getAttributeBooleanValue(ns, "defaultValue", false));
+-                    assertEquals(resources.getString(R.string.m9_phone_colour521_title), resources.getString(p.getAttributeResourceValue(ns, "title", 0)));
+-                    assertEquals(resources.getString(R.string.m9_phone_colour521_summary), resources.getString(p.getAttributeResourceValue(ns, "summary", 0)));
++                    assertEquals(resources.getString(R.string.lens_colour525_title), resources.getString(p.getAttributeResourceValue(ns, "title", 0)));
++                    assertEquals(resources.getString(summaries[screens1]), resources.getString(p.getAttributeResourceValue(ns, "summary", 0)));
+                 }
+             }
+-            assertEquals(screen == screens[0] ? 1 : 0, found);
++            assertEquals(1, found);
++            screens1++;
+         }
+         // A change of lens loads that lens's copy of the settings. These two must not come back from it.
+         Field common = PreferenceKeys.class.getDeclaredField("COMMON_KEYS"), keys = PreferenceKeys.class.getDeclaredField("preferenceKeys");

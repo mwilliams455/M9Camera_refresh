@@ -228,10 +228,11 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         port_stage = json.loads((patches / 'm10rcamera373/source-hashes.json').read_text())
         if version_number(scope['version']) >= 481:
             # WHITEFIX481 adds the white fix's two red numbers to the lens table, WHITEFIX482 sets
-            # them again, and M10RPHONECOLOUR519 adds the lens's measured colours. The stage being packaged pins the table when it changes it; otherwise the
+            # them again, M10RPHONECOLOUR519 adds the lens's measured colours, and LENSMODEL525 its model. The stage being packaged pins the table when it changes it; otherwise the
             # last stage that did stands.
             table = 'app/src/main/assets/m10r_wbselector3y/peer_stream_profiles.json'
-            last = ('lenscolour519' if version_number(scope['version']) >= 519
+            last = ('lenscolour525' if version_number(scope['version']) >= 525
+                    else 'lenscolour519' if version_number(scope['version']) >= 519
                     else 'm10rwhitedaylight482' if version_number(scope['version']) >= 482 else 'm10rwhitefix481')
             port_stage[table]['after'] = scope['sourceHashes'].get(table, json.loads(
                 (patches / last / 'source-hashes.json').read_text())[table])['after']
@@ -751,9 +752,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'm9/M9PresetLight518;', b'M9PRESETLIGHT518', b'm10r/M10RLensReading518;', b'M9LAMPCEILING518', b'MEASURED_LENS'):
             assert marker in dex, marker
     if version_number(version) >= 519:
-        # M10RPHONECOLOUR519: a measured lens's own colour error taken out of M10-R mode, with a switch that starts off.
-        for marker in (b'm10r/M10RPhoneColour519;', b'M10RPHONECOLOUR519', b'pref_m10r_phone_colour519', b'measuredLens'):
+        # M10RPHONECOLOUR519: a measured lens's own colour error taken out of M10-R mode, with a switch that starts off up to 5.24.
+        for marker in (b'm10r/M10RPhoneColour519;', b'M10RPHONECOLOUR519', b'measuredLens'):
             assert marker in dex, marker
+        assert (b'pref_m10r_phone_colour519' in dex) == (version_number(version) < 525), 'pref_m10r_phone_colour519'
         registry = json.loads(new.read('assets/m10r_wbselector3y/peer_stream_profiles.json'))
         assert '"phoneColour519"' in json.dumps(registry), 'the lens registry has no measured colours'
     if version_number(version) >= 521:
@@ -767,6 +769,11 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'pref_m9_phone_colour521_v523', b'M9LAMPDAYLIGHT523', b'daylight_by_measured_lens'):
             assert marker in dex, marker
         assert (b'pref_m9_tungsten_guard' in dex) == (version_number(version) < 524), 'pref_m9_tungsten_guard'
+    if version_number(version) >= 525:
+        # LENSCOLOUR525: one correction for all three modes, for every phone of a measured model, and an estimate for other lenses.
+        for marker in (b'lens/LensColour525;', b'LENSCOLOUR525', b'LENSMODEL525_V1', b'pref_lens_estimate525', b'SAME_MODEL'):
+            assert marker in dex, marker
+        assert all(entry.get('modelFingerprint') for entry in registry.values()), 'the lens registry has no model'
     if version_number(version) >= 520:
         # SKINDEFAULT520: M10RSKINLOOK506 starts off, under a name that no phone has stored yet.
         assert b'pref_m10r_skin_look506_v520' in dex
@@ -825,7 +832,8 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                    '5.13-steady-live-view', '5.14-preset-light', '5.15-colour-speckle',
                    '5.16-softer-grain', '5.17-other-phones-white',
                    '5.18-m9-white', '5.19-lens-colour', '5.20-skin-default', '5.21-m9-phone-colour',
-                   '5.22-m9-true-light', '5.23-m9-true-default', '5.24-m9-no-guard'):
+                   '5.22-m9-true-light', '5.23-m9-true-default', '5.24-m9-no-guard',
+                   '5.25-any-lens-colour'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',
@@ -1126,6 +1134,10 @@ for profile in ('m9', 'monochrom'):
     if integrated:
         assert ('pref_m9_lens_falloff' in menu) == (profile == 'm9'), (profile, 'pref_m9_lens_falloff')
         assert ('pref_m9_tungsten_guard' in menu) == (profile == 'm9' and version_number(version) < 524), (profile, 'pref_m9_tungsten_guard')
+        if version_number(version) >= 523:
+            # LENSCOLOUR525: in every mode from 5.25, with the estimate below it.
+            assert ('pref_m9_phone_colour521_v523' in menu) == (profile == 'm9' or version_number(version) >= 525), (profile, 'pref_m9_phone_colour521_v523')
+            assert ('pref_lens_estimate525' in menu) == (version_number(version) >= 525), (profile, 'pref_lens_estimate525')
         if version_number(version) == 523:
             assert ('pref_m9_tungsten_guard_v523' in menu) == (profile == 'm9'), (profile, 'pref_m9_tungsten_guard_v523')
     if centre351:
