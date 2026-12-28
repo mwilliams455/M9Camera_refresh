@@ -752,11 +752,15 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         registry = json.loads(new.read('assets/m10r_wbselector3y/peer_stream_profiles.json'))
         assert '"phoneColour519"' in json.dumps(registry), 'the lens registry has no measured colours'
     if version_number(version) >= 521:
-        # M9PHONECOLOUR521: a measured lens's colour error and lamp reading in M9 mode, off unless switched on.
+        # M9PHONECOLOUR521: a measured lens's colour error and lamp reading in M9 mode, off unless switched on up to 5.22.
         assert b'pref_m9_phone_colour521' in dex and b'M9PHONECOLOUR521' in dex and b'setYellowReach521' in dex
     if version_number(version) >= 522:
         # M9TRUELIGHT522: with that switch on, the M9 steps get the light that is there in daylight too.
         assert b'M9TRUELIGHT522' in dex
+    if version_number(version) >= 523:
+        # M9TRUEDEFAULT523: that is on and the Tungsten guard off by default, under names that no phone has stored yet.
+        for marker in (b'pref_m9_phone_colour521_v523', b'pref_m9_tungsten_guard_v523', b'M9LAMPDAYLIGHT523', b'daylight_by_measured_lens'):
+            assert marker in dex, marker
     if version_number(version) >= 520:
         # SKINDEFAULT520: M10RSKINLOOK506 starts off, under a name that no phone has stored yet.
         assert b'pref_m10r_skin_look506_v520' in dex
@@ -815,7 +819,7 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                    '5.13-steady-live-view', '5.14-preset-light', '5.15-colour-speckle',
                    '5.16-softer-grain', '5.17-other-phones-white',
                    '5.18-m9-white', '5.19-lens-colour', '5.20-skin-default', '5.21-m9-phone-colour',
-                   '5.22-m9-true-light'):
+                   '5.22-m9-true-light', '5.23-m9-true-default'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',
@@ -1116,6 +1120,8 @@ for profile in ('m9', 'monochrom'):
     if integrated:
         for control in ('pref_m9_lens_falloff', 'pref_m9_tungsten_guard'):
             assert (control in menu) == (profile == 'm9'), (profile, control)
+        if version_number(version) >= 523:
+            assert ('pref_m9_tungsten_guard_v523' in menu) == (profile == 'm9'), (profile, 'pref_m9_tungsten_guard_v523')
     if centre351:
         assert ('pref_m9_centre_metering' in menu) == (profile == 'm9'), (profile, 'pref_m9_centre_metering')
     if cleanup360:

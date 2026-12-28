@@ -191,6 +191,11 @@ measured one (`patches/m9phonecolour521/README.md`): between lamp light and dayl
 switch on for another camera. Both must give the earlier pins, and no grey may move. 5.22 changed the four of them that have daylight in
 their light (`patches/m9truelight522/README.md`); the two under a lamp stayed.
 
+From 5.23 that switch is on and the Tungsten guard off by default (`patches/m9truedefault523/README.md`). The cases above are rendered with the
+guard on, as they always were, and keep their pins. Four `m9/default523-` names leave both switches alone, as a new installation does: under a lamp
+on another lens, and on the measured one between lamp light and daylight, in daylight and under a lamp. In daylight the picture must be the one with
+the guard on, under a lamp it must not.
+
 `expected-m10r.json` also pins which white-balance path each case takes and why, for example
 `APPLIED/tintGuard` or `BASELINE/VENDOR_CAPTURE_RESULT/OUTSIDE_REFERENCE_RANGE`. The selector
 measures some scenes as outside its reference range or without a usable candidate and falls

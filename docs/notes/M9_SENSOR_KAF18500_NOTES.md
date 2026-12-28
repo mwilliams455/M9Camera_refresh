@@ -258,6 +258,11 @@ phone itself still needs the guard under warm light; in the user's room the phon
 3250-3700 K, where the guard runs at roughly 0.6-1.0. Nothing in the app was changed because of
 this test.
 
+**28 December 2026:** the phone does not need it. With the lens's own colour error corrected (5.21,
+5.22) the guard undoes most of the correction in lamp light, and a real M9's lamp-lit RAW through the
+app's M9 steps matches its JPEG to 1.1 without the guard and to 3.6 with it. From 5.23 the guard is off
+by default (`patches/m9truedefault523/README.md`).
+
 ## Second real M9 chart: LeicaRumors, April 2012
 
 Source: "Quick Leica M9 vs. Fuji X-Pro1 image comparison" (leicarumors.com, 11 April 2012), the

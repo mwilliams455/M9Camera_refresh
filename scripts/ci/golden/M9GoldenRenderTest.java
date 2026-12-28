@@ -120,10 +120,16 @@ public class M9GoldenRenderTest {
         Case white(String name) { white = name; return this; }
         /**
          * M9PHONECOLOUR521 switched on: the light on this camera's lens, taken as the measured one of
-         * M10RPHONECOLOUR519; null for the switch left alone, which is off.
+         * M10RPHONECOLOUR519; null for a lens nobody measured, on which the switch does nothing.
          */
         float[] light521;
         Case light521(float... white) { light521 = white; return this; }
+        /** M9TRUEDEFAULT523: both switches left alone, as on a new installation. Otherwise the Tungsten guard is on, as it was up to 5.22. */
+        boolean untouched523;
+        Case untouched523() { untouched523 = true; return this; }
+        /** That light, but on a lens nobody measured. */
+        boolean otherLens523;
+        Case otherLens523() { otherLens523 = true; return this; }
         /** Settings a Monochrom photo is taken with, frozen with it in the same way. */
         Map<String, Object> settings = Collections.emptyMap();
         Case settings(Map<String, Object> values) { settings = values; return this; }
@@ -161,6 +167,12 @@ public class M9GoldenRenderTest {
             out.add(new Case("m9/colour521-lamp-tungsten", COLOUR, "patches", 0, 1.0).light521(LAMP_521).white("TUNGSTEN"));
             out.add(new Case("m9/colour521-patches-50mp", COLOUR, "patches", 0, 1.0, false, W50, H50).light521(NEUTRAL));
         }
+        if (defaults523()) {
+            out.add(new Case("m9/default523-other-lens", COLOUR, "patches", 0, 1.0).light521(LAMP_521).otherLens523().untouched523());
+            out.add(new Case("m9/default523-patches", COLOUR, "patches", 0, 1.0).light521(NEUTRAL).untouched523());
+            out.add(new Case("m9/default523-daylight", COLOUR, "patches", 0, 1.0).light521(DAY_521).untouched523());
+            out.add(new Case("m9/default523-lamp", COLOUR, "patches", 0, 1.0).light521(LAMP_521).untouched523());
+        }
         if (colourFilters511()) {
             for (String filter : FILTERS_511)
                 out.add(new Case("monochrom/filter-" + filter.toLowerCase(java.util.Locale.ROOT), MONO, "patches", 0, 1.0).filter(filter));
@@ -183,6 +195,50 @@ public class M9GoldenRenderTest {
         }
     }
 
+    /** 5.23 and later: the lens's colours are corrected and the Tungsten guard is off unless somebody says otherwise (patches/m9truedefault523). */
+    private static boolean defaults523() {
+        try {
+            Field f = Class.forName("com.particlesdevs.photoncamera.m9.render.M9TungstenGuardSettings").getDeclaredField("DEFAULT");
+            f.setAccessible(true);
+            return !f.getBoolean(null);
+        } catch (ReflectiveOperationException before523) {
+            return false;
+        }
+    }
+
+    /** The settings a render without any takes, but with the Tungsten guard on, as every photo here had it before 5.23. */
+    private static AutoCloseable guard523() throws Exception {
+        Class<?> renderer = Class.forName(COLOUR), state = Class.forName(COLOUR + "$SaturationState");
+        Field standard = renderer.getDeclaredField("STANDARD_SATURATION"), slot = renderer.getDeclaredField("RENDER_SATURATION");
+        standard.setAccessible(true);
+        slot.setAccessible(true);
+        Object given = standard.get(null);
+        Object[] values = new Object[5];
+        String[] names = {"bank", "contrast", "sharpness", "tungstenGuardEnabled", "falloffStrength"};
+        for (int i = 0; i < 5; i++) {
+            Field f = state.getDeclaredField(names[i]);
+            f.setAccessible(true);
+            values[i] = f.get(given);
+        }
+        assertEquals("a render without settings has no guard", false, values[3]);
+        values[3] = true;
+        java.lang.reflect.Constructor<?> make = state.getDeclaredConstructor(int.class, int.class, int.class, boolean.class, int.class);
+        make.setAccessible(true);
+        @SuppressWarnings("unchecked") ThreadLocal<Object> settings = (ThreadLocal<Object>) slot.get(null);
+        settings.set(make.newInstance(values));
+        return settings::remove;
+    }
+
+    private static void defaults523(Map<String, String> actual) throws Exception {
+        assertEquals("the guard does nothing in daylight", actual.get("m9/colour521-daylight"), actual.get("m9/default523-daylight"));
+        assertNotEquals("the guard is off under a lamp", actual.get("m9/colour521-lamp"), actual.get("m9/default523-lamp"));
+        Bitmap guarded = render(new Case("m9/default523-other-lens", COLOUR, "patches", 0, 1.0).light521(LAMP_521).otherLens523(), scene("patches", -1, W, H));
+        assertNotEquals("the guard is off on any lens", hash(guarded), actual.get("m9/default523-other-lens"));
+        guarded.recycle();
+        assertNotEquals("the lamp is read through the measured lens", actual.get("m9/default523-other-lens"), actual.get("m9/default523-lamp"));
+        assertNotEquals("the lens's colours are corrected", actual.get("m9/patches"), actual.get("m9/default523-patches"));
+    }
+
     /** The lens counts as the measured one while a photo is rendered. */
     private static AutoCloseable lens521() throws Exception {
         Class<?> numbers = Class.forName("com.particlesdevs.photoncamera.m10r.M10RPhoneColour519");
@@ -199,7 +255,7 @@ public class M9GoldenRenderTest {
     /** The same light and lens with the switch off, and the switch on another lens. */
     private static void phoneColour521(Map<String, String> actual, Map<String, double[][]> means) throws Exception {
         for (Case c : cases()) {
-            if (c.light521 == null || c.width == W50) continue;
+            if (c.light521 == null || c.width == W50 || c.untouched523) continue;
             off521 = true;
             try {
                 Bitmap off = render(c, scene(c.scene, -1, c.width, c.height));
@@ -308,6 +364,7 @@ public class M9GoldenRenderTest {
         if (colourFilters511()) colourFilters511(patchMeans, sun);
         if (presets518()) presets518(patchMeans);
         if (phoneColour521()) phoneColour521(actual, patchMeans);
+        if (defaults523()) defaults523(actual);
         softGrainOnEveryTone516();
 
         // The 50 MP readout renders the chart with the same colour and tone as 12.5 MP.
@@ -627,7 +684,8 @@ public class M9GoldenRenderTest {
             float[] neutral = c.light521 == null ? NEUTRAL.clone() : c.light521.clone();
             if (c.light521 != null && c.light521 != NEUTRAL) result = captureResult(200, c.light521);
             try (org.mockito.MockedStatic<?> chosen = c.white == null && c.light521 == null ? null : white518(c, result);
-                    AutoCloseable lens = c.light521 == null || other521 ? null : lens521()) {
+                    AutoCloseable lens = c.light521 == null || other521 || c.otherLens523 ? null : lens521();
+                    AutoCloseable guard = c.untouched523 || !defaults523() ? null : guard523()) {
                 core = m.invoke(null, raw, c.width, c.height, black, WHITE, neutral, c.rotation, 0.0,
                         chars, result, RGGB, c.plan ? exposurePlan() : null, c.zoom);
             }
@@ -636,8 +694,8 @@ public class M9GoldenRenderTest {
                 notes.setAccessible(true);
                 JSONObject record = ((JSONObject) notes.get(core)).getJSONObject("m9PhoneColour521");
                 assertEquals(c.name, !off521, record.getBoolean("on"));
-                assertEquals(c.name, !off521 && !other521, record.getBoolean("measuredLens"));
-                if (!off521 && !other521) {
+                assertEquals(c.name, !off521 && !other521 && !c.otherLens523, record.getBoolean("measuredLens"));
+                if (!off521 && !other521 && !c.otherLens523) {
                     assertEquals(c.name, c.light521 == DAY_521 ? 1 : c.light521 == LAMP_521 ? 0 : 0.6, record.getDouble("colourShare"), 0.1);
                     // M9TRUELIGHT522: the light that is there, in daylight too; 5.21 had it only where a lamp took part.
                     if (record.has("trueLight")) assertTrue(c.name, record.getBoolean("trueLight"));
@@ -723,9 +781,9 @@ public class M9GoldenRenderTest {
                         org.mockito.Mockito.CALLS_REAL_METHODS);
         capture.when(com.particlesdevs.photoncamera.processing.render.M9CaptureParameters::whiteBalance)
                 .thenReturn((com.particlesdevs.photoncamera.m9.M9WhiteBalance) lit);
-        if (c.light521 != null && !off521) {
+        if (c.light521 != null && !c.untouched523) {
             Method on = com.particlesdevs.photoncamera.processing.render.M9CaptureParameters.class.getMethod("phoneColour521");
-            capture.when(() -> on.invoke(null)).thenReturn(true);
+            capture.when(() -> on.invoke(null)).thenReturn(!off521);
         }
         return capture;
     }

@@ -562,7 +562,12 @@ if __name__ == "__main__":
     phone_colour = args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9PhoneColour521Test.java"
     if phone_colour.is_file():
         # M9TRUELIGHT522 adds two tests: the light that is there, in daylight too.
-        SUITES.update(M9PhoneColour521Test=16 if "M9TRUELIGHT522" in phone_colour.read_text() else 14)
+        # M9TRUEDEFAULT523 adds one: a new installation gets it, whatever 5.21 and 5.22 had stored.
+        words = phone_colour.read_text()
+        SUITES.update(M9PhoneColour521Test=17 if "M9TRUEDEFAULT523" in words else 16 if "M9TRUELIGHT522" in words else 14)
+    # M9LAMPDAYLIGHT523: no lamp warmth in light that a measured lens knows to be daylight.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9LampDaylight523Test.java").is_file():
+        SUITES.update(M9LampDaylight523Test=8, M9TungstenGuardTest=4)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
