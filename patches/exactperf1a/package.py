@@ -271,6 +271,14 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
             if version_number(version) >= 516:
                 # MONOGRAIN516: Monochrom mode finds the step in the library it has loaded.
                 assert b'MonoGrain516_nativeSoften' in new.read(f'lib/{abi}/libmonocolor.so'), abi
+    if version_number(version) >= 529:
+        # SHAREDLENS529: the lens matches that come with the app. A stage that changes them pins them.
+        name = 'assets/lenses/shared529.json'
+        assert sha(new.read(name)) == scope['sourceHashes'].get('app/src/main/' + name, json.loads(
+            (patches / 'sharedlens529/source-hashes.json').read_text())['app/src/main/' + name])['after'], name
+        lenses = json.loads(new.read(name))
+        assert lenses['format'] == 'm9cam-lens-matches' and lenses['version'] == 1 and isinstance(lenses['matches'], list)
+        required_assets.add(name)
     unexpected, missing = actual_assets - required_assets - profile_assets, required_assets - actual_assets
     assert not unexpected and not missing, f'Asset set changed: unexpected={sorted(unexpected)} missing={sorted(missing)}'
     packaged_profile_assets = sorted(actual_assets & profile_assets)
@@ -787,6 +795,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # M10RMETER528: M10-R Auto on a meter of its own, settled by the photo's RAW.
         for marker in (b'm10r/M10RMeter528;', b'M10RMETER528', b'pref_m10r_meter528', b'wantedRawLevel'):
             assert marker in dex, marker
+    if version_number(version) >= 529:
+        # SHAREDLENS529: lens matches as files, from other owners or with the app.
+        for marker in (b'lens/LensShared529;', b'lens/LensRoster529;', b'ui/settings/LensShareView529;', b'SHAREDLENS529', b'm9cam-lens-matches', b'whiteOff'):
+            assert marker in dex, marker
     if version_number(version) >= 520:
         # SKINDEFAULT520: M10RSKINLOOK506 starts off, under a name that no phone has stored yet.
         assert b'pref_m10r_skin_look506_v520' in dex
@@ -846,7 +858,7 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                    '5.16-softer-grain', '5.17-other-phones-white',
                    '5.18-m9-white', '5.19-lens-colour', '5.20-skin-default', '5.21-m9-phone-colour',
                    '5.22-m9-true-light', '5.23-m9-true-default', '5.24-m9-no-guard',
-                   '5.25-any-lens-colour', '5.26-match-a-lens', '5.27-lens-even', '5.28-m10r-meter'):
+                   '5.25-any-lens-colour', '5.26-match-a-lens', '5.27-lens-even', '5.28-m10r-meter', '5.29-shared-lens'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',

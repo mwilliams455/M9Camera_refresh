@@ -587,6 +587,9 @@ if __name__ == "__main__":
     # M10RMETER528: M10-R mode gets a light meter of its own.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RMeter528Test.java").is_file():
         SUITES.update(M10RMeter528Test=20, M10RBacklightViewfinder483Test=12, M10RRawSaveTest=11)
+    # SHAREDLENS529: a match can be shared with other owners of the phone model.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensShared529Test.java").is_file():
+        SUITES.update(LensShared529Test=17, LensShareView529Test=6)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
