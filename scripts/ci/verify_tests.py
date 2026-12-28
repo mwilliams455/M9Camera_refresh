@@ -581,6 +581,9 @@ if __name__ == "__main__":
     # and is not covered here (patches/lensmatch526/README.md).
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensMatch526Test.java").is_file():
         SUITES.update(LensMatcher526Test=8, LensMatch526Test=14, LensMatchSession526Test=11, LensMatchFeedback526Test=6, M10RLensMatch526Test=11)
+    # LENSEVEN527: a match also evens out white balance and brightness.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensEven527Test.java").is_file():
+        SUITES.update(LensEven527Test=14, M10RLensMatch526Test=12, LensMatchSession526Test=12, LensMatchFeedback526Test=7, M9PlainMeter471Test=9, M9LiveDisplay471Test=13, MonoM9Meter503Test=17)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

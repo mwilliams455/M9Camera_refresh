@@ -209,6 +209,8 @@ second lens, which mixes the colours differently and has a slightly wrong calibr
 other colours, through the app's code). The test also renders the chart with this lens, on the same setting: no patch may differ by more than 7 code
 values and no grey by more than 3, and without the match some must differ by more than four times what is left.
 
+From 5.27 three `even527` names do the same with a second lens whose automatic white is 5% off in red and 4% in blue (LENSEVEN527, `patches/lenseven527/README.md`).
+
 `expected-m10r.json` also pins which white-balance path each case takes and why, for example
 `APPLIED/tintGuard` or `BASELINE/VENDOR_CAPTURE_RESULT/OUTSIDE_REFERENCE_RANGE`. The selector
 measures some scenes as outside its reference range or without a usable candidate and falls
@@ -262,6 +264,8 @@ under a lamp, where nothing may change. The estimate must not move the white bal
 
 From 5.26 there are three `match526` cases, as above, with the second lens matched to the known one: on Auto, and on a white of the camera's own in daylight and under
 a lamp. Those two are compared with the known lens's pictures. Auto is not, since the selector moves with the noise of a frame.
+
+From 5.27 there are two `even527` cases: the same lens with an automatic white of its own, on Auto and on a white of the camera's own in daylight.
 
 ### Exposure meter and live view
 

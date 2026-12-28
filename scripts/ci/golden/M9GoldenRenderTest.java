@@ -136,6 +136,9 @@ public class M9GoldenRenderTest {
         /** LENSMATCH526: taken with a second lens that sees colours differently, and that its owner has matched to this one. */
         boolean matched526;
         Case matched526() { light521(NEUTRAL); otherLens523 = matched526 = true; return this; }
+        /** LENSEVEN527: the second lens's automatic white is off as well. */
+        boolean ownWhite527;
+        Case ownWhite527() { matched526(); ownWhite527 = true; return this; }
         /** Settings a Monochrom photo is taken with, frozen with it in the same way. */
         Map<String, Object> settings = Collections.emptyMap();
         Case settings(Map<String, Object> values) { settings = values; return this; }
@@ -195,6 +198,11 @@ public class M9GoldenRenderTest {
             out.add(new Case("m9/match526-white-tungsten", COLOUR, "patches", 0, 1.0).matched526().white("TUNGSTEN"));
             out.add(new Case("monochrom/match526", MONO, "patches", 0, 1.0).matched526());
             out.add(new Case("monochrom/match526-filter-red", MONO, "patches", 0, 1.0).matched526().filter("RED"));
+            if (lensEven527()) {
+                out.add(new Case("m9/even527", COLOUR, "patches", 0, 1.0).ownWhite527());
+                out.add(new Case("m9/even527-white-tungsten", COLOUR, "patches", 0, 1.0).ownWhite527().white("TUNGSTEN"));
+                out.add(new Case("monochrom/even527-filter-red", MONO, "patches", 0, 1.0).ownWhite527().filter("RED"));
+            }
         }
         if (colourFilters511()) {
             for (String filter : FILTERS_511)
@@ -264,6 +272,25 @@ public class M9GoldenRenderTest {
         return lens::close;
     }
 
+    /** 5.27 and later: a match also evens out the automatic white (patches/lenseven527). */
+    static boolean lensEven527() {
+        try {
+            Class.forName("com.particlesdevs.photoncamera.lens.LensEven527");
+            return true;
+        } catch (ClassNotFoundException before527) {
+            return false;
+        }
+    }
+    /** How far the second lens's automatic white is off, red and blue: about 230 K and a little green. */
+    static final float[] OWN_WHITE_527 = {.95f, 1.04f};
+    static float[] says527(boolean off, float[] white) {
+        return off ? new float[] {white[0] * OWN_WHITE_527[0], 1, white[2] * OWN_WHITE_527[1]} : white;
+    }
+    /** Automatic white as the app takes it for a photo. */
+    private static float[] auto527(CameraCharacteristics chars, CaptureResult result) {
+        android.util.Rational[] n = com.particlesdevs.photoncamera.m9.M9WhiteBalance.AUTO.neutral(chars, result);
+        return new float[] {n[0].floatValue(), n[1].floatValue(), n[2].floatValue()};
+    }
     /** 5.26 and later: a lens can be matched to another one (patches/lensmatch526). */
     static boolean lensMatch526() {
         try {
@@ -315,10 +342,10 @@ public class M9GoldenRenderTest {
         return chars;
     }
     /** As if the owner had photographed something colourful with both lenses and kept the match (LensMatchGolden526). */
-    static AutoCloseable match526(CameraCharacteristics first, CaptureResult one, float[] white, CameraCharacteristics second, CaptureResult two) throws Exception {
+    static AutoCloseable match526(CameraCharacteristics first, CaptureResult one, float[] white, CameraCharacteristics second, CaptureResult two, boolean ownWhite527) throws Exception {
         return (AutoCloseable) Class.forName("com.particlesdevs.photoncamera.lens.LensMatchGolden526").getMethod("match", CameraCharacteristics.class,
                 CaptureResult.class, float[].class, CameraCharacteristics.class, CaptureResult.class, float[].class, double[].class)
-                .invoke(null, first, one, white, second, two, second526(white), SEES_526);
+                .invoke(null, first, one, white, second, two, says527(ownWhite527, second526(white)), SEES_526);
     }
     static boolean unmatched526;
     /** This test has no lens registry: neither of the two lenses is in it. */
@@ -328,7 +355,7 @@ public class M9GoldenRenderTest {
         Method registered = reading.getMethod("registered", String.class, String.class);
         org.mockito.MockedStatic<?> none = org.mockito.Mockito.mockStatic(reading, org.mockito.Mockito.CALLS_REAL_METHODS);
         none.when(() -> registered.invoke(null, (Object) any(), any())).thenReturn(null);
-        AutoCloseable match = unmatched526 ? () -> { } : match526(characteristics(c.width, c.height), captureResult(200, NEUTRAL), NEUTRAL, second, two);
+        AutoCloseable match = unmatched526 ? () -> { } : match526(characteristics(c.width, c.height), captureResult(200, NEUTRAL), NEUTRAL, second, two, c.ownWhite527);
         return () -> { match.close(); none.close(); unknown.close(); };
     }
     /** The matched lens's pictures are this lens's pictures, and without the match they are not. */
@@ -850,12 +877,13 @@ public class M9GoldenRenderTest {
             if (c.light521 != null && c.light521 != NEUTRAL) result = captureResult(200, c.light521);
             if (c.estimate525) result = withJpegColours525(result);
             if (c.matched526) {
-                neutral = second526(NEUTRAL);
+                neutral = says527(c.ownWhite527, second526(NEUTRAL));
                 chars = characteristics526(c.width, c.height);
                 result = captureResult(200, neutral);
             }
-            try (org.mockito.MockedStatic<?> chosen = c.white == null && c.light521 == null ? null : white518(c, result);
-                    AutoCloseable lens = c.matched526 ? twoLenses526(c, chars, result) : c.estimate525 ? unknownLens525() : c.light521 == null || other521 || c.otherLens523 ? null : lens521()) {
+            try (AutoCloseable lens = c.matched526 ? twoLenses526(c, chars, result) : c.estimate525 ? unknownLens525() : c.light521 == null || other521 || c.otherLens523 ? null : lens521();
+                    org.mockito.MockedStatic<?> chosen = c.white == null && c.light521 == null ? null : white518(c, chars, result)) {
+                if (c.ownWhite527) neutral = auto527(chars, result);
                 core = m.invoke(null, raw, c.width, c.height, black, WHITE, neutral, c.rotation, 0.0,
                         chars, result, RGGB, c.plan ? exposurePlan() : null, c.zoom);
             }
@@ -912,12 +940,13 @@ public class M9GoldenRenderTest {
             if (c.light521 != null && c.light521 != NEUTRAL) result = captureResult(200, c.light521);
             if (c.estimate525) result = withJpegColours525(result);
             if (c.matched526) {
-                neutral = second526(NEUTRAL);
+                neutral = says527(c.ownWhite527, second526(NEUTRAL));
                 chars = characteristics526(c.width, c.height);
                 result = captureResult(200, neutral);
             }
             try (AutoCloseable settings = taken.isEmpty() ? () -> { } : monochrom516(taken).open();
                     AutoCloseable lens = c.matched526 ? twoLenses526(c, chars, result) : c.estimate525 ? unknownLens525() : c.light521 == null || other521 || c.otherLens523 ? null : lens521()) {
+                if (c.ownWhite527) neutral = auto527(chars, result);
                 core = m.invoke(null, raw, c.width, c.height, black, WHITE, neutral, c.rotation, 0.0,
                         chars, result, RGGB, c.zoom);
             }
@@ -965,11 +994,13 @@ public class M9GoldenRenderTest {
     }
 
     /** The photo's settings as M9CaptureParameters.withSceneWhite resolves them for a chosen white. */
-    private static org.mockito.MockedStatic<?> white518(Case c, CaptureResult result) throws Exception {
+    private static org.mockito.MockedStatic<?> white518(Case c, CameraCharacteristics chars, CaptureResult result) throws Exception {
         com.particlesdevs.photoncamera.m9.M9WhiteBalance dial =
                 com.particlesdevs.photoncamera.m9.M9WhiteBalance.decode(c.white == null ? "AUTO" : c.white);
-        Object lit = Class.forName("com.particlesdevs.photoncamera.m9.M9PresetLight518").getMethod("forPhoto",
-                com.particlesdevs.photoncamera.m9.M9WhiteBalance.class, CaptureResult.class).invoke(null, dial, result);
+        Class<?> light = Class.forName("com.particlesdevs.photoncamera.m9.M9PresetLight518"), white = com.particlesdevs.photoncamera.m9.M9WhiteBalance.class;
+        // LENSEVEN527 has to know the lens.
+        Object lit = lensEven527() ? light.getMethod("forPhoto", white, CameraCharacteristics.class, CaptureResult.class).invoke(null, dial, chars, result)
+                : light.getMethod("forPhoto", white, CaptureResult.class).invoke(null, dial, result);
         if (c.white != null) assertNotEquals("the light was not taken from the photo's record", dial, lit);
         org.mockito.MockedStatic<com.particlesdevs.photoncamera.processing.render.M9CaptureParameters> capture =
                 org.mockito.Mockito.mockStatic(com.particlesdevs.photoncamera.processing.render.M9CaptureParameters.class,
