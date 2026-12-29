@@ -599,6 +599,9 @@ if __name__ == "__main__":
     # 5.32: the first steps in the app.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/onboarding/Onboarding532Test.java").is_file():
         SUITES.update(Onboarding532Test=11, FirstStart532Test=17, Tips532Test=17, SettingsHelp532Test=8, LibraryQuestion532Test=5)
+    # 5.33: a lens whose automatic white is off is matched all the same.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/OwnWhite533Test.java").is_file():
+        SUITES.update(OwnWhite533Test=8, LensSetup530Test=21, LensSetupScreen530Test=12)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

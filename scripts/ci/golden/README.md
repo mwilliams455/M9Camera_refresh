@@ -210,6 +210,7 @@ other colours, through the app's code). The test also renders the chart with thi
 values and no grey by more than 3, and without the match some must differ by more than four times what is left.
 
 From 5.27 three `even527` names do the same with a second lens whose automatic white is 5% off in red and 4% in blue (LENSEVEN527, `patches/lenseven527/README.md`).
+5.33 changed these three by less than one step of 255, because it finds that white more exactly (OWNWHITE533, `patches/ownwhite533/README.md`).
 
 `expected-m10r.json` also pins which white-balance path each case takes and why, for example
 `APPLIED/tintGuard` or `BASELINE/VENDOR_CAPTURE_RESULT/OUTSIDE_REFERENCE_RANGE`. The selector
@@ -266,6 +267,7 @@ From 5.26 there are three `match526` cases, as above, with the second lens match
 a lamp. Those two are compared with the known lens's pictures. Auto is not, since the selector moves with the noise of a frame.
 
 From 5.27 there are two `even527` cases: the same lens with an automatic white of its own, on Auto and on a white of the camera's own in daylight.
+5.33 changed both by less than one step of 255 (OWNWHITE533, `patches/ownwhite533/README.md`).
 
 From 5.28 there are two `meter528` cases: the photo's RAW is averaged as the save does it (M10RMETER528, `patches/m10rmeter528/README.md`). One comes out darker than the meter wanted and is developed
 1.9 stops brighter, the other is bright enough and must be the same picture as `lens525-patches`.
