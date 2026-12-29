@@ -596,6 +596,9 @@ if __name__ == "__main__":
     # 5.31: the lens setup works with ordinary things.
     if (args.source / "app/src/main/res/values/lens_match531.xml").is_file():
         SUITES.update(LensMatcher526Test=13, LensMatchSession526Test=14, LensSetup530Test=20, LensSetupScreen530Test=11)
+    # 5.32: the first steps in the app.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/onboarding/Onboarding532Test.java").is_file():
+        SUITES.update(Onboarding532Test=11, FirstStart532Test=17, Tips532Test=17, SettingsHelp532Test=8, LibraryQuestion532Test=5)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

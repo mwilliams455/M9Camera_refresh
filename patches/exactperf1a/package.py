@@ -808,6 +808,11 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # PLAINTHINGS531: patches of several colours count, and the answer names the colours to add.
         for marker in (b'TOO_LITTLE_ALIKE', b'LensMatchSession526$Family;', b'lens/LensMatcher526$Patches;'):
             assert marker in dex, marker
+    if version_number(version) >= 532:
+        # ONBOARDING532: a camera to pick, three tips and a help page, and permissions asked for where they are needed.
+        for marker in (b'onboarding/Onboarding532;', b'onboarding/Permissions532;', b'onboarding/FolderAccess532;', b'ui/camera/PickCamera532;',
+                       b'ui/camera/Tips532;', b'ui/settings/HelpDialog532;', b'ONBOARDING532', b'pref_help532'):
+            assert marker in dex, marker
     if version_number(version) >= 520:
         # SKINDEFAULT520: M10RSKINLOOK506 starts off, under a name that no phone has stored yet.
         assert b'pref_m10r_skin_look506_v520' in dex
@@ -868,7 +873,7 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                    '5.18-m9-white', '5.19-lens-colour', '5.20-skin-default', '5.21-m9-phone-colour',
                    '5.22-m9-true-light', '5.23-m9-true-default', '5.24-m9-no-guard',
                    '5.25-any-lens-colour', '5.26-match-a-lens', '5.27-lens-even', '5.28-m10r-meter', '5.29-shared-lens',
-                   '5.30-lens-setup', '5.31-plain-things'):
+                   '5.30-lens-setup', '5.31-plain-things', '5.32-first-steps'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',
@@ -1161,6 +1166,12 @@ if picker365:
         assert any(line.split()[2:3] == [name] for line in resource_table
                    if line.split()[:1] == ['resource']), f'Resource missing: {name}'
 
+if version_number(version) >= 532:
+    # ONBOARDING532: one photo as each camera develops it.
+    for name in ('drawable/onboarding532_m9', 'drawable/onboarding532_m10r', 'drawable/onboarding532_monochrom', 'id/onboarding532', 'id/onboarding532_go'):
+        assert any(line.split()[2:3] == [name] for line in resource_table
+                   if line.split()[:1] == ['resource']), f'Resource missing: {name}'
+
 menu_files = {}
 for profile in ('m9', 'monochrom'):
     menu_files[profile] = resource_file('xml/preferences_' + profile)
@@ -1174,6 +1185,7 @@ for profile in ('m9', 'monochrom'):
             assert ('pref_m9_phone_colour521_v523' in menu) == (profile == 'm9' or version_number(version) >= 525), (profile, 'pref_m9_phone_colour521_v523')
             assert ('pref_lens_estimate525' in menu) == (version_number(version) >= 525), (profile, 'pref_lens_estimate525')
             assert ('pref_lens_match526' in menu) == (version_number(version) >= 526), (profile, 'pref_lens_match526')
+            assert ('pref_help532' in menu) == (version_number(version) >= 532), (profile, 'pref_help532')
         if version_number(version) == 523:
             assert ('pref_m9_tungsten_guard_v523' in menu) == (profile == 'm9'), (profile, 'pref_m9_tungsten_guard_v523')
     if centre351:
