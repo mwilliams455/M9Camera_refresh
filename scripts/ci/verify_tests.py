@@ -590,6 +590,9 @@ if __name__ == "__main__":
     # SHAREDLENS529: a match can be shared with other owners of the phone model.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensShared529Test.java").is_file():
         SUITES.update(LensShared529Test=17, LensShareView529Test=6)
+    # 5.30: one tap matches all lenses.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensSetup530Test.java").is_file():
+        SUITES.update(LensSetup530Test=19, LensSetupSettings530Test=3, LensSetupRunner530Test=4, LensPicture530Test=4, LensSetupSaver530Test=1, LensSetupRig530Test=2, LensSetupScreen530Test=10, LensesDialog530Test=7)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
