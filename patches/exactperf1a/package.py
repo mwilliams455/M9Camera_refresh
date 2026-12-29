@@ -804,6 +804,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'lens/LensSetup530;', b'lens/LensSetupRunner530;', b'lens/LensSetupSettings530;', b'capture/LensSetupRig530;',
                        b'ui/camera/LensSetupScreen530;', b'ui/settings/LensesDialog530;', b'LENSSETUP530', b'pref_lenses530', b'lens_setup530_before'):
             assert marker in dex, marker
+    if version_number(version) >= 531:
+        # PLAINTHINGS531: patches of several colours count, and the answer names the colours to add.
+        for marker in (b'TOO_LITTLE_ALIKE', b'LensMatchSession526$Family;', b'lens/LensMatcher526$Patches;'):
+            assert marker in dex, marker
     if version_number(version) >= 520:
         # SKINDEFAULT520: M10RSKINLOOK506 starts off, under a name that no phone has stored yet.
         assert b'pref_m10r_skin_look506_v520' in dex
@@ -864,7 +868,7 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                    '5.18-m9-white', '5.19-lens-colour', '5.20-skin-default', '5.21-m9-phone-colour',
                    '5.22-m9-true-light', '5.23-m9-true-default', '5.24-m9-no-guard',
                    '5.25-any-lens-colour', '5.26-match-a-lens', '5.27-lens-even', '5.28-m10r-meter', '5.29-shared-lens',
-                   '5.30-lens-setup'):
+                   '5.30-lens-setup', '5.31-plain-things'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',

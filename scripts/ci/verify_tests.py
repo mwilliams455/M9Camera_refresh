@@ -593,6 +593,9 @@ if __name__ == "__main__":
     # 5.30: one tap matches all lenses.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensSetup530Test.java").is_file():
         SUITES.update(LensSetup530Test=19, LensSetupSettings530Test=3, LensSetupRunner530Test=4, LensPicture530Test=4, LensSetupSaver530Test=1, LensSetupRig530Test=2, LensSetupScreen530Test=10, LensesDialog530Test=7)
+    # 5.31: the lens setup works with ordinary things.
+    if (args.source / "app/src/main/res/values/lens_match531.xml").is_file():
+        SUITES.update(LensMatcher526Test=13, LensMatchSession526Test=14, LensSetup530Test=20, LensSetupScreen530Test=11)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
