@@ -471,8 +471,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
             assert marker in dex, marker
     if version_number(version) >= 420:
         # 4.20: the lamp white follows the M9's measured fade and keeps bright scenes on the phone's white.
-        for marker in (b'M9LAMPWHITE420', b'bright_scene_phone_white', b'sceneEv100'):
+        # M9WARMLIMIT540: the greys only judge the brightness and the green lean from 5.40 on.
+        for marker in (b'M9LAMPWHITE420', b'sceneEv100'):
             assert marker in dex, marker
+        assert (b'bright_scene_phone_white' in dex) == (version_number(version) < 540), 'bright_scene_phone_white'
     if version_number(version) >= 421:
         # 4.21: optional M9 Kelvin table for manual Kelvin white balance, off by default.
         for marker in (b'pref_m9_kelvin_table', b'M9KELVINTABLE421', b'm9KelvinTable421'):
@@ -494,9 +496,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'pref_m9_auto_white', b'M9AUTOWHITE424', b'm9AutoWhite424'):
             assert marker in dex, marker
     if version_number(version) >= 425:
-        # 4.25: lamp white self-check, and a one-time return to auto white with the lamp white on.
-        for marker in (b'M9LAMPCHECK425', b'estimate_cooler_than_phone', b'm9_auto_set425', b'selfCheck425'):
-            assert marker in dex, marker
+        # 4.25: lamp white self-check (up to 5.39), and a one-time return to auto white with the lamp white on.
+        assert b'm9_auto_set425' in dex
+        for marker in (b'M9LAMPCHECK425', b'estimate_cooler_than_phone', b'selfCheck425'):
+            assert (marker in dex) == (version_number(version) < 540), marker
     if version_number(version) >= 426:
         # 4.26: auto white chosen by the scene (lamp white, M9 estimator, phone white); no switches.
         for marker in (b'M9SCENEWHITE426', b'm9SceneWhite426', b'm9Share'):
@@ -522,9 +525,9 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         for marker in (b'M10RCHARTOFF431', b'm10rLookRevision'):
             assert marker in dex, marker
     if version_number(version) >= 432:
-        # 4.32: M9 lamp warmth refitted on neutral grey-card patches.
+        # 4.32: M9 lamp warmth refitted on neutral grey-card patches; up to 5.39.
         for marker in (b'M9LAMPWARMTH432', b'warmthRevision'):
-            assert marker in dex, marker
+            assert (marker in dex) == (version_number(version) < 540), marker
     if version_number(version) >= 433:
         # 4.33: Monochrom daylight grey weights fitted on two real M Monochrom charts.
         for marker in (b'MONOGREY433', b'monoGrey433'):
@@ -758,8 +761,9 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
             assert marker in dex, marker
     if version_number(version) >= 518:
         # M9PRESETLIGHT518 and M9LAMPCEILING518: M9 presets in the light that is there, and a limit on lamp readings.
-        for marker in (b'm9/M9PresetLight518;', b'M9PRESETLIGHT518', b'm10r/M10RLensReading518;', b'M9LAMPCEILING518', b'MEASURED_LENS'):
+        for marker in (b'm9/M9PresetLight518;', b'M9PRESETLIGHT518', b'm10r/M10RLensReading518;', b'MEASURED_LENS'):
             assert marker in dex, marker
+        assert (b'M9LAMPCEILING518' in dex) == (version_number(version) < 540), 'M9LAMPCEILING518'
     if version_number(version) >= 519:
         # M10RPHONECOLOUR519: a measured lens's own colour error taken out of M10-R mode, with a switch that starts off up to 5.24.
         for marker in (b'm10r/M10RPhoneColour519;', b'M10RPHONECOLOUR519', b'measuredLens'):
@@ -775,8 +779,9 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         assert b'M9TRUELIGHT522' in dex
     if version_number(version) >= 523:
         # M9TRUEDEFAULT523: that is on and the Tungsten guard off by default, under names that no phone has stored yet.
-        for marker in (b'pref_m9_phone_colour521_v523', b'M9LAMPDAYLIGHT523', b'daylight_by_measured_lens'):
-            assert marker in dex, marker
+        assert b'pref_m9_phone_colour521_v523' in dex
+        for marker in (b'M9LAMPDAYLIGHT523', b'daylight_by_measured_lens'):
+            assert (marker in dex) == (version_number(version) < 540), marker
         assert (b'pref_m9_tungsten_guard' in dex) == (version_number(version) < 524), 'pref_m9_tungsten_guard'
     if version_number(version) >= 525:
         # LENSCOLOUR525: one correction for all three modes, for every phone of a measured model, and an estimate for other lenses.
@@ -843,6 +848,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # VIEWSHADE539: the viewfinder teaches a lens's usual map as well.
         for marker in (b'lens/LensShadeView539;', b'VIEWSHADE539', b'lens_shade_view539', b'viewfinder539'):
             assert marker in dex, marker
+    if version_number(version) >= 540:
+        # M9WARMLIMIT540: M9 Auto stays neutral up to the M9's own limit for warm light, on every lens; it replaces the lamp warmth above.
+        for marker in (b'm9/render/M9WarmLimit540;', b'M9WARMLIMIT540', b'warmLimit540', b'held_at_the_limit', b'greys_read'):
+            assert marker in dex, marker
     if version_number(version) >= 520:
         # SKINDEFAULT520: M10RSKINLOOK506 starts off, under a name that no phone has stored yet.
         assert b'pref_m10r_skin_look506_v520' in dex
@@ -903,7 +912,7 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                    '5.18-m9-white', '5.19-lens-colour', '5.20-skin-default', '5.21-m9-phone-colour',
                    '5.22-m9-true-light', '5.23-m9-true-default', '5.24-m9-no-guard',
                    '5.25-any-lens-colour', '5.26-match-a-lens', '5.27-lens-even', '5.28-m10r-meter', '5.29-shared-lens',
-                   '5.30-lens-setup', '5.31-plain-things', '5.32-first-steps', '5.33-own-white', '5.34-enough-light', '5.35-keeps-light', '5.36-meter-answer', '5.37-same-light', '5.38-even-colour', '5.39-wide-colour'):
+                   '5.30-lens-setup', '5.31-plain-things', '5.32-first-steps', '5.33-own-white', '5.34-enough-light', '5.35-keeps-light', '5.36-meter-answer', '5.37-same-light', '5.38-even-colour', '5.39-wide-colour', '5.40-warm-limit'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',

@@ -619,6 +619,11 @@ if __name__ == "__main__":
         SUITES.update(LensShade538Test=25, LensShadeUses538Test=6)
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensShadeView539Test.java").is_file():
         SUITES.update(LensShadeView539Test=28)
+    # 5.40: M9 Auto stays neutral up to the M9's own limit for warm light. The rule it replaces is gone with its tests.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/render/M9WarmLimit540Test.java").is_file():
+        SUITES.update(M9WarmLimit540Test=15, M9GreenLean504Test=20, M9AutoSet425Test=1, M9LampWhite419Test=11, M9LampWarmth432Test=2)
+        for name in ("M9LampCeiling518Test", "M9LampCheck425Test", "M9LampDaylight523Test"):
+            SUITES.pop(name, None)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
