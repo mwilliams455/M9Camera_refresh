@@ -139,6 +139,9 @@ public class M9GoldenRenderTest {
         /** LENSEVEN527: the second lens's automatic white is off as well. */
         boolean ownWhite527;
         Case ownWhite527() { matched526(); ownWhite527 = true; return this; }
+        /** EVENCOLOUR538: on the measured lens, and the scene has put a tint into the phone's lens shading map. */
+        boolean tinted538;
+        Case tinted538() { tinted538 = true; return this; }
         /** Settings a Monochrom photo is taken with, frozen with it in the same way. */
         Map<String, Object> settings = Collections.emptyMap();
         Case settings(Map<String, Object> values) { settings = values; return this; }
@@ -203,6 +206,11 @@ public class M9GoldenRenderTest {
                 out.add(new Case("m9/even527-white-tungsten", COLOUR, "patches", 0, 1.0).ownWhite527().white("TUNGSTEN"));
                 out.add(new Case("monochrom/even527-filter-red", MONO, "patches", 0, 1.0).ownWhite527().filter("RED"));
             }
+        }
+        if (evenColour538()) {
+            out.add(new Case("m9/shade538", COLOUR, "patches", 0, 1.0).tinted538());
+            out.add(new Case("monochrom/shade538", MONO, "patches", 0, 1.0).tinted538());
+            out.add(new Case("monochrom/shade538-filter-red", MONO, "patches", 0, 1.0).tinted538().filter("RED"));
         }
         if (colourFilters511()) {
             for (String filter : FILTERS_511)
@@ -290,6 +298,100 @@ public class M9GoldenRenderTest {
     private static float[] auto527(CameraCharacteristics chars, CaptureResult result) {
         android.util.Rational[] n = com.particlesdevs.photoncamera.m9.M9WhiteBalance.AUTO.neutral(chars, result);
         return new float[] {n[0].floatValue(), n[1].floatValue(), n[2].floatValue()};
+    }
+    /** 5.38 and later: what a scene adds to the colours of the phone's lens shading map is taken out (patches/evencolour538). */
+    static boolean evenColour538() {
+        try {
+            Class.forName("com.particlesdevs.photoncamera.lens.LensShade538");
+            return true;
+        } catch (ClassNotFoundException before538) {
+            return false;
+        }
+    }
+    /** What the scene adds, {red, blue} as natural logarithms: the middle warmer by 5 % than the edges, as in a photo of a kitchen. */
+    private static double tint538(int x, int y, int colour) {
+        double nx = 2.0 * x / (SHADING_COLS - 1) - 1, ny = 2.0 * y / (SHADING_ROWS - 1) - 1, mean = 0;
+        for (int i = 0; i < SHADING_COLS; i++) mean += Math.pow(2.0 * i / (SHADING_COLS - 1) - 1, 2) / SHADING_COLS;
+        for (int i = 0; i < SHADING_ROWS; i++) mean += Math.pow(2.0 * i / (SHADING_ROWS - 1) - 1, 2) / SHADING_ROWS;
+        return (colour == 0 ? 0.035 : -0.035) * (mean - nx * nx - ny * ny);
+    }
+    /** How the tinted map is used: null as the app does; false for a map without the tint; true for a tint the app knows nothing of. */
+    static Boolean plain538;
+    /** A phone gives no gain under 1, hence all of them a tenth higher than {@link #shadingMap}. */
+    static LensShadingMap shade538() throws Exception {
+        boolean tinted = !Boolean.FALSE.equals(plain538);
+        float[] g = new float[SHADING_ROWS * SHADING_COLS * 4];
+        shadingMap().copyGainFactors(g, 0);
+        for (int i = 0; i < g.length; i++) {
+            int place = i / 4, c = i % 4;
+            g[i] *= 1.1f * (tinted && c % 3 == 0 ? (float) Math.exp(tint538(place % SHADING_COLS, place / SHADING_COLS, c)) : 1);
+        }
+        Constructor<LensShadingMap> k = LensShadingMap.class.getDeclaredConstructor(float[].class, int.class, int.class);
+        k.setAccessible(true);
+        return k.newInstance(g, SHADING_ROWS, SHADING_COLS);
+    }
+    static CaptureResult withShade538(CaptureResult photo) throws Exception {
+        LensShadingMap map = shade538();
+        CaptureResult result = mock(CaptureResult.class);
+        when(result.get(any())).thenAnswer(inv -> inv.getArgument(0) == CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP ? map : photo.get((CaptureResult.Key<?>) inv.getArgument(0)));
+        return result;
+    }
+    /** The registry knows this lens's usual map, which is {@link #shadingMap}'s. */
+    static AutoCloseable usual538() throws Exception {
+        Method forget = Class.forName("com.particlesdevs.photoncamera.lens.LensShade538").getDeclaredMethod("forget");
+        forget.setAccessible(true);
+        forget.invoke(null); // Photos of one time are one photo to the app.
+        JSONObject entry = new JSONObject();
+        if (!Boolean.TRUE.equals(plain538)) {
+            int n = SHADING_ROWS * SHADING_COLS;
+            float[] g = new float[4 * n];
+            shadingMap().copyGainFactors(g, 0);
+            JSONObject usual = new JSONObject().put("columns", SHADING_COLS).put("rows", SHADING_ROWS).put("photos", 36);
+            for (int c = 0; c < 4; c += 3) {
+                double mean = 0;
+                double[] v = new double[n];
+                for (int i = 0; i < n; i++) mean += (v[i] = Math.log(g[4 * i + c] / g[4 * i + 1])) / n;
+                org.json.JSONArray a = new org.json.JSONArray();
+                for (double x : v) a.put(Math.round(1000 * (x - mean)));
+                usual.put(c == 0 ? "red" : "blue", a);
+            }
+            entry.put("usualShade538", usual);
+        }
+        Class<?> reading = Class.forName("com.particlesdevs.photoncamera.m10r.M10RLensReading518");
+        Method known = reading.getMethod("entry", CameraCharacteristics.class);
+        org.mockito.MockedStatic<?> lens = org.mockito.Mockito.mockStatic(reading, org.mockito.Mockito.CALLS_REAL_METHODS);
+        lens.when(() -> known.invoke(null, (Object) any())).thenReturn(entry);
+        return lens::close;
+    }
+    /** The photo says what was done. */
+    static void told538(String name, JSONObject notes) throws Exception {
+        if (plain538 == null) assertEquals(name, "MEASURED_LENS", notes.getJSONObject("evenColour538").getString("state"));
+    }
+    /** What is left of the tint. .85 of it is to go, and the registry holds thousandths. */
+    static void even538(String name, double[][] now, double[][] even, double[][] tinted) {
+        double before = maxPatchDifference(even, tinted), after = maxPatchDifference(even, now);
+        System.out.println(REVISION + " " + name + String.format(java.util.Locale.ROOT,
+                ": largest patch difference from a photo without the tint %.2f code values, %.2f as the phone gave it", after, before));
+        // The chart has to show the tint at all. In a grey photo without a filter more red and less blue nearly make up for each other.
+        double seen = name.equals("monochrom/shade538") ? 0.7 : 1.5;
+        assertTrue(name + ": " + before + " to " + after, before > seen && after < 0.35 * before);
+    }
+    private static void evenColour538(Map<String, double[][]> means) throws Exception {
+        for (Case c : cases()) {
+            if (!c.tinted538) continue;
+            double[][][] other = new double[2][][];
+            for (int i = 0; i < 2; i++) {
+                plain538 = i == 1;
+                try {
+                    Bitmap b = render(c, scene(c.scene, -1, c.width, c.height));
+                    other[i] = patchMeans(b);
+                    b.recycle();
+                } finally {
+                    plain538 = null;
+                }
+            }
+            even538(c.name, means.get(c.name), other[0], other[1]);
+        }
     }
     /** 5.26 and later: a lens can be matched to another one (patches/lensmatch526). */
     static boolean lensMatch526() {
@@ -557,6 +659,7 @@ public class M9GoldenRenderTest {
         if (defaults523()) defaults523(actual);
         if (lensColour525()) lensColour525(actual, patchMeans);
         if (lensMatch526()) lensMatch526(patchMeans);
+        if (evenColour538()) evenColour538(patchMeans);
         softGrainOnEveryTone516();
 
         // The 50 MP readout renders the chart with the same colour and tone as 12.5 MP.
@@ -881,7 +984,9 @@ public class M9GoldenRenderTest {
                 chars = characteristics526(c.width, c.height);
                 result = captureResult(200, neutral);
             }
-            try (AutoCloseable lens = c.matched526 ? twoLenses526(c, chars, result) : c.estimate525 ? unknownLens525() : c.light521 == null || other521 || c.otherLens523 ? null : lens521();
+            if (c.tinted538) result = withShade538(result);
+            try (AutoCloseable shade = c.tinted538 ? usual538() : null;
+                    AutoCloseable lens = c.matched526 ? twoLenses526(c, chars, result) : c.estimate525 ? unknownLens525() : c.light521 == null || other521 || c.otherLens523 ? null : lens521();
                     org.mockito.MockedStatic<?> chosen = c.white == null && c.light521 == null ? null : white518(c, chars, result)) {
                 if (c.ownWhite527) neutral = auto527(chars, result);
                 core = m.invoke(null, raw, c.width, c.height, black, WHITE, neutral, c.rotation, 0.0,
@@ -944,7 +1049,9 @@ public class M9GoldenRenderTest {
                 chars = characteristics526(c.width, c.height);
                 result = captureResult(200, neutral);
             }
-            try (AutoCloseable settings = taken.isEmpty() ? () -> { } : monochrom516(taken).open();
+            if (c.tinted538) result = withShade538(result);
+            try (AutoCloseable shade = c.tinted538 ? usual538() : null;
+                    AutoCloseable settings = taken.isEmpty() ? () -> { } : monochrom516(taken).open();
                     AutoCloseable lens = c.matched526 ? twoLenses526(c, chars, result) : c.estimate525 ? unknownLens525() : c.light521 == null || other521 || c.otherLens523 ? null : lens521()) {
                 if (c.ownWhite527) neutral = auto527(chars, result);
                 core = m.invoke(null, raw, c.width, c.height, black, WHITE, neutral, c.rotation, 0.0,
@@ -975,6 +1082,11 @@ public class M9GoldenRenderTest {
                 assertTrue(c.name + ": not rendered in one pass",
                         ((JSONObject) notes.get(core)).getBoolean("onePassRender491"));
             }
+        }
+        if (c.tinted538) {
+            Field notes = core.getClass().getDeclaredField("diagnostics");
+            notes.setAccessible(true);
+            told538(c.name, (JSONObject) notes.get(core));
         }
         Field f = core.getClass().getDeclaredField("bitmap");
         f.setAccessible(true);

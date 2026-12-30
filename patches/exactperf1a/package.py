@@ -231,7 +231,8 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
             # them again, M10RPHONECOLOUR519 adds the lens's measured colours, and LENSMODEL525 its model. The stage being packaged pins the table when it changes it; otherwise the
             # last stage that did stands.
             table = 'app/src/main/assets/m10r_wbselector3y/peer_stream_profiles.json'
-            last = ('lenscolour525' if version_number(scope['version']) >= 525
+            last = ('evencolour538' if version_number(scope['version']) >= 538
+                    else 'lenscolour525' if version_number(scope['version']) >= 525
                     else 'lenscolour519' if version_number(scope['version']) >= 519
                     else 'm10rwhitedaylight482' if version_number(scope['version']) >= 482 else 'm10rwhitefix481')
             port_stage[table]['after'] = scope['sourceHashes'].get(table, json.loads(
@@ -833,6 +834,11 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # SAMEVIEW537: a matched telephoto tells daylight from lamps by what both lenses show. TOGETHER537: a match weighs every colour, in both lights.
         for marker in (b'lens/LensSameView537;', b'SAMEVIEW537', b'sameView537', b'together537', b'numbersBefore537', b'lightKelvin537'):
             assert marker in dex, marker
+    if version_number(version) >= 538:
+        # EVENCOLOUR538: what a scene adds to the colours of the phone's lens shading map is taken out, by what that lens's maps have in common.
+        for marker in (b'lens/LensShade538;', b'EVENCOLOUR538', b'lens_shade538', b'usualShade538', b'evenColour538'):
+            assert marker in dex, marker
+        assert b'"usualShade538"' in new.read('assets/m10r_wbselector3y/peer_stream_profiles.json'), 'usualShade538'
     if version_number(version) >= 520:
         # SKINDEFAULT520: M10RSKINLOOK506 starts off, under a name that no phone has stored yet.
         assert b'pref_m10r_skin_look506_v520' in dex
@@ -893,7 +899,7 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                    '5.18-m9-white', '5.19-lens-colour', '5.20-skin-default', '5.21-m9-phone-colour',
                    '5.22-m9-true-light', '5.23-m9-true-default', '5.24-m9-no-guard',
                    '5.25-any-lens-colour', '5.26-match-a-lens', '5.27-lens-even', '5.28-m10r-meter', '5.29-shared-lens',
-                   '5.30-lens-setup', '5.31-plain-things', '5.32-first-steps', '5.33-own-white', '5.34-enough-light', '5.35-keeps-light', '5.36-meter-answer', '5.37-same-light'):
+                   '5.30-lens-setup', '5.31-plain-things', '5.32-first-steps', '5.33-own-white', '5.34-enough-light', '5.35-keeps-light', '5.36-meter-answer', '5.37-same-light', '5.38-even-colour'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',

@@ -157,6 +157,9 @@ public class M10RGoldenRenderTest {
         /** LENSEVEN527: the second lens's automatic white is off as well. */
         boolean ownWhite527;
         Case ownWhite527() { ownWhite527 = true; return matched526(); }
+        /** EVENCOLOUR538: the scene has put a tint into the phone's lens shading map. */
+        boolean tinted538;
+        Case tinted538() { tinted538 = true; return skin506(null).untouched525(); }
         /** M10RMETER528: how bright this mode's own meter wanted the RAW's middle, 0 to 1 of full scale; 0 for a photo without it. */
         double wanted528;
         /** What the meter adds is kept by the photo's time, and every case shares one RAW time but these. */
@@ -304,6 +307,11 @@ public class M10RGoldenRenderTest {
                 c.add(new Case("even527-white-daylight").ownWhite527().white510("DAYLIGHT"));
             }
         }
+        // EVENCOLOUR538.
+        if (M9GoldenRenderTest.evenColour538()) {
+            c.add(new Case("shade538").tinted538());
+            c.add(new Case("shade538-white-daylight").tinted538().white510("DAYLIGHT"));
+        }
         // M10RMETER528: a photo whose RAW came out darker than the meter wanted, and one whose RAW is bright enough already.
         if (meter528() != null) {
             c.add(new Case("meter528-lifted").wanted528(.45));
@@ -410,7 +418,7 @@ public class M10RGoldenRenderTest {
                     : speckle.equals("CLEANED") || speckle.equals("ALREADY_CLEAN"));
             // M10RTILES502: the noise step says which tiles it went through.
             assertTrue(c.name + ": noise step in tiles", r.diagnostics.getJSONObject("detail4A").getInt("tiles502") > 0);
-            if (c.name.startsWith("m10r/white-manual") || c.matched526) patchMeans.put(c.name, M9GoldenRenderTest.patchMeans(r.bitmap));
+            if (c.name.startsWith("m10r/white-manual") || c.matched526 || c.tinted538) patchMeans.put(c.name, M9GoldenRenderTest.patchMeans(r.bitmap));
             r.bitmap.recycle();
             System.out.println(REVISION + " " + c.name + " " + sizes.get(c.name) + " " + actual.get(c.name)
                     + " white " + r.white + " (" + c.width + "x" + c.height + " RAW, " + renderMs + " ms)");
@@ -501,6 +509,21 @@ public class M10RGoldenRenderTest {
                     ": largest patch difference between the two lenses %.2f code values, %.2f without the match", after, before));
             assertTrue(c.name + ": " + before + " to " + after, after <= M9GoldenRenderTest.MATCH_TOLERANCE_526 && before > 4 * after);
             M9GoldenRenderTest.greys526(c.name, is, patchMeans.get(c.name));
+        }
+
+        // EVENCOLOUR538: most of the tint is gone. On a white of the camera's own as well, since Auto looks at the RAW.
+        for (Case c : cases()) {
+            if (!c.tinted538 || c.white510 == null) continue;
+            double[][][] other = new double[2][][];
+            for (int i = 0; i < 2; i++) {
+                M9GoldenRenderTest.plain538 = i == 1;
+                try {
+                    other[i] = M9GoldenRenderTest.patchMeans(render(c, -1).bitmap);
+                } finally {
+                    M9GoldenRenderTest.plain538 = null;
+                }
+            }
+            M9GoldenRenderTest.even538(c.name, patchMeans.get(c.name), other[0], other[1]);
         }
 
         // The 50 MP readout renders the chart with the same colour and tone as 12.5 MP. The white is
@@ -939,6 +962,11 @@ public class M10RGoldenRenderTest {
             if (match526 != null) match526.close();
             match526 = null;
         }
+        if (c.tinted538) try (AutoCloseable usual = M9GoldenRenderTest.usual538()) {
+            Rendered r = renderOnItsLens(c, raw);
+            M9GoldenRenderTest.told538(c.name, r.diagnostics);
+            return r;
+        }
         if (!c.unknown517) return renderOnItsLens(c, raw);
         try (AutoCloseable none = M10RLens517Test.registered()) { return renderOnItsLens(c, raw); }
     }
@@ -957,7 +985,7 @@ public class M10RGoldenRenderTest {
         v.put(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT, new Rational[] {
                 rational(reported[0]), new Rational(1, 1), rational(reported[2])});
         v.put(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP,
-                c.flatLight453 ? uniformShading453() : M9GoldenRenderTest.shadingMap());
+                c.flatLight453 ? uniformShading453() : c.tinted538 ? M9GoldenRenderTest.shade538() : M9GoldenRenderTest.shadingMap());
         v.put(CaptureResult.SENSOR_SENSITIVITY, c.iso);
         v.put(CaptureResult.SENSOR_EXPOSURE_TIME, c.exposureNs);
         v.put(CaptureResult.SENSOR_TIMESTAMP, c.time);
