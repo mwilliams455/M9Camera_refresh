@@ -19,8 +19,10 @@ public final class LensMatchGolden526 {
         for (double[] xyz : LensMatchWorld526.surfaces()) colours.add(new LensMatcher526.Colour(xyz, LensMatcher526.apply(sees, LensMatcher526.apply(toRaw, xyz)), 30));
         LensMatchSession526.Outcome o = LensMatchSession526.answer(a, b, colours, 400, 1);
         if (o.problem != null) throw new AssertionError("no match: " + o.problem);
+        // WIDEKEEPS541: only a telephoto's automatic white is evened out by the match. So this one is of 69 mm beside 23.
+        LensMatch526.Lens tele = new LensMatch526.Lens(b.lens.fingerprint, b.lens.model, 69), main = new LensMatch526.Lens(a.lens.fingerprint, a.lens.model, 23);
         // Through its text, as after a restart of the app.
-        LensMatch526.Store kept = LensMatch526.Store.read(LensMatch526.Store.NONE.with(b.lens, a.lens, o.daylight, o.light).text());
+        LensMatch526.Store kept = LensMatch526.Store.read(LensMatch526.Store.NONE.with(tele, main, o.daylight, o.light).text());
         LensMatch526.resetForTest();
         Field store = LensMatch526.class.getDeclaredField("store");
         store.setAccessible(true);

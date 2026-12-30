@@ -624,6 +624,10 @@ if __name__ == "__main__":
         SUITES.update(M9WarmLimit540Test=15, M9GreenLean504Test=20, M9AutoSet425Test=1, M9LampWhite419Test=11, M9LampWarmth432Test=2)
         for name in ("M9LampCeiling518Test", "M9LampCheck425Test", "M9LampDaylight523Test"):
             SUITES.pop(name, None)
+    # 5.41: a wider lens takes the light over from the main camera as well.
+    even = args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensEven527Test.java"
+    if even.is_file() and "WIDEKEEPS541" in even.read_text():
+        SUITES.update(LensEven527Test=15, LensKeepsLight535Test=37, LensSameView537Test=28, KeepsWhite536Test=6)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
