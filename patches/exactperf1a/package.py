@@ -817,6 +817,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # OWNWHITE533: a lens whose automatic white is off is matched, and only its white is left alone.
         for marker in (b'lens/LensMatchSession526$Compared;', b'whiteApart533', b'whiteEvened'):
             assert marker in dex, marker
+    if version_number(version) >= 534:
+        # ENOUGHLIGHT534: a photo with too little light is told from others, and the setup asks for more.
+        for marker in (b'lens/LensLight534;', b'lens/LensPicture526$Noise;', b'TOO_DARK', b'clearness534'):
+            assert marker in dex, marker
     if version_number(version) >= 520:
         # SKINDEFAULT520: M10RSKINLOOK506 starts off, under a name that no phone has stored yet.
         assert b'pref_m10r_skin_look506_v520' in dex
@@ -877,7 +881,7 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                    '5.18-m9-white', '5.19-lens-colour', '5.20-skin-default', '5.21-m9-phone-colour',
                    '5.22-m9-true-light', '5.23-m9-true-default', '5.24-m9-no-guard',
                    '5.25-any-lens-colour', '5.26-match-a-lens', '5.27-lens-even', '5.28-m10r-meter', '5.29-shared-lens',
-                   '5.30-lens-setup', '5.31-plain-things', '5.32-first-steps', '5.33-own-white'):
+                   '5.30-lens-setup', '5.31-plain-things', '5.32-first-steps', '5.33-own-white', '5.34-enough-light'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',

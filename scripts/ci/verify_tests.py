@@ -602,6 +602,9 @@ if __name__ == "__main__":
     # 5.33: a lens whose automatic white is off is matched all the same.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/OwnWhite533Test.java").is_file():
         SUITES.update(OwnWhite533Test=8, LensSetup530Test=21, LensSetupScreen530Test=12)
+    # 5.34: a lens setup makes sure that there is enough light.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensLight534Test.java").is_file():
+        SUITES.update(LensLight534Test=11, LensSetupScreen530Test=13)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
