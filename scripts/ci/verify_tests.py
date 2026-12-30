@@ -617,6 +617,8 @@ if __name__ == "__main__":
     # 5.38: the tint of the scene goes out of the phone's lens shading map.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensShade538Test.java").is_file():
         SUITES.update(LensShade538Test=25, LensShadeUses538Test=6)
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensShadeView539Test.java").is_file():
+        SUITES.update(LensShadeView539Test=28)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
