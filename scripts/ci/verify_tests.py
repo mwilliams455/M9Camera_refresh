@@ -611,6 +611,9 @@ if __name__ == "__main__":
     # 5.36: M9 photos get what the meter asks for, and a telephoto the finished white of the main camera.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/preview/MeterAnswer536Test.java").is_file():
         SUITES.update(MeterAnswer536Test=19, LensKeepsLight535Test=30, KeepsWhite536Test=5)
+    # 5.37: the two lenses' views tell daylight from lamps, and both lights of a match are worked out together.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensSameView537Test.java").is_file():
+        SUITES.update(LensSameView537Test=25, SameViewProbe537Test=2, LensMatcher526Test=17, LensMatch526Test=18, LensShared529Test=18, M10RLensMatch526Test=14)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
