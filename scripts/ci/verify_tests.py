@@ -605,6 +605,9 @@ if __name__ == "__main__":
     # 5.34: a lens setup makes sure that there is enough light.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensLight534Test.java").is_file():
         SUITES.update(LensLight534Test=11, LensSetupScreen530Test=13)
+    # 5.35: a matched telephoto keeps the light that the main camera read.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensKeepsLight535Test.java").is_file():
+        SUITES.update(LensKeepsLight535Test=24, LensKeepsLight535CameraTest=2)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
