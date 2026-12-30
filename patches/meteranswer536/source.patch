@@ -1,0 +1,1250 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 491590832d7a22bc9d13792a36ece4df80cd8161..7bd76826d85ee5bdc78520f0efebb1431adf53ea 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27548
++        versionCode 27549
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '5.35-keeps-light'
++        versionName '5.36-meter-answer'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_5.35_KeepsLight-${variant.name}.apk"
++            outputFileName = "M9Cam_5.36_MeterAnswer-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 698f3051a2bc1f8e58d4f987544a2bcf6f30c541..070837728142a64d25dac11f5280fd4f65bfa3c8 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -6258,10 +6258,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         // METERLEVEL413: the M9 colour brightness decision (already smoothed in the viewfinder)
+         // acts outside the meter timing, like exposure compensation, so the photo lands on it.
+         double outsideEv = plan.userEv + plan.tonePlacementEv;
++        // METERANSWER536: where the M9's meter decided, its own answer is what the timing smooths.
++        boolean metered = com.particlesdevs.photoncamera.m9.preview.NearDark512.applies(plan.autoReason);
+         double target = m9MeterTiming.update(nowNs, pipeline, outsideEv, settled, plan.heldBackEv512,
+-                com.particlesdevs.photoncamera.m9.preview.NearDark512.mostLog2(
+-                        com.particlesdevs.photoncamera.m9.preview.NearDark512.applies(plan.autoReason),
+-                        M9ExposurePlan1A.energy(plan.referenceIso, plan.referenceExposureNs)));
++                com.particlesdevs.photoncamera.m9.preview.NearDark512.mostLog2(metered,
++                        M9ExposurePlan1A.energy(plan.referenceIso, plan.referenceExposureNs)), metered);
+         if (!Double.isFinite(target) || !Double.isFinite(pipeline)) return plan;
+         double delta = target - pipeline;
+         if (Math.abs(delta) < 1e-4) return plan;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/lens/LensKeepsLight535.java b/app/src/main/java/com/particlesdevs/photoncamera/lens/LensKeepsLight535.java
+index 007b42021082c8bd5cacb709f030676e690b2332..be4d1cc0fc553e77032c6895ee4c2b74524dba92 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/lens/LensKeepsLight535.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/lens/LensKeepsLight535.java
+@@ -29,6 +29,11 @@ import java.util.WeakHashMap;
+  * <p>The light is let go when the telephoto's own reading says that it is another one. From then on that reading counts,
+  * as before.
+  *
++ * <p>KEEPSWHITE536: a light is not all of an automatic white. M9 Auto goes on from there, by what the lens sees: it takes
++ * out part of a lamp's colour, and in bright light it has an estimate of its own. A telephoto made that decision again
++ * from its own small view, often another one, and its photo then had another white than the photo of the wider lens. So
++ * the telephoto takes over what M9 Auto made of the light as well, for as long as it keeps the light.
++ *
+  * <p>Everything is decided by viewfinder frames and kept with their time stamps. A photo that is worked on later finds
+  * what its own frame had.
+  */
+@@ -63,6 +68,9 @@ public final class LensKeepsLight535 {
+         boolean flash;
+         /** When it was read, and when a telephoto last had no doubt about it. */
+         long read, sure;
++        /** KEEPSWHITE536: what M9 Auto did to red and blue of its white, how much of that was the lamp step, and when. */
++        double red = 1, blue = 1, lamp;
++        long finished = -2 * AWAY_NS;
+         Reading(CameraCharacteristics camera, String fingerprint, String model, boolean measured, boolean matched) {
+             this.camera = camera; this.fingerprint = fingerprint; this.model = model; this.measured = measured; this.matched = matched;
+         }
+@@ -88,6 +96,9 @@ public final class LensKeepsLight535 {
+         int kelvin;
+         boolean flash;
+         long age;
++        /** KEEPSWHITE536: the RAW white of what M9 Auto made of that light on the other lens; null when it did not say. */
++        float[] finished;
++        double lamp;
+         /** What the telephoto made of the light itself. */
+         float[] own;
+         /** Since when it has been saying that the light is another one; 0 while it does not. */
+@@ -155,16 +166,48 @@ public final class LensKeepsLight535 {
+         Reading r = reading;
+         if (r == null || !r.of(match.reference) || now - r.sure > HOLDS_NS) return s;
+         float[] theirs = r.matched ? LensEven527.white(r.camera, r.white) : r.white;
+-        double[] xy = r.matched ? LensMatch526.read(r.camera, theirs) : LensMatchSession526.light(r.camera, theirs, r.measured);
+-        float[] white = xy == null ? null : LensMatch526.whiteIn(camera, xy);
++        float[] white = here(camera, r, theirs);
+         if (white == null) return s;
+         s.white = white;
+         s.flash = r.flash;
+         s.age = now - r.read;
++        s.finished = finished(camera, r, theirs);
++        s.lamp = r.lamp;
+         s.kelvin = ColorTemperatureConverter.neutralPointToKelvin(new Rational[]{rational(theirs[0]), rational(1), rational(theirs[2])}, r.camera);
+         return s;
+     }
+ 
++    /** What another lens has as white, in the RAW of a matched one; null when that cannot be said. */
++    private static float[] here(CameraCharacteristics camera, Reading r, float[] theirs) {
++        double[] xy = r.matched ? LensMatch526.read(r.camera, theirs) : LensMatchSession526.light(r.camera, theirs, r.measured);
++        return xy == null ? null : LensMatch526.whiteIn(camera, xy);
++    }
++
++    /** KEEPSWHITE536. Without it the light itself is still kept. */
++    private static float[] finished(CameraCharacteristics camera, Reading r, float[] theirs) {
++        if (r.read - r.finished > AWAY_NS) return null;
++        try {
++            return here(camera, r, new float[]{(float) (theirs[0] * r.red), 1, (float) (theirs[2] * r.blue)});
++        } catch (RuntimeException unusable) { return null; }
++    }
++
++    /**
++     * KEEPSWHITE536: what M9 Auto made of a viewfinder frame's white, green 1 in both.
++     *
++     * @param lamp the share of its lamp step, 0 to 1
++     */
++    public static synchronized void finished(CameraCharacteristics camera, CaptureResult result, float[] white, float[] made, double lamp) {
++        Stay s = stays.peekFirst();
++        Long at = result == null ? null : result.get(CaptureResult.SENSOR_TIMESTAMP);
++        if (s == null || s.reading == null || at == null || at < s.from || !same(s.camera, camera)) return;
++        double red = made[0] / white[0], blue = made[2] / white[2];
++        if (!(red > 0 && blue > 0 && red + blue < Double.POSITIVE_INFINITY)) return;
++        s.reading.red = red;
++        s.reading.blue = blue;
++        s.reading.lamp = lamp;
++        s.reading.finished = s.seen;
++    }
++
+     private static void follow(Stay s, float[] own, long at, long now) {
+         if (s.white == null || s.gone != Long.MAX_VALUE) return;
+         if (s.own == null) {
+@@ -214,6 +257,35 @@ public final class LensKeepsLight535 {
+         return out;
+     }
+ 
++    /** KEEPSWHITE536: what a telephoto's frame takes over from the lens that read its light. */
++    public static final class Finished {
++        /** 1 while the light is kept, less while it is let go. */
++        public final double share;
++        private final float[] white;
++        private final double lamp;
++        private Finished(double share, float[] white, double lamp) { this.share = share; this.white = white; this.lamp = lamp; }
++        /** The white, where this lens would have made {@code own} of it (green 1). */
++        public float[] white(float[] own) {
++            if (share >= 1) return white.clone();
++            return new float[]{(float) (Math.pow(white[0], share) * Math.pow(own[0], 1 - share)), 1,
++                    (float) (Math.pow(white[2], share) * Math.pow(own[2], 1 - share))};
++        }
++        /** The share of the lamp step, where this lens would have taken {@code own}. */
++        public double lamp(double own) { return share * lamp + (1 - share) * own; }
++        public JSONObject json() throws JSONException {
++            return new JSONObject().put("revision", "KEEPSWHITE536").put("share", share).put("white", new JSONArray().put(white[0]).put(white[2]))
++                    .put("lampWeight", lamp);
++        }
++    }
++
++    /** Null for a frame that keeps no light, or one without a finished white. */
++    public static synchronized Finished finished(CameraCharacteristics camera, CaptureResult result) {
++        if (LensMatch526.match(camera) == null || LensEven527.chosen(result)) return null;
++        Stay s = stay(camera, result);
++        double kept = s == null || s.finished == null ? 0 : kept(s, result);
++        return kept <= 0 ? null : new Finished(kept, s.finished, s.lamp);
++    }
++
+     /** The temperature to show while a light is kept: what the lens that read it showed; 0 when none is. */
+     public static synchronized int kelvin(CameraCharacteristics camera, CaptureResult result) {
+         if (LensMatch526.match(camera) == null || LensEven527.chosen(result)) return 0;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9AutoExposure2D.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9AutoExposure2D.java
+index 812787ddb8a01d738fdce7ea72213a4145ba1bea..15711350fc1a1d27c2f02c7fbaf30a0c9fce33f8 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9AutoExposure2D.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9AutoExposure2D.java
+@@ -81,6 +81,8 @@ public final class M9AutoExposure2D {
+     private static double heldAutoEv;
+     private static boolean haveAuto;
+     private static long consumedSampleNs=-1;
++    /** METERANSWER536: the last reading the timing was given. */
++    private static long answeredSampleNs=-1;
+     // Backlight classification hysteresis and lower-target confirmation prevent
+     // neighbouring 0.25-EV decisions from visibly toggling the live preview.
+     private static boolean backlightLatched;
+@@ -313,10 +315,14 @@ public final class M9AutoExposure2D {
+             return new Sample(camera,mode,submittedNs,textureNs,ownResultNs,referenceEnergy,stats,tapProbe,true);
+         }
+         boolean matches(String camera,String mode,long nowNs,double energy) {
++            return energy>0&&Double.isFinite(energy)&&readable(camera,mode,nowNs)
++                    && Math.abs(log2(energy/referenceEnergy))<=.25;
++        }
++        /** Whether it says what this lens sees, whatever the phone's exposure has become since. */
++        boolean readable(String camera,String mode,long nowNs) {
+             if (!this.camera.equals(camera)||!this.mode.equals(mode)||nowNs<submittedNs
+-                    || nowNs-submittedNs>MAX_AGE_NS||referenceEnergy<=0||energy<=0
+-                    || !Double.isFinite(referenceEnergy)||!Double.isFinite(energy)
+-                    || Math.abs(log2(energy/referenceEnergy))>.25||textureNs<=0||resultNs<=0
++                    || nowNs-submittedNs>MAX_AGE_NS||referenceEnergy<=0
++                    || !Double.isFinite(referenceEnergy)||textureNs<=0||resultNs<=0
+                     || Math.abs(textureNs-resultNs)>150000000L||stats.length!=STEPS) return false;
+             for(Stats s:stats)if(s==null||!s.valid())return false;
+             return true;
+@@ -886,6 +892,14 @@ public final class M9AutoExposure2D {
+                 reason=M9Backlight469.REASON;
+             }
+         } else M9Backlight469.reset();
++        // METERANSWER536: the exposure this reading asks for, from the one it was taken at. It holds while the phone's
++        // own exposure moves on, so the meter keeps following during a pan.
++        if(sample!=null&&sample.submittedNs!=answeredSampleNs&&sample.readable(camera,mode,nowNs)) {
++            answeredSampleNs=sample.submittedNs;
++            double asked=M9Backlight469.ownsExposure(reason)?M9Backlight469.askedEv536(sample.stats)
++                    :M9PlainMeter471.ownsExposure(reason)?M9PlainMeter471.askedEv536(sample.stats):Double.NaN;
++            M9MeterTiming1A.observeAnswer536(sample.submittedNs,log2(sample.referenceEnergy)+asked);
++        }
+         if(!valid||manualExposure!=0||manualIso!=0||Math.abs(autoUserEv)>1e-6||!autoEligible)
+             rawTarget=target;
+         // The face is sampled on the displayed preview. Apply its bounded offset once to the
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9Backlight469.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9Backlight469.java
+index e9de16fce3dd663ee88e4b915723e254e32d1313..e9fc3d5ecc327cf28ea48f735c8ae5a657492885 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9Backlight469.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9Backlight469.java
+@@ -232,6 +232,13 @@ public final class M9Backlight469 {
+         return new Estimate(bright, gap, medianGap, overRead, lift, guard, step, guardStep, q30, q55, q90, base);
+     }
+ 
++    /** METERANSWER536: as {@link M9PlainMeter471#askedEv536}, for a scene that is still backlit; NaN for any other. */
++    static double askedEv536(M9AutoExposure2D.Stats[] s) {
++        int[][] c = curves();
++        Estimate e = c == null ? null : estimate(s, c[0], c[1]);
++        return e != null && e.valid && e.holds ? e.plannedEv : Double.NaN;
++    }
++
+     public static final class Decision {
+         public final boolean active;
+         public final double ev;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterTiming1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterTiming1A.java
+index d4263ce6fed34bac6cfb272f178063cf9be35fea..657751b3d5589e76eff90d106103ba1c23bcf269 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterTiming1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9MeterTiming1A.java
+@@ -66,6 +66,12 @@ import org.json.JSONObject;
+  *
+  * <p>NEARDARK512: a plan held back in near darkness ({@link NearDark512}) is smoothed as if it were not,
+  * and only the answer is held back.
++ *
++ * <p>METERANSWER536 (M9 colour): the reading smoothed here is what the M9 meter itself asks for, where that meter
++ * decides ({@link M9PlainMeter471}, {@link M9Backlight469}). Until 5.35 it was the ladder's median, another meter, made
++ * to agree with the plan by an offset. After a change of view the offset was wrong for seconds, and photos came out up
++ * to a quarter of a stop off what the meter asked for, in either direction. The meter's own answer is an exposure, so it
++ * needs no offset, and the phone's AE cancels out of it as it does out of the median.
+  */
+ public final class M9MeterTiming1A {
+     public static final String KEY = "pref_m9_meter_timing";
+@@ -82,6 +88,8 @@ public final class M9MeterTiming1A {
+     static final long STALE_PROBE_NS = 1_000_000_000L, FALLBACK_INTERVAL_NS = 250_000_000L;
+     /** The M9 body controller takes a TTL reading about every 200 ms. */
+     static final long MIN_READING_INTERVAL_NS = 200_000_000L;
++    /** METERANSWER536. */
++    public static final String ANSWER_REVISION = "METERANSWER536";
+     /** Monochrom probe: linear median target and the usable range of the scaled median. */
+     static final double MONO_TARGET = 0.18, MONO_MIN_SCALED = 0.002, MONO_MAX_SCALED = 0.95;
+     private static final int[] WEIGHTS = {4, 2, 1, 1};
+@@ -98,6 +106,8 @@ public final class M9MeterTiming1A {
+ 
+     public static final Mailbox COLOR_PROBES = new Mailbox(), MONO_PROBES = new Mailbox(),
+             MONO_M9_PROBES_503 = new Mailbox();
++    /** METERANSWER536: what the colour meter asks for, as log2(ISO x ns). */
++    private static final Mailbox COLOR_ANSWERS_536 = new Mailbox();
+ 
+     public static boolean enabled() {
+         return enabled(PhotonCamera.getSettingsManagerStatic());
+@@ -184,13 +194,22 @@ public final class M9MeterTiming1A {
+         MONO_M9_PROBES_503.put(submittedNs, targetLog2);
+     }
+ 
++    /** METERANSWER536: the exposure the M9's meter asks for from one probe, without any bound, as log2(ISO x ns). */
++    static void observeAnswer536(long submittedNs, double askedLog2) { COLOR_ANSWERS_536.put(submittedNs, askedLog2); }
++
+     static void clearProbe() {
++        COLOR_ANSWERS_536.clear();
+         COLOR_PROBES.clear();
+         MONO_PROBES.clear();
+         MONO_M9_PROBES_503.clear();
+     }
+ 
+     private final Mailbox mailbox;
++    /** METERANSWER536: null for the Monochrom timings. */
++    private final Mailbox answers;
++    /** The meter's own answer was followed last time. */
++    private boolean answering;
++    private long lastAnswerNs = -1L, answered;
+ 
+     /** Colour M9 pipeline: realigns with the plan as soon as the phone's AE settles. */
+     public M9MeterTiming1A() { this(COLOR_PROBES, true); }
+@@ -204,6 +223,7 @@ public final class M9MeterTiming1A {
+ 
+     private M9MeterTiming1A(Mailbox mailbox, boolean realignOnSettle, String levelRevision) {
+         this.mailbox = mailbox;
++        this.answers = mailbox == COLOR_PROBES ? COLOR_ANSWERS_536 : null;
+         this.realignOnSettle = realignOnSettle;
+         this.levelRevision = levelRevision;
+     }
+@@ -244,6 +264,8 @@ public final class M9MeterTiming1A {
+         out = Double.NaN;
+         lastProbeNs = -1L;
+         lastReadingNs = -1L;
++        answering = false;
++        lastAnswerNs = -1L;
+         resets++;
+     }
+ 
+@@ -274,12 +296,24 @@ public final class M9MeterTiming1A {
+      */
+     public synchronized double update(long nowNs, double pipelineLog2, double userEv, boolean pipelineSettled,
+             double heldBackEv, double mostLog2) {
++        return update(nowNs, pipelineLog2, userEv, pipelineSettled, heldBackEv, mostLog2, false);
++    }
++
++    /**
++     * METERANSWER536.
++     *
++     * @param metered one of the M9's two meter rules decided this plan, so its own answers are followed
++     */
++    public synchronized double update(long nowNs, double pipelineLog2, double userEv, boolean pipelineSettled,
++            double heldBackEv, double mostLog2, boolean metered) {
+         if (!Double.isFinite(pipelineLog2) || !Double.isFinite(userEv) || !Double.isFinite(heldBackEv)) return pipelineLog2;
+         lastHeldBackEv = heldBackEv;
+         lastMostLog2 = mostLog2;
+         double base = pipelineLog2 - userEv + heldBackEv;
+         lastPipeline = base;
+         lastOutsideEv = userEv;
++        if (metered && answers != null) return follow536(nowNs, base, userEv);
++        answering = false;
+         if (!pipelineSettled) unsettledSinceAlign = true;
+         long pNs = mailbox.ns();
+         double pLog2 = mailbox.log2();
+@@ -334,6 +368,41 @@ public final class M9MeterTiming1A {
+         } else {
+             return answer(userEv);
+         }
++        return smoothed(nowNs, reading, userEv);
++    }
++
++    /** METERANSWER536: the meter's own answers, smoothed as every reading is. */
++    private double follow536(long nowNs, double base, double userEv) {
++        // The other reading learns its level anew when this one ends.
++        aligned = unsettledSinceAlign = false;
++        long ns = answers.ns();
++        double asked = answers.log2();
++        boolean fresh = ns > lastAnswerNs && ns <= nowNs && nowNs - ns <= STALE_PROBE_NS && Double.isFinite(asked);
++        if (fresh && !(primed && answering)) {
++            // The first answer counts at once, as it does for the meter itself.
++            java.util.Arrays.fill(history, out = lastReading = asked);
++            primed = answering = true;
++            lastAnswerNs = ns;
++            lastReadingNs = nowNs;
++            lastSource = "meterAnswer";
++            answered++;
++            return answer(userEv);
++        }
++        if (!primed) {
++            // The meter holds its decision through a gap: the plan until it answers again.
++            java.util.Arrays.fill(history, out = lastReading = base);
++            primed = true;
++            lastReadingNs = nowNs;
++            lastSource = "wake";
++        }
++        if (!fresh || nowNs - lastReadingNs < MIN_READING_INTERVAL_NS) return answer(userEv);
++        lastAnswerNs = ns;
++        lastSource = "meterAnswer";
++        answered++;
++        return smoothed(nowNs, asked, userEv);
++    }
++
++    private double smoothed(long nowNs, double reading, double userEv) {
+         lastReadingNs = nowNs;
+         lastReading = reading;
+         readings++;
+@@ -373,6 +442,8 @@ public final class M9MeterTiming1A {
+                     .put("alignHeldUnsettled", alignHeldUnsettled).put("targetCode", TARGET_CODE)
+                     .put("realignOnSettle", realignOnSettle).put("settleRealigns", settleRealigns)
+                     .put("levelRevision", levelRevision != null ? levelRevision : JSONObject.NULL)
++                    .put("answerRevision536", answers != null ? ANSWER_REVISION : JSONObject.NULL)
++                    .put("followsMeterAnswer536", answering).put("meterAnswers536", answered)
+                     .put("outsideEv", round(lastOutsideEv))
+                     .put("heldBackEv512", round(lastHeldBackEv)).put("answerLimited512", out > lastMostLog2)
+                     .put("deadbandEv", DEADBAND_EV).put("bigChangeEv", BIG_CHANGE_EV).put("weights", "4:2:1:1");
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PlainMeter471.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PlainMeter471.java
+index a18fb1d11819941f4c0d5505b8b30a159f243679..708c5989d8a891f8a3954bc4fca5c2d39765df07 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PlainMeter471.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9PlainMeter471.java
+@@ -153,6 +153,12 @@ public final class M9PlainMeter471 {
+         return estimate(s, inverseTable(probeCurve));
+     }
+ 
++    /** METERANSWER536: the stops one reading asks for. {@link Decision#ev} holds still for small changes. NaN when it says nothing. */
++    static double askedEv536(M9AutoExposure2D.Stats[] s) {
++        double[] inverse = inverse();
++        return inverse == null ? Double.NaN : estimate(s, inverse).plannedEv;
++    }
++
+     static Estimate estimate(M9AutoExposure2D.Stats[] s, double[] inverse) {
+         if (s == null || s.length != M9AutoExposure2D.STEPS) return new Estimate("no_bracket");
+         int n = s.length;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9SceneWhite426.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9SceneWhite426.java
+index 35134c1fe33deb3a03dc86f305120049e9358f91..742cf3a960427bd5d9fe35adade33d8cafeb63dd 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9SceneWhite426.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/render/M9SceneWhite426.java
+@@ -4,6 +4,7 @@ import android.hardware.camera2.CameraCharacteristics;
+ import android.hardware.camera2.CaptureResult;
+ import android.util.Rational;
+ 
++import com.particlesdevs.photoncamera.lens.LensKeepsLight535;
+ import com.particlesdevs.photoncamera.m9.M9PhoneTint422;
+ import com.particlesdevs.photoncamera.m9.M9WhiteBalance;
+ import com.particlesdevs.photoncamera.processing.ImageFrame;
+@@ -36,6 +37,9 @@ import org.json.JSONObject;
+  * the white never jumps as the light changes. The scene EV100 is the lamp white's (the exposure
+  * corrected by the frame's median level), or the exposure's own when that is unknown.
+  *
++ * <p>KEEPSWHITE536: a telephoto that keeps the light of a wider lens ({@link LensKeepsLight535}) takes over what this
++ * stage made of it there. Its own view decides again when it lets the light go.
++ *
+  * <p>The learned phone tint (4.22) is always used by the M9 estimator; with nothing learned it is
+  * no change. Presets, Kelvin values and the measured white are not touched by this stage.
+  */
+@@ -123,6 +127,7 @@ public final class M9SceneWhite426 {
+         if (m9 == null) m9 = estimate.get();
+         M9WhiteBalance wb = M9WhiteBalance.AUTO;
+         JSONObject audit = new JSONObject();
++        double lampWeight = lamp.res == null || lamp.res.neutral == null ? 0 : lamp.res.weight;
+         try {
+             float[] phone = phoneWhite(camera, result);
+             double ev = sceneEv(lamp.res == null ? Double.NaN : lamp.res.ev, m9.res == null ? null : m9.res.bv);
+@@ -137,8 +142,13 @@ public final class M9SceneWhite426 {
+                     M9LampTest467.flash(result));
+             audit.put("greenLean504", M9GreenLean504.record(lean, greenLean504));
+             if (greenLean504 && lean.stops > 0) n = M9GreenLean504.remove(n == null ? phone : n, lean.stops);
++            LensKeepsLight535.Finished kept = phone == null ? null : LensKeepsLight535.finished(camera, result);
++            if (kept != null) {
++                n = kept.white(n == null ? green1(phone) : n);
++                lampWeight = kept.lamp(lampWeight);
++            }
+             if (n != null) wb = M9WhiteBalance.AUTO.withLampNeutral(n);
+-            audit.put("revision", REVISION)
++            audit.put("revision", REVISION).put("kept536", kept == null ? JSONObject.NULL : kept.json())
+                     .put("sceneEv100", Double.isFinite(ev) ? ev : JSONObject.NULL)
+                     .put("m9Share", share)
+                     .put("weights", new JSONObject().put("lamp", wLamp).put("m9", wM9)
+@@ -154,9 +164,7 @@ public final class M9SceneWhite426 {
+             try { audit.put("revision", REVISION).put("reason", "audit_failed:" + failure.getClass().getSimpleName()); }
+             catch (JSONException ignored) { }
+         }
+-        double lampWeight = lamp.res == null || lamp.res.neutral == null || wb == M9WhiteBalance.AUTO
+-                ? 0 : lamp.res.weight;
+-        return new Photo(wb, lamp.photo.audit, m9.photo.audit, audit.toString(), lampWeight);
++        return new Photo(wb, lamp.photo.audit, m9.photo.audit, audit.toString(), wb == M9WhiteBalance.AUTO ? 0 : lampWeight);
+     }
+ 
+     /** The estimate on a thread of its own, or null if there is no thread to be had. */
+@@ -214,15 +222,25 @@ public final class M9SceneWhite426 {
+                         ev, 1 - wLamp - wM9, M9LampTest467.flash(result));
+                 if (lean.stops > 0) n = M9GreenLean504.remove(n == null ? phone : n, lean.stops);
+             }
++            double weight = lamp == null || lamp.neutral == null ? 0 : lamp.weight;
++            LensKeepsLight535.Finished kept = LensKeepsLight535.finished(camera, result);
++            if (kept != null) {
++                n = kept.white(n == null ? green1(phone) : n);
++                weight = kept.lamp(weight);
++            } else if (lamp != null || m9 != null) {
++                // One of the two has read this scene, so this is a decision and not the wait for one.
++                LensKeepsLight535.finished(camera, result, green1(phone), n == null ? green1(phone) : n, weight);
++            }
+             if (n == null) return selected;
+-            if (lamp != null && lamp.neutral != null)
+-                n = M9LampTest467.live(n, lamp.weight, result);
++            if (weight > 0) n = M9LampTest467.live(n, weight, result);
+             return selected.withLampNeutral(new float[]{quantize(n[0]), 1f, quantize(n[2])});
+         } catch (RuntimeException unsupported) {
+             return selected;
+         }
+     }
+ 
++    private static float[] green1(float[] v) { return new float[]{v[0] / v[1], 1f, v[2] / v[1]}; }
++
+     private static float quantize(float v) {
+         double step = 0.0025;
+         return (float) Math.exp(Math.round(Math.log(v) / step) * step);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/lens/LensKeepsLight535Test.java b/app/src/test/java/com/particlesdevs/photoncamera/lens/LensKeepsLight535Test.java
+index c8a29acf2657b14b222a860865e3a5a232a3e6a8..beb009057aaea932dbc398a0e574d03d09d4fb81 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/lens/LensKeepsLight535Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/lens/LensKeepsLight535Test.java
+@@ -590,6 +590,144 @@ public class LensKeepsLight535Test {
+         same("without a time stamp", phone.second(DAY), white(phone.second, seen(off(phone.second(DAY)))), .02);
+     }
+ 
++    // ---------------------------------------------------------------- KEEPSWHITE536: what M9 Auto made of the light
++
++    /** The viewfinder of a lens in M9 Auto, which makes this much more red and blue of the white. */
++    private CaptureResult makes(CameraCharacteristics camera, float[] white, double seconds, double red, double blue, double lamp) {
++        CaptureResult r = null;
++        for (long end = now + Math.round(seconds * SECOND); now < end; ) {
++            r = runs(camera, white, 1 / 30.);
++            float[] seen = white(camera, r);
++            LensKeepsLight535.finished(camera, r, seen, off(seen, red, blue), lamp);
++        }
++        return r;
++    }
++
++    @Test public void aTelephotoTakesOverTheFinishedWhite() throws Exception {
++        for (Phone phone : new Phone[]{measured(), otherMaker()}) for (float[] light : new float[][]{DAY, LAMP}) {
++            forget();
++            matched(phone, phone.second, 69, 23, light, 1, 1);
++            CaptureResult main = makes(phone.first, light, 2, .962, 1.033, .286);
++            assertNull("the main camera itself", LensKeepsLight535.finished(phone.first, main));
++            changes();
++            // Whatever the telephoto would make of its own view is nothing that it keeps.
++            CaptureResult r = makes(phone.second, off(phone.second(light)), 5, 1.3, .8, 0);
++            LensKeepsLight535.Finished f = LensKeepsLight535.finished(phone.second, r);
++            float[] right = phone.second(off(light, .962, 1.033)), own = {.9f, 1, .2f};
++            same(phone.name, right, f.white(own), 1.2);
++            assertEquals(1, f.white(own)[1], 0);
++            assertEquals(1, f.share, 0);
++            assertEquals(.286, f.lamp(.9), 1e-9);
++            same("and the light, as before", phone.second(light), white(phone.second, r), .02);
++            assertEquals("KEEPSWHITE536", f.json().getString("revision"));
++            assertEquals(1, f.json().getDouble("share"), 0);
++            assertEquals(right[0], f.json().getJSONArray("white").getDouble(0), .005);
++            assertEquals(right[2], f.json().getJSONArray("white").getDouble(1), .005);
++            assertEquals(.286, f.json().getDouble("lampWeight"), 1e-9);
++        }
++    }
++
++    /** By way of a matched wide lens, and on to the next telephoto. */
++    @Test public void itIsPassedOnLikeTheLight() throws Exception {
++        Phone phone = measured();
++        CameraCharacteristics wide = behind(phone.second, 2.75f), longer = behind(phone.second, 26);
++        matched(phone, wide, 14, 23, DAY, 1.05, .97);
++        matched(phone);
++        matched(phone, longer, 95, 23, DAY, 1, 1);
++        makes(wide, off(phone.second(DAY), 1 / 1.05, 1 / .97), 2, .95, 1.04, 0);
++        for (CameraCharacteristics telephoto : new CameraCharacteristics[]{phone.second, longer}) {
++            changes();
++            CaptureResult r = makes(telephoto, off(phone.second(DAY)), 3, 1.2, .9, 0);
++            same("telephoto", off(phone.second(DAY), .95, 1.04), LensKeepsLight535.finished(telephoto, r).white(DAY), .6);
++        }
++    }
++
++    /** The light is kept all the same. */
++    @Test public void withoutAFinishedWhiteTheTelephotoFinishesItself() throws Exception {
++        Phone phone = measured();
++        for (String why : new String[]{"never said", "long ago", "of an earlier frame", "of another lens", "no time stamp", "nobody"}) {
++            forget();
++            matched(phone);
++            float[] made = off(DAY, .9, 1.1);
++            CaptureResult before = runs(phone.second, phone.second(DAY), 1);
++            changes();
++            CaptureResult main = runs(phone.first, DAY, 2.5);
++            if (why.equals("of an earlier frame")) LensKeepsLight535.finished(phone.first, before, DAY, made, 1);
++            if (why.equals("long ago")) {
++                LensKeepsLight535.finished(phone.first, main, DAY, made, 1);
++                main = runs(phone.first, DAY, 2.5);
++            }
++            if (why.equals("of another lens")) LensKeepsLight535.finished(phone.second, main, DAY, made, 1);
++            if (why.equals("nobody")) { LensKeepsLight535.finished(null, main, DAY, made, 1); LensKeepsLight535.finished(phone.first, null, DAY, made, 1); }
++            if (why.equals("no time stamp")) LensKeepsLight535.finished(phone.first, seen(DAY), DAY, made, 1);
++            changes();
++            CaptureResult r = runs(phone.second, off(phone.second(DAY)), 3);
++            assertNull(why, LensKeepsLight535.finished(phone.second, r));
++            same(why, phone.second(DAY), white(phone.second, r), .02);
++        }
++    }
++
++    /** A white that is none does not replace the last good one. */
++    @Test public void whatIsNoWhiteIsNotTakenOver() throws Exception {
++        Phone phone = measured();
++        for (float bad : new float[]{0, -1, Float.NaN, Float.POSITIVE_INFINITY}) for (int c = 0; c < 3; c += 2) {
++            forget();
++            matched(phone);
++            float[] made = off(DAY, .9, 1.1);
++            CaptureResult main = makes(phone.first, DAY, 1.5, .9, 1.1, .5);
++            made[c] = bad;
++            LensKeepsLight535.finished(phone.first, main, DAY, made, 1);
++            changes();
++            LensKeepsLight535.Finished f = LensKeepsLight535.finished(phone.second, runs(phone.second, off(phone.second(DAY)), 1));
++            assertNotNull(bad + " " + c, f);
++            same(bad + " " + c, phone.second(off(DAY, .9, 1.1)), f.white(DAY), 3);
++            assertEquals(.5, f.lamp(0), 1e-9);
++        }
++    }
++
++    @Test public void onlyAnAutomaticWhiteOfAMatchedTelephotoIsTakenOver() throws Exception {
++        Phone phone = measured();
++        matched(phone);
++        makes(phone.first, DAY, 2, .9, 1.1, 1);
++        changes();
++        float[] own = off(phone.second(DAY));
++        CaptureResult r = runs(phone.second, own, 3);
++        assertNotNull(LensKeepsLight535.finished(phone.second, r));
++        assertNull(LensKeepsLight535.finished(null, r));
++        assertNull("a flash is another light", LensKeepsLight535.finished(phone.second, at(own, now, Map.of(CaptureResult.FLASH_STATE, CaptureResult.FLASH_STATE_FIRED))));
++        CaptureResult chosen = mock(CaptureResult.class);
++        when(chosen.get(any())).thenAnswer(c -> c.getArgument(0) == CaptureResult.CONTROL_AWB_MODE ? (Object) CaptureRequest.CONTROL_AWB_MODE_OFF : r.get((CaptureResult.Key<?>) c.getArgument(0)));
++        assertNull("chosen by hand", LensKeepsLight535.finished(phone.second, chosen));
++        LensMatch526.resetForTest();
++        settings.getDefaultPreferences().edit().clear().commit();
++        assertNull("no match any more", LensKeepsLight535.finished(phone.second, r));
++    }
++
++    @Test public void itIsLetGoWithTheLight() throws Exception {
++        Phone phone = measured();
++        matched(phone, phone.second, 69, 23, LAMP, 1, 1);
++        makes(phone.first, LAMP, 2, .9, 1.1, .8);
++        changes();
++        float[] own = phone.second(DAY), kept = LensKeepsLight535.finished(phone.second, runs(phone.second, phone.second(LAMP), 5)).white(own);
++        same("while it is kept", phone.second(off(LAMP, .9, 1.1)), kept, 4);
++        double last = 1;
++        int between = 0;
++        for (int i = 0; i < 75; i++) {
++            CaptureResult r = runs(phone.second, own, 1 / 30.);
++            LensKeepsLight535.Finished f = LensKeepsLight535.finished(phone.second, r);
++            double share = f == null ? 0 : f.share;
++            assertTrue(share <= last && last - share < .04);
++            last = share;
++            if (f == null || share == 1) continue;
++            between++;
++            same("" + share, new float[]{(float) (kept[0] * Math.pow(own[0] / kept[0], 1 - share)), 1, (float) (kept[2] * Math.pow(own[2] / kept[2], 1 - share))}, f.white(own), .01);
++            assertEquals(1, f.white(own)[1], 0);
++            assertEquals(.8 * share + .3 * (1 - share), f.lamp(.3), 1e-9);
++        }
++        assertEquals(0, last, 0);
++        assertTrue(between + " frames in between", between > 20);
++    }
++
+     /** The viewfinder's colours are worked out once and reused while nothing changes: the light it had must be one of the reasons. */
+     @Test public void theViewfinderFollows() throws Exception {
+         Phone phone = measured();
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/MeterAnswer536Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/MeterAnswer536Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d6f2f5abef04a9736b0836e0a230f914f251e56
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/MeterAnswer536Test.java
+@@ -0,0 +1,461 @@
++package com.particlesdevs.photoncamera.m9.preview;
++
++import android.app.Application;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureResult;
++import android.os.SystemClock;
++import android.util.Range;
++import android.util.SizeF;
++import com.particlesdevs.photoncamera.api.CameraMode;
++import com.particlesdevs.photoncamera.api.Settings;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.capture.CaptureController;
++import com.particlesdevs.photoncamera.capture.ZoomController;
++import com.particlesdevs.photoncamera.control.Gyro;
++import com.particlesdevs.photoncamera.m9.M9Bracket1A;
++import com.particlesdevs.photoncamera.m9.M9ExposurePlan1A;
++import com.particlesdevs.photoncamera.m9.render.M9TargetFirmwareCalibration;
++import com.particlesdevs.photoncamera.manual.ParamController;
++import com.particlesdevs.photoncamera.processing.parameters.IsoExpoSelector;
++import com.particlesdevs.photoncamera.renderprofile.RenderProfile;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import java.time.Duration;
++import org.json.JSONObject;
++import org.junit.*;
++import org.junit.runner.RunWith;
++import org.mockito.MockedStatic;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.annotation.Config;
++import org.robolectric.shadows.ShadowSystemClock;
++import org.robolectric.util.ReflectionHelpers;
++import static org.junit.Assert.*;
++import static org.mockito.ArgumentMatchers.anyBoolean;
++import static org.mockito.ArgumentMatchers.anyString;
++import static org.mockito.Mockito.*;
++
++/** METERANSWER536: the photo gets what the M9's meter asks for, whatever was in view before. Synthetic scenes only. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class MeterAnswer536Test {
++    private static final double LIGHT = 100 * 1e9 / 60;
++    private MockedStatic<PhotonCamera> photon;
++    private CaptureController live, timed;
++    private Settings settings;
++    private int[] curve;
++    private boolean m9 = true;
++    private String lens = "0";
++    private double userEv;
++    private int manualIso;
++    private long manualNs;
++    private int aeState = CaptureResult.CONTROL_AE_STATE_CONVERGED;
++
++    @Before public void setUp() throws Exception {
++        ShadowSystemClock.advanceBy(Duration.ofSeconds(100));
++        photon = mockStatic(PhotonCamera.class);
++        photon.when(PhotonCamera::getResourcesStatic).thenReturn(RuntimeEnvironment.getApplication().getResources());
++        SettingsManager stored = mock(SettingsManager.class);
++        when(stored.getString(anyString(), anyString(), anyString())).thenAnswer(i ->
++                RenderProfile.KEY.equals(i.getArgument(1)) ? (m9 ? "M9" : "M10R") : i.getArgument(2));
++        when(stored.getBoolean(anyString(), anyString(), anyBoolean())).thenAnswer(i -> i.getArgument(2));
++        when(stored.getDefaultPreferences()).thenReturn(RuntimeEnvironment.getApplication().getSharedPreferences("test", 0));
++        photon.when(PhotonCamera::getSettingsManagerStatic).thenReturn(stored);
++        settings = mock(Settings.class);
++        settings.selectedMode = CameraMode.PHOTO;
++        settings.mCameraID = lens;
++        photon.when(PhotonCamera::getSettings).thenReturn(settings);
++        photon.when(PhotonCamera::getGyro).thenReturn(mock(Gyro.class));
++        ParamController params = mock(ParamController.class);
++        when(params.useM9ExposurePlan1A()).thenReturn(true);
++        when(params.getM9UserEv1A()).thenAnswer(i -> userEv);
++        when(params.getCurrentISOValue()).thenAnswer(i -> (double) manualIso);
++        when(params.getCurrentExposureValue()).thenAnswer(i -> (double) manualNs);
++        live = mock(CaptureController.class);
++        when(live.getParamController()).thenReturn(params);
++        live.exposureBalanceMultiplier = 1; live.exposureBalanceIsoLimit = -1; live.exposureBalanceShutterLimit = -1;
++        ZoomController zoom = mock(ZoomController.class);
++        doReturn(1f).when(zoom).getDigitalZoom();
++        ReflectionHelpers.setField(live, "zoomController", zoom);
++        photon.when(PhotonCamera::getCaptureController).thenReturn(live);
++        CameraCharacteristics chars = mock(CameraCharacteristics.class);
++        when(chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)).thenReturn(new Range<>(50, 12800));
++        when(chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)).thenReturn(new Range<>(36098L, 31645064894L));
++        when(chars.get(CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY)).thenReturn(12800);
++        when(chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)).thenReturn(new float[]{8.7f});
++        when(chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)).thenReturn(new SizeF(13.1f, 9.8f));
++        CaptureController.mCameraCharacteristics = chars;
++        timed = mock(CaptureController.class, CALLS_REAL_METHODS);
++        ReflectionHelpers.setField(timed, "m9MeterTiming", new M9MeterTiming1A());
++        ReflectionHelpers.setField(timed, "m9Bracket", new M9Bracket1A.Series());
++        curve = M9Backlight469.toInts(M9TargetFirmwareCalibration.get().contrastCurve(2));
++        fresh();
++    }
++
++    @After public void tearDown() {
++        fresh();
++        CaptureController.mCameraCharacteristics = null;
++        photon.close();
++    }
++
++    private static void fresh() {
++        M9AutoExposure2D.reset(); M9PlainMeter471.reset(); M9Backlight469.reset(); M9MeterTiming1A.clearProbe();
++    }
++
++    /**
++     * The probe's bracket over a scene that should get {@code light}, ISO x ns, seen at this exposure. Its middle tone,
++     * which the timing followed until 5.35, is {@code middle} times as bright as what the meter goes by.
++     */
++    private M9AutoExposure2D.Stats[] scene(double light, double energy, double middle, boolean backlit) {
++        double level = M9PlainMeter471.LEVEL * energy / light;
++        M9AutoExposure2D.Stats[] s = new M9AutoExposure2D.Stats[M9AutoExposure2D.STEPS];
++        for (int i = 0; i < s.length; i++) {
++            double l = level * Math.pow(2, .25 * i);
++            int code = M9Backlight469.forward(curve, l), median = M9Backlight469.forward(curve, middle * l),
++                    dark = backlit ? M9Backlight469.forward(curve, .4 * l) : code, sky = backlit ? M9Backlight469.forward(curve, 20 * l) : code;
++            double[] h = new double[768];
++            h[code] = h[256 + code] = h[512 + code] = 1;
++            s[i] = new M9AutoExposure2D.Stats(median, .1, backlit ? .25 : 0, 0, code, dark, sky, .1, backlit ? .25 : 0,
++                    backlit ? .25 : 0, 0, 0, null, null, null, null, null, dark, code, sky, h);
++        }
++        return s;
++    }
++
++    /** What the viewfinder is pointed at, and where the phone's own exposure is, in stops from {@link #LIGHT}. */
++    private double light = 0, middle = 1, phone = -.5;
++    private boolean backlit;
++    private M9ExposurePlan1A last;
++
++    /** Of the reading, when it is not of this very frame: how many stops darker the phone was then, on which lens, how long ago. */
++    private double darker;
++    private String of;
++    private int ago;
++
++    private int iso() { return iso(phone); }
++    private static int iso(double stops) { return (int) Math.round(100 * Math.pow(2, stops)); }
++    private static final long NS = Math.round(1e9 / 60);
++
++    private M9AutoExposure2D.Stats[] scene() { return scene(LIGHT * Math.pow(2, light), M9ExposurePlan1A.energy(iso(), NS), middle, backlit); }
++
++    /** One viewfinder frame, {@code ms} after the last; the stops from {@link #LIGHT} that a photo would get now. */
++    private double frame(int ms, boolean probed) {
++        ShadowSystemClock.advanceBy(Duration.ofMillis(ms));
++        long now = SystemClock.elapsedRealtimeNanos();
++        if (probed) {
++            double energy = M9ExposurePlan1A.energy(iso(phone - darker), NS);
++            long then = now - ago * 1_000_000L;
++            M9AutoExposure2D.publish(new M9AutoExposure2D.Sample(of == null ? lens : of, "PHOTO", then, then, then, energy,
++                    scene(LIGHT * Math.pow(2, light), energy, middle, backlit)));
++        }
++        M9ExposurePlan1A p = IsoExpoSelector.planM9LiveExposure1A(live, observation(iso(), NS));
++        assertNotNull(p);
++        return stops(last = shown(p));
++    }
++    private double frame() { return frame(250, true); }
++    private double frames(int n) { double s = Double.NaN; for (int i = 0; i < n; i++) s = frame(); return s; }
++
++    /** What the meter asks for here: about a quarter of a stop more than the scene's light, as its viewfinder model has it. */
++    private double asked() {
++        double ev = M9PlainMeter471.estimate(scene(), curve).plannedEv + Math.log(M9ExposurePlan1A.energy(iso(), NS) / LIGHT) / Math.log(2);
++        assertEquals("a sensible reading", light, ev, .4);
++        return ev;
++    }
++
++    private CaptureResult observation(int iso, long ns) {
++        CaptureResult r = mock(CaptureResult.class);
++        when(r.get(CaptureResult.SENSOR_SENSITIVITY)).thenReturn(iso);
++        when(r.get(CaptureResult.SENSOR_EXPOSURE_TIME)).thenReturn(ns);
++        when(r.get(CaptureResult.CONTROL_AE_STATE)).thenReturn(aeState);
++        return r;
++    }
++
++    /** What the viewfinder shows and the photo gets: the plan after the meter's timing. */
++    private M9ExposurePlan1A shown(M9ExposurePlan1A p) {
++        return ReflectionHelpers.callInstanceMethod(timed, "applyM9MeterTiming356",
++                ReflectionHelpers.ClassParameter.from(M9ExposurePlan1A.class, p),
++                ReflectionHelpers.ClassParameter.from(CaptureResult.class, observation(p.observedIso, p.observedExposureNs)));
++    }
++
++    private static double stops(M9ExposurePlan1A p) { return Math.log(M9ExposurePlan1A.energy(p.iso, p.exposureNs) / LIGHT) / Math.log(2); }
++    private static JSONObject timing(CaptureController c) { return ((M9MeterTiming1A) ReflectionHelpers.getField(c, "m9MeterTiming")).diagnostics(); }
++
++    private static final double CLOSE = .06, STILL = M9MeterTiming1A.DEADBAND_EV + CLOSE;
++
++    // ---------------------------------------------------------------- what it is for
++
++    /** The kitchen of 30 December: the same light, three views whose middle tones lie elsewhere. */
++    @Test public void anotherViewGetsWhatTheMeterAsksFor() throws Exception {
++        double[][] views = {{0, 1}, {.5, .6}, {-.4, 1.5}, {.3, 1.6}, {-.2, .55}, {.1, 1}};
++        for (double[] view : views) {
++            light = view[0]; middle = view[1];
++            double after = 0;
++            // The phone's own exposure takes a second to follow, and it does not end where the meter does.
++            for (int i = 0; i < 6; i++) { phone += .4 * (light - .6 - phone); after = frame(); }
++            assertEquals(light + " " + middle, asked(), after, STILL);
++            for (int i = 0; i < 12; i++) assertEquals("and it stays: " + light + " " + middle, asked(), frame(), STILL);
++        }
++        JSONObject d = timing(timed);
++        assertEquals("meterAnswer", d.getString("source"));
++        assertTrue(d.getBoolean("followsMeterAnswer536"));
++        assertEquals(M9MeterTiming1A.ANSWER_REVISION, d.getString("answerRevision536"));
++        assertTrue(d.getInt("meterAnswers536") > 100);
++    }
++
++    /** Another lens starts the meter anew; the photo right after it is as good as any. */
++    @Test public void anotherLensGetsItsFirstAnswerAtOnce() {
++        light = 0; middle = 1.4;
++        frames(12);
++        for (String next : new String[]{"4", "5", "0"}) {
++            settings.mCameraID = lens = next;
++            // As the camera does it: the exposure starts again with the lens.
++            M9AutoExposure2D.reset();
++            ((M9MeterTiming1A) ReflectionHelpers.getField(timed, "m9MeterTiming")).reset();
++            light = next.equals("4") ? .8 : next.equals("5") ? -.7 : 0; middle = next.equals("4") ? .6 : 1.3; phone = light - .5;
++            assertEquals("the phone's own, before the first reading", phone, frame(40, false), .02);
++            assertEquals(next, asked(), frame(), CLOSE);
++            for (int i = 0; i < 8; i++) assertEquals(next, asked(), frame(), STILL);
++        }
++    }
++
++    /** An old answer must not pass for one of the lens now in use. */
++    @Test public void theAnswerOfAnotherLensIsForgotten() {
++        light = 1.5;
++        frames(8);
++        settings.mCameraID = lens = "4";
++        light = phone = -1;
++        for (int i = 0; i < 4; i++) frame(250, false);
++        assertFalse(last.autoReason, NearDark512.applies(last.autoReason));
++        assertEquals("nothing read here yet: the phone's own", phone, stops(last), .02);
++        assertEquals(asked(), frame(), CLOSE);
++        assertEquals(asked(), frames(3), STILL);
++    }
++
++    // ---------------------------------------------------------------- as steady as before
++
++    @Test public void thePhonesOwnExposureMayWander() {
++        middle = .7;
++        double start = frames(6), most = 0;
++        for (int i = 0; i < 60; i++) {
++            phone = -.5 + .45 * Math.sin(i / 4.) + (i % 20 == 0 ? .5 : 0);
++            aeState = i % 3 == 0 ? CaptureResult.CONTROL_AE_STATE_SEARCHING : CaptureResult.CONTROL_AE_STATE_CONVERGED;
++            most = Math.max(most, Math.abs(frame() - start));
++        }
++        assertTrue("moved by " + most, most < STILL);
++    }
++
++    /** A pan: the phone's exposure is always on its way, so no reading counts for the plan itself. */
++    @Test public void aPanIsFollowed() {
++        frames(6);
++        for (int i = 1; i <= 16; i++) {
++            light = i * .2; phone = light - .5;
++            double got = frame(250, i % 4 != 0);
++            assertTrue(i + ": " + got + " of " + asked(), asked() - got < .75 && got < asked() + .1);
++        }
++        assertEquals(asked(), frames(4), STILL);
++    }
++
++    /** By the time a reading counts, the phone may be elsewhere: it is good for the exposure, not for the plan. */
++    @Test public void aReadingHoldsWhateverThePhoneDoesNext() {
++        frames(6);
++        double plan = last.autoEv;
++        light = 1;
++        for (int i = 0; i < 4; i++) {
++            phone = -.3 + .3 * i; darker = .6;
++            double got = frame();
++            assertEquals(M9PlainMeter471.REASON, last.autoReason);
++            assertEquals("the plan waits", plan, last.autoEv, 1e-9);
++            if (i == 3) assertEquals(asked(), got, STILL);
++        }
++    }
++
++    @Test public void readingsOfOtherLensesAndOldOnesAreNone() {
++        for (int what = 0; what < 2; what++) {
++            light = 0; phone = -.5; of = null; ago = 0;
++            double before = frames(8), plan = last.autoEv;
++            light = 1;
++            if (what == 0) of = "7"; else ago = 1250;
++            for (int i = 0; i < 4; i++) {
++                assertEquals(what + " " + i, before, frame(), 1e-6);
++                assertEquals(plan, last.autoEv, 1e-9);
++            }
++        }
++    }
++
++    @Test public void aChangeOfLightTakesTheFourReadingsOfAnM9() {
++        double from = frames(6);
++        light = 1; phone = .5;
++        double[] share = {.5, .75, .875, 1};
++        for (int i = 0; i < 4; i++) assertEquals("reading " + i, from + share[i] * (asked() - from), frame(), CLOSE);
++        // More than two stops at once.
++        light = -1.6; phone = -2;
++        assertEquals(asked(), frame(), CLOSE);
++    }
++
++    /** The body takes a reading every fifth of a second, however often there is a new one. */
++    @Test public void readingsAreNotCountedTwice() throws Exception {
++        frames(6);
++        int before = timing(timed).getInt("meterAnswers536");
++        light = 1; phone = .5;
++        double first = frame();
++        for (int i = 0; i < 12; i++) assertEquals("no new reading", first, frame(45, false), 1e-6);
++        assertEquals(before + 1, timing(timed).getInt("meterAnswers536"));
++        frame(100, true); frame(50, true); frame(50, true); frame(50, true);
++        assertTrue(timing(timed).getInt("meterAnswers536") <= before + 3);
++    }
++
++    /** No probe for a while: the exposure stands, and goes on from there. */
++    @Test public void aGapChangesNothing() {
++        middle = 1.5;
++        double before = frames(6);
++        for (int round = 0; round < 3; round++) {
++            for (int i = 0; i < 4; i++) assertEquals("gap " + i, before, frame(250, false), 1e-6);
++            assertEquals(asked(), frame(), STILL);
++        }
++    }
++
++    // ---------------------------------------------------------------- with everything else
++
++    @Test public void aBacklitSceneAndTheWayBack() throws Exception {
++        frames(6);
++        backlit = true; middle = .5;
++        double got = frames(8);
++        assertEquals(M9Backlight469.REASON, last.autoReason);
++        assertEquals(backlitAsked(), got, STILL);
++        light = 1; phone = .5;
++        got = frames(5);
++        assertEquals(M9Backlight469.REASON, last.autoReason);
++        assertEquals("and it follows the light", backlitAsked(), got, STILL);
++        assertTrue(timing(timed).getBoolean("followsMeterAnswer536"));
++        backlit = false; middle = 1.5; light = .3;
++        got = frames(16);
++        assertEquals(M9PlainMeter471.REASON, last.autoReason);
++        assertEquals(asked(), got, STILL);
++    }
++
++    private double backlitAsked() {
++        double ev = M9Backlight469.askedEv536(scene()) + Math.log(M9ExposurePlan1A.energy(iso(), NS) / LIGHT) / Math.log(2);
++        assertTrue("a rule of its own: " + ev, ev > light + .4);
++        return ev;
++    }
++
++    @Test public void compensationCountsAtOnceAndIsNotSmoothed() {
++        middle = .6;
++        double before = frames(6);
++        for (double ev : new double[]{1, -1.5, .5, 0}) {
++            userEv = ev;
++            assertEquals("" + ev, before + ev, frame(), CLOSE);
++            assertEquals("" + ev, before + ev, frames(2), CLOSE);
++        }
++    }
++
++    @Test public void handSetValuesStay() {
++        frames(4);
++        manualIso = 400; manualNs = 5_000_000L;
++        frame();
++        assertEquals(400, last.iso);
++        assertEquals(5_000_000L, last.exposureNs);
++        manualNs = 0;
++        frame();
++        assertEquals(400, last.iso);
++    }
++
++    /** Only the M9's meter has an answer. Other cameras' rules keep the timing they had. */
++    @Test public void otherRulesKeepTheirTiming() throws Exception {
++        m9 = false;
++        frames(6);
++        assertFalse(last.autoReason, NearDark512.applies(last.autoReason));
++        JSONObject d = timing(timed);
++        assertFalse(d.getBoolean("followsMeterAnswer536"));
++        assertEquals(0, d.getInt("meterAnswers536"));
++        assertNotEquals("meterAnswer", d.getString("source"));
++    }
++
++    // ---------------------------------------------------------------- the timing by itself
++
++    private long now = 50_000_000_000L;
++    private double step(M9MeterTiming1A t, double answer, double pipeline, boolean metered) {
++        now += 250_000_000L;
++        if (!Double.isNaN(answer)) M9MeterTiming1A.observeAnswer536(now - 20_000_000L, answer);
++        return t.update(now, pipeline, 0, true, 0, Double.POSITIVE_INFINITY, metered);
++    }
++
++    @Test public void withoutAnAnswerThePlanCounts() throws Exception {
++        M9MeterTiming1A t = new M9MeterTiming1A();
++        assertEquals("the first frame", 34, step(t, Double.NaN, 34, true), 1e-9);
++        assertEquals("wake", t.diagnostics().getString("source"));
++        assertEquals("holds", 34, step(t, Double.NaN, 35, true), 1e-9);
++        // The first answer counts at once and not by its half.
++        assertEquals(33, step(t, 33, 35, true), 1e-9);
++        assertEquals(33, step(t, Double.NaN, 36, true), 1e-9);
++        // A reading that says nothing, one from the future and a stale one are none.
++        M9MeterTiming1A.observeAnswer536(now + 200_000_000L, Double.NaN);
++        assertEquals(33, step(t, Double.NaN, 36, true), 1e-9);
++        M9MeterTiming1A.observeAnswer536(now + 900_000_000_000L, 20);
++        assertEquals(33, step(t, Double.NaN, 36, true), 1e-9);
++        M9MeterTiming1A.observeAnswer536(now + 10, 20);
++        now += 3_000_000_000L;
++        assertEquals(33, step(t, Double.NaN, 36, true), 1e-9);
++        assertEquals(33.5, step(t, 34, 36, true), 1e-9);
++        t.reset();
++        assertEquals("a new start, with an answer just given", 34, step(t, Double.NaN, 31, true), 1e-9);
++        t.reset();
++        now += 1_000_000_000L;
++        assertEquals("and without one", 31, step(t, Double.NaN, 31, true), 1e-9);
++        assertEquals("its first answer counts at once again", 33, step(t, 33, 31, true), 1e-9);
++    }
++
++    /** The first answer is a reading like the others: it counts once, and the next one is due a fifth of a second later. */
++    @Test public void theFirstAnswerCountsOnce() throws Exception {
++        M9MeterTiming1A t = new M9MeterTiming1A();
++        step(t, 33, 35, true);
++        M9MeterTiming1A.observeAnswer536(now + 40_000_000L, 34);
++        assertEquals("too soon", 33, t.update(now + 50_000_000L, 35, 0, true, 0, Double.POSITIVE_INFINITY, true), 1e-9);
++        assertEquals(1, t.diagnostics().getInt("meterAnswers536"));
++        assertEquals(33.5, t.update(now + 210_000_000L, 35, 0, true, 0, Double.POSITIVE_INFINITY, true), 1e-9);
++        assertEquals(2, t.diagnostics().getInt("meterAnswers536"));
++        M9MeterTiming1A u = new M9MeterTiming1A();
++        now += 1_000_000_000L;
++        step(u, 33, 35, true);
++        assertEquals(33, u.update(now + 300_000_000L, 35, 0, true, 0, Double.POSITIVE_INFINITY, true), 1e-9);
++        assertEquals("the same answer", 1, u.diagnostics().getInt("meterAnswers536"));
++    }
++
++    /** From one of the M9's rules to another rule and back: neither starts from the other's level. */
++    @Test public void theOtherReadingLearnsItsLevelAnew() throws Exception {
++        M9MeterTiming1A t = new M9MeterTiming1A();
++        for (int i = 0; i < 4; i++) { M9MeterTiming1A.COLOR_PROBES.put(now + 240_000_000L, 30); step(t, Double.NaN, 32, false); }
++        assertEquals(2, t.diagnostics().getDouble("offsetEv"), 1e-3);
++        for (int i = 0; i < 6; i++) { M9MeterTiming1A.COLOR_PROBES.put(now + 240_000_000L, 31.5); assertEquals(32.2, step(t, 32.2, 32.4, true), 1e-9); }
++        for (int i = 0; i < 6; i++) {
++            M9MeterTiming1A.COLOR_PROBES.put(now + 240_000_000L, 31.5);
++            assertEquals("" + i, 32.3, step(t, Double.NaN, 32.3, false), .11);
++        }
++        assertFalse(t.diagnostics().getBoolean("followsMeterAnswer536"));
++        assertEquals(.8, t.diagnostics().getDouble("offsetEv"), 1e-3);
++        assertEquals("at once", 33.1, step(t, 33.1, 33, true), 1e-9);
++    }
++
++    @Test public void monochromIsLeftAlone() throws Exception {
++        for (M9MeterTiming1A t : new M9MeterTiming1A[]{M9MeterTiming1A.monochrom(), M9MeterTiming1A.monochromM9Meter503()}) {
++            assertEquals(34, step(t, 30, 34, true), 1e-9);
++            assertEquals(34, step(t, 30, 34, true), 1e-9);
++            assertTrue(t.diagnostics().isNull("answerRevision536"));
++            assertFalse(t.diagnostics().getBoolean("followsMeterAnswer536"));
++        }
++    }
++
++    /** Held back in near darkness, only the answer is. */
++    @Test public void theBoundIsPutOnTheAnswerAlone() {
++        M9MeterTiming1A t = new M9MeterTiming1A();
++        M9MeterTiming1A.observeAnswer536(now + 200_000_000L, 40);
++        now += 250_000_000L;
++        assertEquals(39, t.update(now, 39, 0, true, 1, 39, true), 1e-9);
++        // The light comes back by one stop: a half of the way from 40, not from 39.
++        M9MeterTiming1A.observeAnswer536(now + 200_000_000L, 38.4);
++        now += 250_000_000L;
++        assertEquals(39, t.update(now, 38.4, 0, true, 0, 39, true), 1e-9);
++        M9MeterTiming1A.observeAnswer536(now + 200_000_000L, 38.4);
++        now += 250_000_000L;
++        assertEquals(38.8, t.update(now, 38.4, 0, true, 0, 39, true), 1e-9);
++        assertEquals("the user's own stops go on top", 40, t.update(now, 39.6, 1.2, true, 0, 39, true), .21);
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/render/KeepsWhite536Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/KeepsWhite536Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..266a8baa0d09f16a67ba1fcf51982da6d00bcc6a
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/render/KeepsWhite536Test.java
+@@ -0,0 +1,139 @@
++package com.particlesdevs.photoncamera.m9.render;
++
++import android.app.Application;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureResult;
++import com.particlesdevs.photoncamera.lens.LensKeepsLight535;
++import com.particlesdevs.photoncamera.lens.LensMatchWorld526.Phone;
++import com.particlesdevs.photoncamera.m9.M9PresetLight518;
++import com.particlesdevs.photoncamera.m9.M9WhiteBalance;
++import java.util.HashMap;
++import java.util.Map;
++import org.json.JSONObject;
++import org.junit.*;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++import static com.particlesdevs.photoncamera.lens.LensMatchWorld526.*;
++import static org.junit.Assert.*;
++
++/** KEEPSWHITE536 through M9 Auto itself: the viewfinder of the main camera decides, the telephoto's viewfinder and photo follow. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class KeepsWhite536Test {
++    private static final long SECOND = 1_000_000_000L;
++    private long now = 900 * SECOND;
++    private Phone phone;
++
++    @Before public void before() throws Exception { install(); M9LampWhite419.clearLive(); M9AutoWhite424.clearLive(); phone = telephoto(measured()); match(phone, DAY); match(phone, LAMP); }
++    @After public void after() throws Exception { M9LampWhite419.clearLive(); M9AutoWhite424.clearLive(); restore(); }
++
++    /** A dim room, or a bright day. */
++    private CaptureResult frame(float[] white, boolean dim) {
++        Map<CaptureResult.Key<?>, Object> v = new HashMap<>();
++        v.put(CaptureResult.SENSOR_TIMESTAMP, now);
++        v.put(CaptureResult.LENS_APERTURE, 1.6f);
++        v.put(CaptureResult.SENSOR_EXPOSURE_TIME, dim ? 33_000_000L : 1_000_000L);
++        v.put(CaptureResult.SENSOR_SENSITIVITY, dim ? 800 : 50);
++        return seen(white, v);
++    }
++
++    /** The viewfinder for two seconds; {@code lamp} is what the greys in view say about the light, null for no reading. */
++    private M9WhiteBalance finder(CameraCharacteristics camera, String id, float[] white, float[] lamp, boolean dim) {
++        now += SECOND * 6 / 10;
++        M9WhiteBalance out = null;
++        for (int i = 0; i < 60; i++, now += SECOND / 30) {
++            CaptureResult r = frame(white, dim);
++            LensKeepsLight535.frame(camera, r, now);
++            if (lamp != null) M9LampWhite419.offerLive(id, new M9LampWhite419.Estimate(lamp[0], lamp[2], 12000, 6000, 5000, 8, null, .1), System.nanoTime());
++            out = M9SceneWhite426.forLive(camera, r, id, M9WhiteBalance.AUTO);
++        }
++        return out;
++    }
++    private M9SceneWhite426.Photo photo(CameraCharacteristics camera, float[] white, boolean dim) {
++        return M9SceneWhite426.forPhoto(null, camera, frame(white, dim), -1, false, -1, false, -1, null, false);
++    }
++
++    private static float[] off(float[] w, double red, double blue) { return new float[]{(float) (w[0] * red), 1, (float) (w[2] * blue)}; }
++    private static void same(String what, float[] expected, float[] found, double percent) {
++        assertNotNull(what, found);
++        assertEquals(what + " red", 0, 100 * Math.log(found[0] / expected[0]), percent);
++        assertEquals(what + " blue", 0, 100 * Math.log(found[2] / expected[2]), percent);
++    }
++
++    /** The kitchen of 30 December: the main camera saw the lamp's part of the light, the telephoto did not. */
++    @Test public void bothPhotosHaveTheSameWhite() throws Exception {
++        float[] warmer = off(LAMP, 1.10, .90);
++        float[] main = finder(phone.first, "2", LAMP, warmer, true).lampNeutral();
++        assertNotNull("the lamp step", main);
++        double red = main[0] / LAMP[0], blue = main[2] / LAMP[2];
++        assertTrue(red + " " + blue, Math.abs(Math.log(red)) + Math.abs(Math.log(blue)) > .02);
++        float[] right = phone.second(main), own = phone.second(LAMP);
++        // The telephoto's greys look cooler than its light: by itself it would leave the phone's white as it is.
++        float[] shown = finder(phone.second, "4", own, off(own, .9, 1.1), true).lampNeutral();
++        same("the viewfinder", right, shown, 3);
++        M9SceneWhite426.Photo p = photo(phone.second, own, true);
++        same("the photo", right, p.whiteBalance.lampNeutral(), 3);
++        same("and the RAW beside it", right, floats(p.whiteBalance.neutral(phone.second, frame(own, true))), 3);
++        assertTrue("" + p.lampWeight, p.lampWeight > .1 && p.lampWeight <= 1);
++        JSONObject audit = new JSONObject(p.audit), kept = audit.getJSONObject("kept536");
++        assertEquals("KEEPSWHITE536", kept.getString("revision"));
++        assertEquals(p.lampWeight, kept.getDouble("lampWeight"), 1e-9);
++        assertEquals("the record shows what the photo got", p.whiteBalance.lampNeutral()[0], audit.getJSONArray("neutral").getDouble(0), 1e-6);
++        // The main camera's own photo never takes anything over.
++        assertTrue(new JSONObject(photo(phone.first, LAMP, true).audit).isNull("kept536"));
++    }
++    private static float[] floats(android.util.Rational[] v) { return new float[]{v[0].floatValue() / v[1].floatValue(), 1, v[2].floatValue() / v[1].floatValue()}; }
++
++    /** The main camera left the phone's white alone; then so does the telephoto, whatever it reads itself. */
++    @Test public void nothingDoneIsTakenOverToo() throws Exception {
++        assertNull(finder(phone.first, "2", LAMP, LAMP, true).lampNeutral());
++        float[] own = off(phone.second(LAMP), 1.05, .97);
++        float[] shown = finder(phone.second, "4", own, off(own, 1.12, .88), true).lampNeutral();
++        float[] kept = M9PresetLight518.phoneWhite(phone.second, frame(own, true));
++        same("near enough", phone.second(LAMP), kept, 4);
++        same("the light as the main camera had it", kept, shown, .3);
++        M9SceneWhite426.Photo p = photo(phone.second, own, true);
++        same("photo", kept, p.whiteBalance.lampNeutral(), .5);
++        assertEquals(0, p.lampWeight, 0);
++    }
++
++    /** The wait for a first reading is no decision. */
++    @Test public void aMainCameraThatReadNothingSaysNothing() throws Exception {
++        assertSame(M9WhiteBalance.AUTO, finder(phone.first, "2", LAMP, null, true));
++        float[] own = phone.second(LAMP), greys = off(own, 1.12, .88);
++        float[] shown = finder(phone.second, "4", own, greys, true).lampNeutral();
++        assertNotNull("its own lamp step", shown);
++        assertTrue(Math.abs(Math.log(shown[0] / own[0])) + Math.abs(Math.log(shown[2] / own[2])) > .01);
++        assertTrue(new JSONObject(photo(phone.second, own, true).audit).isNull("kept536"));
++    }
++
++    /** A preset on the main camera is a choice, not a reading. */
++    @Test public void aPresetOnTheMainCameraSaysNothing() throws Exception {
++        now += SECOND;
++        M9WhiteBalance tungsten = M9WhiteBalance.preset(M9WhiteBalance.Mode.TUNGSTEN);
++        for (int i = 0; i < 60; i++, now += SECOND / 30) {
++            CaptureResult r = frame(LAMP, true);
++            LensKeepsLight535.frame(phone.first, r, now);
++            M9LampWhite419.offerLive("2", new M9LampWhite419.Estimate(LAMP[0] * 1.1, LAMP[2] * .9, 12000, 6000, 5000, 8, null, .1), System.nanoTime());
++            assertSame(tungsten, M9SceneWhite426.forLive(phone.first, r, "2", tungsten));
++        }
++        now += SECOND / 2;
++        CaptureResult r = frame(phone.second(LAMP), true);
++        LensKeepsLight535.frame(phone.second, r, now);
++        assertNull(LensKeepsLight535.finished(phone.second, r));
++        // And with a preset on the telephoto, that counts.
++        assertSame(tungsten, M9SceneWhite426.forLive(phone.second, r, "4", tungsten));
++    }
++
++    /** Without the main camera before it, everything is as it was. */
++    @Test public void aTelephotoOpenedFirstDecidesForItself() throws Exception {
++        float[] own = phone.second(LAMP);
++        float[] shown = finder(phone.second, "4", own, off(own, 1.12, .88), true).lampNeutral();
++        assertNotNull(shown);
++        M9SceneWhite426.Photo p = photo(phone.second, own, true);
++        assertSame("no RAW to read: the phone's white", M9WhiteBalance.AUTO, p.whiteBalance);
++        assertEquals(0, p.lampWeight, 0);
++        assertTrue(new JSONObject(p.audit).isNull("kept536"));
++    }
++}
