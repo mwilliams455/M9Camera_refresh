@@ -11,7 +11,7 @@ A RAW is given as NAME.json next to NAME.raw16: little-endian uint16 RGGB sample
 and a JSON object with width, height, black (list, first used), neutral (AsShotNeutral R, G, B),
 iso, exposureNs and aperture. Prints a JSON report.
 
-Not modelled: the temporal smoothing between live frames, the flash branch (0xab2b0), and each
+Not modelled: the flash branch (0xab2b0), and each
 camera's own calibration record (the firmware fallback record is used instead).
 """
 from pathlib import Path

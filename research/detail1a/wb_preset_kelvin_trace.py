@@ -4,7 +4,7 @@ Reads a hash-verified decrypted 1.216 image that the user supplies; nothing from
 to the repository. Disassembles two straight-line BF547 routines that fill the white balance
 objects with constants, rebuilds those objects, and applies the recovered estimate-to-gain
 formula (0xab588) to the preset and Kelvin positions. Also checks the auto white balance's
-final step (0xab7bc: temporal smoothing, then the position clamp 0xab3f0) and reports the
+final step (0xab7bc: the blend with the outside blocks' mean, then the clamp 0xab3f0) and reports the
 clamp's boundary. Prints a JSON report.
 """
 from pathlib import Path
@@ -130,7 +130,7 @@ def main():
                    fallback_neutral_rg_bg=neutral(h(0xd6 + 2 * i), h(0x156 + 2 * i)))
               for i, k in enumerate(kelvin_steps())]
     # Auto white: 0xab7bc copies six halfwords at block+0x1dc into its state (+0x152..+0x15d),
-    # blends the new estimate with the previous one (percent weight), limits each step to
+    # blends the estimate with this picture's mean outside the zones (percent weight), by at most
     # 90 (R) and 50 (B) positions, then 0xab3f0 pushes any estimate below the polyline
     # (c0, c1) -> (c2, c3) -> (c4, c5) back onto it before 0xab588 turns it into gains.
     auto = disassemble(a.objdump, bf, *AUTO)

@@ -206,9 +206,16 @@ difference is within 3 units. No application change in this commit.
 routine `0xab7bc`. The estimation stages before it (`0xa9af4` to `0xab1e8`) are traced in
 "Auto white balance: the estimator" below.
 
-**Smoothing.** The new estimate is a position pair on the same scale as the presets. It is
-blended with the previous one by a percentage weight. Each frame may move at most 90 positions
-in R and 50 in B.
+**Blend.** The estimate is a position pair on the same scale as the presets. It is blended, by a
+percentage weight, with the mean position of the blocks outside every light zone, and may move at
+most 90 positions in R and 50 in B towards it. This is stage 11's pull (see "Auto white balance:
+the estimator" below).
+
+*Corrected 30 December 2026.* This passage used to say that the estimate is blended with the
+previous frame's. It is not. The routine reads the estimate from state +0x14a/+0x14c, the weight
+from +0x160 and the outside blocks' mean from +0xd8/+0xf4. It works out all of them from the current
+picture before the blend (`0xaaf64`, `0xab1e8`, `0xaa368`). So this routine carries no white from
+one picture to the next. Nor does it look at the lens.
 
 **Clamp (`0xab3f0`).** Six halfwords at block+0x1dc, copied into the auto white state at +0x152,
 define a polyline (0, 210) -> (150, 125) -> (230, 0). An estimate below it is pushed back onto it,
@@ -317,7 +324,7 @@ file. The caller (`0xaba68`, mode 0) passes 600 blocks of camera R, G, B means.
     position (271, 245): 20 % when Av + Tv - Sv is less than 1 EV above header+0x21, rising to
     100 % at 7 EV. Because it pulls towards the Flash preset, this is most likely the flash path.
 
-Then come the smoothing between live frames, the clamp `0xab3f0` and `0xab588`, as above.
+Then come the clamp `0xab3f0` and `0xab588`, as above. Nothing is carried over from earlier frames.
 
 **Check on real M9 photos.** The 11 real M9 DNGs (firmware 1.176, Bv 4.8-7.9, no flash), cut into
 30 x 20 blocks, through the model with the firmware's fallback reference record:
@@ -342,7 +349,7 @@ stage 11 starts to pull towards them; at about 25 % pull the model gives (250, 2
 M9's (248, 229). A different calibration record or block layout could put that camera over the
 threshold; this is not proven.
 
-Not checked: lamp light (no real M9 RAW under lamps is available), flash, smoothing, and each
+Not checked: lamp light (no real M9 RAW under lamps is available), flash, and each
 camera's own calibration record.
 
 **What a phone port would need.**
