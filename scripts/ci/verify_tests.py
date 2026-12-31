@@ -631,6 +631,9 @@ if __name__ == "__main__":
     # 5.42: viewfinder pictures belong to their lens, and a photograph waits for the first light reading.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/FirstReading542Test.java").is_file():
         SUITES.update(FirstReading542Test=15, M9OwnView542Test=8, M9AveragedView542Test=4)
+    # 5.43: the tries of a lens match add up, and the owner says whether it is daylight or lamp light.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensTries543Test.java").is_file():
+        SUITES.update(LensTries543Test=23, LensSetup543Test=7, LensSetupScreen530Test=16, LensMatchFeedback526Test=8, LensesDialog530Test=9)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
