@@ -68,7 +68,7 @@ the photo is saved as it was.
 
 ## Checks
 
-- `host/`: made-up pictures with known speckle, on x86, under the address, undefined-behaviour and thread checkers, and as ARM64 code.
+- `host/`: made-up pictures with known speckle, on x86, under the address, undefined-behaviour and thread checkers, and as ARM64 code. Since 5.44 it also has strong colours, whose speckle that version measures by colour ([keptexposure544](../keptexposure544/README.md)); older sources of the step fail those checks.
   All four make the same pictures to the last bit.
 - `ColourSpeckle515Test`: the switch, both menus, the place in each renderer, and a photo that survives a missing library.
 - The golden renders: every earlier picture is unchanged with the step off (M10-R) or before it (M9). New pins hold the result.

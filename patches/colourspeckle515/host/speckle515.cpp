@@ -37,13 +37,15 @@ static std::vector<float> grain(int w, int h, Random& r) {
     double n = 0; for (float v : a) n += double(v) * v; const float k = float(1. / std::sqrt(n / a.size())); for (float& v : a) v *= k; return a;
 }
 /** Paints r, g, b, then adds colour grain that leaves light and dark alone, and single-pixel light-dark grain. */
-static Picture draw(int w, int h, const Paint& paint, float speckle, float light, int pad = 0) {
+static Picture draw(int w, int h, const Paint& paint, float speckle, float light, int pad = 0, const Paint& stronger = nullptr) {
     Picture o(w, h, pad); Random r{88172645463325252ull}; std::vector<float> cb, cr;
     cb = grain(w, h, r); cr = grain(w, h, r); for (float& v : cb) v *= speckle; for (float& v : cr) v *= speckle;
     for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
         float c[3]; paint(x, y, c); const size_t i = size_t(y) * w + x; const float l = r.bell() * light;
-        c[0] += l + cr[i] / .713f; c[2] += l + cb[i] / .564f;
-        c[1] += l - cr[i] * (.299f / .713f / .587f) - cb[i] * (.114f / .564f / .587f);
+        float m[3] = {1, 1, 1}; if (stronger) stronger(x, y, m);       // BYCOLOUR544: times this much in Cb and Cr
+        const float b = cb[i] * m[0], d = cr[i] * m[1];
+        c[0] += l + d / .713f; c[2] += l + b / .564f;
+        c[1] += l - d * (.299f / .713f / .587f) - b * (.114f / .564f / .587f);
         uint8_t* q = o.at(x, y); for (int k = 0; k < 3; ++k) q[k] = uint8_t(std::max(0.f, std::min(255.f, c[k] + .5f))); q[3] = uint8_t(x * 7 + y);
     }
     return o;
@@ -118,10 +120,51 @@ int main(int argc, char** argv) {
         b = a; clean(b); const Tone ta = tone(a, 40, 340, 920, 680), tb = tone(b, 40, 340, 920, 680);
         check(tb.spread < .35 * ta.spread, "speckle in shadows beside pure black goes too", tb.spread / ta.spread);
     }
+    {   // BYCOLOUR544: the noise that is speckle of 1.8 in grey is one of 5.2 in the blue of a yellow and of 3.2 in the red of a blue
+        static const float kinds[3][3] = {{150, 150, 150}, {200, 180, 60}, {90, 160, 200}};
+        const Paint paint = [](int x, int, float* c) { for (int i = 0; i < 3; ++i) c[i] = kinds[x / 320][i]; };
+        const Paint more = [](int x, int, float* m) { m[0] = x / 320 == 1 ? 2.9f : 1.f; m[1] = x / 320 == 2 ? 1.8f : 1.f; };
+        Picture a = draw(960, 720, paint, 1.8f, 1.5f, 0, more), b = a; clean(b);
+        static const char* what[3] = {"in grey", "in yellow", "in blue"};
+        for (int i = 0; i < 3; ++i) {
+            const Tone p = tone(a, i * 320 + 30, 40, i * 320 + 290, 680), q = tone(b, i * 320 + 30, 40, i * 320 + 290, 680);
+            check(q.spread < .35 * p.spread, (std::string("two thirds of the speckle go ") + what[i]).c_str(), q.spread / p.spread);
+            check(std::hypot(p.cb - q.cb, p.cr - q.cr) < .1, (std::string("the colour stays ") + what[i]).c_str(), std::hypot(p.cb - q.cb, p.cr - q.cr));
+        }
+    }
+    {   // a picture of nothing but yellow, or blue: the measure is that of a grey all the same, so nothing counts twice
+        const Paint yellow = [](int, int, float* m) { m[0] = 2.9f; }, blue = [](int, int, float* m) { m[1] = 1.8f; };
+        Picture a = draw(960, 720, flat(200, 180, 60), 1.8f, 1.5f, 0, yellow), b = draw(960, 720, flat(90, 160, 200), 1.8f, 1.5f, 0, blue);
+        Picture g = draw(960, 720, flat(172, 172, 172), 1.8f, 1.5f), d = draw(960, 720, flat(144, 144, 144), 1.8f, 1.5f); const Stats y = clean(a), n = clean(g), u = clean(b), m = clean(d);
+        check(std::fabs(y.coarse[0][10] / n.coarse[0][10] - 1) < .12, "a yellow picture tells the same speckle as a grey one", y.coarse[0][10] / n.coarse[0][10]);
+        check(std::fabs(y.fine[0][10] / n.fine[0][10] - 1) < .12, "and the same fine speckle", y.fine[0][10] / n.fine[0][10]);
+        check(std::fabs(u.coarse[1][9] / m.coarse[1][9] - 1) < .12, "a blue picture tells the same speckle as a grey one", u.coarse[1][9] / m.coarse[1][9]);
+        check(std::fabs(u.fine[1][9] / m.fine[1][9] - 1) < .12, "and the same fine speckle there", u.fine[1][9] / m.fine[1][9]);
+    }
+    {   // speckle too faint to be seen in a grey is plain in a yellow of the same photo, also when the yellow is only its lower part
+        const Paint more = [](int, int y, float* m) { m[0] = y >= 360 ? 2.9f : 1.f; };
+        const Paint paint = [](int, int y, float* c) { c[0] = y >= 360 ? 200 : 172; c[1] = y >= 360 ? 180 : 172; c[2] = y >= 360 ? 60 : 172; };
+        for (float strength : {.30f, 1.8f}) {
+            Picture a = draw(960, 720, paint, strength, 1.f, 0, more), b = a; const Stats st = clean(b); const Tone p = tone(a, 40, 400, 920, 680), q = tone(b, 40, 400, 920, 680);
+            check(q.spread < (strength < 1 ? .85 : .35) * p.spread, strength < 1 ? "faint speckle in a yellow below a grey goes too" : "speckle in a yellow below a grey goes", q.spread / p.spread);
+        }
+    }
+    {   // small details in a yellow thing: orange dots, and stripes in two yellows, with the speckle a yellow has
+        const Paint dots = [](int x, int y, float* c) { const int u = x % 60 - 30, v = y % 60 - 30; const bool in = u * u + v * v < 36; c[0] = in ? 225 : 200; c[1] = in ? 150 : 180; c[2] = in ? 40 : 60; };
+        const Paint more = [](int, int, float* m) { m[0] = 2.9f; };
+        Picture a = draw(960, 720, dots, 1.f, 1.f, 0, more), b = a; clean(b); double p = 0, q = 0;
+        for (int y = 30; y < 700; y += 60) for (int x = 30; x < 940; x += 60) { p += tone(a, x - 3, y - 3, x + 4, y + 4).cr - tone(a, x - 20, y - 20, x - 12, y - 12).cr; q += tone(b, x - 3, y - 3, x + 4, y + 4).cr - tone(b, x - 20, y - 20, x - 12, y - 12).cr; }
+        check(q > .95 * p, "small orange details in a yellow thing keep their colour", q / p);
+        const Paint stripes = [](int x, int, float* c) { const bool in = x / 6 % 2; c[0] = in ? 194 : 206; c[1] = in ? 176 : 184; c[2] = in ? 113 : 7; };
+        a = draw(960, 720, stripes, 1.f, 1.f, 0, more); b = a; clean(b); p = q = 0;
+        for (int x = 48; x < 900; x += 12) { p += tone(a, x + 7, 40, x + 11, 680).cb - tone(a, x + 1, 40, x + 5, 680).cb; q += tone(b, x + 7, 40, x + 11, 680).cb - tone(b, x + 1, 40, x + 5, 680).cb; }
+        check(q > .97 * p, "stripes in a pale and a strong yellow stay", q / p);
+    }
     {   // nothing to do: the very same picture
         const Paint ramp = [](int x, int y, float* c) { c[0] = 40 + x * .15f; c[1] = 60 + y * .12f; c[2] = 180 - x * .1f; };
         Picture a = draw(960, 720, ramp, 0.f, 0.f), b = a; Stats st = clean(b); check(!st.applied && a.p == b.p, "a clean picture is returned untouched", st.coarse[0][3]);
         a = draw(960, 720, flat(128, 128, 128), 0.f, 9.f); b = a; st = clean(b); check(!st.applied && a.p == b.p, "a grey picture with grain is returned untouched", st.coarse[0][3]);
+        a = draw(960, 720, flat(200, 180, 60), 0.f, 0.f); b = a; st = clean(b); check(!st.applied && a.p == b.p, "a clean yellow picture is returned untouched", st.coarse[0][10]);
     }
     {   // sizes, rows with padding, and any number of workers
         for (int extra : {0, 1, 2, 3}) for (int pad : {0, 20}) {

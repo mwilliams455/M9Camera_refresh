@@ -1,0 +1,2240 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index ec64a38f1f8191c02dd602ef35ee00a64f0defc0..0dba29c4e1e8a9c63030ae6b125a64a688ba1a37 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27556
++        versionCode 27557
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '5.43-added-up'
++        versionName '5.44-kept-exposure'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_5.43_AddedUp-${variant.name}.apk"
++            outputFileName = "M9Cam_5.44_KeptExposure-${variant.name}.apk"
+         }
+     }
+     testOptions {
+@@ -130,7 +130,11 @@ android {
+         // return the same handler for it, but MockUtil's internal consistency assert fires when the
+         // subclass maker is asked first. Mockito's maker map is keyed by Class (identity hash), so
+         // that order changes from run to run and about half of full runs failed at random.
+-        unitTests.all { jvmArgs '-da:org.mockito.internal.util.MockUtil' }
++        unitTests.all {
++            jvmArgs '-da:org.mockito.internal.util.MockUtil'
++            // All tests share one process. Gradle's 512 MB are full near the end of them.
++            if (maxHeapSize == null) maxHeapSize = '1g'
++        }
+     }
+ }
+ 
+diff --git a/app/src/main/cpp/colourspeckle515/colourSpeckle515.h b/app/src/main/cpp/colourspeckle515/colourSpeckle515.h
+index 132d412069a3d89c5efeab7ed2b332584ec32c82..af21c44790db7588fdfd94e6c4cc70ea719f08b0 100644
+--- a/app/src/main/cpp/colourspeckle515/colourSpeckle515.h
++++ b/app/src/main/cpp/colourspeckle515/colourSpeckle515.h
+@@ -10,6 +10,10 @@
+ //   3. Where the picture differs from that by more than its own speckle would, the colour is real and stays.
+ //   4. Grain finer than the copy goes the same way at full size.
+ //
++// BYCOLOUR544 (5.44): speckle also depends on the colour. Yellow has little blue, and the picture's curves are steepest
++// where a channel is low, so the same noise of the sensor is two to three times as much speckle in a bright yellow as in a
++// grey of that brightness. It was taken for real colour and left in patches. howMuchMore() says by how much.
++//
+ // Only colour (Cb, Cr) moves. A pixel's light and dark (BT.601 Y) stays, so sharpness and grain structure do too.
+ // A clean picture measures below the gates and is returned untouched. The result does not depend on the thread count.
+ #pragma once
+@@ -38,6 +42,13 @@ constexpr float FINE_LO = .25f, FINE_HI = .50f;            // the same for grain
+ constexpr float KEEP_LO = 1.1f, KEEP_SPAN = 1.1f, EDGE_LO = 1.7f, EDGE_SPAN = 1.f;
+ constexpr float EPS = 30.f;                                // light and dark steps this small (squared) do not steer
+ 
++// BYCOLOUR544: from 41 photos taken with M9 and M10-R mode through three lenses, ISO 200 to 6400: both modes, the coarse and
++// the fine speckle follow one rule within 15 %. How far blue (Cb) or red (Cr) has to be below grey, over what range the
++// speckle grows from there, and by how much at half brightness; the way back to a channel's own level.
++constexpr float LESS_FROM[2] = {14.f, 6.f}, LESS_SPAN[2] = {32.f, 52.f}, MORE[2] = {1.3f, 1.1f}, TO_CHANNEL[2] = {1.f / .564f, 1.f / .713f};
++constexpr float NEAR_BLACK = 25.f;                         // a channel at zero has no speckle of its own
++constexpr float ROUNDING = .2f;                            // what looks like speckle in a clean picture of whole levels
++
+ struct Stats {
+     float coarse[2][BINS] = {}, fine[2][BINS] = {};
+     int block = 0;
+@@ -58,6 +69,19 @@ template <typename F> void parallel(int threads, int jobs, F&& f) {
+ 
+ inline float ramp(float v, float lo, float span) { const float t = (v - lo) / span; return t < 0 ? 0 : t > 1 ? 1 : t; }
+ 
++/** BYCOLOUR544: the speckle of a colour (c = 0: its Cb, c = 1: its Cr, v being the same) as a multiple of what a grey of its brightness has. */
++inline float howMuchMore(int c, float y, float v) {
++    const float t = y * (1.f / 128.f), low = ramp(-v, LESS_FROM[c], LESS_SPAN[c]);
++    return 1.f + MORE[c] * t * (.65f + .35f * t) * low * ramp(y + v * TO_CHANNEL[c], 0.f, NEAR_BLACK);
++}
++/** From the speckle of a grey to that of a colour, and back with 1 / more. Rounding to whole levels is the same in all of them. */
++inline float inColour(float s, float more) {
++    const float own = s * s - ROUNDING * ROUNDING;
++    return own > 0.f ? std::sqrt(ROUNDING * ROUNDING + own * more * more) : s;
++}
++/** What to expect in a colour, never more than what still counts as speckle: stripes in two yellows are no less a pattern. */
++inline float expected(float grey, float more, float most) { const float s = inColour(grey, more); return s < most ? s : most; }
++
+ struct Plane {
+     int w = 0, h = 0;
+     std::vector<float> v;
+@@ -112,11 +136,10 @@ inline void spread(const std::vector<int64_t>& hist, float ceiling, float* out)
+     // out[] of a filled bin never feeds another: only measured bins (have) are read above.
+ }
+ 
+-inline void byBrightness(const float* s, float lo, float hi, float* reciprocal, float* on) {
++inline void byBrightness(const float* s, float* out) {
+     for (int y = 0; y < 256; ++y) {
+         const float p = std::max(0.f, std::min(BINS - 1.f, (y - 8.f) / 16.f)); const int i = std::min(BINS - 2, int(p));
+-        const float v = s[i] + (s[i + 1] - s[i]) * (p - i);
+-        reciprocal[y] = 1.f / std::max(v, .05f); on[y] = ramp(v, lo, hi - lo);
++        out[y] = s[i] + (s[i + 1] - s[i]) * (p - i);
+     }
+ }
+ inline int level(float y) { const int v = int(y + .5f); return v < 0 ? 0 : v > 255 ? 255 : v; }
+@@ -158,6 +181,7 @@ inline int run(uint8_t* base, int w, int h, int stride, int threads, Stats& st)
+         Plane Y(sw, sh), C[2] = {Plane(sw, sh), Plane(sw, sh)};
+         const size_t cells = size_t(BINS) * HIST;
+         std::vector<int64_t> coarse[2] = {std::vector<int64_t>(cells), std::vector<int64_t>(cells)}, fine[2] = {coarse[0], coarse[0]};
++        std::vector<float> most[2] = {std::vector<float>(size_t(bands) * BINS, 1.f), std::vector<float>(size_t(bands) * BINS, 1.f)};   // howMuchMore, by brightness
+         std::vector<std::vector<int64_t>> part(size_t(bands) * 2);
+         for (auto& p : part) p.resize(cells);
+         auto gather = [&](std::vector<int64_t>* to) {
+@@ -169,7 +193,7 @@ inline int run(uint8_t* base, int w, int h, int stride, int threads, Stats& st)
+         };
+         parallel(threads, bands, [&](int b) {
+             const float n = 1.f / float(k * k);
+-            const int tiles = sw / TILE; std::vector<float> sum(size_t(tiles + 1) * 3);
++            const int tiles = sw / TILE; std::vector<float> sum(size_t(tiles + 1) * 5);
+             for (int y = b * band; y < std::min(sh, b * band + band); ++y) {
+                 if (y % TILE == 0) std::fill(sum.begin(), sum.end(), 0.f);
+                 float *py = Y.row(y), *pb = C[0].row(y), *pr = C[1].row(y);
+@@ -181,15 +205,17 @@ inline int run(uint8_t* base, int w, int h, int stride, int threads, Stats& st)
+                     }
+                     const float r = s[0] * n, g = s[1] * n, bl = s[2] * n, l = .299f * r + .587f * g + .114f * bl;
+                     py[x] = l; pb[x] = (bl - l) * .564f; pr[x] = (r - l) * .713f;
+-                    float* tile = &sum[size_t(std::min(tiles, x / TILE)) * 3]; tile[0] += l;
++                    float* tile = &sum[size_t(std::min(tiles, x / TILE)) * 5]; tile[0] += l; tile[3] += pb[x]; tile[4] += pr[x];
+                     if (((x ^ y) & 3) == 0) for (int j = 0; j < k; ++j) {
+                         const uint8_t* q = base + size_t(y * k + j) * stride + size_t(x * k + j) * 4;
+                         const float yy = .299f * q[0] + .587f * q[1] + .114f * q[2];
+                         tile[1] += std::fabs((q[2] - yy) * .564f - pb[x]); tile[2] += std::fabs((q[0] - yy) * .713f - pr[x]);
+                     }
+                 }
+-                if (y % TILE == TILE - 1) for (int i = 0; i < tiles; ++i) for (int c = 0; c < 2; ++c)
+-                    tally(part[size_t(b) * 2 + c], sum[size_t(i) * 3] / (TILE * TILE), sum[size_t(i) * 3 + 1 + c] / (TILE * TILE / 4 * k));
++                if (y % TILE == TILE - 1) for (int i = 0; i < tiles; ++i) for (int c = 0; c < 2; ++c) {
++                    const float *tile = &sum[size_t(i) * 5], l = tile[0] / (TILE * TILE), more = howMuchMore(c, l, tile[3 + c] / (TILE * TILE));
++                    tally(part[size_t(b) * 2 + c], l, inColour(tile[1 + c] / (TILE * TILE / 4 * k), 1.f / more)); float& m = most[c][size_t(b) * BINS + (level(l) >> 4)]; m = std::max(m, more);
++                }
+             }
+         });
+         gather(fine);
+@@ -200,19 +226,20 @@ inline int run(uint8_t* base, int w, int h, int stride, int threads, Stats& st)
+             smooth(C[c], t0, 2);
+             parallel(threads, bands, [&](int b) {
+                 for (int y = b * band; y + TILE <= std::min(sh, b * band + band); y += TILE) for (int x = 0; x + TILE <= sw; x += TILE) {
+-                    float l = 0, d = 0;
++                    float l = 0, d = 0, v = 0;
+                     for (int j = y; j < y + TILE; ++j) { const float *py = Y.row(j), *pc = C[c].row(j), *pm = t0.row(j);
+-                        for (int i = x; i < x + TILE; ++i) { l += py[i]; d += std::fabs(pc[i] - pm[i]); } }
+-                    tally(part[size_t(b) * 2 + c], l / (TILE * TILE), d / (TILE * TILE));
++                        for (int i = x; i < x + TILE; ++i) { l += py[i]; v += pc[i]; d += std::fabs(pc[i] - pm[i]); } }
++                    l /= TILE * TILE; tally(part[size_t(b) * 2 + c], l, inColour(d / (TILE * TILE), 1.f / howMuchMore(c, l, v / (TILE * TILE))));
+                 }
+             });
+         }
+         gather(coarse);
+         for (int c = 0; c < 2; ++c) { spread(coarse[c], COARSE_MOST, st.coarse[c]); spread(fine[c], FINE_MOST, st.fine[c]); }
+-        float rc[2][256], on[2][256], rf[2][256], onf[2][256]; bool any = false;
++        float sc[2][256], sf[2][256]; bool any = false;       // the speckle of a grey of each brightness, coarse and fine
+         for (int c = 0; c < 2; ++c) {
+-            byBrightness(st.coarse[c], GATE_LO, GATE_HI, rc[c], on[c]); byBrightness(st.fine[c], FINE_LO, FINE_HI, rf[c], onf[c]);
+-            for (int y = 0; y < 256; ++y) any |= on[c][y] > 0 || onf[c][y] > 0;
++            byBrightness(st.coarse[c], sc[c]); byBrightness(st.fine[c], sf[c]);
++            for (int y = 0; y < 256; ++y) { float m = 1; for (int b = 0; b < bands; ++b) m = std::max(m, most[c][size_t(b) * BINS + (y >> 4)]);
++                any |= inColour(sc[c][y], m) > GATE_LO || inColour(sf[c][y], m) > FINE_LO; }
+         }
+         if (!any) return stop();
+ 
+@@ -235,17 +262,19 @@ inline int run(uint8_t* base, int w, int h, int stride, int threads, Stats& st)
+             }
+         }
+         // Real colour stays. T becomes what the small copy moves by.
++        // BYCOLOUR544: by the filtered colour, so speckle does not decide about itself. The guide's means are gone, so this takes no more memory.
++        Plane more[2] = {Plane(sw, sh), Plane(sw, sh)};
+         for (int c = 0; c < 2; ++c) {
+-            rows([&](int a, int z) { for (size_t i = size_t(a) * sw; i < size_t(z) * sw; ++i) t0.v[i] = C[c].v[i] - T[c].v[i]; });
++            rows([&](int a, int z) { for (size_t i = size_t(a) * sw; i < size_t(z) * sw; ++i) { more[c].v[i] = howMuchMore(c, Y.v[i], T[c].v[i]); t0.v[i] = C[c].v[i] - T[c].v[i]; } });
+             smooth(t0, t1, 1);
+             rows([&](int a, int z) { for (size_t i = size_t(a) * sw; i < size_t(z) * sw; ++i) t0.v[i] = std::fabs(t0.v[i]); });
+             smooth(t0, t2, 1);
+             rows([&](int a, int z) { for (size_t i = size_t(a) * sw; i < size_t(z) * sw; ++i) {
+-                const float k = rc[c][level(Y.v[i])];
++                const float k = 1.f / std::max(expected(sc[c][level(Y.v[i])], more[c].v[i], COARSE_MOST), .05f);
+                 t0.v[i] = std::max(ramp(std::fabs(t1.v[i]) * k, KEEP_LO, KEEP_SPAN), ramp(t2.v[i] * k, EDGE_LO, EDGE_SPAN)); } });
+             smooth(t0, t1, 1);
+             rows([&](int a, int z) { for (size_t i = size_t(a) * sw; i < size_t(z) * sw; ++i)
+-                T[c].v[i] = (T[c].v[i] - C[c].v[i]) * (1.f - t1.v[i]) * on[c][level(Y.v[i])]; });
++                T[c].v[i] = (T[c].v[i] - C[c].v[i]) * (1.f - t1.v[i]) * ramp(expected(sc[c][level(Y.v[i])], more[c].v[i], COARSE_MOST), GATE_LO, GATE_HI - GATE_LO); });
+         }
+         // Full size. A band reads one row beyond itself, so those rows are taken before any is written.
+         const int big = 64, jobs = (h + big - 1) / big;
+@@ -261,7 +290,7 @@ inline int run(uint8_t* base, int w, int h, int stride, int threads, Stats& st)
+                 Widen widen(k, w, sw);
+                 std::vector<float> f(size_t(w) * 11 + 16), size(size_t(w) + 2);
+                 float* fineRow[2][3]; for (int c = 0; c < 2; ++c) for (int i = 0; i < 3; ++i) fineRow[c][i] = f.data() + size_t(c * 3 + i) * w;
+-                float *mean = f.data() + size_t(6) * w, *target[2] = {mean + w, mean + size_t(2) * w}, *sum = mean + size_t(3) * w + 1, *all = size.data() + 1;
++                float *mean = f.data() + size_t(6) * w, *target[2] = {mean + w, mean + size_t(2) * w}, *sum = mean + size_t(3) * w + 1, *by = mean + size_t(4) * w + 8, *all = size.data() + 1;
+                 std::vector<float> keep(w), scale(w), most(w); std::vector<uint8_t> bright(w);
+                 auto source = [&](int y) -> const uint8_t* {
+                     if (y < y0) return edge.data() + size_t(job) * 2 * w * 4;
+@@ -288,7 +317,12 @@ inline int run(uint8_t* base, int w, int h, int stride, int threads, Stats& st)
+                         float *k0 = keep.data(), *k1 = scale.data(), *k2 = most.data(), *t = target[c];
+                         for (int x = 0; x < w; ++x) { sum[x] = a[x] + b[x] + d[x]; all[x] = std::fabs(a[x]) + std::fabs(b[x]) + std::fabs(d[x]); }
+                         sum[-1] = sum[0]; sum[w] = sum[w - 1]; all[-1] = all[0]; all[w] = all[w - 1];
+-                        for (int x = 0; x < w; ++x) { k1[x] = rf[c][l[x]]; k2[x] = onf[c][l[x]]; }
++                        widen.run(more[c], y, by);
++                        for (int x = 0; x < w; ++x) k1[x] = sf[c][l[x]];
++                        for (int x = 0; x < w; ++x) {
++                            const float s = expected(k1[x], by[x], FINE_MOST), g = (s - FINE_LO) * (1.f / (FINE_HI - FINE_LO)), p = g < 0.f ? 0.f : g;
++                            k1[x] = 1.f / (s > .05f ? s : .05f); k2[x] = p > 1.f ? 1.f : p;
++                        }
+                         for (int x = 0; x < w; ++x) {
+                             const float r = (std::fabs(sum[x - 1] + sum[x] + sum[x + 1]) * (1.f / 9.f) * k1[x] - KEEP_LO) * (1.f / KEEP_SPAN);
+                             const float e = ((all[x - 1] + all[x] + all[x + 1]) * (1.f / 9.f) * k1[x] - EDGE_LO) * (1.f / EDGE_SPAN);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index e30712ebeb82015467ae1729e7190a0d0a2bc279..5d3b20ef7acb2d97f4757c4574ec4e8dddb7d3cf 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -6334,7 +6334,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 com.particlesdevs.photoncamera.m9.preview.NearDark512.mostLog2(metered,
+                         M9ExposurePlan1A.energy(plan.referenceIso, plan.referenceExposureNs)), metered);
+         if (!Double.isFinite(target) || !Double.isFinite(pipeline)) return plan;
+-        double delta = target - pipeline;
++        return rescaled356(plan, target - pipeline);
++    }
++
++    /** The plan with more or less exposure, split into shutter time and ISO the way the plan was. */
++    private static M9ExposurePlan1A rescaled356(M9ExposurePlan1A plan, double delta) {
+         if (Math.abs(delta) < 1e-4) return plan;
+         long time;
+         int iso;
+@@ -6371,6 +6375,19 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 .withHeldBackEv512(plan.heldBackEv512);
+     }
+ 
++    /** KEEPEXPOSURE544: in place of the meter's exposure, the one the lens before this one had. */
++    private M9ExposurePlan1A applyKeptExposure544(M9ExposurePlan1A plan, CaptureResult observation) {
++        if (plan == null) return null;
++        long nowNs = SystemClock.elapsedRealtimeNanos();
++        if (isM9BracketActive()) { com.particlesdevs.photoncamera.lens.LensExposure544.pause(nowNs); return plan; }
++        double own = M9ExposurePlan1A.energy(plan.iso, plan.exposureNs) / Math.pow(2.0, plan.userEv);
++        double use = com.particlesdevs.photoncamera.lens.LensExposure544.follow("M9", characteristicsFor(physicalID), observation, own,
++                FirstReading542.metered(plan), plan.manualIso == 0 && plan.manualExposureNs == 0L
++                        && com.particlesdevs.photoncamera.m9.preview.M9TapMeter1A.selection(nowNs) == null, nowNs);
++        com.particlesdevs.photoncamera.lens.LensExposure544.Note note = com.particlesdevs.photoncamera.lens.LensExposure544.note();
++        return note.keeps ? rescaled356(plan, Math.log(use / own) / Math.log(2.0)).withKeptExposure544(note) : plan;
++    }
++
+     /** Status-line tag while M9 meter timing is metering (hidden under AE-L). */
+     public String m9AeHoldBadge353() {
+         if (!com.particlesdevs.photoncamera.m9.preview.M9MeterTiming1A.enabled()) return null;
+@@ -6490,6 +6507,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         long token=syncM9AeLockContext(context);
+         M9ExposurePlan1A plan;
+         if (m9AeLock.isLocked()) {
++            com.particlesdevs.photoncamera.lens.LensExposure544.pause(SystemClock.elapsedRealtimeNanos());
+             Integer iso=observation.get(CaptureResult.SENSOR_SENSITIVITY);
+             Long time=observation.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+             Long timestamp=observation.get(CaptureResult.SENSOR_TIMESTAMP);
+@@ -6506,7 +6524,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     timestamp!=null?timestamp:-1L,iso,time,boost!=null?boost:100,reference.iso,reference.exposure);
+             if (plan!=null) plan=plan.withAllocationSnapshot2G(IsoExpoSelector.allocationForAeLock1A(reference,plan));
+         } else {
+-            plan=applyM9MeterTiming356(IsoExpoSelector.planM9LiveExposure1A(this,observation),observation);
++            plan=applyKeptExposure544(applyM9MeterTiming356(IsoExpoSelector.planM9LiveExposure1A(this,observation),observation),observation);
+         }
+         syncM9AeLockContext(m9AeLockContext());
+         return isCameraResumed ? m9AeLock.stamp(plan,context,token) : null;
+@@ -8889,7 +8907,8 @@ public MonoExposurePlan1A updateMonoExposurePlan1A(CaptureResult observation) {
+                 ?projectMonoBracket1H(observation,camera,token,controls)
+                 :(monoAeLock1F
+                     ?projectMonoAeLock1F(observation,camera,token,controls)
+-                    :applyMonoMeterTiming358(MonoIsoExpoSelector.planMonoExposure1A(this,observation,camera,token,controls),observation));
++                    :applyMonoKeptExposure544(applyMonoMeterTiming358(MonoIsoExpoSelector.planMonoExposure1A(this,observation,camera,token,controls),observation),observation));
++        if(monoBracketActive1H || monoAeLock1F) com.particlesdevs.photoncamera.lens.LensExposure544.pause(SystemClock.elapsedRealtimeNanos());
+         // Allocation can overlap a dial change/camera reopen: never publish across that boundary.
+         monoExposureStore1A.context(monoCameraKey1A(),monoControls1A());
+         return monoExposureStore1A.publish(plan,SystemClock.elapsedRealtimeNanos())?plan:null;
+@@ -8920,7 +8939,21 @@ private MonoExposurePlan1A applyMonoMeterTiming358(MonoExposurePlan1A plan, Capt
+                 com.particlesdevs.photoncamera.m9.preview.NearDark512.mostLog2(monoM9MeterOwned503,
+                         MonoExposurePlan1A.energy(plan.observedIso,plan.observedExposureNs)));
+         if(!Double.isFinite(target) || !Double.isFinite(pipeline)) return plan;
+-        double delta=target-pipeline;
++        return monoRescaled358(plan,target-pipeline,"+m9_meter_timing");
++    }
++/** KEEPEXPOSURE544 for Monochrom: in place of the meter's exposure, the one the lens before this one had. */
++private MonoExposurePlan1A applyMonoKeptExposure544(MonoExposurePlan1A plan, CaptureResult observation) {
++        if(plan==null) return null;
++        long nowNs=SystemClock.elapsedRealtimeNanos();
++        double own=MonoExposurePlan1A.energy(plan.iso,plan.exposureNs)/Math.pow(2.0,plan.controls.userEv);
++        double use=com.particlesdevs.photoncamera.lens.LensExposure544.follow("MONOCHROM",monoCharacteristics1A(),observation,own,
++                com.particlesdevs.photoncamera.monochrom.exposure.MonoM9Meter503.metered544(plan),plan.controls.manualIso==0 && plan.controls.manualExposureNs==0L
++                        && com.particlesdevs.photoncamera.monochrom.preview.MonoTapMeter1A.selection(nowNs)==null,nowNs);
++        com.particlesdevs.photoncamera.lens.LensExposure544.Note note=com.particlesdevs.photoncamera.lens.LensExposure544.note();
++        return note.keeps?monoRescaled358(plan,Math.log(use/own)/Math.log(2.0),"").withKeptExposure544(note):plan;
++    }
++/** The plan with more or less exposure, split into shutter time and ISO the way the plan was. */
++private static MonoExposurePlan1A monoRescaled358(MonoExposurePlan1A plan,double delta,String reason) {
+         if(Math.abs(delta)<1e-4) return plan;
+         long time;
+         int iso;
+@@ -8953,7 +8986,7 @@ private MonoExposurePlan1A applyMonoMeterTiming358(MonoExposurePlan1A plan, Capt
+         if(time==plan.exposureNs && iso==plan.iso) return plan;
+         MonoExposurePlan1A timed=new MonoExposurePlan1A(plan.id,plan.epoch,plan.createdNs,plan.sensorTimestampNs,plan.cameraKey,
+                 plan.controls,plan.observedIso,plan.observedExposureNs,iso,time,plan.postRawBoost,plan.autoEv,
+-                (plan.autoReason==null?"":plan.autoReason)+"+m9_meter_timing",plan.placementDiagnosticJson,flags);
++                (plan.autoReason==null?"":plan.autoReason)+reason,plan.placementDiagnosticJson,flags);
+         timed.autoIsoRule359=rule;
+         timed.heldBackEv512=plan.heldBackEv512;
+         return timed;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/lens/LensExposure544.java b/app/src/main/java/com/particlesdevs/photoncamera/lens/LensExposure544.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9fe319a40439d0550d024dcaa1d36cf1fd635f8b
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/lens/LensExposure544.java
+@@ -0,0 +1,219 @@
++package com.particlesdevs.photoncamera.lens;
++
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureResult;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.m10r.M10RLensReading518;
++import com.particlesdevs.photoncamera.m9.preview.NearDark512;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import java.io.IOException;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/**
++ * KEEPEXPOSURE544: a matched lens starts with the exposure of the lens used just before. A switch, off by default.
++ *
++ * <p>Every lens meters what it sees, as a Leica does. A telephoto that sees mostly a window is exposed for the window,
++ * and an ultra-wide for the dark room around it, so one scene comes out up to a stop darker or brighter from lens to
++ * lens. With the switch on, what is in the picture keeps the brightness it had through the lens before.
++ *
++ * <p>The same shutter speed and ISO do not do that. Lenses differ in aperture, and the ISO numbers of two sensors do not
++ * mean the same: one telephoto was 1.6 stops darker than its aperture explains. How much brighter a lens sees the same
++ * colours than its reference, with the exposure and the aperture taken out, is measured when it is matched. So this
++ * works between lenses that are matched to one another, and no other lens is touched.
++ *
++ * <p>The exposure is let go when the light is another one by the lens's own meter, when that meter disagrees with it by
++ * too much, and as soon as somebody meters a spot or sets the exposure. From then on the lens's own meter counts.
++ * Exposure compensation is not part of it and adds to it as always. In near darkness a lens that gathers less light
++ * gets no longer exposure than Auto ever gives ({@link NearDark512}).
++ *
++ * <p>All three modes ask here with what their meter says, for every frame, and use what comes back in the viewfinder and
++ * for the photo.
++ */
++public final class LensExposure544 {
++    public static final String SWITCH = "pref_keep_exposure544";
++    public static final String REVISION = "KEEPEXPOSURE544";
++    /** At the end of an exposure plan's reason, while it has the kept exposure. */
++    public static final String REASON = "+kept_exposure544";
++    /**
++     * After this long without a frame, a reading or the lens before, nothing of it is known any more. Shorter pauses are
++     * normal: no frame comes while a photo is exposed.
++     */
++    static final long AWAY_NS = 5_000_000_000L;
++    /** A meter needs a moment after a lens is opened. */
++    static final long SETTLES_NS = 1_000_000_000L;
++    /** A reading that jumps for a moment changes nothing. */
++    static final long LASTS_NS = 500_000_000L;
++    /** Letting go is not to be seen as a jump. */
++    static final long FADES_NS = 1_000_000_000L;
++    /** After this long a smaller change of the light is enough. */
++    static final long LONG_NS = 60_000_000_000L;
++    /** In stops: how far the lens's own reading may move from its first one, at the beginning and later. */
++    static final double MOVED_EV = 1, MOVED_LATER_EV = .5;
++    /** In stops: farther than this from what the lens's own meter says, much of its picture would be black or white. */
++    static final double APART_EV = 2;
++
++    private LensExposure544() {}
++
++    /** One lens in one mode, from the time it is opened until another one is. */
++    private static final class Stay {
++        final String mode;
++        final CameraCharacteristics camera;
++        /** The lens whose brightness counts: its own fingerprint and its model's. */
++        final String reference, model;
++        /** Stops by which this lens sees the same thing brighter than that one, without exposure and aperture; NaN when nobody measured it. */
++        final double brighter;
++        final long from;
++        long seen;
++        /** When its meter last had a reading. */
++        long heard;
++        /** The light the kept exposure is for, NaN without one: stops, so that all lenses in {@link #last} can be compared. */
++        double kept = Double.NaN;
++        /** What this lens's meter said once it had settled. */
++        double first = Double.NaN;
++        boolean doubted, gone;
++        long doubt, went;
++        String why = "nothing_kept";
++        Stay(String mode, CameraCharacteristics camera, String reference, String model, double brighter, long now) {
++            this.mode = mode; this.camera = camera; this.reference = reference; this.model = model; this.brighter = brighter;
++            from = seen = heard = now;
++        }
++        boolean of(Stay other) {
++            return mode.equals(other.mode) && (reference.equals(other.reference) || !model.isEmpty() && model.equals(other.model));
++        }
++    }
++
++    /** What a photo's record needs. Never changes. */
++    public static final class Note {
++        /** Whether the frame it belongs to has the kept exposure, or is still on its way back from it. */
++        public final boolean keeps;
++        private final String why;
++        private final double ev;
++        private Note(boolean keeps, String why, double ev) { this.keeps = keeps; this.why = why; this.ev = ev; }
++        public JSONObject json() {
++            try {
++                JSONObject o = new JSONObject().put("revision", REVISION).put("keeps", keeps).put("state", why);
++                return keeps ? o.put("overOwnMeterEv", Math.round(ev * 1000) / 1000.0) : o;
++            } catch (JSONException impossible) { throw new IllegalStateException(impossible); }
++        }
++    }
++    private static final Note OFF = new Note(false, "off", 0);
++
++    private static Stay stay, last;
++    private static double lastLight;
++    private static long lastAt;
++    private static volatile Note note = OFF;
++
++    /** Never throws: without readable settings the switch is off. */
++    public static boolean enabled() {
++        try {
++            SettingsManager settings = PhotonCamera.getSettingsManagerStatic();
++            return settings != null && settings.getBoolean(SettingsManager.SCOPE_GLOBAL, SWITCH, false);
++        } catch (RuntimeException unavailable) { return false; }
++    }
++    /** About the last frame. */
++    public static Note note() { return note; }
++    /** The exposure of this frame is not decided anew: a lock or a bracket goes on with the one it had. */
++    public static synchronized void pause(long now) {
++        if (stay == null || now < stay.seen || now - stay.seen > AWAY_NS) return;
++        stay.seen = now;
++        stay.doubted = false;
++        if (last == stay) lastAt = now;
++    }
++    static synchronized void resetForTest() { clear("off"); }
++
++    private static void clear(String why) { stay = last = null; note = "off".equals(why) ? OFF : new Note(false, why, 0); }
++
++    /**
++     * The exposure for a frame, as shutter time (ns) x ISO without exposure compensation. Never throws.
++     *
++     * @param mode      the camera mode, whose meters are not to be mixed
++     * @param result    the frame, for the aperture
++     * @param own       what the mode's own meter gives this lens
++     * @param metered   whether that is the meter's word: without a reading yet, it is only the phone's exposure
++     * @param automatic false when somebody meters a spot or has set any part of the exposure
++     * @param now       one and the same clock for one mode
++     */
++    public static double follow(String mode, CameraCharacteristics camera, CaptureResult result, double own, boolean metered, boolean automatic, long now) {
++        boolean on = enabled();
++        synchronized (LensExposure544.class) {
++            try {
++                // A lens is compared at the exposure of its own meter.
++                if (!on || LensSetup530.running() || LensMatchSession526.active()) { if (note != OFF || stay != null) clear("off"); return own; }
++                if (camera == null || !(own > 0) || Double.isInfinite(own)) return own;
++                return frame(mode, camera, result, own, metered, automatic, now);
++            } catch (IOException | RuntimeException unusable) {
++                clear("failed");
++                return own;
++            }
++        }
++    }
++
++    private static double frame(String mode, CameraCharacteristics camera, CaptureResult result, double own, boolean metered, boolean automatic, long now) throws IOException {
++        Stay s = stay;
++        if (s == null || !s.mode.equals(mode) || now < s.seen || now - s.seen > AWAY_NS || !LensKeepsLight535.same(s.camera, camera))
++            stay = s = opened(mode, camera, now);
++        s.seen = now;
++        if (Double.isNaN(s.brighter)) { note = new Note(false, "lens_not_matched", 0); return own; }
++        // How bright things have to be for this exposure to suit them, whatever the lens.
++        double gathers = s.brighter - 2 * log2(LensMatchSession526.aperture(camera, result)), light = log2(own) + gathers;
++        if (!automatic) {
++            s.kept = Double.NaN;
++            s.why = "not_automatic";
++            last = null;
++            note = new Note(false, s.why, 0);
++            return own;
++        }
++        // Where a reading never comes, the phone's exposure is what this mode has.
++        if (metered) s.heard = now;
++        boolean settled = now - s.from >= SETTLES_NS && (metered || now - s.heard > AWAY_NS);
++        if (!settled) s.doubted = false;
++        else if (!Double.isNaN(s.kept) && !s.gone) judge(s, light, now);
++        double use = light;
++        if (!Double.isNaN(s.kept)) {
++            double part = s.gone ? 1 - (now - s.went) / (double) FADES_NS : 1;
++            if (part > 0) use = part * s.kept + (1 - part) * light;
++            else s.kept = Double.NaN;
++        }
++        boolean keeps = !Double.isNaN(s.kept);
++        // Somebody who only passes through a lens has not looked at what it makes of the scene.
++        if (settled || keeps) { last = s; lastLight = use; lastAt = now; }
++        if (!keeps) { note = new Note(false, s.why, 0); return own; }
++        double exposure = Math.min(Math.pow(2, use - gathers), Math.max(own, NearDark512.MAX_ENERGY));
++        note = new Note(true, s.why, log2(exposure / own));
++        return exposure;
++    }
++
++    private static Stay opened(String mode, CameraCharacteristics camera, long now) throws IOException {
++        LensMatch526.Match m = LensMatch526.match(camera);
++        String[] id = M10RLensReading518.identity(camera);
++        Stay s = m == null ? new Stay(mode, camera, id[0], id[1], 0, now)
++                : new Stay(mode, camera, m.reference.fingerprint, m.reference.model, log2(LensMatch526.brightness(m)), now);
++        // After a pause a lens does not take its own word for another one's.
++        if (last != null && now >= lastAt && now - lastAt <= AWAY_NS && s.of(last) && !Double.isNaN(s.brighter) && !LensKeepsLight535.same(last.camera, camera)) {
++            s.kept = lastLight;
++            s.why = "kept";
++        }
++        return s;
++    }
++
++    private static void judge(Stay s, double light, long now) {
++        if (Double.isNaN(s.first)) s.first = light;
++        String why = Math.abs(light - s.kept) > APART_EV ? "too_far_from_own_meter"
++                : Math.abs(light - s.first) > (now - s.from > LONG_NS ? MOVED_LATER_EV : MOVED_EV) ? "light_changed" : null;
++        if (why == null) s.doubted = false;
++        else if (!s.doubted) { s.doubted = true; s.doubt = now; }
++        else if (now - s.doubt >= LASTS_NS) { s.gone = true; s.went = now; s.why = why; }
++    }
++
++    /** Adds the note to an exposure plan's record, a JSON object's text, without reading that again for every frame. */
++    public static String annotate(String record, Note note) {
++        String text = "\"keptExposure544\":" + note.json();
++        if (record == null || record.trim().isEmpty()) return "{" + text + "}";
++        int end = record.lastIndexOf('}');
++        if (end < 0) return record;
++        String head = record.substring(0, end);
++        return head + (head.trim().endsWith("{") ? "" : ",") + text + "}";
++    }
++    private static double log2(double v) { return Math.log(v) / Math.log(2); }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/lens/LensKeepsLight535.java b/app/src/main/java/com/particlesdevs/photoncamera/lens/LensKeepsLight535.java
+index e73b95a5c03e952d5a610698b0202435b213139c..68a94bf8b0dacc4823c216ae01f9de18f14e31f9 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/lens/LensKeepsLight535.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/lens/LensKeepsLight535.java
+@@ -494,7 +494,7 @@ public final class LensKeepsLight535 {
+         return null;
+     }
+     /** The phone may hand out another object for the same lens. */
+-    private static boolean same(CameraCharacteristics a, CameraCharacteristics b) { return a == b || fingerprint(a).equals(fingerprint(b)); }
++    static boolean same(CameraCharacteristics a, CameraCharacteristics b) { return a == b || fingerprint(a).equals(fingerprint(b)); }
+     private static final Map<CameraCharacteristics, String> fingerprints = new WeakHashMap<>();
+     private static String fingerprint(CameraCharacteristics camera) {
+         String known = fingerprints.get(camera);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/lens/LensMatch526.java b/app/src/main/java/com/particlesdevs/photoncamera/lens/LensMatch526.java
+index 35fb6bf017593f0fe26b55e5a9cf1795a994a8c3..7d15d70174ded437c58647258b327f911bc2000a 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/lens/LensMatch526.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/lens/LensMatch526.java
+@@ -537,6 +537,23 @@ public final class LensMatch526 {
+         Used u = used(camera);
+         return u == null ? null : u.match;
+     }
++    /**
++     * KEEPEXPOSURE544: how much brighter a matched lens sees the same colours than its reference, with the exposure and the
++     * aperture taken out; NaN when that was not measured. The two lights of a match say about the same.
++     */
++    static double brightness(Match match) {
++        double sum = 0;
++        int of = 0;
++        for (Light light : new Light[]{match.day, match.lamp}) {
++            double one = light == null || light.report == null ? Double.NaN : light.report.optDouble(BRIGHTNESS);
++            if (one >= 1 / MOST_BRIGHTER && one <= MOST_BRIGHTER) { sum += Math.log(one); of++; }
++        }
++        return of == 0 ? Double.NaN : Math.exp(sum / of);
++    }
++    /** In a match's report. */
++    static final String BRIGHTNESS = "brightness";
++    /** Nothing between two lenses of a phone explains more than this. */
++    static final double MOST_BRIGHTER = 32;
+     /** KEEPSLIGHT535: whether any lens is matched. */
+     static boolean any() { return !store().matches.isEmpty() || !LensShared529.shared().isEmpty(); }
+     /** SAMEVIEW537: whether there may be a lens with a match for each kind of light. */
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/lens/LensMatchSession526.java b/app/src/main/java/com/particlesdevs/photoncamera/lens/LensMatchSession526.java
+index ef5a478a8a9616a44520943b06b7a8dea0d75cbf..70d7a5f201b82f035810d643ce953a6021ee0ba3 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/lens/LensMatchSession526.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/lens/LensMatchSession526.java
+@@ -533,7 +533,7 @@ public final class LensMatchSession526 {
+             if (!c.earlier.isEmpty()) out.put(LensTries543.EARLIER, LensTries543.json(c.earlier)).put(LensTries543.COLOURS, all);
+             // whiteRed and whiteBlue are what photos of this lens get, and what earlier versions read here.
+             return out.put("before", round(c.before())).put("after", round(c.after())).put("doubt", noted(c.fit.doubt)).put("guided543", c.guided)
+-                    .put("whiteRed", c.evened() ? round(c.red) : 1).put("whiteBlue", c.evened() ? round(c.blue) : 1).put("brightness", round(brighter))
++                    .put("whiteRed", c.evened() ? round(c.red) : 1).put("whiteBlue", c.evened() ? round(c.blue) : 1).put(LensMatch526.BRIGHTNESS, round(brighter))
+                     .put("whiteApart533", new JSONArray().put(noted(c.red)).put(noted(c.blue)))
+                     .put("secondsApart", Math.abs(lens.when - reference.when) / 1000).put("referenceKelvin", Math.round(reference.kelvin))
+                     .put("viewfinderOverReadEv527", new JSONArray().put(noted(reference.overRead)).put(noted(lens.overRead)))
+@@ -614,7 +614,7 @@ public final class LensMatchSession526 {
+         boolean measured = known != null;
+         double[] xy = light(camera, white, measured);
+         LensColour525.Estimate estimate = measured ? LensColour525.Estimate.NONE : LensColour525.fromJpeg(camera, result);
+-        double exposure = exposure(result);
++        double exposure = exposure(camera, result);
+         if (exposure == 0) throw new IllegalArgumentException("lens match: no exposure");
+         return new Shot(picture, new LensMatch526.Lens(id[0], id[1], millimetres(camera, result)), measured, LensColour525.toXyzD50(camera, white),
+                 new double[]{white[0], white[1], white[2]}, xy, estimate.numbers(), exposure, now, overRead,
+@@ -630,13 +630,23 @@ public final class LensMatchSession526 {
+         return new double[]{read.x, read.y};
+     }
+     /** ASKLIGHT543: the light gathered by one frame, as in a photo; 0 when the phone does not say. */
+-    static double exposure(CaptureResult result) {
++    static double exposure(CaptureResult result) { return exposure(null, result); }
++    static double exposure(CameraCharacteristics camera, CaptureResult result) {
+         Long time = result == null ? null : result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+         Integer iso = result == null ? null : result.get(CaptureResult.SENSOR_SENSITIVITY);
+-        Float aperture = result == null ? null : result.get(CaptureResult.LENS_APERTURE);
+-        double f = aperture != null && aperture > 0 ? aperture : 2;
++        double f = aperture(camera, result);
+         return time == null || time <= 0 || iso == null || iso <= 0 ? 0 : time / 1e9 * iso / (f * f);
+     }
++    /**
++     * The f-number of a frame. KEEPEXPOSURE544: a lens that has only one says so itself. The frame of a lens opened as part
++     * of several could have another one's. A phone that says neither gets the same number for all its lenses.
++     */
++    static double aperture(CameraCharacteristics camera, CaptureResult result) {
++        float[] has = camera == null ? null : camera.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES);
++        if (has != null && has.length == 1 && has[0] > 0) return has[0];
++        Float now = result == null ? null : result.get(CaptureResult.LENS_APERTURE);
++        return now != null && now > 0 ? now : 2;
++    }
+     /** LENSSETUP530: how much of daylight the light of a viewfinder frame is, as a photo of it would say; NaN when unknown. */
+     static double daylight(CameraCharacteristics camera, CaptureResult result) {
+         try {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/lens/LensShared529.java b/app/src/main/java/com/particlesdevs/photoncamera/lens/LensShared529.java
+index 64b473f8f518ee9093b35a11d334cb655c10ffd6..c1d8e2102dbdeb92068be7e6acba0e6d7f45a9f7 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/lens/LensShared529.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/lens/LensShared529.java
+@@ -54,7 +54,7 @@ public final class LensShared529 {
+     static final class Light {
+         /** As in LensMatch526.Light, but for {@link #off}: the white over the one the lens's calibration gives for this light. */
+         final double[] numbers, xy, off, whiteStep, estimate;
+-        final double overReadEv, before, after, doubt;
++        final double overReadEv, brightness, before, after, doubt;
+         final int colours;
+         Light(JSONObject o) throws JSONException {
+             numbers = LensMatch526.checked(LensMatch526.doubles(o.getJSONArray("numbers")), 6, LensMatchSession526.MOST_ADDED);
+@@ -63,6 +63,7 @@ public final class LensShared529 {
+             whiteStep = LensMatch526.checked(LensMatch526.doubles(o.getJSONArray("whiteStep")), 2, Math.exp(LensMatchSession526.WHITE_MOVED) + .001);
+             estimate = o.has("estimate") ? LensMatch526.checked(LensMatch526.doubles(o.getJSONArray("estimate")), 6, LensColour525.MOST_ADDED) : null;
+             overReadEv = o.optDouble("overReadEv");
++            brightness = o.optDouble(LensMatch526.BRIGHTNESS);
+             before = o.getDouble("before"); after = o.getDouble("after"); doubt = o.getDouble("doubt"); colours = o.getInt("colours");
+             // What the app would have refused itself is refused from others too.
+             if (!(after <= LensMatchSession526.MOST_LEFT && doubt <= LensMatchSession526.MOST_DOUBT && colours >= LensMatchSession526.LEAST_COLOURS)
+@@ -79,6 +80,8 @@ public final class LensShared529 {
+                     .put("whiteStep", rounded(light.whiteStep));
+             if (Double.isFinite(light.overReadEv)) o.put("overReadEv", round(light.overReadEv));
+             if (light.estimate != null) o.put("estimate", rounded(light.estimate));
++            // KEEPEXPOSURE544
++            if (Double.isFinite(report.optDouble(LensMatch526.BRIGHTNESS))) o.put(LensMatch526.BRIGHTNESS, report.getDouble(LensMatch526.BRIGHTNESS));
+             return o.put("before", report.optDouble("before", 0)).put("after", report.getDouble("after")).put("doubt", report.getDouble("doubt"))
+                     .put("colours", report.optInt(LensTries543.COLOURS, colours == null ? 0 : colours.length()));
+         }
+@@ -87,6 +90,7 @@ public final class LensShared529 {
+                     .put("whiteOff", LensMatch526.array(off)).put("whiteStep", LensMatch526.array(whiteStep));
+             if (Double.isFinite(overReadEv)) o.put("overReadEv", overReadEv);
+             if (estimate != null) o.put("estimate", LensMatch526.array(estimate));
++            if (Double.isFinite(brightness)) o.put(LensMatch526.BRIGHTNESS, brightness);
+             return o.put("before", before).put("after", after).put("doubt", doubt).put("colours", colours);
+         }
+         /** The same for the lens of this phone. */
+@@ -94,6 +98,7 @@ public final class LensShared529 {
+             double[] says = LensMatch526.calibrated(camera, xy);
+             JSONObject report = new JSONObject().put("shared", REVISION).put("before", before).put("after", after).put("doubt", doubt)
+                     .put("whiteRed", whiteStep[0]).put("whiteBlue", whiteStep[1]).put("colours", colours);
++            if (Double.isFinite(brightness)) report.put(LensMatch526.BRIGHTNESS, brightness);
+             return new LensMatch526.Light(numbers, new double[]{off[0] * says[0], off[1] * says[1]}, xy, 0, estimate, report, overReadEv);
+         }
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureRecord483.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureRecord483.java
+index cf184ce487b7d7d9350ec98119bccc9e825d8ea8..b26962c0d172f612fc2f9b3864374f7ea702e3d0 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureRecord483.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureRecord483.java
+@@ -16,10 +16,12 @@ import org.json.JSONObject;
+  * @param askedEv the metering mode's correction to the phone's exposure
+  * @param blownShare the metered share of the frame with a channel at white
+  * @param late set when the frame was metered from grids that waited for their result (50 MP)
++ * @param kept544 what became of the exposure of the lens before; null when nobody asked
+  * @param match503 whose result the frame was drawn with: its own, an earlier frame's up to 0.1 s old, or a later still
+  */
+ record M10RExposureRecord483(String meterState, boolean metered, double askedEv, double blownShare,
+-        M10RBacklight483.Note backlight, M10RMeter528.Note meter, M10RLatePair484.Note late, String match503) {
++        M10RBacklight483.Note backlight, M10RMeter528.Note meter, M10RLatePair484.Note late, String match503,
++        com.particlesdevs.photoncamera.lens.LensExposure544.Note kept544) {
+     static final String REVISION = "M10R_EXPOSURERECORD483";
+ 
+     static JSONObject json(M10RHostPreview.Pair pair, M10RPreviewState1A.Observation o,
+@@ -51,6 +53,7 @@ record M10RExposureRecord483(String meterState, boolean metered, double askedEv,
+             if (r.backlight != null) out.put("backlight483", r.backlight.json());
+             // With a manual exposure or a lock the meter keeps its last reading, which says nothing about this photo.
+             if (r.meter != null && r.metered) out.put("meter528", r.meter.json((double) pair.time() * pair.iso()));
++            if (r.kept544 != null) out.put("keptExposure544", r.kept544.json());
+             if (r.late != null) out.put("latePair484", r.late.json(now));
+             out.put("drawnWith503", r.match503);
+         } catch (JSONException | RuntimeException unavailable) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewGl1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewGl1A.java
+index 3d04e4601de99eecccd42727e1a32193a697933a..4c0da8269ceffccd1aaaf446c1a491384c8fc7c4 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewGl1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewGl1A.java
+@@ -34,6 +34,9 @@ public final class M10RPreviewGl1A {
+     private final M10RLiveMeterTiming162 timing=new M10RLiveMeterTiming162();
+     private final M10RBacklight483 backlight=new M10RBacklight483();
+     private final M10RMeter528 meter528=new M10RMeter528();
++    /** KEEPEXPOSURE544: the meter state name while the lens before this one gives the exposure, and what became of it. */
++    static final String KEPT_KIND="kept544";
++    private com.particlesdevs.photoncamera.lens.LensExposure544.Note pendingKept544;
+     // LATEPAIR484: at 50 MP a grid outlives the single slot above and waits here for its own result.
+     private final M10RLatePair484 late484=new M10RLatePair484();
+     private boolean lateOn484;
+@@ -129,7 +132,7 @@ public final class M10RPreviewGl1A {
+     public void bind(int program,long textureTimestamp) {
+         appliedUndo=null;retained=false;kept513=false;inputGain=1;meterSource=null;
+         pendingObservation=null;pendingPlan=null;pendingColour=null;pendingStatus=null;pendingExact=false;drawnExposure=null;
+-        pendingSettled=false;pendingTiming=false;pendingAuto=false;pendingLate=false;pendingRecent503=false;textureNs=textureTimestamp;
++        pendingSettled=false;pendingTiming=false;pendingAuto=false;pendingLate=false;pendingRecent503=false;pendingKept544=null;textureNs=textureTimestamp;
+         long settingNow=clock.getAsLong();
+         if (lateReadNs484==0 || settingNow<lateReadNs484 || settingNow-lateReadNs484>=M10RLiveMeterTiming162.PERIOD_NS) {
+             lateReadNs484=settingNow;lateOn484=M10RLatePair484.enabled();
+@@ -178,7 +181,7 @@ public final class M10RPreviewGl1A {
+                     new M10RExposureRecord483(meterSource, pendingTiming, timing.askedCorrectionEv(),
+                             timing.clippedShare(), backlight.note(), meter528.note(),
+                             lateMetered ? late484.note() : null,
+-                            pendingExact ? "sameFrame" : lateMetered ? "lateFrame" : "recentFrame"));
++                            pendingExact ? "sameFrame" : lateMetered ? "lateFrame" : "recentFrame",pendingKept544));
+             if (pendingAuto && pendingColour != null)
+                 M10RAutoWhite449.live(pendingObservation.key, "DRAWN", pendingColour.logDetail);
+             if (pendingTiming && !pendingLate && pendingColour != null) {
+@@ -301,6 +304,7 @@ public final class M10RPreviewGl1A {
+         pendingTiming=(!late || lateOn484) && o.timingMeter!=null && M10RLiveView161.timingEnabled() && !locked && !o.manual();
+         String kind="camera_reference";
+         if (locked) {
++            com.particlesdevs.photoncamera.lens.LensExposure544.pause(now);
+             scale=p.previewScale(o.exposureNs,o.iso);
+             pendingStatus="half_press_memory_lock";
+             if (exact) pendingPlan=p;
+@@ -316,6 +320,12 @@ public final class M10RPreviewGl1A {
+                 if (meter528.shows(now)) { scale=metered;kind=M10RMeter528.KIND; }
+                 double lifted=backlight.follow(delivered*scale,o.userEv,now)/delivered;
+                 if (backlight.shows(now)) { scale=lifted;kind=M10RBacklight483.KIND; }
++                // KEEPEXPOSURE544: in place of all of them, the exposure of the lens before this one.
++                double plain=delivered/Math.pow(2,o.userEv);
++                double kept544=com.particlesdevs.photoncamera.lens.LensExposure544.follow("M10R",o.characteristics,o.result,plain*scale,
++                        !"provisional_phone".equals(kind),o.timingMeter.mode!=M10RMetering1U.Mode.SPOT,now)/plain;
++                pendingKept544=com.particlesdevs.photoncamera.lens.LensExposure544.note();
++                if (pendingKept544.keeps) { scale=kept544;kind=KEPT_KIND; }
+             } else if (stable) {
+                 scale=p.previewScale(o.exposureNs,o.iso);
+                 kind="guarded_RAW";
+@@ -330,6 +340,7 @@ public final class M10RPreviewGl1A {
+             else if (kind.equals("provisional_phone")) pendingStatus="live_provisional_phone";
+             else if (kind.equals(M10RBacklight483.KIND)) pendingStatus="live_backlight483";
+             else if (kind.equals(M10RMeter528.KIND)) pendingStatus="live_meter528";
++            else if (kind.equals(KEPT_KIND)) pendingStatus="live_kept544";
+             else if (kind.equals("highlight_RAW")) pendingStatus="display_only_highlight_RAW_plan";
+             else pendingStatus="M10R_colour_user_EV_waiting_for_guarded_plan";
+         }
+@@ -356,7 +367,7 @@ public final class M10RPreviewGl1A {
+         pendingSettled=settled;
+         pendingObservation=o;pendingColour=f;pendingScale=scale;pendingExact=exact;pendingRecent503=recent503;
+         if (pendingAuto && pendingTiming && !late && ("provisional_phone".equals(kind) || "clipped_phone".equals(kind)
+-                || M10RBacklight483.KIND.equals(kind) || M10RMeter528.KIND.equals(kind))) {
++                || M10RBacklight483.KIND.equals(kind) || M10RMeter528.KIND.equals(kind) || KEPT_KIND.equals(kind))) {
+             inputGain=level.gain(textureTimestamp,o.timestamp,o.exposureNs,o.iso,
+                     inputTexture==textureTimestamp ? inputCells : null,appliedUndo);
+         } else level.clear();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
+index 7aa12d3d707f3cd0e6ff9ac377324b0ec08753a6..fb1ff7d743cb23631bd96d1ebce02a883561c77a 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
+@@ -118,6 +118,7 @@ public final class M10RPreviewState1A {
+         else if(status.equals("live_provisional_phone"))status="physical preview / provisional";
+         else if(status.equals("live_clipped_phone"))status="physical preview / highlights";
+         else if(status.equals("live_backlight483"))status="backlit subject";
++        else if(status.equals("live_kept544"))status="exposure of the lens before";
+         else if(status.equals("display_only_highlight_RAW_plan"))status="highlights entering / RAW plan";
+         else if(status.equals("display_only_recent_metadata"))status="recent metadata / display only";
+         else if(status.equals("live_late_pair484"))status="late metadata / live meter";
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/M9ExposurePlan1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/M9ExposurePlan1A.java
+index fa90c687dab36b9d90fcf96b58b98e33002c6c71..9f32c95af52c3442b2bdc9b779b43d232f5cc2cb 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/M9ExposurePlan1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/M9ExposurePlan1A.java
+@@ -31,6 +31,14 @@ public final class M9ExposurePlan1A {
+                 shutterPreviewSnapshot1W, autoPlacementSnapshot2D, allocationSnapshot2G,
+                 autoIsoControlsIdentity, aeLockGeneration, aeLockSourcePlanId, bracket, autoIsoRule359, tonePlacementEv, ev);
+     }
++    /** KEEPEXPOSURE544: this exposure is not the meter's but the one another lens had. */
++    public M9ExposurePlan1A withKeptExposure544(com.particlesdevs.photoncamera.lens.LensExposure544.Note note) {
++        return new M9ExposurePlan1A(id, createdMs, sensorTimestampNs, cameraId, mode,
++                observedIso, observedExposureNs, referenceIso, referenceExposureNs, iso, exposureNs,
++                userEv, autoEv, autoReason + com.particlesdevs.photoncamera.lens.LensExposure544.REASON, manualExposureNs, manualIso, postRawBoost,
++                shutterPreviewSnapshot1W, com.particlesdevs.photoncamera.lens.LensExposure544.annotate(autoPlacementSnapshot2D, note), allocationSnapshot2G,
++                autoIsoControlsIdentity, aeLockGeneration, aeLockSourcePlanId, bracket, autoIsoRule359, tonePlacementEv, heldBackEv512);
++    }
+     public final long manualExposureNs;
+     public final int manualIso;
+     private final String shutterPreviewSnapshot1W;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/exposure/MonoExposurePlan1A.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/exposure/MonoExposurePlan1A.java
+index 9ea96a583fba4e4065a480e68ab981d122458934..9b43c233cdf0fc45c3d56491b541c4c231c98264 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/exposure/MonoExposurePlan1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/exposure/MonoExposurePlan1A.java
+@@ -28,6 +28,18 @@ public final class MonoExposurePlan1A {
+     /** NEARDARK512: how many stops more the M9's meter asked for than this plan has. */
+     public double heldBackEv512;
+ 
++    /** KEEPEXPOSURE544: this exposure is not the meter's but the one another lens had. */
++    public MonoExposurePlan1A withKeptExposure544(com.particlesdevs.photoncamera.lens.LensExposure544.Note note) {
++        MonoExposurePlan1A kept=new MonoExposurePlan1A(id,epoch,createdNs,sensorTimestampNs,cameraKey,controls,observedIso,observedExposureNs,
++                iso,exposureNs,postRawBoost,autoEv,(autoReason==null?"":autoReason)+com.particlesdevs.photoncamera.lens.LensExposure544.REASON,
++                com.particlesdevs.photoncamera.lens.LensExposure544.annotate(placementDiagnosticJson,note),flags);
++        kept.autoIsoRule359=autoIsoRule359;
++        kept.heldBackEv512=heldBackEv512;
++        return kept;
++    }
++    /** KEEPEXPOSURE544 */
++    public boolean keptExposure544() { return autoReason!=null && autoReason.endsWith(com.particlesdevs.photoncamera.lens.LensExposure544.REASON); }
++
+     public MonoExposurePlan1A(long id, long epoch, long createdNs, long sensorTimestampNs,
+             String cameraKey, Controls controls, int observedIso, long observedExposureNs,
+             int iso, long exposureNs, int postRawBoost, double autoEv, String autoReason, int flags) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/exposure/MonoM9Meter503.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/exposure/MonoM9Meter503.java
+index 2cef9a6df4562f55c16d59d52552d44ba45e0640..fb85d9c115beb4801a7cf7c44b5c4a780975f91b 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/exposure/MonoM9Meter503.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/exposure/MonoM9Meter503.java
+@@ -58,9 +58,14 @@ public final class MonoM9Meter503 {
+         return plan != null && plan.autoReason != null && plan.autoReason.startsWith(REASON);
+     }
+ 
++    /** KEEPEXPOSURE544: whether the meter in use, this one or Monochrom's other one, had a reading for this plan. */
++    public static boolean metered544(MonoExposurePlan1A plan) {
++        return !(enabled() && awaited542(plan)) && (plan.autoReason == null || !plan.autoReason.startsWith(MonoPlacementAssist1D.WAITS));
++    }
++
+     /** FIRSTREADING542: an automatic exposure that this meter should decide, made before it had a reading. */
+     public static boolean awaited542(MonoExposurePlan1A plan) {
+-        return plan != null && !owns(plan) && MonoExposurePlan1A.assistEligible(plan.controls);
++        return plan != null && !owns(plan) && !plan.keptExposure544() && MonoExposurePlan1A.assistEligible(plan.controls);
+     }
+ 
+     /**
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/exposure/MonoPlacementAssist1D.java b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/exposure/MonoPlacementAssist1D.java
+index 80c7f2ba5b5c254e0ff869a2d4a9bc54561ba892..fa6024534758e07fe260f9cea2cf3006740e9f4c 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/monochrom/exposure/MonoPlacementAssist1D.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/monochrom/exposure/MonoPlacementAssist1D.java
+@@ -26,6 +26,8 @@ public final class MonoPlacementAssist1D {
+     public static final double BROAD_TAIL_Q99_TARGET = 250.0 / 255.0;
+     public static final double BROAD_TAIL_MAX_EXISTING_CLIP_FRACTION = 0.005;
+ 
++    /** How the reason begins while there is no reading of the viewfinder yet. */
++    static final String WAITS = "monoauto1e_wait_for_fresh_placement";
+     public static final String TAP_REVISION = "MONOTAPMETER1A_LOWKEYREAD1A";
+     public static final double TAP_MEDIAN_FLOOR_SOURCE1D = 0.050;
+     public static final double TAP_Q25_FLOOR_SOURCE1D = 0.015;
+@@ -102,8 +104,7 @@ public final class MonoPlacementAssist1D {
+ 
+             if (placement == null || !placement.valid) {
+                 applied = 0.0;
+-                reason = "monoauto1e_wait_for_fresh_placement"
+-                        + (placement == null ? "" : "_" + placement.reason);
++                reason = WAITS + (placement == null ? "" : "_" + placement.reason);
+                 d.put("placementAvailable", false);
+                 d.put("stalePlacementMfmFallbackSuppressed", true);
+                 return finish(d, applied, reason);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/ColourSpeckle515.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/ColourSpeckle515.java
+index fc532f3a1ce4b46e7909251950ee49a0e45fd1c3..83d463f5be8681df59b001144e64f84ed783422c 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/ColourSpeckle515.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/ColourSpeckle515.java
+@@ -18,11 +18,17 @@ import org.json.JSONObject;
+  * only: light and dark, and with them sharpness, stay. A clean picture is returned untouched. The arithmetic is in
+  * cpp/colourspeckle515; patches/colourspeckle515 has the measurements.
+  *
++ * <p>BYCOLOUR544: strong yellows, oranges and blues carry two to three times the speckle of a grey as bright, which was taken for
++ * real colour and left in patches. The speckle is now measured and judged by the colour too. The record's levels are those of a
++ * grey.
++ *
+  * <p>Monochrom pictures have no colour, and RAWs and the viewfinder do not pass through here.
+  */
+ public final class ColourSpeckle515 {
+     public static final String SWITCH = "pref_colour_speckle515";
+     public static final String REVISION = "COLOURSPECKLE515";
++    /** Recorded with the speckle: from when on the numbers mean the speckle of a grey. */
++    public static final String BY_COLOUR = "BYCOLOUR544";
+     static final boolean DEFAULT = true;
+     private static final int BINS = 16, SIZE = 3 + 4 * BINS;
+ 
+@@ -52,7 +58,7 @@ public final class ColourSpeckle515 {
+             return record.put("status", "UNAVAILABLE");
+         }
+         if (status != 0) return record.put("status", "FAILED").put("error", status);
+-        record.put("status", result[0] != 0 ? "CLEANED" : "ALREADY_CLEAN").put("block", (int) result[1]).put("ms", round(result[2]));
++        record.put("status", result[0] != 0 ? "CLEANED" : "ALREADY_CLEAN").put("block", (int) result[1]).put("ms", round(result[2])).put("levels", BY_COLOUR);
+         String[] names = {"coarseBlue", "coarseRed", "fineBlue", "fineRed"};
+         for (int i = 0; i < names.length; i++) {
+             JSONArray levels = new JSONArray();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+index 34a0cef38cb377c3058e855d9305032bcc678362..8489b70286e30911f299ea9000273b03a1f196b2 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+@@ -88,6 +88,7 @@ public class PreferenceKeys {
+         COMMON_KEYS.add(com.particlesdevs.photoncamera.m10r.M10RSkinLook506.SWITCH);
+         COMMON_KEYS.add(com.particlesdevs.photoncamera.lens.LensColour525.SWITCH);
+         COMMON_KEYS.add(com.particlesdevs.photoncamera.lens.LensColour525.ESTIMATE_SWITCH);
++        COMMON_KEYS.add(com.particlesdevs.photoncamera.lens.LensExposure544.SWITCH);
+         // LENSSETUP530: the matches are of the phone. A change of lens could bring back an older list of them.
+         COMMON_KEYS.addAll(com.particlesdevs.photoncamera.lens.LensSetup530.OF_THE_PHONE);
+         // Was missing: a change of lens could put this switch back to where it stood before.
+@@ -268,6 +269,7 @@ public class PreferenceKeys {
+                     || com.particlesdevs.photoncamera.m10r.M10RSkinLook506.SWITCH.equals(key)
+                     || com.particlesdevs.photoncamera.lens.LensColour525.SWITCH.equals(key)
+                     || com.particlesdevs.photoncamera.lens.LensColour525.ESTIMATE_SWITCH.equals(key)
++                    || com.particlesdevs.photoncamera.lens.LensExposure544.SWITCH.equals(key)
+                     || com.particlesdevs.photoncamera.lens.LensSetup530.OF_THE_PHONE.contains(key)
+                     || com.particlesdevs.photoncamera.m9.render.M9GreenLean504.SWITCH.equals(key)
+                     || com.particlesdevs.photoncamera.monochrom.render.MonoGrain516.SWITCH.equals(key)
+diff --git a/app/src/main/res/values/lens_exposure544.xml b/app/src/main/res/values/lens_exposure544.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..4d4c141636aefdd4994fb32cc44ec51df1d2ab91
+--- /dev/null
++++ b/app/src/main/res/values/lens_exposure544.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <!-- KEEPEXPOSURE544 -->
++    <string name="lens_exposure544_title">Keep the exposure when changing lens</string>
++    <string name="lens_exposure544_summary">Normally each lens meters what it sees, like a Leica, so a telephoto pointed at a window is darker than a wide picture of the room. With this on, the next lens starts from the brightness you had, until the light changes. Bright parts can turn out too bright. Works for lenses you have set up.</string>
++</resources>
+diff --git a/app/src/main/res/xml/preferences_m10r.xml b/app/src/main/res/xml/preferences_m10r.xml
+index 611cbac64409f6dd30b1ee41aed54ea0556119d0..8cbab25bbc59917ce07635b939c57f0a9b0877a9 100644
+--- a/app/src/main/res/xml/preferences_m10r.xml
++++ b/app/src/main/res/xml/preferences_m10r.xml
+@@ -62,6 +62,7 @@
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_phone_colour521_v523" android:title="@string/lens_colour525_title" android:summary="@string/m10r_phone_colour519_summary" android:defaultValue="true" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_lens_match526" android:title="@string/lens_match526_title" android:summary="@string/lens_match526_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_lens_estimate525" android:title="@string/lens_estimate525_title" android:summary="@string/lens_estimate525_summary" android:defaultValue="false" android:dependency="pref_m9_phone_colour521_v523" android:layout="@layout/preference_with_margin" />
++      <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_keep_exposure544" android:title="@string/lens_exposure544_title" android:summary="@string/lens_exposure544_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_colour_speckle515" android:title="@string/colour_speckle515_title" android:summary="@string/colour_speckle515_summary" android:defaultValue="true" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_m10r_save_benchmark" android:title="@string/m10r_save_benchmark" android:summary="@string/m10r_benchmark_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_m10r_jpeg_benchmark" android:title="@string/m10r_jpeg_benchmark" android:summary="@string/m10r_jpeg_benchmark_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+diff --git a/app/src/main/res/xml/preferences_m9.xml b/app/src/main/res/xml/preferences_m9.xml
+index ecc19dc65852e9e4c05bb5c59e0ee416d4442542..5510b78035eae143b9f2cf30b6e3f8bee4e3db90 100644
+--- a/app/src/main/res/xml/preferences_m9.xml
++++ b/app/src/main/res/xml/preferences_m9.xml
+@@ -137,6 +137,7 @@
+             <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_phone_colour521_v523" android:title="@string/lens_colour525_title" android:summary="@string/m9_phone_colour521_summary" android:defaultValue="true" android:layout="@layout/preference_with_margin" />
+             <Preference android:key="pref_lens_match526" android:title="@string/lens_match526_title" android:summary="@string/lens_match526_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+             <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_lens_estimate525" android:title="@string/lens_estimate525_title" android:summary="@string/lens_estimate525_summary" android:defaultValue="false" android:dependency="pref_m9_phone_colour521_v523" android:layout="@layout/preference_with_margin" />
++            <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_keep_exposure544" android:title="@string/lens_exposure544_title" android:summary="@string/lens_exposure544_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
+             <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_colour_speckle515" android:title="@string/colour_speckle515_title" android:summary="@string/colour_speckle515_summary" android:defaultValue="true" android:layout="@layout/preference_with_margin" />
+             <ListPreference android:key="pref_m9_gpu_noise_test476" android:title="@string/m9_gpu_noise_test476_title" android:summary="@string/m9_gpu_noise_test476_summary" android:dialogTitle="@string/m9_gpu_noise_test476_title" android:entries="@array/m9_gpu_noise_test476_entries" android:entryValues="@array/m9_gpu_noise_test476_values" android:defaultValue="1" android:layout="@layout/preference_with_margin" />
+             <Preference android:key="pref_logical_raw_448d" android:title="@string/m9_logical_raw_test" android:summary="@string/m9_logical_raw_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+diff --git a/app/src/main/res/xml/preferences_monochrom.xml b/app/src/main/res/xml/preferences_monochrom.xml
+index 6b05d2e5868fe1bb0930bc8c17fdfcce41cacef7..879bff4f1398c88283b571c2fc453e91236b1c20 100644
+--- a/app/src/main/res/xml/preferences_monochrom.xml
++++ b/app/src/main/res/xml/preferences_monochrom.xml
+@@ -122,6 +122,7 @@
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_m9_phone_colour521_v523" android:title="@string/lens_colour525_title" android:summary="@string/mono_lens_colour525_summary" android:defaultValue="true" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_lens_match526" android:title="@string/lens_match526_title" android:summary="@string/lens_match526_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+       <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_lens_estimate525" android:title="@string/lens_estimate525_title" android:summary="@string/lens_estimate525_summary" android:defaultValue="false" android:dependency="pref_m9_phone_colour521_v523" android:layout="@layout/preference_with_margin" />
++      <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference android:key="pref_keep_exposure544" android:title="@string/lens_exposure544_title" android:summary="@string/lens_exposure544_summary" android:defaultValue="false" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_logical_raw_448d" android:title="@string/m9_logical_raw_test" android:summary="@string/m9_logical_raw_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_share_recent_logs" android:title="@string/m9_share_recent_logs" android:summary="@string/m9_share_recent_logs_summary" android:persistent="false" android:layout="@layout/preference_with_margin" />
+       <Preference android:key="pref_export_tracking_trace" android:title="@string/m9_export_tracking_trace" android:persistent="false" android:layout="@layout/preference_with_margin" />
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/capture/KeptExposure544Test.java b/app/src/test/java/com/particlesdevs/photoncamera/capture/KeptExposure544Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e93cecb874a05a2c587a6976f69a8622f2c4af18
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/capture/KeptExposure544Test.java
+@@ -0,0 +1,342 @@
++package com.particlesdevs.photoncamera.capture;
++
++import android.app.Application;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureResult;
++import android.os.SystemClock;
++import android.util.Range;
++import com.particlesdevs.photoncamera.lens.LensExposure544;
++import com.particlesdevs.photoncamera.lens.LensMatchWorld526.Phone;
++import com.particlesdevs.photoncamera.m9.M9AutoIsoRule1A;
++import com.particlesdevs.photoncamera.m9.M9Bracket1A;
++import com.particlesdevs.photoncamera.m9.M9ExposurePlan1A;
++import com.particlesdevs.photoncamera.m9.preview.M9PlainMeter471;
++import com.particlesdevs.photoncamera.m9.preview.M9TapMeter1A;
++import com.particlesdevs.photoncamera.monochrom.exposure.MonoExposurePlan1A;
++import com.particlesdevs.photoncamera.monochrom.exposure.MonoM9Meter503;
++import com.particlesdevs.photoncamera.monochrom.preview.MonoTapMeter1A;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.*;
++import java.time.Duration;
++import java.util.Map;
++import org.json.JSONObject;
++import org.junit.*;
++import org.junit.runner.RunWith;
++import org.mockito.MockedStatic;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++import org.robolectric.shadows.ShadowSystemClock;
++import org.robolectric.util.ReflectionHelpers;
++import org.robolectric.util.ReflectionHelpers.ClassParameter;
++import static com.particlesdevs.photoncamera.lens.LensMatchWorld526.*;
++import static org.junit.Assert.*;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.ArgumentMatchers.anyLong;
++import static org.mockito.Mockito.*;
++
++/** KEEPEXPOSURE544 in the exposure plans of M9 mode and Monochrom, which the viewfinder shows and the photo gets. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class KeptExposure544Test {
++    private static final double ROOM = 200 * 1e9 / 60;
++    private Phone phone;
++    private CaptureController controller;
++    private double userEv;
++    private int manualIso;
++    private long manualNs;
++
++    @Before public void before() throws Exception {
++        install();
++        ShadowSystemClock.advanceBy(Duration.ofSeconds(200));
++        settings.set(SettingsManager.SCOPE_GLOBAL, LensExposure544.SWITCH, true);
++        phone = measured();
++        float f = 1.63f;
++        for (CameraCharacteristics c : new CameraCharacteristics[]{phone.first, phone.second}) {
++            when(c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)).thenReturn(new float[]{f});
++            when(c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)).thenReturn(new Range<>(50, 12800));
++            when(c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)).thenReturn(new Range<>(20_000L, 8_000_000_000L));
++            f = 2.6f;
++        }
++        CaptureController.mCameraCharacteristics = phone.second;
++        controller = mock(CaptureController.class, CALLS_REAL_METHODS);
++        ReflectionHelpers.setField(controller, "m9Bracket", new M9Bracket1A.Series());
++        ReflectionHelpers.setField(controller, "mCameraCharacteristicsMap", Map.of("0", phone.first, "4", phone.second));
++    }
++    @After public void after() throws Exception {
++        CaptureController.mCameraCharacteristics = null;
++        M9TapMeter1A.clear("test");
++        MonoTapMeter1A.clear("test");
++        restore();
++    }
++
++    private static final M9AutoIsoRule1A.Bounds RULE = new M9AutoIsoRule1A.Bounds(80, 2500, 100_000, 1_000_000_000, 1_000_000_000 / 125);
++    private static CaptureResult frame() { return seen(DAY); }
++    private static double energy(int iso, long ns) { return iso * (double) ns; }
++    private static double stops(double a, double b) { return Math.log(a / b) / Math.log(2); }
++
++    /** One of the two modes, so that both are asked the same. */
++    private interface Mode {
++        /** A plan of the meter for this ISO x time without compensation; whether by the M9's rule for Auto ISO. */
++        Object plan(double product, String reason, boolean rule);
++        Object kept(Object plan);
++        double product(Object plan);
++        String reason(Object plan);
++        JSONObject record(Object plan) throws Exception;
++        String metered();
++        String waits();
++    }
++    private final Mode m9 = new Mode() {
++        @Override public Object plan(double product, String reason, boolean rule) {
++            int iso = 160;
++            long ns = Math.round(product * Math.pow(2, userEv) / iso);
++            M9ExposurePlan1A p = new M9ExposurePlan1A(1, SystemClock.elapsedRealtime(), 3, "0", "PHOTO", 100, 10_000_000, 100, 10_000_000, iso, ns, userEv, .3, reason,
++                    manualNs, manualIso, 100).withAutoPlacement2D("{\"meter\":{\"level\":0.1}}").withTonePlacementEv(.2).withHeldBackEv512(.4);
++            return rule ? p.withAutoIsoRule359(RULE) : p;
++        }
++        @Override public Object kept(Object plan) {
++            return ReflectionHelpers.callInstanceMethod(controller, "applyKeptExposure544", ClassParameter.from(M9ExposurePlan1A.class, plan), ClassParameter.from(CaptureResult.class, frame()));
++        }
++        @Override public double product(Object p) { return M9ExposurePlan1A.energy(((M9ExposurePlan1A) p).iso, ((M9ExposurePlan1A) p).exposureNs); }
++        @Override public String reason(Object p) { return ((M9ExposurePlan1A) p).autoReason; }
++        @Override public JSONObject record(Object p) throws Exception { return new JSONObject(((M9ExposurePlan1A) p).getAutoPlacementSnapshot2D().toString()); }
++        @Override public String metered() { return M9PlainMeter471.REASON; }
++        @Override public String waits() { return FirstReading542.WITHOUT; }
++        @Override public String toString() { return "M9"; }
++    };
++    private final Mode mono = new Mode() {
++        @Override public Object plan(double product, String reason, boolean rule) {
++            int iso = 320;
++            var controls = new MonoExposurePlan1A.Controls("PHOTO", userEv, manualNs, manualIso, false, 1, -1, -1, 0, 10000, 0, 1000000000L / 60, 722, "session");
++            MonoExposurePlan1A p = new MonoExposurePlan1A(1, 2, 3, 4, "0/4", controls, 100, 10_000_000, iso, Math.round(product * Math.pow(2, userEv) / iso), 100, .3, reason,
++                    "{\"meter\":{\"level\":0.1}}", 0);
++            p.autoIsoRule359 = rule ? RULE : null;
++            p.heldBackEv512 = .4;
++            return p;
++        }
++        @Override public Object kept(Object plan) {
++            return ReflectionHelpers.callInstanceMethod(controller, "applyMonoKeptExposure544", ClassParameter.from(MonoExposurePlan1A.class, plan), ClassParameter.from(CaptureResult.class, frame()));
++        }
++        @Override public double product(Object p) { return MonoExposurePlan1A.energy(((MonoExposurePlan1A) p).iso, ((MonoExposurePlan1A) p).exposureNs); }
++        @Override public String reason(Object p) { return ((MonoExposurePlan1A) p).autoReason; }
++        @Override public JSONObject record(Object p) throws Exception { return new JSONObject(((MonoExposurePlan1A) p).placementDiagnosticJson); }
++        @Override public String metered() { return MonoM9Meter503.REASON; }
++        @Override public String waits() { return "monoauto1e_wait_for_fresh_placement_stale"; }
++        @Override public String toString() { return "Monochrom"; }
++    };
++
++    private void lens(boolean second) { ReflectionHelpers.setField(controller, "physicalID", second ? "4" : "0"); }
++    private void pass(int ms) { ShadowSystemClock.advanceBy(Duration.ofMillis(ms)); }
++    private Object looks(Mode mode, double product, String reason, boolean rule, int ms) {
++        Object got = null;
++        for (int t = 0; t < ms; t += 50) { pass(50); got = mode.kept(mode.plan(product, reason, rule)); }
++        return got;
++    }
++
++    @Test public void theNextLensGetsTheLightOfTheOneBeforeInBothModes() throws Exception {
++        match(phone, DAY);
++        double as = asBright(phone);
++        for (Mode mode : new Mode[]{m9, mono}) for (boolean rule : new boolean[]{true, false}) for (double ev : new double[]{0, -1, 1 / 3.}) {
++            pass(20_000);
++            lens(false);
++            userEv = 0;
++            Object plain = mode.plan(ROOM, mode.metered(), rule);
++            looks(mode, ROOM, mode.metered(), rule, 1500);
++            assertSame("the main camera has its own plan", plain, mode.kept(plain));
++            lens(true);
++            userEv = ev;
++            pass(400);
++            for (double own : new double[]{1.4, .8}) {
++                Object p = looks(mode, as * own * ROOM, mode.metered(), rule, 1500);
++                assertEquals(mode + " " + rule + " " + ev, ev, stops(mode.product(p), as * ROOM), .02);
++                assertTrue(mode.reason(p), mode.reason(p).equals(mode.metered() + "+kept_exposure544"));
++                JSONObject o = mode.record(p);
++                assertEquals(.1, o.getJSONObject("meter").getDouble("level"), 0);
++                assertEquals(-stops(own, 1), o.getJSONObject("keptExposure544").getDouble("overOwnMeterEv"), .01);
++            }
++        }
++    }
++
++    /** Every other number of the plan stays, and so does what the plan's reason is asked for. */
++    @Test public void nothingElseInThePlanChanges() throws Exception {
++        match(phone, DAY);
++        for (Mode mode : new Mode[]{m9, mono}) {
++            pass(20_000);
++            lens(false);
++            looks(mode, ROOM, mode.metered(), true, 1500);
++            lens(true);
++            Object own = mode.plan(3 * ROOM, mode.metered(), true), p = mode.kept(own);
++            assertNotSame(own, p);
++            if (mode == m9) {
++                M9ExposurePlan1A a = (M9ExposurePlan1A) own, b = (M9ExposurePlan1A) p;
++                assertEquals(a.tonePlacementEv, b.tonePlacementEv, 0);
++                assertEquals(a.heldBackEv512, b.heldBackEv512, 0);
++                assertSame(a.getAutoIsoRule359(), b.getAutoIsoRule359());
++                assertEquals(a.referenceIso + " " + a.referenceExposureNs + " " + a.autoEv + " " + a.id, b.referenceIso + " " + b.referenceExposureNs + " " + b.autoEv + " " + b.id);
++                assertTrue(M9PlainMeter471.ownsExposure(a.autoReason));
++                assertEquals("the record tells it from the meter's own", "plain_m9_meter471+kept_exposure544", b.autoReason);
++                assertTrue("a photo does not wait for a reading it does not need", FirstReading542.metered((M9ExposurePlan1A) mode.kept(mode.plan(3 * ROOM, mode.waits(), true))));
++            } else {
++                MonoExposurePlan1A a = (MonoExposurePlan1A) own, b = (MonoExposurePlan1A) p;
++                assertEquals(a.heldBackEv512, b.heldBackEv512, 0);
++                assertSame(a.autoIsoRule359, b.autoIsoRule359);
++                assertSame(a.controls, b.controls);
++                assertEquals(a.autoEv + " " + a.id + " " + a.epoch + " " + a.cameraKey, b.autoEv + " " + b.id + " " + b.epoch + " " + b.cameraKey);
++                assertTrue(MonoM9Meter503.owns(b));
++                assertTrue(MonoM9Meter503.awaited542((MonoExposurePlan1A) mode.plan(3 * ROOM, mode.waits(), true)));
++                assertFalse(MonoM9Meter503.awaited542((MonoExposurePlan1A) mode.kept(mode.plan(3 * ROOM, mode.waits(), true))));
++            }
++        }
++    }
++
++    @Test public void eachModeSaysWhenItsMeterHasNoReading() throws Exception {
++        match(phone, DAY);
++        double as = asBright(phone);
++        for (Mode mode : new Mode[]{m9, mono}) {
++            pass(20_000);
++            lens(false);
++            looks(mode, ROOM, mode.metered(), true, 1500);
++            lens(true);
++            looks(mode, 20 * ROOM, mode.waits(), true, 2500);
++            Object p = looks(mode, 1.5 * as * ROOM, mode.metered(), true, 1500);
++            assertEquals(mode + "", 0, stops(mode.product(p), as * ROOM), .02);
++        }
++        // Monochrom's other meter, when the M9's is switched on and has not answered.
++        MonoExposurePlan1A other = (MonoExposurePlan1A) mono.plan(ROOM, "monoauto1d_neutral", true);
++        assertTrue(MonoM9Meter503.metered544(other));
++        settings.set(SettingsManager.SCOPE_GLOBAL, MonoM9Meter503.SWITCH, true);
++        assertFalse(MonoM9Meter503.metered544(other));
++        assertTrue(MonoM9Meter503.metered544((MonoExposurePlan1A) mono.plan(ROOM, MonoM9Meter503.REASON, true)));
++        manualIso = 400;
++        assertTrue("set by hand", MonoM9Meter503.metered544((MonoExposurePlan1A) mono.plan(ROOM, "monoauto1d_manual_ev_iso_shutter_or_tripod_bypass", true)));
++    }
++
++    @Test public void switchedOffOrUnmatchedOrByHandThePlanIsTheMetersOwn() throws Exception {
++        for (Mode mode : new Mode[]{m9, mono}) for (int why = 0; why < 5; why++) {
++            forget();
++            settings.set(SettingsManager.SCOPE_GLOBAL, LensExposure544.SWITCH, why != 0);
++            if (why != 1) match(phone, DAY);
++            userEv = 0; manualIso = 0; manualNs = 0;
++            lens(false);
++            looks(mode, ROOM, mode.metered(), true, 1500);
++            lens(true);
++            pass(300);
++            if (why == 2) manualIso = 400;
++            if (why == 3) manualNs = 5_000_000;
++            try (MockedStatic<M9TapMeter1A> a = mockStatic(M9TapMeter1A.class); MockedStatic<MonoTapMeter1A> b = mockStatic(MonoTapMeter1A.class)) {
++                if (why == 4) {
++                    M9TapMeter1A.Selection colour = mock(M9TapMeter1A.Selection.class);
++                    MonoTapMeter1A.Selection grey = mock(MonoTapMeter1A.Selection.class);
++                    a.when(() -> M9TapMeter1A.selection(anyLong())).thenReturn(colour);
++                    b.when(() -> MonoTapMeter1A.selection(anyLong())).thenReturn(grey);
++                }
++                Object own = mode.plan(3 * ROOM, mode.metered(), true);
++                assertSame(mode + " " + why, own, mode.kept(own));
++            }
++        }
++    }
++
++    /** A bracket and a lock have an exposure already; what was kept is still there afterwards. */
++    @Test public void bracketsKeepTheirOwnFrames() throws Exception {
++        match(phone, DAY);
++        lens(false);
++        looks(m9, ROOM, m9.metered(), true, 1500);
++        lens(true);
++        looks(m9, 1.5 * asBright(phone) * ROOM, m9.metered(), true, 500);
++        M9Bracket1A.Series running = mock(M9Bracket1A.Series.class);
++        when(running.active()).thenReturn(true);
++        ReflectionHelpers.setField(controller, "m9Bracket", running);
++        for (int i = 0; i < 100; i++) { pass(100); Object own = m9.plan(3 * ROOM, m9.metered(), true); assertSame(own, m9.kept(own)); }
++        ReflectionHelpers.setField(controller, "m9Bracket", new M9Bracket1A.Series());
++        Object p = looks(m9, 1.5 * asBright(phone) * ROOM, m9.metered(), true, 500);
++        assertEquals(0, stops(m9.product(p), asBright(phone) * ROOM), .02);
++    }
++
++    @Test public void theTwoModesDoNotMixTheirMeters() throws Exception {
++        match(phone, DAY);
++        for (Mode[] two : new Mode[][]{{m9, mono}, {mono, m9}}) {
++            pass(20_000);
++            lens(false);
++            looks(two[0], ROOM, two[0].metered(), true, 1500);
++            lens(true);
++            Object own = two[1].plan(1.5 * ROOM, two[1].metered(), true);
++            assertSame(own, two[1].kept(own));
++        }
++    }
++
++    /** The way the viewfinder asks for its plans, with an exposure lock on the way. */
++    @Test public void thePlansOfTheViewfinderKeepItThroughALock() throws Exception {
++        match(phone, DAY);
++        double as = asBright(phone);
++        settings.set(SettingsManager.SCOPE_GLOBAL, "pref_m9_meter_timing", false);
++        com.particlesdevs.photoncamera.app.PhotonCamera.getSettings().mCameraID = "0";
++        com.particlesdevs.photoncamera.app.PhotonCamera.getSettings().selectedMode = com.particlesdevs.photoncamera.api.CameraMode.PHOTO;
++        var params = mock(com.particlesdevs.photoncamera.manual.ParamController.class);
++        when(params.useM9ExposurePlan1A()).thenReturn(true);
++        boolean[] locked = {false};
++        var lock = mock(com.particlesdevs.photoncamera.m9.M9AeLock1A.class);
++        when(lock.isLocked()).thenAnswer(i -> locked[0]);
++        when(lock.stamp(any(), any(), anyLong())).thenAnswer(i -> i.getArgument(0));
++        ReflectionHelpers.setField(controller, "paramController", params);
++        ReflectionHelpers.setField(controller, "m9AeLock", lock);
++        for (String timing : new String[]{"m9MeterTiming", "monoMeterTiming", "monoM9MeterTiming503"})
++            ReflectionHelpers.setField(controller, timing, new com.particlesdevs.photoncamera.m9.preview.M9MeterTiming1A());
++        ReflectionHelpers.setField(controller, "openToken", new java.util.concurrent.atomic.AtomicInteger(1));
++        ReflectionHelpers.setField(controller, "isCameraResumed", true);
++        ReflectionHelpers.setField(controller, "monoExposureStore1A", new com.particlesdevs.photoncamera.monochrom.exposure.MonoExposureStore1A());
++        doReturn(true).when(controller).useMonoExposurePlan1A();
++        doAnswer(i -> ((MonoExposurePlan1A) mono.plan(ROOM, mono.metered(), true)).controls).when(controller).monoControls1A();
++        double[] own = {ROOM};
++        CaptureResult frame = frame(), blank = mock(CaptureResult.class);
++        try (MockedStatic<com.particlesdevs.photoncamera.processing.parameters.IsoExpoSelector> a = mockStatic(com.particlesdevs.photoncamera.processing.parameters.IsoExpoSelector.class);
++             MockedStatic<com.particlesdevs.photoncamera.processing.parameters.MonoIsoExpoSelector> b = mockStatic(com.particlesdevs.photoncamera.processing.parameters.MonoIsoExpoSelector.class)) {
++            a.when(() -> com.particlesdevs.photoncamera.processing.parameters.IsoExpoSelector.planM9LiveExposure1A(any(), any())).thenAnswer(i -> m9.plan(own[0], m9.metered(), true));
++            b.when(() -> com.particlesdevs.photoncamera.processing.parameters.MonoIsoExpoSelector.planMonoExposure1A(any(), any(), any(), anyLong(), any()))
++                    .thenAnswer(i -> mono.plan(own[0], mono.metered(), true));
++            for (Mode mode : new Mode[]{m9, mono}) {
++                Runnable shown = () -> { pass(50); if (mode == m9) controller.createM9ExposurePlan1A(locked[0] ? blank : frame); else controller.updateMonoExposurePlan1A(frame); };
++                pass(20_000);
++                lens(false);
++                own[0] = ROOM;
++                for (int i = 0; i < 30; i++) shown.run();
++                assertFalse(mode + "", LensExposure544.note().keeps);
++                lens(true);
++                own[0] = 1.5 * as * ROOM;
++                for (int i = 0; i < 30; i++) shown.run();
++                assertTrue(mode + "", LensExposure544.note().keeps);
++                assertEquals(-stops(1.5, 1), LensExposure544.note().json().getDouble("overOwnMeterEv"), .01);
++                if (mode == m9) assertEquals(0, stops(m9.product(controller.createM9ExposurePlan1A(frame)), as * ROOM), .02);
++                locked[0] = true;
++                ReflectionHelpers.setField(controller, "monoAeLock1F", mode == mono);
++                if (mode == mono) {
++                    MonoExposurePlan1A source = (MonoExposurePlan1A) mono.plan(as * ROOM, mono.metered(), true);
++                    ReflectionHelpers.setField(controller, "monoAeLockSourcePlan1F", source);
++                    ReflectionHelpers.setField(controller, "monoAeLockControls1F", source.controls);
++                    ReflectionHelpers.setField(controller, "monoAeLockCamera1F", controller.monoCameraKey1A());
++                }
++                // Half a minute.
++                for (int i = 0; i < 600; i++) shown.run();
++                if (mode == mono) assertTrue("still locked", ReflectionHelpers.<Boolean>getField(controller, "monoAeLock1F"));
++                locked[0] = false;
++                ReflectionHelpers.setField(controller, "monoAeLock1F", false);
++                shown.run();
++                assertTrue(mode + " after a lock", LensExposure544.note().keeps);
++                assertEquals(-stops(1.5, 1), LensExposure544.note().json().getDouble("overOwnMeterEv"), .01);
++            }
++        }
++    }
++
++    @Test public void bothPlansGoThroughIt() throws Exception {
++        String s = null;
++        for (String root : new String[]{"src/main/", "app/src/main/"}) {
++            Path path = Paths.get(root + "java/com/particlesdevs/photoncamera/capture/CaptureController.java");
++            if (Files.isRegularFile(path)) s = new String(Files.readAllBytes(path), StandardCharsets.UTF_8).replaceAll("\\s+", "");
++        }
++        assertNotNull(s);
++        assertTrue(s.contains("plan=applyKeptExposure544(applyM9MeterTiming356(IsoExpoSelector.planM9LiveExposure1A(this,observation),observation),observation);"));
++        assertTrue(s.contains(":applyMonoKeptExposure544(applyMonoMeterTiming358(MonoIsoExpoSelector.planMonoExposure1A(this,observation,camera,token,controls),observation),observation));"));
++        String pause = "com.particlesdevs.photoncamera.lens.LensExposure544.pause(SystemClock.elapsedRealtimeNanos());";
++        assertTrue(s.contains("if(m9AeLock.isLocked()){" + pause));
++        assertTrue(s.contains("if(monoBracketActive1H||monoAeLock1F)" + pause));
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/lens/LensExposure544Test.java b/app/src/test/java/com/particlesdevs/photoncamera/lens/LensExposure544Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c5231317736509ce380ec04c6f1dc393c61aa3f7
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/lens/LensExposure544Test.java
+@@ -0,0 +1,552 @@
++package com.particlesdevs.photoncamera.lens;
++
++import android.app.Application;
++import android.content.res.XmlResourceParser;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureResult;
++import com.particlesdevs.photoncamera.R;
++import com.particlesdevs.photoncamera.lens.LensMatchWorld526.Phone;
++import com.particlesdevs.photoncamera.m9.preview.NearDark512;
++import com.particlesdevs.photoncamera.settings.PreferenceKeys;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import java.lang.reflect.Field;
++import java.util.Map;
++import org.json.JSONObject;
++import org.junit.*;
++import org.junit.runner.RunWith;
++import org.mockito.MockedStatic;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.annotation.Config;
++import static com.particlesdevs.photoncamera.lens.LensMatchWorld526.*;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++/** KEEPEXPOSURE544: what a scene looks like through the next lens, and when the lens's own meter counts again. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class LensExposure544Test {
++    private static final long SECOND = 1_000_000_000L, FRAME = SECOND / 30;
++    /** ISO 200 for 1/60 s. */
++    private static final double ROOM = 200 * 1e9 / 60;
++    private long now;
++
++    @Before public void before() throws Exception { install(); now = 900 * SECOND; on(true); }
++    @After public void after() throws Exception { restore(); LensExposure544.resetForTest(); }
++
++    // ---- Lenses ----
++
++    private static void on(boolean on) { settings.set(SettingsManager.SCOPE_GLOBAL, LensExposure544.SWITCH, on); }
++
++    /** A lens with its f-number, and how much brighter than the first one it sees things at the same exposure and f-number. */
++    private static final class Eye {
++        final CameraCharacteristics camera; final double f, sees; final int millimetres;
++        Eye(CameraCharacteristics camera, double f, double sees, int millimetres) {
++            this.camera = camera; this.f = (float) f; this.sees = sees; this.millimetres = millimetres;
++            when(camera.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)).thenReturn(new float[]{(float) f});
++        }
++        LensMatch526.Lens lens() {
++            String[] id = com.particlesdevs.photoncamera.m10r.M10RLensReading518.identity(camera);
++            return new LensMatch526.Lens(id[0], id[1], millimetres);
++        }
++        /** How bright the same thing gets in this lens's RAW. */
++        double level(double product) { return sees * product / (f * f); }
++        double productFor(double level) { return level * f * f / sees; }
++    }
++    /** The lenses of the test phone, about as they were measured. */
++    private static Eye[] lenses(Phone phone) throws Exception {
++        return new Eye[]{new Eye(phone.first, 1.63, 1, 23), new Eye(phone.second, 1.8, 1.13, 69), new Eye(behind(phone.second, 25.1f), 2.6, .35, 95),
++                new Eye(behind(phone.second, 2.13f), 2.2, .5, 14)};
++    }
++    private static LensMatch526.Light light(Object... report) throws Exception {
++        JSONObject o = new JSONObject();
++        for (int i = 0; i < report.length; i += 2) o.put((String) report[i], report[i + 1]);
++        return new LensMatch526.Light(new double[6], new double[]{.5, .6}, new double[]{.3457, .3585}, 1, null, o, Double.NaN);
++    }
++    private static void matched(Eye lens, Eye reference, boolean daylight, double brightness) throws Exception {
++        LensMatch526.save(LensMatch526.store().with(lens.lens(), reference.lens(), daylight, light("brightness", brightness)));
++    }
++    private static Eye[] matched(Phone phone) throws Exception {
++        Eye[] l = lenses(phone);
++        for (int i = 1; i < l.length; i++) matched(l[i], l[0], true, l[i].sees);
++        return l;
++    }
++
++    // ---- A photographer ----
++
++    private String mode = "M9";
++    private boolean metered = true, automatic = true;
++    private CaptureResult frame = null;
++    private double ask(Eye lens, double own) { return LensExposure544.follow(mode, lens.camera, frame, own, metered, automatic, now); }
++    /** This lens for a while, its own meter always saying the same; what the last frame got. */
++    private double looks(Eye lens, double own, double seconds) {
++        double got = Double.NaN;
++        for (long end = now + Math.round(seconds * SECOND); now < end; now += FRAME) got = ask(lens, own);
++        return got;
++    }
++    /** The camera needs a moment to open another lens. */
++    private void changes() { now += SECOND * 6 / 10; }
++    private static double stops(double a, double b) { return Math.log(a / b) / Math.log(2); }
++    private static void own(double own, double got) { assertEquals("the very same number", own, got, 0); assertFalse(LensExposure544.note().keeps); }
++    private static String state() { return LensExposure544.note().json().optString("state"); }
++
++    // ---------------------------------------------------------------- what it is for
++
++    @Test public void whatIsInThePictureKeepsItsBrightnessThroughEveryLens() throws Exception {
++        for (Phone phone : new Phone[]{measured(), otherMaker()}) for (String m : new String[]{"M9", "MONOCHROM", "M10R"}) {
++            forget(); on(true); LensExposure544.resetForTest();
++            mode = m;
++            Eye[] l = matched(phone);
++            for (int[] way : new int[][]{{0, 1, 2, 3, 0}, {2, 3, 0, 1}, {3, 0}}) {
++                now += 60 * SECOND;
++                own(ROOM, looks(l[way[0]], ROOM, 2));
++                double level = l[way[0]].level(ROOM);
++                for (int i = 1; i < way.length; i++) {
++                    changes();
++                    Eye here = l[way[i]];
++                    // Its own meter wants something else, as in the kitchen: up to a stop and a half.
++                    double right = here.productFor(level), own = right * Math.pow(2, i % 2 == 0 ? 1.4 : -1.2);
++                    assertEquals(m + " " + here.millimetres + " mm from its first frame on", right, ask(here, own), right * 1e-9);
++                    assertEquals(m + " " + here.millimetres + " mm", right, looks(here, own, 3), right * 1e-9);
++                    JSONObject o = LensExposure544.note().json();
++                    assertEquals("KEEPEXPOSURE544", o.getString("revision"));
++                    assertEquals("kept", o.getString("state"));
++                    assertTrue(o.getBoolean("keeps"));
++                    assertEquals(stops(right, own), o.getDouble("overOwnMeterEv"), .0006);
++                }
++            }
++        }
++    }
++
++    @Test public void offIsTheStartAndLeavesEveryExposureAlone() throws Exception {
++        forget();
++        Eye[] l = matched(measured());
++        for (boolean said : new boolean[]{false, true}) {
++            if (said) on(false);
++            own(ROOM, looks(l[0], ROOM, 2));
++            changes();
++            own(1.7 * ROOM, looks(l[1], 1.7 * ROOM, 2));
++            assertEquals("off", state());
++            now += 10 * SECOND;
++        }
++        // Turned on while a lens is open: from the next change on.
++        on(true);
++        own(ROOM, looks(l[1], ROOM, 2));
++        changes();
++        looks(l[0], ROOM / 2, 1);
++        assertTrue(LensExposure544.note().keeps);
++        on(false);
++        own(ROOM / 2, ask(l[0], ROOM / 2));
++        on(true);
++        own(ROOM / 2, ask(l[0], ROOM / 2));
++    }
++
++    @Test public void lensesThatWereNotMatchedToOneAnotherMeterForThemselves() throws Exception {
++        Eye[] l = lenses(measured());
++        matched(l[1], l[0], true, 1.13);
++        looks(l[0], ROOM, 2);
++        changes();
++        own(3 * ROOM, looks(l[3], 3 * ROOM, 2));
++        changes();
++        own("after an unmatched lens", 1.4 * ROOM, l[1]);
++        now += 20 * SECOND;
++        // Passing through it is no more than a pause.
++        looks(l[0], ROOM, 2);
++        changes();
++        own(3 * ROOM, looks(l[3], 3 * ROOM, .7));
++        changes();
++        assertEquals(l[0].level(ROOM), l[1].level(looks(l[1], 1.4 * ROOM, 2)), 1);
++        now += 20 * SECOND;
++        looks(l[0], ROOM, 2);
++        // Matched, but to a lens of another phone.
++        matched(l[2], new Eye(otherMaker().first, 2, 1, 23), true, .35);
++        changes();
++        own(1.7 * ROOM, looks(l[2], 1.7 * ROOM, 2));
++        assertEquals("nothing_kept", state());
++    }
++
++    private void own(String what, double own, Eye lens) { assertEquals(what, own, looks(lens, own, 2), 0); assertFalse(what, LensExposure544.note().keeps); }
++
++    /** The same model on somebody else's phone, as shared matches have it, is the same lens. */
++    @Test public void aMatchFromAnotherPhoneOfTheModelCounts() throws Exception {
++        Eye[] l = lenses(measured());
++        String model = l[0].lens().model;
++        LensMatch526.save(LensMatch526.store().with(l[1].lens(), new LensMatch526.Lens("model:" + model, model, 23), true, light("brightness", 1.13)));
++        looks(l[0], ROOM, 2);
++        changes();
++        assertEquals(l[0].level(ROOM), l[1].level(looks(l[1], 1.4 * ROOM, 2)), 1);
++    }
++
++    @Test public void howBrightALensSeesComesFromBothLightsOfItsMatch() throws Exception {
++        Eye[] l = lenses(measured());
++        matched(l[2], l[0], true, .34);
++        matched(l[2], l[0], false, .369);
++        assertEquals(Math.sqrt(.34 * .369), LensMatch526.brightness(LensMatch526.match(l[2].camera)), 1e-9);
++        for (Object useless : new Object[]{"none", 0, -1, 40, .02}) {
++            matched(l[2], l[0], false, .369);
++            LensMatch526.save(LensMatch526.store().with(l[2].lens(), l[0].lens(), true, light(LensMatch526.BRIGHTNESS, useless)));
++            assertEquals("" + useless, .369, LensMatch526.brightness(LensMatch526.match(l[2].camera)), 1e-9);
++        }
++        // A match from before it was measured.
++        LensMatch526.save(LensMatch526.store().with(l[2].lens(), l[0].lens(), false, light()));
++        assertTrue(Double.isNaN(LensMatch526.brightness(LensMatch526.match(l[2].camera))));
++        looks(l[0], ROOM, 2);
++        changes();
++        own(ROOM, looks(l[2], ROOM, 2));
++        assertEquals("lens_not_matched", state());
++    }
++
++    @Test public void theApertureIsTheLenssOwn() throws Exception {
++        CaptureResult logical = seen(DAY, Map.of(CaptureResult.LENS_APERTURE, 1.63f));
++        CameraCharacteristics c = measured().second;
++        assertEquals("without the lens's word the frame's", 1.63, LensMatchSession526.aperture(c, logical), 1e-6);
++        when(c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)).thenReturn(new float[]{2.6f});
++        assertEquals(2.6, LensMatchSession526.aperture(c, logical), 1e-6);
++        assertEquals(2.6, LensMatchSession526.aperture(c, null), 1e-6);
++        when(c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)).thenReturn(new float[]{1.5f, 2.4f});
++        assertEquals("one that can change", 1.63, LensMatchSession526.aperture(c, logical), 1e-6);
++        when(c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)).thenReturn(new float[0]);
++        assertEquals("nobody says", 2, LensMatchSession526.aperture(c, seen(DAY)), 0);
++        assertEquals(2, LensMatchSession526.aperture(null, null), 0);
++        when(c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)).thenReturn(new float[]{2.6f});
++        assertEquals("a photo of the match too", .01 * 100 / (2.6 * 2.6),
++                LensMatchSession526.described(new LensPicture526(1, 1, new float[3], new float[1]), c, seen(DAY, Map.of(CaptureResult.LENS_APERTURE, 1.63f)), DAY, 0).exposure, 1e-6);
++    }
++
++    // ---------------------------------------------------------------- when the lens's own meter counts again
++
++    /** What the photographer sees while the reading changes from one value to another. */
++    private void letsGo(Eye lens, double before, double after, String why) {
++        double kept = looks(lens, before, 3), last = kept;
++        assertTrue(LensExposure544.note().keeps);
++        long from = now;
++        // Half a second of doubt, then a second without a jump.
++        for (; now - from < SECOND / 2 - FRAME; now += FRAME) assertEquals(why, kept, ask(lens, after), kept * 1e-9);
++        double way = stops(after, kept);
++        for (; now - from < 7 * SECOND / 4; now += FRAME) {
++            double got = ask(lens, after);
++            assertEquals("no jump", 0, stops(got, last), Math.abs(way) * .035 + 1e-9);
++            assertTrue("only towards the meter", stops(got, last) * Math.signum(way) >= -1e-9);
++            last = got;
++        }
++        own(after, looks(lens, after, 1));
++        assertEquals(why, state());
++        own(after * 1.1, looks(lens, after * 1.1, 1));
++    }
++
++    @Test public void anotherLightIsMeteredAnew() throws Exception {
++        Eye[] l = matched(measured());
++        for (double change : new double[]{1.1, -1.1, 3}) {
++            now += 60 * SECOND;
++            looks(l[0], ROOM, 2);
++            changes();
++            double own = l[1].productFor(l[0].level(ROOM)) * 1.3;
++            letsGo(l[1], own, own * Math.pow(2, change), Math.abs(change) > 2 ? "too_far_from_own_meter" : "light_changed");
++            changes();
++        }
++    }
++    @Test public void aReadingFarFromTheKeptExposureWins() throws Exception {
++        Eye[] l = matched(measured());
++        for (double apart : new double[]{2.1, -2.1, 4}) {
++            now += 60 * SECOND;
++            looks(l[0], ROOM, 2);
++            changes();
++            double own = l[1].productFor(l[0].level(ROOM)) * Math.pow(2, apart);
++            double first = ask(l[1], own);
++            assertTrue(LensExposure544.note().keeps);
++            assertEquals(l[0].level(ROOM), l[1].level(first), 1);
++            // A second to settle, half a second of doubt, a second to fade.
++            assertEquals(first, looks(l[1], own, 1.45), first * 1e-9);
++            own(own, looks(l[1], own, 1.2));
++            assertEquals("too_far_from_own_meter", state());
++        }
++        now += 60 * SECOND;
++        looks(l[0], ROOM, 2);
++        changes();
++        double close = l[1].productFor(l[0].level(ROOM)) * Math.pow(2, 1.9);
++        looks(l[1], close, 20);
++        assertEquals("kept", state());
++    }
++    @Test public void lessThanAStopIsAnotherViewOfTheSameLight() throws Exception {
++        Eye[] l = matched(measured());
++        looks(l[0], ROOM, 2);
++        changes();
++        double own = l[1].productFor(l[0].level(ROOM)), kept = looks(l[1], own, 3);
++        for (double change : new double[]{.9, -.9, .6, 0}) assertEquals("" + change, kept, looks(l[1], own * Math.pow(2, change), 10), kept * 1e-9);
++        // Moments do not count, however often they come.
++        for (int i = 0; i < 20; i++) {
++            assertEquals(kept, looks(l[1], own * 4, .4), kept * 1e-9);
++            assertEquals(kept, looks(l[1], own, .1), kept * 1e-9);
++        }
++        // After a minute with one lens half a stop is enough.
++        looks(l[1], own, 20);
++        assertEquals(kept, looks(l[1], own * Math.pow(2, .4), 5), kept * 1e-9);
++        own(own * Math.pow(2, .6), looks(l[1], own * Math.pow(2, .6), 3));
++        assertEquals("light_changed", state());
++    }
++    @Test public void whoeverSetsTheExposureOrMetersASpotHasIt() throws Exception {
++        Eye[] l = matched(measured());
++        looks(l[0], ROOM, 2);
++        changes();
++        looks(l[1], 1.5 * ROOM, 2);
++        assertTrue(LensExposure544.note().keeps);
++        automatic = false;
++        own(9 * ROOM, ask(l[1], 9 * ROOM));
++        assertEquals("not_automatic", state());
++        automatic = true;
++        own(1.5 * ROOM, looks(l[1], 1.5 * ROOM, .5));
++        // And it is nothing for the next lens.
++        automatic = false;
++        looks(l[1], 9 * ROOM, 2);
++        automatic = true;
++        changes();
++        own(ROOM, looks(l[0], ROOM, .5));
++    }
++
++    // ---------------------------------------------------------------- moments in which nobody knows
++
++    /** Right after a lens is opened the meter has no reading, and the phone's exposure can be anything. */
++    @Test public void theKeptExposureWaitsForTheFirstReading() throws Exception {
++        Eye[] l = matched(measured());
++        looks(l[0], ROOM, 2);
++        changes();
++        double right = l[1].productFor(l[0].level(ROOM));
++        metered = false;
++        assertEquals(right, looks(l[1], right * 16, 3), right * 1e-9);
++        metered = true;
++        assertEquals(right, looks(l[1], right * 1.5, 5), right * 1e-9);
++        assertEquals("kept", state());
++        // A meter that loses its reading for a while says nothing about the light either.
++        metered = false;
++        assertEquals(right, looks(l[1], right * 16, 4), right * 1e-9);
++        metered = true;
++        assertEquals(right, looks(l[1], right * 1.5, 5), right * 1e-9);
++        // A doubt from before the reading went is no doubt any more: it takes half a second of another light again.
++        looks(l[1], right * 5, .2);
++        metered = false;
++        looks(l[1], right * 1.5, 2);
++        metered = true;
++        assertEquals(right, looks(l[1], right * 5, .4), right * 1e-9);
++        assertEquals(right, looks(l[1], right * 1.5, 1), right * 1e-9);
++        // Where no reading comes at all, what there is has to do.
++        metered = false;
++        own(right * 16, looks(l[1], right * 16, 7));
++    }
++    @Test public void withoutAReadingALensHasNothingToPassOn() throws Exception {
++        Eye[] l = matched(measured());
++        metered = false;
++        looks(l[0], ROOM, 3);
++        metered = true;
++        changes();
++        own(3 * ROOM, looks(l[1], 3 * ROOM, 2));
++        // Unless it never has one: then its photos have the phone's exposure too.
++        now += 10 * SECOND;
++        metered = false;
++        looks(l[0], ROOM, 6);
++        changes();
++        assertEquals(l[0].level(ROOM), l[1].level(looks(l[1], 1.5 * ROOM, .5)), 1);
++    }
++    /** From the main camera by way of the 69 mm to the 95 mm. */
++    @Test public void aLensOnTheWayChangesNothing() throws Exception {
++        Eye[] l = matched(measured());
++        looks(l[0], ROOM, 2);
++        for (double stay : new double[]{.1, .5}) {
++            changes();
++            looks(l[1], 1.8 * ROOM, stay);
++            changes();
++            assertEquals(l[0].level(ROOM), l[2].level(looks(l[2], 3 * ROOM, 2)), 1);
++        }
++        // An unmatched one on the way, and back again: the main camera does not take its own word for another lens's.
++        now += 20 * SECOND;
++        looks(l[0], ROOM, 2);
++        Eye other = new Eye(otherMaker().second, 2, 1, 50);
++        changes();
++        looks(other, 3 * ROOM, .5);
++        changes();
++        own(1.4 * ROOM, looks(l[0], 1.4 * ROOM, .1));
++        // One without anything to keep had no time to settle: nothing comes from it.
++        now += 20 * SECOND;
++        looks(l[0], ROOM, .5);
++        changes();
++        own(3 * ROOM, looks(l[1], 3 * ROOM, 2));
++    }
++    /** No frame comes while a photo is exposed and the viewfinder stands still. */
++    @Test public void aLongPhotoChangesNothing() throws Exception {
++        Eye[] l = matched(measured());
++        looks(l[0], ROOM, 2);
++        now += 4 * SECOND;
++        double kept = looks(l[1], 1.8 * ROOM, 2);
++        assertEquals(l[0].level(ROOM), l[1].level(kept), 1);
++        for (int i = 0; i < 5; i++) {
++            now += 4 * SECOND;
++            assertEquals(kept, looks(l[1], 1.8 * ROOM, .2), kept * 1e-9);
++        }
++        now += 6 * SECOND;
++        own(1.8 * ROOM, looks(l[1], 1.8 * ROOM, 2));
++        // Nor is anything left of the lens before.
++        now += 6 * SECOND;
++        own(3 * ROOM, looks(l[0], 3 * ROOM, 2));
++    }
++    @Test public void aLockHoldsWhatIsKept() throws Exception {
++        Eye[] l = matched(measured());
++        looks(l[0], ROOM, 2);
++        changes();
++        double kept = looks(l[1], 1.8 * ROOM, 2);
++        for (int i = 0; i < 30 * 30; i++, now += FRAME) LensExposure544.pause(now);
++        assertEquals(kept, looks(l[1], 1.8 * ROOM, 1), kept * 1e-9);
++        for (int i = 0; i < 30 * 30; i++, now += FRAME) LensExposure544.pause(now);
++        changes();
++        assertEquals("and for the next lens", l[0].level(ROOM), l[2].level(looks(l[2], 3 * ROOM, 1)), 1);
++        // A lock says nothing about a camera that was closed long ago, and a clock that went back neither.
++        now += 6 * SECOND;
++        LensExposure544.pause(now);
++        LensExposure544.pause(now - 60 * SECOND);
++        own(3 * ROOM, looks(l[2], 3 * ROOM, 1));
++    }
++    @Test public void aDoubtFromBeforeALockIsForgotten() throws Exception {
++        Eye[] l = matched(measured());
++        looks(l[0], ROOM, 2);
++        changes();
++        double own = l[1].productFor(l[0].level(ROOM)), kept = looks(l[1], own, 2);
++        ask(l[1], own * 4);
++        for (int i = 0; i < 30; i++, now += FRAME) LensExposure544.pause(now);
++        ask(l[1], own * 4);
++        assertEquals(kept, looks(l[1], own, 2), kept * 1e-9);
++        assertEquals("kept", state());
++    }
++    @Test public void everyModeHasItsOwnMeters() throws Exception {
++        Eye[] l = matched(measured());
++        looks(l[0], ROOM, 2);
++        mode = "MONOCHROM";
++        changes();
++        own(3 * ROOM, looks(l[1], 3 * ROOM, 2));
++        mode = "M9";
++        changes();
++        own(ROOM, looks(l[0], ROOM, 2));
++        // Also with the same lens, and with one that is keeping something.
++        changes();
++        assertEquals(l[0].level(ROOM), l[1].level(looks(l[1], 1.5 * ROOM, 1.5)), 1);
++        mode = "MONOCHROM";
++        own(1.5 * ROOM, ask(l[1], 1.5 * ROOM));
++        assertEquals("nothing_kept", state());
++    }
++    /** A clock that starts again, as with another camera session, says nothing about how long ago something was. */
++    @Test public void aClockThatGoesBackStartsAnew() throws Exception {
++        Eye[] l = matched(measured());
++        looks(l[0], ROOM, 2);
++        changes();
++        looks(l[1], 1.5 * ROOM, 2);
++        assertTrue(LensExposure544.note().keeps);
++        now -= 100 * SECOND;
++        own(1.5 * ROOM, ask(l[1], 1.5 * ROOM));
++        own(ROOM, ask(l[0], ROOM));
++    }
++    /** Phones that say too little about their lenses to tell the model: that does not make two lenses one. */
++    @Test public void twoLensesWithoutAModelAreNotOne() throws Exception {
++        Eye[] l = lenses(measured());
++        String[] first = com.particlesdevs.photoncamera.m10r.M10RLensReading518.identity(l[0].camera), second = com.particlesdevs.photoncamera.m10r.M10RLensReading518.identity(l[1].camera);
++        assertNotEquals(first[0], second[0]);
++        try (MockedStatic<com.particlesdevs.photoncamera.m10r.M10RLensReading518> known = mockStatic(com.particlesdevs.photoncamera.m10r.M10RLensReading518.class, CALLS_REAL_METHODS)) {
++            known.when(() -> com.particlesdevs.photoncamera.m10r.M10RLensReading518.identity(l[0].camera)).thenReturn(new String[]{first[0], ""});
++            known.when(() -> com.particlesdevs.photoncamera.m10r.M10RLensReading518.identity(l[1].camera)).thenReturn(new String[]{second[0], ""});
++            looks(l[0], ROOM, 2);
++            changes();
++            own(3 * ROOM, looks(l[1], 3 * ROOM, 2));
++        }
++    }
++    @Test public void nothingIsKeptWhileLensesAreCompared() throws Exception {
++        Eye[] l = matched(measured());
++        for (Class<?> which : new Class<?>[]{LensSetup530.class, LensMatchSession526.class}) {
++            looks(l[0], ROOM, 2);
++            changes();
++            looks(l[1], 1.8 * ROOM, 1);
++            assertTrue(LensExposure544.note().keeps);
++            try (MockedStatic<?> s = mockStatic(which, CALLS_REAL_METHODS)) {
++                if (which == LensSetup530.class) s.when(LensSetup530::running).thenReturn(true); else s.when(LensMatchSession526::active).thenReturn(true);
++                own(1.8 * ROOM, ask(l[1], 1.8 * ROOM));
++                own(ROOM, looks(l[0], ROOM, 2));
++            }
++            own(1.8 * ROOM, looks(l[1], 1.8 * ROOM, 2));
++            now += 10 * SECOND;
++        }
++    }
++
++    // ---------------------------------------------------------------- limits
++
++    /** A telephoto that gathers a sixth of the light would need three seconds where the main camera had half of one. */
++    @Test public void nearDarknessGivesNoLongerExposuresThanAutoDoes() throws Exception {
++        Eye[] l = matched(measured());
++        double most = NearDark512.MAX_ENERGY;
++        looks(l[0], most * .9, 2);
++        changes();
++        assertEquals(most, looks(l[2], most * .5, 1), most * 1e-9);
++        assertEquals(1, LensExposure544.note().json().getDouble("overOwnMeterEv"), .001);
++        changes();
++        assertEquals("and as long as it likes", most, looks(l[3], most * .9, 3), most * 1e-9);
++        assertTrue(LensExposure544.note().keeps);
++        // The meter itself may ask for more, on phones whose viewfinder has it already.
++        assertEquals(most * 1.2, looks(l[3], most * 1.2, .2), most * 1e-9);
++        // It was only bounded here: the main camera gets its own back.
++        changes();
++        assertEquals(most * .9, looks(l[0], most * .6, 2), most * 1e-9);
++    }
++    @Test public void strangeNumbersAndFailuresLeaveTheMeterAlone() throws Exception {
++        Eye[] l = matched(measured());
++        looks(l[0], ROOM, 2);
++        changes();
++        for (double odd : new double[]{0, -5, Double.NaN, Double.POSITIVE_INFINITY}) assertEquals(odd, ask(l[1], odd), 0);
++        assertEquals(ROOM, LensExposure544.follow("M9", null, null, ROOM, true, true, now), 0);
++        CameraCharacteristics broken = mock(CameraCharacteristics.class);
++        when(broken.get(org.mockito.ArgumentMatchers.any())).thenThrow(new IllegalStateException("camera closed"));
++        assertEquals(ROOM, LensExposure544.follow("M9", broken, null, ROOM, true, true, now), 0);
++        assertEquals("failed", state());
++        own(ROOM, looks(l[0], ROOM, 2));
++        changes();
++        assertEquals(l[0].level(ROOM), l[1].level(looks(l[1], 1.5 * ROOM, 2)), 1);
++    }
++
++    @Test public void theNoteGoesIntoAnyRecord() throws Exception {
++        Eye[] l = matched(measured());
++        looks(l[0], ROOM, 2);
++        changes();
++        looks(l[1], 1.5 * ROOM, 2);
++        LensExposure544.Note n = LensExposure544.note();
++        for (String record : new String[]{null, "", "{}", "{ }", "{\"a\":{\"b\":[1,{}]},\"c\":\"}\"}", new JSONObject().put("x", 1).toString(2)}) {
++            JSONObject o = new JSONObject(LensExposure544.annotate(record, n));
++            assertEquals("kept", o.getJSONObject("keptExposure544").getString("state"));
++            if (record != null && record.contains("\"a\"")) { assertEquals("}", o.getString("c")); assertEquals(2, o.getJSONObject("a").getJSONArray("b").length()); }
++            if (record != null && record.contains("\"x\"")) assertEquals(1, o.getInt("x"));
++        }
++        assertEquals("no object", LensExposure544.annotate("no object", n));
++    }
++
++    // ---------------------------------------------------------------- the switch
++
++    @Test public void theSwitchIsOffOnAllThreeScreens() throws Exception {
++        forget();
++        assertFalse(LensExposure544.enabled());
++        String ns = "http://schemas.android.com/apk/res/android";
++        var resources = RuntimeEnvironment.getApplication().getResources();
++        for (int screen : new int[]{R.xml.preferences_m9, R.xml.preferences_monochrom, R.xml.preferences_m10r}) {
++            int found = 0;
++            try (XmlResourceParser p = resources.getXml(screen)) {
++                for (int e = p.next(); e != XmlResourceParser.END_DOCUMENT; e = p.next())
++                    if (e == XmlResourceParser.START_TAG && LensExposure544.SWITCH.equals(p.getAttributeValue(ns, "key"))) {
++                        found++;
++                        assertFalse(p.getAttributeBooleanValue(ns, "defaultValue", true));
++                        assertEquals("Keep the exposure when changing lens", resources.getString(p.getAttributeResourceValue(ns, "title", 0)));
++                        assertTrue(resources.getString(p.getAttributeResourceValue(ns, "summary", 0)).contains("lenses you have set up"));
++                    }
++            }
++            assertEquals(1, found);
++        }
++        Field common = PreferenceKeys.class.getDeclaredField("COMMON_KEYS");
++        common.setAccessible(true);
++        assertTrue(((java.util.Set<?>) common.get(null)).contains(LensExposure544.SWITCH));
++        // A change of lens loads that lens's copy of the settings. This one must not come back from it.
++        on(true);
++        settings.set(PreferenceKeys.Key.PER_LENS_FILE_NAME.mValue, "settings_for_camera_7", "{\"" + LensExposure544.SWITCH + "\":\"0\"}");
++        PreferenceKeys.loadSettingsForCamera("7");
++        assertTrue(LensExposure544.enabled());
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/lens/LensLight534Test.java b/app/src/test/java/com/particlesdevs/photoncamera/lens/LensLight534Test.java
+index 67a47a6a59085676633adc902b0c64537076bc7b..ae32366f6e07f12c238aa292fefc33baf30195ab 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/lens/LensLight534Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/lens/LensLight534Test.java
+@@ -261,11 +261,14 @@ public class LensLight534Test {
+     /** Nobody moved the lamp: a lens that sees a fifth of what its opening promises is described wrongly, or lets less light through. */
+     @Test public void aMuchDarkerLensIsNoChangedLight() throws Exception {
+         Phone phone = measured();
+-        for (double f : new double[]{.8, 5}) {
++        // KEEPEXPOSURE544: a lens with one opening says so itself, whatever the frame says; of the others the frame is asked.
++        double main = phone.first.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)[0];
++        for (double f : new double[]{.8, 5}) for (boolean own : new boolean[]{true, false}) {
++            CameraCharacteristics wrong = also(phone.second, CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES, own ? new float[]{(float) f} : null);
+             LensMatchWorld526.forget();
+             LensSetup530.end();
+             Shot a = LensMatchSession526.shot(frame(phone, false, DAY, 1, 1000, 760), phone.first, null, seen(DAY), 1000),
+-                    b = LensMatchSession526.shot(frame(phone, true, DAY, 1, 1000, 760), phone.second, null, seen(phone.second(DAY), Map.of(CaptureResult.LENS_APERTURE, (float) f)), 1000);
++                    b = LensMatchSession526.shot(frame(phone, true, DAY, 1, 1000, 760), wrong, null, seen(phone.second(DAY), Map.of(CaptureResult.LENS_APERTURE, own ? 2.4f : (float) f)), 1000);
+             JSONObject details = new JSONObject();
+             assertNull(LensSetup530.compare(a, null, b, null, details).problem);
+             details = new JSONObject();
+@@ -273,7 +276,7 @@ public class LensLight534Test {
+             assertFalse(details.has("whole"));
+             details = new JSONObject();
+             assertNull(LensSetup530.compare(a, null, b, null, details).problem);
+-            assertEquals(f * f / 4, details.getJSONObject("whole").getJSONObject("measured").getDouble("brightness"), .1 * f * f);
++            assertEquals(f * f / main / main, details.getJSONObject("whole").getJSONObject("measured").getDouble("brightness"), .4 * f * f / main / main);
+             // By hand minutes can pass, and the sun come out.
+             assertEquals(Problem.LIGHT_CHANGED, LensMatchSession526.compare(a, b, LensMatch526.Store.NONE).problem);
+         }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/lens/LensMatchWorld526.java b/app/src/test/java/com/particlesdevs/photoncamera/lens/LensMatchWorld526.java
+index 9e43ff5ae46ad40babdd27d41922b96e396ae341..d68920aac8ed4043e0e5b263cd5af3b62e670c27 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/lens/LensMatchWorld526.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/lens/LensMatchWorld526.java
+@@ -334,6 +334,11 @@ public final class LensMatchWorld526 {
+         }
+         throw new AssertionError(phone.name + " has no such light");
+     }
++    /** KEEPEXPOSURE544: ISO x time at which the second lens records things as bright as the first one does at 1. */
++    public static double asBright(Phone phone) {
++        double one = LensMatchSession526.aperture(phone.first, null), two = LensMatchSession526.aperture(phone.second, null);
++        return two * two / (one * one) / LensMatch526.brightness(LensMatch526.match(phone.second));
++    }
+     /** What a photo of the second lens says about its match, in the light that the first lens sees as this white. */
+     public static org.json.JSONObject record(Phone phone, float[] white) throws Exception {
+         return LensColour525.estimate(new LensColour525.Choice(true, false), phone.second, seen(phone.second(white))).record();
+@@ -347,6 +352,7 @@ public final class LensMatchWorld526 {
+         LensRoster529.offered = LensRoster529.BUTTONS;
+         LensSetup530.resetForTest();
+         LensKeepsLight535.forget();
++        LensExposure544.resetForTest();
+         LensShade538.forget();
+     }
+     public static void turn(boolean on, boolean estimate) {
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/lens/LensShared529Test.java b/app/src/test/java/com/particlesdevs/photoncamera/lens/LensShared529Test.java
+index b07915d52b8505a396e8d3dd024e26edddf9f58c..8dfdbe45d2316198485203a97becfcc0f604e053 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/lens/LensShared529Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/lens/LensShared529Test.java
+@@ -153,6 +153,27 @@ public class LensShared529Test {
+         assertTrue(Math.abs(with[0] - without[0]) > .05);
+     }
+ 
++    /** KEEPEXPOSURE544: how bright the lens sees is as good for another phone of the model. */
++    @Test public void howBrightTheLensSeesTravelsToo() throws Exception {
++        Phone phone = otherMaker();
++        String text = shared(phone, DAY);
++        match(phone, DAY);
++        double seen = LensMatch526.brightness(LensMatch526.match(phone.second));
++        assertTrue("" + seen, seen > .5 && seen < 2);
++        for (boolean older : new boolean[]{false, true}) {
++            JSONObject file = new JSONObject(text), day = file.getJSONArray("matches").getJSONObject(0).getJSONObject("day");
++            assertEquals(seen, day.getDouble("brightness"), 1e-9);
++            if (older) day.remove("brightness");
++            forget();
++            has(phone.first, phone.second);
++            assertNull("a file from before it was measured is still good", LensShared529.open(file.toString()).problem);
++            for (String start : new String[]{"opened", "the app starts again"}) {
++                assertEquals(start, older ? Double.NaN : seen, LensMatch526.brightness(LensMatch526.match(phone.second)), 1e-9);
++                LensMatch526.resetForTest();
++            }
++        }
++    }
++
+     /** TOGETHER537: a lens that has not been opened since the update is worked out again before anybody else gets it. */
+     @Test public void anOldMatchIsSharedWithItsNewNumbers() throws Exception {
+         Phone phone = otherMaker();
+@@ -191,7 +212,7 @@ public class LensShared529Test {
+         Set<String> names = new HashSet<>();
+         names(new JSONObject(text), names);
+         assertEquals(Set.of("format", "version", "matches", "lens", "reference", "model", "millimetres", "day", "lamp", "numbers", "xy", "whiteOff", "whiteStep",
+-                "overReadEv", "before", "after", "doubt", "colours"), names);
++                "overReadEv", "brightness", "before", "after", "doubt", "colours"), names);
+         for (String secret : new String[]{own.lens.fingerprint, own.reference.fingerprint, android.os.Build.MODEL, android.os.Build.DEVICE, "2000"})
+             assertFalse(secret, text.contains(secret));
+         assertNotEquals("the model is known, not the phone", own.lens.fingerprint, own.lens.model);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RKeptExposure544Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RKeptExposure544Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0e87b14a08f3f6235b396625fabf0f1099149181
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RKeptExposure544Test.java
+@@ -0,0 +1,239 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.app.Application;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureRequest;
++import android.hardware.camera2.CaptureResult;
++import android.hardware.camera2.params.ColorSpaceTransform;
++import android.hardware.camera2.params.RggbChannelVector;
++import android.hardware.camera2.params.TonemapCurve;
++import android.util.Range;
++import android.util.Rational;
++import android.util.SizeF;
++import com.particlesdevs.photoncamera.lens.LensExposure544;
++import com.particlesdevs.photoncamera.lens.LensMatchWorld526.Phone;
++import com.particlesdevs.photoncamera.settings.PreferenceKeys;
++import com.particlesdevs.photoncamera.settings.SettingsManager;
++import java.util.HashMap;
++import java.util.Map;
++import org.json.JSONObject;
++import org.junit.*;
++import org.junit.runner.RunWith;
++import org.mockito.MockedStatic;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++import static com.particlesdevs.photoncamera.lens.LensMatchWorld526.*;
++import static org.junit.Assert.*;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.ArgumentMatchers.anyBoolean;
++import static org.mockito.ArgumentMatchers.anyDouble;
++import static org.mockito.ArgumentMatchers.anyInt;
++import static org.mockito.ArgumentMatchers.anyLong;
++import static org.mockito.Mockito.*;
++
++/** KEEPEXPOSURE544 through the real M10-R viewfinder meter to the shutter's exposure. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class M10RKeptExposure544Test {
++    private static final long TIME = 10_000_000L, MS = 1_000_000L;
++    private static final int ISO = 100;
++    private Object session;
++    private MockedStatic<PreferenceKeys> preferences;
++    private MockedStatic<M10RPreviewColour1A> colour;
++    private Phone phone;
++    private M10RPreviewGl1A viewfinder;
++    private long sensorNs = 40_000 * MS, clock;
++
++    @Before public void setUp() throws Exception {
++        install();
++        settings.set(SettingsManager.SCOPE_GLOBAL, LensExposure544.SWITCH, true);
++        settings.set(SettingsManager.SCOPE_GLOBAL, M10RMeter528.SWITCH, true);
++        phone = measured();
++        float f = 1.63f;
++        for (CameraCharacteristics c : new CameraCharacteristics[]{phone.first, phone.second}) {
++            when(c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)).thenReturn(new float[]{f});
++            when(c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)).thenReturn(new Range<>(20_000L, 8_000_000_000L));
++            when(c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)).thenReturn(new Range<>(50, 6400));
++            when(c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)).thenReturn(new SizeF(13.1f, 9.8f));
++            when(c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)).thenReturn(new Rational(1, 6));
++            when(c.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS)).thenReturn(64);
++            f = 2.6f;
++        }
++        match(phone, DAY);
++        preferences = mockStatic(PreferenceKeys.class);
++        preferences.when(PreferenceKeys::getM10RContrastValue).thenReturn("standard");
++        preferences.when(PreferenceKeys::getM10RSaturationValue).thenReturn("standard");
++        preferences.when(PreferenceKeys::getM10RMaximumAutoIso).thenReturn("6400");
++        preferences.when(PreferenceKeys::getM10RMaximumExposureTime).thenReturn("1/f");
++        preferences.when(PreferenceKeys::getAeMeteringStd).thenReturn(1);
++        colour = mockStatic(M10RPreviewColour1A.class, CALLS_REAL_METHODS);
++        colour.when(() -> M10RPreviewColour1A.request(any(), anyLong())).thenAnswer(i -> new M10RPreviewColour1A.Frame(
++                i.getArgument(0), true, "test", new byte[16], new byte[16], new float[]{1, 0, 0, 0, 1, 0, 0, 0, 1}));
++        viewfinder = new M10RPreviewGl1A(() -> clock);
++    }
++    @After public void tearDown() throws Exception {
++        M10RPreviewState1A.clear(null);
++        colour.close();
++        preferences.close();
++        restore();
++    }
++
++    private void deliver(boolean second, double userEv) {
++        CaptureRequest request = mock(CaptureRequest.class);
++        when(request.get(CaptureRequest.CONTROL_AWB_MODE)).thenReturn(CaptureRequest.CONTROL_AWB_MODE_AUTO);
++        float[] curve = M10RPreviewMath1A.srgbCurve(64);
++        Map<CaptureResult.Key<?>, Object> v = new HashMap<>();
++        v.put(CaptureResult.SENSOR_TIMESTAMP, sensorNs);
++        v.put(CaptureResult.SENSOR_EXPOSURE_TIME, TIME);
++        v.put(CaptureResult.SENSOR_SENSITIVITY, ISO);
++        v.put(CaptureResult.LENS_FOCAL_LENGTH, second ? 9.99f : 8.72f);
++        v.put(CaptureResult.LENS_APERTURE, second ? 2.6f : 1.63f);
++        v.put(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION, 0);
++        v.put(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST, 100);
++        v.put(CaptureResult.COLOR_CORRECTION_GAINS, new RggbChannelVector(1, 1, 1, 1));
++        v.put(CaptureResult.COLOR_CORRECTION_TRANSFORM, new ColorSpaceTransform(new int[]{1, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0, 1, 0, 1, 1, 1}));
++        v.put(CaptureResult.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE);
++        v.put(CaptureResult.TONEMAP_CURVE, new TonemapCurve(curve, curve, curve));
++        CaptureResult frame = seen(second ? phone.second(DAY) : DAY, v);
++        when(frame.getRequest()).thenReturn(request);
++        M10RHostPreview.observe(session, second ? "4" : "0", second ? phone.second : phone.first, frame, 0L, 0, userEv);
++    }
++    private boolean second;
++    private void opens(boolean second) {
++        this.second = second;
++        session = new Object();
++        M10RPreviewState1A.clear(null);
++        viewfinder.contextCreated();
++    }
++    private static int code(double linear) {
++        double v = linear <= .0031308 ? linear * 12.92 : 1.055 * Math.pow(linear, 1 / 2.4) - .055;
++        int c = (int) Math.round(255 * v);
++        return 0xff000000 | c << 16 | c << 8 | c;
++    }
++    /** Viewfinder frames of an evenly lit thing, this bright at the phone's exposure: result, meter grid, draw. */
++    private void show(double level, int frames, double userEv) throws Exception {
++        int[] cells = new int[22 * 16];
++        java.util.Arrays.fill(cells, code(level));
++        for (int i = 0; i < frames; i++) {
++            sensorNs += 90 * MS;
++            Thread.sleep(90);
++            deliver(second, userEv);
++            clock = M10RPreviewState1A.latestObservation().observedNs + MS;
++            if (viewfinder.meterGridDue(sensorNs)) viewfinder.meterGrid(cells, sensorNs);
++            viewfinder.bind(1, sensorNs);
++            viewfinder.drawn();
++        }
++    }
++    private M10RHostPreview.Pair shutter() {
++        var pair = M10RHostPreview.shutter(session, second ? "4" : "0");
++        assertNotNull(pair);
++        return pair;
++    }
++    private static double lift(M10RHostPreview.Pair pair) { return Math.log((double) pair.time() * pair.iso() / ((double) TIME * ISO)) / Math.log(2); }
++    private static double ev(double v) { return Math.log(v) / Math.log(2); }
++
++    @Test public void thePhotoOfTheNextLensHasTheLightOfTheOneBefore() throws Exception {
++        opens(false);
++        show(.12, 16, 0);
++        double main = lift(shutter());
++        assertEquals("the main camera meters", ev(.122 / .12) + .28, main, .12);
++        JSONObject record = M10RHostPreview.record483(shutter());
++        assertFalse(record.getJSONObject("keptExposure544").getBoolean("keeps"));
++        assertEquals("nothing_kept", record.getJSONObject("keptExposure544").getString("state"));
++
++        opens(true);
++        // This lens's own meter wants a stop less than that.
++        double same = main + ev(asBright(phone)), level = .122 / Math.pow(2, same - 1 - .28);
++        show(level, 3, 0);
++        assertEquals("from the start", same, lift(shutter()), .12);
++        show(level, 14, 0);
++        var pair = shutter();
++        assertEquals(same, lift(pair), .12);
++        record = M10RHostPreview.record483(pair);
++        assertEquals("kept544", record.getString("meterState"));
++        assertTrue(record.getJSONObject("keptExposure544").getBoolean("keeps"));
++        assertEquals(1, record.getJSONObject("keptExposure544").getDouble("overOwnMeterEv"), .15);
++        // What the RAW is brought to with the M10-R's own meter follows.
++        assertEquals(.244, record.getJSONObject("meter528").getDouble("wantedRawLevel"), .03);
++
++        // Compensation adds to it.
++        show(level, 8, -1);
++        assertEquals(same - 1, lift(shutter()), .15);
++        assertEquals("kept544", M10RHostPreview.record483(shutter()).getString("meterState"));
++
++        // A window comes into view: this lens's own meter again.
++        show(level * 6, 24, 0);
++        pair = shutter();
++        assertEquals(ev(.122 / (level * 6)) + .28, lift(pair), .12);
++        record = M10RHostPreview.record483(pair);
++        assertEquals("meter528", record.getString("meterState"));
++        assertFalse(record.getJSONObject("keptExposure544").getBoolean("keeps"));
++    }
++
++    @Test public void itWaitsForTheFirstReadingAndThroughALock() throws Exception {
++        opens(false);
++        // The main camera's meter lifts this by more than two stops.
++        show(.02, 16, 0);
++        double main = lift(shutter()), same = main + ev(asBright(phone));
++        assertTrue("" + main, main > 2.3);
++        opens(true);
++        // Nothing has been measured with this lens yet: the phone's exposure is no reason to let go, however far it is.
++        for (int i = 0; i < 18; i++) {
++            sensorNs += 90 * MS;
++            Thread.sleep(90);
++            deliver(true, 0);
++            clock = M10RPreviewState1A.latestObservation().observedNs + MS;
++            viewfinder.bind(1, sensorNs);
++            viewfinder.drawn();
++        }
++        assertTrue(LensExposure544.note().keeps);
++        assertEquals(same, LensExposure544.note().json().getDouble("overOwnMeterEv"), .15);
++        double level = .122 / Math.pow(2, same - .28);
++        show(level, 6, 0);
++        assertEquals(same, lift(shutter()), .12);
++
++        M10RPreviewPlan1A held = mock(M10RPreviewPlan1A.class);
++        when(held.previewScale(anyLong(), anyInt())).thenReturn(1.);
++        M10RLiveView161.Lock lock = mock(M10RLiveView161.Lock.class);
++        org.robolectric.util.ReflectionHelpers.setField(lock, "plan", held);
++        when(lock.matches(any(), any(), any())).thenReturn(true);
++        try (MockedStatic<M10RLiveView161> view = mockStatic(M10RLiveView161.class, CALLS_REAL_METHODS);
++             MockedStatic<LensExposure544> kept = mockStatic(LensExposure544.class, CALLS_REAL_METHODS)) {
++            view.when(() -> M10RLiveView161.lock(anyLong())).thenReturn(lock);
++            show(level * 6, 5, 0);
++            // However long it is held, what was kept is not forgotten for want of frames, and the locked picture says nothing about the light.
++            kept.verify(() -> LensExposure544.pause(clock));
++            kept.verify(() -> LensExposure544.follow(any(), any(), any(), anyDouble(), anyBoolean(), anyBoolean(), anyLong()), never());
++            assertEquals("half_press_memory_lock", org.robolectric.util.ReflectionHelpers.getField(viewfinder, "pendingStatus"));
++            assertNull("the note of a frame before is not this one's", org.robolectric.util.ReflectionHelpers.getField(viewfinder, "pendingKept544"));
++        }
++        show(level, 3, 0);
++        assertEquals("what is kept outlasts a lock", same, lift(shutter()), .15);
++        assertTrue(M10RHostPreview.record483(shutter()).getJSONObject("keptExposure544").getBoolean("keeps"));
++    }
++
++    @Test public void theSpotMeterIsNeverReplaced() throws Exception {
++        settings.set(SettingsManager.SCOPE_GLOBAL, M10RMeter528.SWITCH, false);
++        opens(false);
++        show(.12, 16, 0);
++        preferences.when(PreferenceKeys::getAeMeteringStd).thenReturn(2);
++        opens(true);
++        show(.06, 5, 0);
++        JSONObject record = M10RHostPreview.record483(shutter());
++        assertEquals("SPOT", record.getString("meteringMode"));
++        assertNotEquals("kept544", record.getString("meterState"));
++        assertEquals("not_automatic", record.getJSONObject("keptExposure544").getString("state"));
++    }
++
++    @Test public void switchedOffNothingChanges() throws Exception {
++        settings.set(SettingsManager.SCOPE_GLOBAL, LensExposure544.SWITCH, false);
++        opens(false);
++        show(.12, 14, 0);
++        opens(true);
++        show(.12, 6, 0);
++        JSONObject record = M10RHostPreview.record483(shutter());
++        assertEquals("meter528", record.getString("meterState"));
++        assertEquals(ev(.122 / .12) + .28, lift(shutter()), .12);
++        assertEquals("off", record.getJSONObject("keptExposure544").getString("state"));
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RMeter528Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RMeter528Test.java
+index d930974e93cab84e8facbb8f8988790a5aad7837..1acf2192d76d3904cac80c51b485cff2949245c3 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RMeter528Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RMeter528Test.java
+@@ -374,7 +374,7 @@ public class M10RMeter528Test {
+         assertTrue(gl.contains("meter528.restarted(M10RPreviewState1A.whiteFloor455());"));
+         assertTrue(gl.contains("backlight.clear();meter528.clear();"));
+         assertTrue(gl.contains("M10RMeter528.enabled(),o.timingMeter.mode!=M10RMetering1U.Mode.SPOT)"));
+-        assertTrue("shown at the brightness of the photo", gl.contains("||M10RMeter528.KIND.equals(kind))"));
++        assertTrue("shown at the brightness of the photo", gl.contains("||M10RMeter528.KIND.equals(kind)||KEPT_KIND.equals(kind))"));
+         String save = source("java/com/particlesdevs/photoncamera/m9/render/M10RSaveJob.java");
+         int settle = save.indexOf("if(benchmark==null)com.particlesdevs.photoncamera.m10r.M10RMeter528.settle(snapshot.exposure528.get(),");
+         assertTrue("before the photo and its RAW file are made", settle > 0 && settle < save.indexOf("rendered=M10RNativeRenderer.render(frame"));
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/processing/ColourSpeckle515Test.java b/app/src/test/java/com/particlesdevs/photoncamera/processing/ColourSpeckle515Test.java
+index 1ccb5613606822c526b87770856c110e1c7ba22d..fec097490ddca1c09519dc0fd420cb7d42b3edc0 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/processing/ColourSpeckle515Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/processing/ColourSpeckle515Test.java
+@@ -89,6 +89,9 @@ public class ColourSpeckle515Test {
+         java.lang.reflect.Field bins = ColourSpeckle515.class.getDeclaredField("BINS");
+         bins.setAccessible(true);
+         assertTrue(read("cpp/colourspeckle515/colourSpeckle515.h").contains("constexpr int BINS = " + bins.getInt(null) + ","));
++        // The record says from when on its levels are those of a grey; that is the step that works by colour.
++        assertEquals("BYCOLOUR544", ColourSpeckle515.BY_COLOUR);
++        assertTrue(read("cpp/colourspeckle515/colourSpeckle515.h").contains("howMuchMore(c, Y.v[i], T[c].v[i])"));
+         String m9 = read("cpp/CMakeLists.txt");
+         String colour = m9.substring(m9.indexOf("add_library(m9color SHARED"));
+         assertTrue(colour.substring(0, colour.indexOf(")\n")).contains("colourspeckle515/jni.cpp"));

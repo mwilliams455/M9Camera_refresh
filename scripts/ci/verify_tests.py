@@ -634,6 +634,9 @@ if __name__ == "__main__":
     # 5.43: the tries of a lens match add up, and the owner says whether it is daylight or lamp light.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensTries543Test.java").is_file():
         SUITES.update(LensTries543Test=23, LensSetup543Test=7, LensSetupScreen530Test=16, LensMatchFeedback526Test=8, LensesDialog530Test=9)
+    # 5.44: a switch that keeps the exposure through a lens change; the speckle of a colour.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensExposure544Test.java").is_file():
+        SUITES.update(LensExposure544Test=24, KeptExposure544Test=8, M10RKeptExposure544Test=4, LensShared529Test=19)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
