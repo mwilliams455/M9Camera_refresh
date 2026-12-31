@@ -640,6 +640,9 @@ if __name__ == "__main__":
     # 5.45: a switch that makes a photo's corners as bright as its middle.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensCorners545Test.java").is_file():
         SUITES.update(LensCorners545Test=28, M10RCorners545Test=1)
+    # 5.46: the white balance settles sooner after a lens change.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensSooner546Test.java").is_file():
+        SUITES.update(LensSooner546Test=8, M9SoonerView546Test=5)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]

@@ -231,7 +231,8 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
             # them again, M10RPHONECOLOUR519 adds the lens's measured colours, and LENSMODEL525 its model. The stage being packaged pins the table when it changes it; otherwise the
             # last stage that did stands.
             table = 'app/src/main/assets/m10r_wbselector3y/peer_stream_profiles.json'
-            last = ('evencolour538' if version_number(scope['version']) >= 538
+            last = ('evencorners545' if version_number(scope['version']) >= 545
+                    else 'evencolour538' if version_number(scope['version']) >= 538
                     else 'lenscolour525' if version_number(scope['version']) >= 525
                     else 'lenscolour519' if version_number(scope['version']) >= 519
                     else 'm10rwhitedaylight482' if version_number(scope['version']) >= 482 else 'm10rwhitefix481')
@@ -864,6 +865,10 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         assert b'KEEPEXPOSURE544' in dex
         assert b'pref_keep_exposure544' in dex
         assert b'BYCOLOUR544' in dex
+    if version_number(version) >= 546:
+        # SOONER546: no switch. What a photo's record says of it.
+        assert b'sooner546' in dex
+        assert b'brightness546' in dex
     if version_number(version) >= 545:
         # EVENCORNERS545: a switch, off by default, and the registered lens's full maps.
         assert b'EVENCORNERS545' in dex
@@ -934,7 +939,7 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                    '5.18-m9-white', '5.19-lens-colour', '5.20-skin-default', '5.21-m9-phone-colour',
                    '5.22-m9-true-light', '5.23-m9-true-default', '5.24-m9-no-guard',
                    '5.25-any-lens-colour', '5.26-match-a-lens', '5.27-lens-even', '5.28-m10r-meter', '5.29-shared-lens',
-                   '5.30-lens-setup', '5.31-plain-things', '5.32-first-steps', '5.33-own-white', '5.34-enough-light', '5.35-keeps-light', '5.36-meter-answer', '5.37-same-light', '5.38-even-colour', '5.39-wide-colour', '5.40-warm-limit', '5.41-wide-light', '5.42-own-view', '5.43-added-up', '5.44-kept-exposure', '5.45-even-corners'):
+                   '5.30-lens-setup', '5.31-plain-things', '5.32-first-steps', '5.33-own-white', '5.34-enough-light', '5.35-keeps-light', '5.36-meter-answer', '5.37-same-light', '5.38-even-colour', '5.39-wide-colour', '5.40-warm-limit', '5.41-wide-light', '5.42-own-view', '5.43-added-up', '5.44-kept-exposure', '5.45-even-corners', '5.46-sooner-white'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',

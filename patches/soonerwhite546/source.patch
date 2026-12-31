@@ -1,0 +1,889 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 386857105d07133f2725e96227c814a207b226f2..b766bd3e293f74b34239e0754a2eeae2a508cc03 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27558
++        versionCode 27559
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '5.45-even-corners'
++        versionName '5.46-sooner-white'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_5.45_EvenCorners-${variant.name}.apk"
++            outputFileName = "M9Cam_5.46_SoonerWhite-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/lens/LensKeepsLight535.java b/app/src/main/java/com/particlesdevs/photoncamera/lens/LensKeepsLight535.java
+index 68a94bf8b0dacc4823c216ae01f9de18f14e31f9..04dc46d669f8630491b8360bd78241eba4062e45 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/lens/LensKeepsLight535.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/lens/LensKeepsLight535.java
+@@ -41,8 +41,12 @@ import java.util.WeakHashMap;
+  * <p>SAMEVIEW537: which half of its match a kept light needs is seen by laying the two viewfinders over each other
+  * ({@link LensSameView537}). The answer belongs to the light, so a second telephoto starts with it.
+  *
++ * <p>SOONER546: the views used to be compared from a second after a lens was opened, twice a second, and the answer was
++ * faded in for another half. Many photos are taken before that. So they are compared from the lens's first pictures on,
++ * several times a second, and the fade is for the viewfinder only: a photo has the answer as soon as there is one.
++ *
+  * <p>Everything is decided by viewfinder frames and kept with their time stamps. A photo that is worked on later finds
+- * what its own frame had.
++ * what its own frame had, and always the same.
+  */
+ public final class LensKeepsLight535 {
+     public static final String REVISION = "KEEPSLIGHT535";
+@@ -62,11 +66,20 @@ public final class LensKeepsLight535 {
+     static final long LASTS_NS = 500_000_000L;
+     /** Letting go is not to be seen as a jump. */
+     static final long FADES_NS = 1_000_000_000L;
+-    /** SAMEVIEW537: neither is the change to the other half of the match. */
++    /** SAMEVIEW537: neither is the change to the other half of the match, in the viewfinder. */
+     static final long TURNS_NS = 500_000_000L;
+-    /** SAMEVIEW537: views laid over the other lens's before giving up. Somebody may still be aiming. */
++    /** SAMEVIEW537: views laid over the other lens's before giving up. Somebody may still be aiming, so those of the hurry do not count. */
+     static final int TRIES = 6;
+-    /** SAMEVIEW537: the reference's view need not be newer than this. M10-R mode could give one several times a second. */
++    /** SOONER546: for this long after a lens is opened its views are looked at this often. */
++    static final long HURRIES_NS = 1_500_000_000L;
++    public static final long HURRY_NS = 150_000_000L;
++    /**
++     * SOONER546: a lens that has just been opened may still show too dark a picture, with more of the black level in it. In
++     * 23 pairs of photos of the same thing it had .44 to 1.40 of the other lens's brightness. Less does not count until it
++     * has had time to settle.
++     */
++    static final double DARKER = .4;
++    /** SAMEVIEW537: the reference's view need not be newer than this, nor another lens's after the hurry. M10-R mode could give one several times a second. */
+     private static final long VIEWS_NS = 400_000_000L;
+     /** Photos wait for their turn while lenses are changed. */
+     private static final int STAYS = 32;
+@@ -122,8 +135,6 @@ public final class LensKeepsLight535 {
+         /** KEEPSWHITE536: the RAW white of what M9 Auto made of that light on the other lens; null when it did not say. */
+         float[] finished;
+         double lamp;
+-        /** Whether it has had time to settle. */
+-        boolean settled;
+         /** What this lens made of the light itself. */
+         float[] own;
+         /** Since when it has been saying that the light is another one; 0 while it does not. */
+@@ -136,13 +147,17 @@ public final class LensKeepsLight535 {
+         LensSameView537.Bridge bridge;
+         float[] theirs, theirsFinished;
+         double size, zoom = 1;
+-        int tries;
++        int tries, hurried;
++        long tried = Long.MIN_VALUE / 2;
+         boolean comparing;
+         LensSameView537.Answer answer;
+         /** SAMEVIEW537: how much of daylight the light is, from which frame on, and the two whites that go with it. */
+         double daylight = Double.NaN;
+         long turned;
+         float[] whiteThen, finishedThen;
++        /** SOONER546: when the answer came, and the time stamps of photos that could not wait for it. */
++        long answered;
++        final java.util.Set<Long> without = new java.util.HashSet<>();
+         Stay(CameraCharacteristics camera, String matches, long from, long now) {
+             this.camera = camera; this.matches = matches; this.from = last = from; opened = seen = now;
+         }
+@@ -252,12 +267,24 @@ public final class LensKeepsLight535 {
+         s.daylight = daylight;
+         s.turned = at;
+     }
+-    /** How far a frame has gone over to that, 0 to 1. */
++    /**
++     * How far a frame has gone over to that, 0 to 1. SOONER546: a photo goes all the way, also when the answer came after
++     * its frame. But its picture, RAW file and record are made one after another. Once one of them has been made without
++     * the answer, so are the others.
++     */
+     private static double turned(Stay s, CaptureResult result) {
+-        if (s.whiteThen == null) return 0;
+         Long at = result.get(CaptureResult.SENSOR_TIMESTAMP);
++        if (at != null && photo(result)) {
++            if (s.whiteThen == null) s.without.add(at);
++            return s.without.contains(at) ? 0 : 1;
++        }
++        if (s.whiteThen == null) return 0;
+         return at == null ? 1 : Math.max(0, Math.min(1, (at - s.turned) / (double) TURNS_NS));
+     }
++    /** The shutter's settings travel with a photo's request and with no other. */
++    private static boolean photo(CaptureResult result) {
++        return com.particlesdevs.photoncamera.renderprofile.ProfileCapture.bound(result.getRequest()) != null;
++    }
+     private static float[] white(Stay s, CaptureResult result) { return mixed(s.whiteThen, s.white, turned(s, result)); }
+     private static float[] mixed(float[] then, float[] before, double part) {
+         if (part <= 0 || then == null) return before.clone();
+@@ -298,7 +325,14 @@ public final class LensKeepsLight535 {
+         if (s.reading != null) return s.reading.matched || s.reading.white == null || s.reading.view != null && now - s.reading.viewed < VIEWS_NS || !LensMatch526.halves() ? null : s;
+         Reading r = s.reader;
+         return r == null || r.view == null || s.comparing || s.answer != null && !Double.isNaN(s.answer.daylight) || s.tries >= TRIES
+-                || s.gone != Long.MAX_VALUE || !s.settled || Math.abs(r.read - r.viewed) > AWAY_NS ? null : s;
++                || s.gone != Long.MAX_VALUE || Math.abs(r.read - r.viewed) > AWAY_NS
++                || now - s.tried < (hurry(s, now) ? HURRY_NS : VIEWS_NS) ? null : s;
++    }
++    private static boolean hurry(Stay s, long now) { return now - s.opened < HURRIES_NS; }
++    /** SOONER546: whether a lens has just been opened and its view would be of use at once, for itself or for the next one. */
++    public static synchronized boolean hurries(long now) {
++        Stay s = stays.peekFirst();
++        try { return s != null && hurry(s, now) && useful(s, now) != null; } catch (RuntimeException unusable) { return false; }
+     }
+     /** Whether a picture of what the viewfinder shows now would be of any use. */
+     public static synchronized boolean looks(long now) {
+@@ -315,12 +349,14 @@ public final class LensKeepsLight535 {
+         }
+         LensSameView537.Picture theirs = s.reader.view;
+         double size = s.size * s.reader.zoom / s.zoom;
+-        s.tries++;
++        if (hurry(s, now)) s.hurried++; else s.tries++;
++        s.tried = now;
+         s.comparing = true;
++        final double least = now - s.opened < SETTLES_NS ? DARKER : 0;
+         try {
+             worker.execute(() -> {
+                 LensSameView537.Answer a = null;
+-                try { a = LensSameView537.compare(theirs, picture, size, s.bridge); } catch (RuntimeException | OutOfMemoryError unusable) { /* no answer */ }
++                try { a = LensSameView537.compare(theirs, picture, size, s.bridge, least); } catch (RuntimeException | OutOfMemoryError unusable) { /* no answer */ }
+                 compared(s, a);
+             });
+         } catch (RuntimeException | OutOfMemoryError noThread) { s.comparing = false; }
+@@ -332,6 +368,7 @@ public final class LensKeepsLight535 {
+         if (s.answer == null || !Double.isNaN(a.daylight) || a.alike > s.answer.alike) s.answer = a;
+         if (Double.isNaN(a.daylight) || s.gone != Long.MAX_VALUE || !Double.isNaN(s.daylight)) return;
+         s.reader.daylight = a.daylight;
++        s.answered = s.last;
+         turn(s, a.daylight, s.last);
+     }
+ 
+@@ -386,7 +423,6 @@ public final class LensKeepsLight535 {
+     private static void follow(Stay s, CaptureResult result, float[] own, long at, long now) {
+         if (s.white == null || s.gone != Long.MAX_VALUE) return;
+         if (now - s.opened < SETTLES_NS) return;
+-        s.settled = true;
+         if (s.own == null) {
+             if (!s.telephoto && !atRest(result) && now - s.opened < RESTS_NS) return;
+             s.own = own;
+@@ -480,11 +516,20 @@ public final class LensKeepsLight535 {
+                 .put("sameView537", s.answer == null ? JSONObject.NULL : s.answer.json())
+                 .put("views542", com.particlesdevs.photoncamera.m9.preview.M9LampWhiteProbe419.views542())
+                 .put("daylight537", Double.isNaN(s.daylight) ? JSONObject.NULL : s.daylight).put("turned537", turned(s, result))
++                .put("sooner546", sooner(s, result))
+                 .put("kelvinShown", s.kelvin).put("readSecondsBefore", s.age / 1e9)
+                 .put("ownWhenOpened", s.own == null ? JSONObject.NULL : new JSONArray().put(s.own[0]).put(s.own[2]))
+                 .put("letGo", s.why == null ? JSONObject.NULL : s.why);
+     }
+ 
++    /** SOONER546: seconds from this lens's first frame to this one and to the answer of the two views, and how many were tried. */
++    private static JSONObject sooner(Stay s, CaptureResult result) throws JSONException {
++        Long at = result.get(CaptureResult.SENSOR_TIMESTAMP);
++        return new JSONObject().put("frameSeconds", at == null ? JSONObject.NULL : (at - s.from) / 1e9)
++                .put("answerSeconds", s.answered == 0 ? JSONObject.NULL : (s.answered - s.from) / 1e9).put("photo", photo(result))
++                .put("comparedInAHurry", s.hurried).put("comparedLater", s.tries);
++    }
++
+     /** The time this frame belongs to; null when that is not known any more. */
+     private static Stay stay(CameraCharacteristics camera, CaptureResult result) {
+         if (camera == null || result == null || stays.isEmpty()) return null;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/lens/LensSameView537.java b/app/src/main/java/com/particlesdevs/photoncamera/lens/LensSameView537.java
+index 6df3e139ce88b986257b84fa1a7d1708724ff607..59ba499af0ad262ef881053292dc3628885fd907 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/lens/LensSameView537.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/lens/LensSameView537.java
+@@ -204,12 +204,15 @@ public final class LensSameView537 {
+         final double[] offDay, offLamp;
+         /** How much the daylight half counts; NaN when the views do not tell. */
+         final double daylight;
+-        Answer(double alike, int places, double[] offDay, double[] offLamp, double daylight) {
+-            this.alike = alike; this.places = places; this.offDay = offDay; this.offLamp = offLamp; this.daylight = daylight;
++        /** SOONER546: the lens's brightness of the same places, the reference's being 1; NaN when it did not come to that. */
++        final double level;
++        Answer(double alike, int places, double[] offDay, double[] offLamp, double daylight) { this(alike, places, offDay, offLamp, daylight, Double.NaN); }
++        Answer(double alike, int places, double[] offDay, double[] offLamp, double daylight, double level) {
++            this.alike = alike; this.places = places; this.offDay = offDay; this.offLamp = offLamp; this.daylight = daylight; this.level = level;
+         }
+         JSONObject json() throws JSONException {
+             JSONObject o = new JSONObject().put("revision", REVISION).put("alike", LensMatchSession526.noted(alike)).put("places", places)
+-                    .put("daylight", LensMatchSession526.noted(daylight));
++                    .put("daylight", LensMatchSession526.noted(daylight)).put("brightness546", LensMatchSession526.noted(level));
+             if (offDay != null) o.put("offDay", new JSONArray().put(offDay[0]).put(offDay[1])).put("offLamp", new JSONArray().put(offLamp[0]).put(offLamp[1]));
+             return o;
+         }
+@@ -218,7 +221,9 @@ public final class LensSameView537 {
+     /**
+      * @param size how large the lens's whole view is in the reference's, 1 being all of it; more for a wider lens
+      */
+-    static Answer compare(Picture reference, Picture lens, double size, Bridge bridge) {
++    static Answer compare(Picture reference, Picture lens, double size, Bridge bridge) { return compare(reference, lens, size, bridge, 0); }
++    /** @param least SOONER546: how much of the reference's brightness the lens's view must have to decide anything */
++    static Answer compare(Picture reference, Picture lens, double size, Bridge bridge, double least) {
+         boolean wider = size > 1;
+         Picture outer = wider ? lens : reference, inner = wider ? reference : lens;
+         double part = wider ? 1 / size : size;
+@@ -250,6 +255,7 @@ public final class LensSameView537 {
+         }
+         if (!(alike >= ALIKE)) return new Answer(alike, 0, null, null, Double.NaN);
+         double[][] off = new double[4][best.good.length];
++        double[] bright = new double[best.good.length];
+         int n = 0;
+         for (int j = 0, i = 0; j < best.height; j++) for (int k = 0; k < best.width; k++, i++) {
+             int at = (top + j) * w + left + k;
+@@ -263,12 +269,14 @@ public final class LensSameView537 {
+             for (double v : four) usable &= Math.abs(v) < 10;
+             if (!usable) continue;
+             for (int c = 0; c < 4; c++) off[c][n] = four[c];
++            bright[n] = here[o + 1] / (double) theirs[t + 1];
+             n++;
+         }
+         if (n < LEAST_PLACES) return new Answer(alike, n, null, null, Double.NaN);
+         double[] m = new double[4];
+         for (int c = 0; c < 4; c++) m[c] = LensMatcher526.percentile(Arrays.copyOf(off[c], n), .5);
+-        return new Answer(alike, n, new double[]{m[0], m[1]}, new double[]{m[2], m[3]}, between(m));
++        double level = LensMatcher526.percentile(Arrays.copyOf(bright, n), .5);
++        return new Answer(alike, n, new double[]{m[0], m[1]}, new double[]{m[2], m[3]}, level >= least ? between(m) : Double.NaN, level);
+     }
+     /** Where between the two halves the lens is; NaN when it is far from both, or they are the same. */
+     private static double between(double[] off) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9LampWhiteProbe419.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9LampWhiteProbe419.java
+index b315b20d1ce5607f6676294103e7a7655244e613..39b64086c7ed30db68df01eba5cfe68a9dcd3a63 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9LampWhiteProbe419.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9LampWhiteProbe419.java
+@@ -21,6 +21,9 @@ import java.nio.ByteBuffer;
+  * <p>OWNVIEW542: what goes to {@link com.particlesdevs.photoncamera.lens.LensKeepsLight535} is a second tile of the same
+  * frame, whose values are averages of 4x4 points. A single point in 128x96 may hit a thread or the gap beside it, so two
+  * lenses' views of the same thing were hardly alike enough. The first tile stays as it is: both estimates were made for it.
++ *
++ * <p>SOONER546: right after a lens change that view is wanted sooner than twice a second. The estimates still get a tile
++ * twice a second, because each of their steps goes a fixed part of the way.
+  */
+ public final class M9LampWhiteProbe419 {
+     private static final int W = 128, H = 96, BYTES = W * H * 4;
+@@ -31,10 +34,12 @@ public final class M9LampWhiteProbe419 {
+     private int framebuffer, texture, pbo;
+     private int viewDrawn, viewAveraged, viewTexture;
+     private boolean viewUnusable;
+-    private long fence, lastProbeNs, pendingNs;
++    private long fence, lastProbeNs, lastHurryNs, pendingNs;
+     private M9GpuPreview2A.Frame pending;
+     /** OWNVIEW542: whether the frame's view is wanted, whether it is in the second tile, and the frame's time stamps. */
+     private boolean pendingView, pendingAveraged;
++    /** SOONER546: whether it was time for the two estimates. */
++    private boolean pendingEstimates;
+     private long pendingTextureNs, pendingSampledNs;
+     private final M9OwnView542 views = new M9OwnView542();
+     private boolean disabled;
+@@ -77,11 +82,13 @@ public final class M9LampWhiteProbe419 {
+             if (now - pendingNs <= STALE_NS && source != null && source.ready) {
+                 // M9SCENEWHITE426: the same tile feeds both: the lamp white's near-grey estimate and
+                 // the M9 estimator's 30 x 20 block means.
+-                offer(source.cameraId, pixels, source.reportedCurves(), source.matrix(0), source.postRawBoost / 100.0,
+-                        M9LiveDisplay471.measuredFloor(android.os.SystemClock.elapsedRealtimeNanos()), now);
+-                com.particlesdevs.photoncamera.m9.render.M9AutoWhite424.offerLive(source.cameraId,
+-                        com.particlesdevs.photoncamera.m9.render.M9AutoWhite424.blocksFromPreview(
+-                                pixels, W, H, source.reportedCurves(), source.matrix(0)), now);
++                if (pendingEstimates) {
++                    offer(source.cameraId, pixels, source.reportedCurves(), source.matrix(0), source.postRawBoost / 100.0,
++                            M9LiveDisplay471.measuredFloor(android.os.SystemClock.elapsedRealtimeNanos()), now);
++                    com.particlesdevs.photoncamera.m9.render.M9AutoWhite424.offerLive(source.cameraId,
++                            com.particlesdevs.photoncamera.m9.render.M9AutoWhite424.blocksFromPreview(
++                                    pixels, W, H, source.reportedCurves(), source.matrix(0)), now);
++                }
+                 if (pendingView) {
+                     M9OwnView542.made(pendingAveraged);
+                     views.add(source, view, pendingTextureNs, pendingSampledNs);
+@@ -113,12 +120,15 @@ public final class M9LampWhiteProbe419 {
+                 || !M9ExposurePlan1A.supportsMode1B(frame.plan.mode)
+                 || frame.source2A == null || !frame.source2A.ready || frame.source2A.continuityHeld) return false;
+         long now = System.nanoTime();
+-        if (now - lastProbeNs < INTERVAL_NS) return false;
+-        lastProbeNs = now; // also limits the settings check to twice a second
++        final boolean due = now - lastProbeNs >= INTERVAL_NS;
++        if (!due && now - lastHurryNs < com.particlesdevs.photoncamera.lens.LensKeepsLight535.HURRY_NS) return false;
++        lastHurryNs = now;
++        if (due) lastProbeNs = now; // also limits the settings check to twice a second
+         // SAMEVIEW537: a preset needs to know the light too.
+         final long sampledNs = android.os.SystemClock.elapsedRealtimeNanos();
+-        final boolean view = com.particlesdevs.photoncamera.lens.LensKeepsLight535.looks(sampledNs);
+-        if (!wanted() && !view) return false;
++        final boolean view = due ? com.particlesdevs.photoncamera.lens.LensKeepsLight535.looks(sampledNs)
++                : com.particlesdevs.photoncamera.lens.LensKeepsLight535.hurries(sampledNs);
++        if (!view && !(due && wanted())) return false;
+         int[] viewport = new int[4], draw = new int[1], read = new int[1], pack = new int[1],
+                 active = new int[1], tex = new int[1];
+         GLES30.glGetIntegerv(GLES30.GL_VIEWPORT, viewport, 0);
+@@ -152,6 +162,7 @@ public final class M9LampWhiteProbe419 {
+             pending = frame.source2A;
+             pendingNs = now;
+             pendingView = view;
++            pendingEstimates = due;
+             pendingTextureNs = textureNs;
+             pendingSampledNs = sampledNs;
+             submitted = true;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9OwnView542.java b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9OwnView542.java
+index 32eb36c66f2ce901085416166d7583d3f6c9d779..fc797e6c9c7ec7fdd1295cb15e1bb6b4cb586bd1 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9OwnView542.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m9/preview/M9OwnView542.java
+@@ -21,8 +21,8 @@ final class M9OwnView542 {
+     static final String REVISION = "OWNVIEW542";
+     /** Longer than any report was seen to take. */
+     static final long WAIT_NS = 1_000_000_000L;
+-    /** They are read twice a second. */
+-    private static final int MOST = 4;
++    /** They are read twice a second, and up to seven times right after a lens change (SOONER546). */
++    private static final int MOST = 8;
+ 
+     /** Receives a picture with what its own report says, or what the lens's report before it said. */
+     interface Taken { void by(M9GpuPreview2A.Frame lens, byte[] pixels, long sampledNs); }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/lens/LensSameView537Test.java b/app/src/test/java/com/particlesdevs/photoncamera/lens/LensSameView537Test.java
+index bfcef69a7d9ee67b0bf6946415bd65f4bd431c76..a0b4d62d1d63c656adac34143158e474b13bbe03 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/lens/LensSameView537Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/lens/LensSameView537Test.java
+@@ -375,8 +375,8 @@ public class LensSameView537Test {
+             CaptureResult main = runs(phone.first, light, 2, main(phone, light, wall));
+             assertNull(LensKeepsLight535.kind(phone.first, main));
+             changes();
+-            CaptureResult r = runs(phone.second, off(here.second(light)), .9, tele(here, light, wall));
+-            assertNull("the camera is still settling", LensKeepsLight535.kind(phone.second, r));
++            CaptureResult r = runs(phone.second, off(here.second(light)), .9, null);
++            assertNull("nothing to compare yet", LensKeepsLight535.kind(phone.second, r));
+             assertEquals("", LensKeepsLight535.token(phone.second, r));
+             float[] before = white(phone.second, r);
+             double wrong = Math.abs(Math.log(before[2] / here.second(light)[2]));
+@@ -569,7 +569,8 @@ public class LensSameView537Test {
+             r = runs(phone.second, off(phone.second(light)), .6, null);
+             LensKeepsLight535.view(phone.second, () -> { made[0]++; return tele(phone, light, new Wall(20)); }, now);
+         }
+-        assertEquals(LensKeepsLight535.TRIES, made[0]);
++        // SOONER546: the first two were in the hurry right after the lens was opened, which do not count.
++        assertEquals(2 + LensKeepsLight535.TRIES, made[0]);
+         assertNull(LensKeepsLight535.kind(phone.second, r));
+         assertTrue(LensKeepsLight535.record(phone.second, r).isNull("daylight537"));
+         assertTrue(LensKeepsLight535.record(phone.second, r).getJSONObject("sameView537").getDouble("alike") < .9);
+@@ -605,7 +606,8 @@ public class LensSameView537Test {
+         runs(phone.first, light, 2, main(phone, light, wall));
+         changes();
+         runs(phone.second, off(phone.second(light)), 2, tele(phone, light, new Wall(20)));
+-        assertTrue(LensKeepsLight535.looks(now));
++        assertFalse("one was tried just now", LensKeepsLight535.looks(now));
++        assertTrue(LensKeepsLight535.looks(now + SECOND / 2));
+         assertEquals(1, LensKeepsLight535.kind(phone.second, runs(phone.second, off(phone.second(light)), 2, tele(phone, light, wall))).daylight, .1);
+         // One answer is enough.
+         forget();
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/lens/LensSooner546Test.java b/app/src/test/java/com/particlesdevs/photoncamera/lens/LensSooner546Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a9a9be96d6a84393e7573764c56e3b8c0ee6f314
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/lens/LensSooner546Test.java
+@@ -0,0 +1,299 @@
++package com.particlesdevs.photoncamera.lens;
++
++import android.app.Application;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureRequest;
++import android.hardware.camera2.CaptureResult;
++import com.particlesdevs.photoncamera.lens.LensMatchWorld526.Phone;
++import com.particlesdevs.photoncamera.m9.M9PresetLight518;
++import com.particlesdevs.photoncamera.renderprofile.ProfileCapture;
++import com.particlesdevs.photoncamera.renderprofile.RenderProfile;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.function.Supplier;
++import org.json.JSONObject;
++import org.junit.*;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++import static com.particlesdevs.photoncamera.lens.LensMatchWorld526.*;
++import static com.particlesdevs.photoncamera.lens.LensSameViewWorld537.*;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++/** SOONER546: the answer of the two views comes right after a lens change, and a photo has all of it. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class LensSooner546Test {
++    private static final long SECOND = 1_000_000_000L, STAMPS = 9_000 * SECOND;
++    private long now;
++    private java.util.concurrent.Executor worker;
++
++    @Before public void before() throws Exception { install(); now = 800 * SECOND; worker = LensKeepsLight535.worker; LensKeepsLight535.worker = Runnable::run; }
++    @After public void after() throws Exception { LensKeepsLight535.worker = worker; restore(); }
++
++    private static Phone[] phones() throws Exception { return new Phone[]{telephoto(measured()), telephoto(otherMaker()), wide(measured()), wide(otherMaker())}; }
++    private CaptureResult at(float[] white, long when, Map<CaptureResult.Key<?>, Object> more) {
++        Map<CaptureResult.Key<?>, Object> v = new HashMap<>(more);
++        v.put(CaptureResult.SENSOR_TIMESTAMP, STAMPS + when);
++        return seen(white, v);
++    }
++    /** A photo's frame carries the settings that it was taken with. */
++    private CaptureResult photo(float[] white, long when) {
++        CaptureResult r = at(white, when, Map.of());
++        CaptureRequest request = ProfileCapture.bind(mock(CaptureRequest.class), new ProfileCapture.Snapshot(RenderProfile.M9, Map.of()));
++        when(r.getRequest()).thenReturn(request);
++        return r;
++    }
++    /** When a view was worked out, counted from the lens's first frame. */
++    private final List<Double> looked = new ArrayList<>();
++    /** The viewfinder of a lens for this long. It has a small picture ready whenever one is wanted. */
++    private CaptureResult runs(CameraCharacteristics camera, float[] white, double seconds, Supplier<LensSameView537.Picture> shows, Map<CaptureResult.Key<?>, Object> more) {
++        CaptureResult r = null;
++        long from = now;
++        for (long end = now + Math.round(seconds * SECOND); now < end; now += SECOND / 30) {
++            LensKeepsLight535.frame(camera, r = at(white, now, more), now);
++            if (shows != null && LensKeepsLight535.looks(now)) LensKeepsLight535.view(camera, () -> { looked.add((now - from) / 1e9); return shows.get(); }, now);
++        }
++        return r;
++    }
++    private CaptureResult runs(CameraCharacteristics camera, float[] white, double seconds, Supplier<LensSameView537.Picture> shows) { return runs(camera, white, seconds, shows, Map.of()); }
++    private void changes() { now += SECOND * 6 / 10; looked.clear(); }
++    private static float[] off(float[] white) { return new float[]{white[0] * 1.1f, 1, white[2] * .92f}; }
++    private static float[] white(CameraCharacteristics camera, CaptureResult r) { return M9PresetLight518.phoneWhite(camera, r); }
++    private static float[] misleading(Phone phone, boolean lamp) throws Exception { return lamp ? light(phone, .6, .9) : light(phone, .1, .4); }
++    private static void same(String what, float[] expected, float[] found, double percent) {
++        for (int c = 0; c < 3; c += 2) assertEquals(what + ", part " + c, 0, 100 * Math.log(found[c] / expected[c]), percent);
++    }
++    private static JSONObject sooner(CameraCharacteristics camera, CaptureResult r) throws Exception { return LensKeepsLight535.record(camera, r).getJSONObject("sooner546"); }
++
++    @Test public void aLensThatWasJustOpenedIsComparedAtOnce() throws Exception {
++        for (Phone phone : phones()) for (boolean lamp : new boolean[]{false, true}) {
++            forget();
++            both(phone);
++            float[] light = misleading(phone, lamp);
++            Phone here = lamp ? lamps(phone) : phone;
++            Wall wall = new Wall(9);
++            runs(phone.first, light, 2, () -> main(phone, light, wall));
++            changes();
++            CaptureResult first = runs(phone.second, off(here.second(light)), .03, () -> tele(here, light, wall));
++            assertEquals("one is enough", List.of(0.), looked);
++            CaptureResult r = runs(phone.second, off(here.second(light)), .6, () -> tele(here, light, wall));
++            assertEquals(1, looked.size());
++            same(phone.name, here.second(light), white(phone.second, r), .9);
++            assertEquals(1, LensKeepsLight535.kind(phone.second, r).weight, 0);
++            assertEquals(lamp ? 0 : 1, LensKeepsLight535.kind(phone.second, r).daylight, .08);
++            assertNull("the viewfinder does not jump", LensKeepsLight535.kind(phone.second, first));
++            assertEquals(0, sooner(phone.second, r).getDouble("answerSeconds"), .05);
++            assertEquals(.6, sooner(phone.second, r).getDouble("frameSeconds"), .05);
++            assertEquals(1, sooner(phone.second, r).getInt("comparedInAHurry"));
++            assertEquals(0, sooner(phone.second, r).getInt("comparedLater"));
++            assertFalse(sooner(phone.second, r).getBoolean("photo"));
++        }
++    }
++
++    /** Lifting the thumb from the button moves the phone. That must not use up what there is for somebody who aims again. */
++    @Test public void whatIsTriedInAHurryDoesNotCount() throws Exception {
++        Phone phone = telephoto(measured());
++        both(phone);
++        float[] light = misleading(phone, false);
++        Wall wall = new Wall(9);
++        runs(phone.first, light, 2, () -> main(phone, light, wall));
++        changes();
++        CaptureResult r = runs(phone.second, off(phone.second(light)), 9, () -> tele(phone, light, new Wall(20)));
++        long hurried = looked.stream().filter(t -> t < 1.5).count();
++        assertTrue(looked.toString(), hurried >= 7 && hurried <= 10);
++        assertEquals(LensKeepsLight535.TRIES, looked.size() - hurried);
++        for (int i = 1; i < looked.size(); i++) {
++            double gap = looked.get(i) - looked.get(i - 1);
++            assertTrue(looked.toString(), looked.get(i) < 1.5 ? gap > .149 && gap < .21 : gap > .39 && gap < .46);
++        }
++        assertNull(LensKeepsLight535.kind(phone.second, r));
++        assertTrue(sooner(phone.second, r).isNull("answerSeconds"));
++        assertEquals(hurried, sooner(phone.second, r).getInt("comparedInAHurry"));
++        assertEquals(LensKeepsLight535.TRIES, sooner(phone.second, r).getInt("comparedLater"));
++        // Three seconds of aiming.
++        forget();
++        both(phone);
++        runs(phone.first, light, 2, () -> main(phone, light, wall));
++        changes();
++        runs(phone.second, off(phone.second(light)), 3, () -> tele(phone, light, new Wall(20)));
++        r = runs(phone.second, off(phone.second(light)), 1, () -> tele(phone, light, wall));
++        assertEquals(1, LensKeepsLight535.kind(phone.second, r).daylight, .08);
++        assertEquals(3, sooner(phone.second, r).getDouble("answerSeconds"), .45);
++    }
++
++    @Test public void aPhotoHasTheWholeAnswer() throws Exception {
++        for (Phone phone : phones()) {
++            forget();
++            both(phone);
++            float[] light = misleading(phone, false), made = {light[0] * .97f, 1, light[2] * 1.05f};
++            Wall wall = new Wall(9);
++            CaptureResult main = runs(phone.first, light, 2, () -> main(phone, light, wall));
++            LensKeepsLight535.finished(phone.first, main, light, made, .4);
++            changes();
++            float[] own = off(phone.second(light));
++            runs(phone.second, own, .3, null);
++            CaptureResult asked = photo(own, now), before = photo(own, now);
++            when(before.get(CaptureResult.SENSOR_TIMESTAMP)).thenReturn(STAMPS + now - SECOND / 30);
++            // The first photo is worked on before there is an answer.
++            float[] without = white(phone.second, asked);
++            assertTrue(Math.abs(Math.log(without[2] / phone.second(light)[2])) > .012);
++            runs(phone.second, own, .04, () -> tele(phone, light, wall));
++            CaptureResult between = runs(phone.second, own, .25, null);
++            CaptureResult during = photo(own, now);
++            LensSameView537.Kind half = LensKeepsLight535.kind(phone.second, between);
++            assertEquals("the viewfinder is on its way", .5, half.weight, .12);
++            for (CaptureResult one : new CaptureResult[]{before, during}) {
++                same(phone.name, phone.second(light), white(phone.second, one), .9);
++                same(phone.name + ", finished", phone.second(made), LensKeepsLight535.finished(phone.second, one).white(light), .9);
++                assertEquals(1, LensKeepsLight535.kind(phone.second, one).weight, 0);
++                assertEquals(1, LensKeepsLight535.kind(phone.second, one).daylight, .08);
++                assertNotEquals("", LensKeepsLight535.token(phone.second, one));
++                assertEquals(1, LensKeepsLight535.record(phone.second, one).getDouble("turned537"), 0);
++                assertTrue(sooner(phone.second, one).getBoolean("photo"));
++            }
++            // Its RAW file and its record are made later, and are not to tell something else than its picture.
++            runs(phone.second, own, 2, null);
++            assertArrayEquals(without, white(phone.second, asked), 0);
++            assertNull(LensKeepsLight535.kind(phone.second, asked));
++            assertEquals("", LensKeepsLight535.token(phone.second, asked));
++            assertEquals(0, LensKeepsLight535.record(phone.second, asked).getDouble("turned537"), 0);
++            assertNotEquals(phone.second(made)[2], LensKeepsLight535.finished(phone.second, asked).white(light)[2], .005);
++            // The viewfinder's own frames keep what they had.
++            assertEquals(half.weight, LensKeepsLight535.kind(phone.second, between).weight, 0);
++        }
++    }
++
++    /** Whatever asks first: the white, the finished white, the kind of light or the record. */
++    @Test public void whoeverAsksFirstDecidesForThePhoto() throws Exception {
++        Phone phone = telephoto(measured());
++        List<java.util.function.Consumer<CaptureResult>> ways = List.of(r -> white(phone.second, r), r -> LensKeepsLight535.kind(phone.second, r),
++                r -> LensKeepsLight535.token(phone.second, r), r -> { try { LensKeepsLight535.record(phone.second, r); } catch (org.json.JSONException e) { throw new AssertionError(e); } });
++        for (var way : ways) {
++            forget();
++            both(phone);
++            float[] light = misleading(phone, false);
++            Wall wall = new Wall(9);
++            runs(phone.first, light, 2, () -> main(phone, light, wall));
++            changes();
++            runs(phone.second, off(phone.second(light)), .3, null);
++            CaptureResult photo = photo(off(phone.second(light)), now), next = photo(off(phone.second(light)), now + SECOND / 30);
++            way.accept(photo);
++            runs(phone.second, off(phone.second(light)), 1, () -> tele(phone, light, wall));
++            assertNull(LensKeepsLight535.kind(phone.second, photo));
++            assertNotNull("only this one", LensKeepsLight535.kind(phone.second, next));
++        }
++    }
++
++    /** A light that is being let go is let go for photos as for the viewfinder. */
++    @Test public void aPhotoKeepsNoLightThatIsGone() throws Exception {
++        Phone phone = telephoto(measured());
++        both(phone);
++        float[] light = misleading(phone, false), other = {phone.second(light)[0] * .5f, 1, phone.second(light)[2] * 1.8f};
++        Wall wall = new Wall(9);
++        runs(phone.first, light, 2, () -> main(phone, light, wall));
++        changes();
++        runs(phone.second, off(phone.second(light)), 2, () -> tele(phone, light, wall));
++        runs(phone.second, other, 1.1, null);
++        double weight = LensKeepsLight535.kind(phone.second, photo(other, now)).weight;
++        assertTrue("" + weight, weight > .1 && weight < .95);
++        runs(phone.second, other, 1.5, null);
++        assertNull(LensKeepsLight535.kind(phone.second, photo(other, now)));
++        assertArrayEquals(LensEven527.white(phone.second, other), white(phone.second, photo(other, now)), 1e-5f);
++    }
++
++    /** The same view, darker, and with some black level left in it. */
++    private static LensSameView537.Picture dark(LensSameView537.Picture p, float share, float left) {
++        float[] rgb = p.rgb.clone();
++        for (int i = 0; i < rgb.length; i++) rgb[i] = rgb[i] * share + left;
++        return new LensSameView537.Picture(p.width, p.height, rgb, p.good.clone());
++    }
++    @Test public void aPictureThatIsStillTooDarkDecidesNothing() throws Exception {
++        for (Phone phone : phones()) {
++            forget();
++            both(phone);
++            float[] light = misleading(phone, false);
++            Wall wall = new Wall(9);
++            LensSameView537.Picture main = main(phone, light, wall), full = tele(phone, light, wall);
++            LensSameView537.Bridge bridge = LensSameView537.Bridge.of(phone.first, phone.name.startsWith("measured"), phone.second, LensMatch526.match(phone.second));
++            // Why: what is left of the black level hardly matters in a picture of the usual brightness, but it does in a dark one.
++            double bright = LensSameView537.compare(main, dark(full, 1, .001f), size(phone), bridge).daylight, dim = LensSameView537.compare(main, dark(full, .1f, .001f), size(phone), bridge).daylight;
++            assertTrue(phone.name + " " + bright + " " + dim, bright > .85 && !(dim > .85));
++            LensSameView537.Answer level = LensSameView537.compare(main, full, size(phone), bridge);
++            assertEquals("as the sensors have it: .3 against .4", .75, level.level, .2);
++            assertEquals(level.level, level.json().getDouble("brightness546"), 1e-3);
++            // Until the lens has settled it is not taken for an answer, and does not stand in the way of one.
++            runs(phone.first, light, 2, () -> main);
++            changes();
++            CaptureResult r = runs(phone.second, off(phone.second(light)), .9, () -> dark(full, .3f, 0));
++            assertNull(LensKeepsLight535.kind(phone.second, r));
++            assertTrue(looked.toString(), looked.size() >= 5);
++            JSONObject seen = LensKeepsLight535.record(phone.second, r).getJSONObject("sameView537");
++            assertTrue(seen.isNull("daylight"));
++            assertTrue(seen.toString(), seen.getDouble("alike") > .9 && seen.getDouble("brightness546") < LensKeepsLight535.DARKER);
++            r = runs(phone.second, off(phone.second(light)), .1, () -> full);
++            r = runs(phone.second, off(phone.second(light)), .6, null);
++            assertEquals(1, LensKeepsLight535.kind(phone.second, r).daylight, .08);
++            // One that stays dark is what the scene looks like through this lens.
++            forget();
++            both(phone);
++            runs(phone.first, light, 2, () -> main);
++            changes();
++            assertNull(LensKeepsLight535.kind(phone.second, runs(phone.second, off(phone.second(light)), 1, () -> dark(full, .3f, 0))));
++            // It has had its second then, also while views are still taken in a hurry.
++            assertNotNull(LensKeepsLight535.kind(phone.second, runs(phone.second, off(phone.second(light)), .4, () -> dark(full, .3f, 0))));
++        }
++    }
++
++    /** Back on the main camera for a moment, and on to the next lens. */
++    @Test public void theReferencesViewIsTakenAsSoonAsItHasReadTheLight() throws Exception {
++        Phone phone = telephoto(measured());
++        both(phone);
++        float[] light = misleading(phone, false);
++        Wall wall = new Wall(9);
++        int converged = android.hardware.camera2.CameraMetadata.CONTROL_AWB_STATE_CONVERGED, searching = android.hardware.camera2.CameraMetadata.CONTROL_AWB_STATE_SEARCHING;
++        assertFalse(LensKeepsLight535.hurries(now));
++        runs(phone.first, light, .2, () -> main(phone, light, wall), Map.of(CaptureResult.CONTROL_AWB_STATE, searching));
++        assertTrue("it has not read the light yet", looked.isEmpty());
++        assertFalse(LensKeepsLight535.hurries(now));
++        LensKeepsLight535.frame(phone.first, at(light, now, Map.of(CaptureResult.CONTROL_AWB_STATE, converged)), now);
++        assertTrue(LensKeepsLight535.hurries(now));
++        LensKeepsLight535.view(phone.first, () -> main(phone, light, wall), now);
++        assertFalse("it need not be newer than that", LensKeepsLight535.hurries(now + SECOND / 5));
++        now += SECOND / 5;
++        changes();
++        CaptureResult r = runs(phone.second, off(phone.second(light)), .7, () -> tele(phone, light, wall));
++        assertEquals(1, LensKeepsLight535.kind(phone.second, r).daylight, .08);
++    }
++
++    /** After the hurry the renderer's own twice a second is enough. */
++    @Test public void theHurryEnds() throws Exception {
++        Phone phone = telephoto(measured());
++        both(phone);
++        float[] light = misleading(phone, false);
++        Wall wall = new Wall(9);
++        runs(phone.first, light, 2, () -> main(phone, light, wall));
++        now += SECOND;
++        assertTrue("after half a second another one is due", LensKeepsLight535.looks(now));
++        assertFalse(LensKeepsLight535.hurries(now));
++        changes();
++        runs(phone.second, off(phone.second(light)), 1.4, null);
++        assertTrue(LensKeepsLight535.hurries(now));
++        assertTrue(LensKeepsLight535.looks(now));
++        runs(phone.second, off(phone.second(light)), .2, null);
++        assertFalse(LensKeepsLight535.hurries(now));
++        assertTrue(LensKeepsLight535.looks(now));
++        // Nothing to hurry for: the answer is there.
++        forget();
++        both(phone);
++        assertFalse(LensKeepsLight535.hurries(now));
++        runs(phone.first, light, 2, () -> main(phone, light, wall));
++        changes();
++        runs(phone.second, off(phone.second(light)), .2, () -> tele(phone, light, wall));
++        assertFalse(LensKeepsLight535.hurries(now + SECOND / 5));
++        assertFalse(LensKeepsLight535.looks(now + SECOND / 5));
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9AveragedView542Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9AveragedView542Test.java
+index 508bd09bfb3d386775fe62bf6419aefd5016cec2..eed9d1174a6c5f873269e1b88503e3589f80cddc 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9AveragedView542Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9AveragedView542Test.java
+@@ -33,7 +33,7 @@ public class M9AveragedView542Test {
+     @Before @After public void forget() { M9OwnView542.forget(); }
+ 
+     /** A graphics chip that draws nothing but keeps count, and whose readback holds points first and averages behind them. */
+-    private static final class Chip implements AutoCloseable {
++    static final class Chip implements AutoCloseable {
+         final MockedStatic<GLES30> gl = mockStatic(GLES30.class);
+         /** What version 3 took over from version 2 is declared there. */
+         final MockedStatic<GLES20> old = mockStatic(GLES20.class);
+@@ -60,7 +60,7 @@ public class M9AveragedView542Test {
+         }
+         @Override public void close() { gl.close(); old.close(); }
+     }
+-    private static M9PreviewFrameState1W shown() {
++    static M9PreviewFrameState1W shown() {
+         return new M9PreviewFrameState1W(new M9ExposurePlan1A(1, 2, 3, "0", "PHOTO", 203, 20_000_000, 125, 32_480_000L, 203, 20_000_000, 0, 0, "test", 0, 0, 100),
+                 REPORT, -1, 1, 0, -.3f, 0, 1.12f, .2f, null, M9OwnView542Test.lens("2"));
+     }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9LiveDisplay471Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9LiveDisplay471Test.java
+index 44859a41cf3b62089779f6776ac88fdc70f6b660..d414af9f81866539596f798e2827193ceaa9ef8a 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9LiveDisplay471Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9LiveDisplay471Test.java
+@@ -191,7 +191,7 @@ public class M9LiveDisplay471Test {
+         assertTrue(evidence.contains("pending.source2A.ready?pending.source2A.postRawBoost/100.0:1;"));
+         assertTrue(evidence.contains("measureFloor(pixels,W,H,W*STEPS,0,inverse,boost508),now)"));
+         String probe = source("java/com/particlesdevs/photoncamera/m9/preview/M9LampWhiteProbe419.java");
+-        assertTrue(probe.contains("source.postRawBoost / 100.0,\n                        M9LiveDisplay471.measuredFloor(android.os.SystemClock.elapsedRealtimeNanos()), now);"));
++        assertTrue(probe.replaceAll("\\s+", " ").contains("source.postRawBoost / 100.0, M9LiveDisplay471.measuredFloor(android.os.SystemClock.elapsedRealtimeNanos()), now);"));
+     }
+ 
+     private static String source(String rel) throws IOException {
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9OwnView542Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9OwnView542Test.java
+index db4aa55a1b76d5016b453e8a3717dfacf741c02f..ea0c71d7786e7cd094a7fa13d9897048ab18f2fd 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9OwnView542Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9OwnView542Test.java
+@@ -151,7 +151,7 @@ public class M9OwnView542Test {
+     @Test public void onlyAFewWaitAtOnce() {
+         Live live = new Live();
+         for (int i = 0; i < 9; i++) live.views.add(live.main, new byte[]{2}, i * MS, i * MS);
+-        assertTrue(live.views.size() <= 4);
++        assertEquals(8, live.views.size());
+     }
+ 
+     @Test public void theRendererAsksOnceItKnows() throws Exception {
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9SoonerView546Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9SoonerView546Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..52b188fd912ddd056e486ce20a8a7f0b9205a819
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m9/preview/M9SoonerView546Test.java
+@@ -0,0 +1,149 @@
++package com.particlesdevs.photoncamera.m9.preview;
++
++import android.opengl.GLES20;
++import com.particlesdevs.photoncamera.lens.LensKeepsLight535;
++import com.particlesdevs.photoncamera.m9.M9WhiteBalance;
++import com.particlesdevs.photoncamera.m9.render.M9AutoWhite424;
++import com.particlesdevs.photoncamera.m9.render.M9LampWhite419;
++import java.util.ArrayList;
++import java.util.List;
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.mockito.MockedStatic;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++import org.robolectric.util.ReflectionHelpers;
++import static org.junit.Assert.*;
++import static org.mockito.ArgumentMatchers.*;
++import static org.mockito.Mockito.*;
++
++/** SOONER546: right after a lens change the viewfinder hands over a view sooner, and the two estimates go on as they did. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = android.app.Application.class)
++public class M9SoonerView546Test {
++    private static final long MS = 1_000_000L, REPORT = 5_000_000_000L;
++
++    @Before @After public void forget() { M9OwnView542.forget(); }
++
++    private static void last(M9LampWhiteProbe419 probe, long estimatesMs, long hurryMs) {
++        ReflectionHelpers.setField(probe, "lastProbeNs", System.nanoTime() - estimatesMs * MS);
++        ReflectionHelpers.setField(probe, "lastHurryNs", System.nanoTime() - hurryMs * MS);
++    }
++    private static long lastEstimates(M9LampWhiteProbe419 probe) { return ReflectionHelpers.getField(probe, "lastProbeNs"); }
++    private static boolean sampled(M9LampWhiteProbe419 probe) {
++        boolean done = probe.sample(M9AveragedView542Test.shown(), REPORT, 3);
++        if (done) probe.poll();
++        assertFalse(probe.isBusy());
++        return done;
++    }
++    /** The lens change as the rest of the app sees it. */
++    private static final class World implements AutoCloseable {
++        final M9AveragedView542Test.Chip chip = new M9AveragedView542Test.Chip();
++        final MockedStatic<LensKeepsLight535> light = mockStatic(LensKeepsLight535.class);
++        final MockedStatic<M9AutoWhite424> white = mockStatic(M9AutoWhite424.class);
++        final MockedStatic<M9LampWhite419> lamp = mockStatic(M9LampWhite419.class);
++        final int[] views = {0};
++        World(boolean looks, boolean hurries) {
++            light.when(() -> LensKeepsLight535.looks(anyLong())).thenReturn(looks);
++            light.when(() -> LensKeepsLight535.hurries(anyLong())).thenReturn(hurries);
++            light.when(() -> LensKeepsLight535.view(any(), any(), anyLong())).thenAnswer(c -> { views[0]++; return null; });
++        }
++        void estimates(int times) {
++            white.verify(() -> M9AutoWhite424.offerLive(any(), any(), anyLong()), times(times));
++            lamp.verify(() -> M9LampWhite419.offerLive(any(), any(), anyLong(), anyDouble()), times(times));
++        }
++        void hand(M9LampWhiteProbe419 probe) {
++            M9PreviewFrameHistory1A history = new M9PreviewFrameHistory1A();
++            history.publish(M9AveragedView542Test.shown(), REPORT);
++            probe.confirm(history);
++        }
++        @Override public void close() { lamp.close(); white.close(); light.close(); chip.close(); }
++    }
++
++    @Test public void aViewInBetweenIsNoEstimate() {
++        try (World w = new World(true, true)) {
++            M9LampWhiteProbe419 probe = new M9LampWhiteProbe419();
++            last(probe, 200, 200);
++            final long estimated = lastEstimates(probe);
++            assertTrue(sampled(probe));
++            assertEquals("the estimates do not wait longer for it", estimated, lastEstimates(probe));
++            w.hand(probe);
++            assertEquals(1, w.views[0]);
++            w.estimates(0);
++            // Half a second after the last estimates, both.
++            last(probe, 501, 160);
++            assertTrue(sampled(probe));
++            w.hand(probe);
++            assertEquals(2, w.views[0]);
++            w.estimates(1);
++            // Which does not depend on what was sampled in between.
++            last(probe, 501, 10);
++            assertTrue(sampled(probe));
++            w.estimates(2);
++        }
++    }
++    @Test public void withoutAHurryNothingIsSampledInBetween() {
++        try (World w = new World(true, false)) {
++            M9LampWhiteProbe419 probe = new M9LampWhiteProbe419();
++            for (int ms : new int[]{151, 300, 480}) { last(probe, ms, ms); assertFalse(sampled(probe)); }
++            w.chip.old.verify(() -> GLES20.glDrawArrays(anyInt(), anyInt(), anyInt()), never());
++            last(probe, 501, 501);
++            assertTrue(sampled(probe));
++            w.estimates(1);
++        }
++    }
++    @Test public void theHurryHasItsPaceAndIsAskedNoMoreOften() {
++        try (World w = new World(true, true)) {
++            M9LampWhiteProbe419 probe = new M9LampWhiteProbe419();
++            last(probe, 100, 100);
++            assertFalse(sampled(probe));
++            w.light.verify(() -> LensKeepsLight535.hurries(anyLong()), never());
++            last(probe, 200, 200);
++            assertTrue(sampled(probe));
++            assertFalse("just now", sampled(probe));
++            w.light.verify(() -> LensKeepsLight535.hurries(anyLong()), times(1));
++            w.light.verify(() -> LensKeepsLight535.looks(anyLong()), never());
++        }
++        // The same where nobody hurries.
++        try (World w = new World(false, false)) {
++            M9LampWhiteProbe419 probe = new M9LampWhiteProbe419();
++            last(probe, 200, 200);
++            assertFalse(sampled(probe));
++            assertFalse(sampled(probe));
++            w.light.verify(() -> LensKeepsLight535.hurries(anyLong()), times(1));
++        }
++    }
++    /** With a preset the estimates are not wanted, but a view may be. */
++    @Test public void aPresetHurriesToo() {
++        M9WhiteBalance cloudy = M9WhiteBalance.preset(M9WhiteBalance.Mode.CLOUDY);
++        try (World w = new World(false, true); MockedStatic<M9WhiteBalance> chosen = mockStatic(M9WhiteBalance.class)) {
++            chosen.when(M9WhiteBalance::selected).thenReturn(cloudy);
++            M9LampWhiteProbe419 probe = new M9LampWhiteProbe419();
++            last(probe, 501, 501);
++            assertFalse("neither is wanted", sampled(probe));
++            last(probe, 200, 200);
++            assertTrue(sampled(probe));
++            w.hand(probe);
++            assertEquals(1, w.views[0]);
++            w.estimates(0);
++        }
++    }
++    /** Seven views a second, each waiting for its lens's report. */
++    @Test public void lateReportsLoseNoViewOfTheHurry() {
++        for (long lag : new long[]{75, 275, 700, 950}) {
++            M9OwnView542 views = new M9OwnView542();
++            M9PreviewFrameHistory1A history = new M9PreviewFrameHistory1A();
++            var lens = M9OwnView542Test.lens("4");
++            List<Long> taken = new ArrayList<>();
++            int added = 0;
++            for (long from = 9_000, t = from; t < from + 2_600; t += 25) {
++                if (t % 150 == 0 && t < from + 1_500) { views.add(lens, new byte[1], t * MS, t * MS); added++; }
++                if (t >= from + lag) history.publish(M9OwnView542Test.state(lens, (t - lag) * MS), (t - lag) * MS);
++                views.decide(history, t * MS, (by, pixels, when) -> taken.add(when / MS));
++            }
++            assertEquals(lag + " " + taken, added, taken.size());
++        }
++    }
++}
