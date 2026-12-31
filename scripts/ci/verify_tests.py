@@ -643,6 +643,9 @@ if __name__ == "__main__":
     # 5.46: the white balance settles sooner after a lens change.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensSooner546Test.java").is_file():
         SUITES.update(LensSooner546Test=8, M9SoonerView546Test=5)
+    # 5.47: a lens matched in one light only, in the other one.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensOneLight547Test.java").is_file():
+        SUITES.update(LensOneLight547Test=15, M10RLensMatch526Test=15)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
