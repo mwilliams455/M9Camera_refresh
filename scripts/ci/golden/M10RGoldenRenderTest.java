@@ -160,6 +160,9 @@ public class M10RGoldenRenderTest {
         /** EVENCOLOUR538: the scene has put a tint into the phone's lens shading map. */
         boolean tinted538;
         Case tinted538() { tinted538 = true; return skin506(null).untouched525(); }
+        /** EVENCORNERS545: in dim light, for which the phone brightens the corners less than the lens needs, and with "Even out dark corners" on. */
+        boolean dim545;
+        Case dim545() { dim545 = auto449 = true; return skin506(null).untouched525(); }
         /** M10RMETER528: how bright this mode's own meter wanted the RAW's middle, 0 to 1 of full scale; 0 for a photo without it. */
         double wanted528;
         /** What the meter adds is kept by the photo's time, and every case shares one RAW time but these. */
@@ -312,6 +315,10 @@ public class M10RGoldenRenderTest {
             c.add(new Case("shade538").tinted538());
             c.add(new Case("shade538-white-daylight").tinted538().white510("DAYLIGHT"));
         }
+        if (M9GoldenRenderTest.evenCorners545()) {
+            c.add(new Case("corners545-tungsten").dim545().tungsten()); // In warm light Auto reads the map as well.
+            c.add(new Case("corners545-white-daylight").dim545().white510("DAYLIGHT"));
+        }
         // M10RMETER528: a photo whose RAW came out darker than the meter wanted, and one whose RAW is bright enough already.
         if (meter528() != null) {
             c.add(new Case("meter528-lifted").wanted528(.45));
@@ -418,7 +425,8 @@ public class M10RGoldenRenderTest {
                     : speckle.equals("CLEANED") || speckle.equals("ALREADY_CLEAN"));
             // M10RTILES502: the noise step says which tiles it went through.
             assertTrue(c.name + ": noise step in tiles", r.diagnostics.getJSONObject("detail4A").getInt("tiles502") > 0);
-            if (c.name.startsWith("m10r/white-manual") || c.matched526 || c.tinted538) patchMeans.put(c.name, M9GoldenRenderTest.patchMeans(r.bitmap));
+            if (c.name.startsWith("m10r/white-manual") || c.matched526 || c.tinted538 || c.dim545) patchMeans.put(c.name, M9GoldenRenderTest.patchMeans(r.bitmap));
+            if (c.dim545) white545.put(c.name, white545(r));
             r.bitmap.recycle();
             System.out.println(REVISION + " " + c.name + " " + sizes.get(c.name) + " " + actual.get(c.name)
                     + " white " + r.white + " (" + c.width + "x" + c.height + " RAW, " + renderMs + " ms)");
@@ -429,7 +437,7 @@ public class M10RGoldenRenderTest {
         // because the binding was missing; the chart must always take the same-frame path.
         for (Case c : cases()) {
             String w = whites.get(c.name);
-            if ((c.unknown517 || c.matched526) && c.white510 == null) { // The app's own Auto, which has no tint guard on any lens.
+            if ((c.unknown517 || c.matched526 || c.dim545) && c.white510 == null) { // The app's own Auto, which has no tint guard on any lens.
                 assertEquals(c.name + ": no white balance of its own", "APPLIED/unguarded", w);
             } else if (c.white510 != null) { // One of the camera's own whites: Auto is not asked.
                 assertTrue(c.name + ": the chosen white was not used: " + w, w.startsWith("APPLIED/leica/["));
@@ -524,6 +532,24 @@ public class M10RGoldenRenderTest {
                 }
             }
             M9GoldenRenderTest.even538(c.name, patchMeans.get(c.name), other[0], other[1]);
+        }
+
+        // EVENCORNERS545: the corners are as in bright light, and the photo's own white is the same one with the switch off.
+        for (Case c : cases()) {
+            if (!c.dim545) continue;
+            double[][][] other = new double[2][][];
+            for (int i = 0; i < 2; i++) {
+                M9GoldenRenderTest.bright545 = i == 1;
+                try {
+                    Rendered r = render(c, -1);
+                    other[i] = M9GoldenRenderTest.patchMeans(r.bitmap);
+                    if (i == 0) assertEquals(c.name + ": white", white545.get(c.name), white545(r));
+                    r.bitmap.recycle();
+                } finally {
+                    M9GoldenRenderTest.bright545 = null;
+                }
+            }
+            if (c.white510 != null) M9GoldenRenderTest.even545(c.name, patchMeans.get(c.name), other[0], other[1]);
         }
 
         // The 50 MP readout renders the chart with the same colour and tone as 12.5 MP. The white is
@@ -954,6 +980,20 @@ public class M10RGoldenRenderTest {
                 : scene(c.scene, c.neutral, flip, c.width, c.height));
     }
 
+    /** The brightness maps handed to one of the steps that read a photo's white from its RAW. */
+    private static AutoCloseable readers545(String step, List<float[]> read) throws Exception {
+        org.mockito.MockedStatic<?> m = org.mockito.Mockito.mockStatic(Class.forName("com.particlesdevs.photoncamera.m10r." + step), call -> {
+            for (Object a : call.getArguments())
+                if (a instanceof float[] && ((float[]) a).length == 4 * M9GoldenRenderTest.SHADING_ROWS * M9GoldenRenderTest.SHADING_COLS) read.add((float[]) a);
+            return call.callRealMethod();
+        });
+        return m::close;
+    }
+    private static final Map<String, String> white545 = new LinkedHashMap<>();
+    /** EVENCORNERS545: every number behind a photo's own white, without the times it took. */
+    private static String white545(Rendered r) {
+        return (r.white + " " + r.diagnostics.optJSONObject("m10rPhotoWhiteBalance")).replaceAll("\"\\w*(Ms|Ns|Nanos|Millis)\\w*\":[-0-9.Ee]+", "");
+    }
     private static AutoCloseable match526;
     static Rendered render(Case c, ByteBuffer raw) throws Exception {
         if (c.matched526) try {
@@ -965,6 +1005,20 @@ public class M10RGoldenRenderTest {
         if (c.tinted538) try (AutoCloseable usual = M9GoldenRenderTest.usual538()) {
             Rendered r = renderOnItsLens(c, raw);
             M9GoldenRenderTest.told538(c.name, r.diagnostics);
+            return r;
+        }
+        if (c.dim545) {
+            List<float[]> read = new ArrayList<>();
+            Rendered r;
+            try (AutoCloseable known = M9GoldenRenderTest.known545(); AutoCloseable bright = readers545("M10RNeutral452", read); AutoCloseable shade = readers545("M10RShade455", read)) {
+                r = renderOnItsLens(c, raw);
+            }
+            M9GoldenRenderTest.told545(c.name, r.diagnostics);
+            // The white is read with the map as the phone sent it, whatever the photo is made with.
+            float[] phone = new float[4 * M9GoldenRenderTest.SHADING_ROWS * M9GoldenRenderTest.SHADING_COLS];
+            M9GoldenRenderTest.shade545().copyGainFactors(phone, 0);
+            for (float[] map : read) org.junit.Assert.assertArrayEquals(c.name + ": the white was read with another map", phone, map, 0);
+            assertEquals(c.name + ": whether its white was read from the RAW", c.white510 == null, !read.isEmpty());
             return r;
         }
         if (!c.unknown517) return renderOnItsLens(c, raw);
@@ -985,7 +1039,7 @@ public class M10RGoldenRenderTest {
         v.put(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT, new Rational[] {
                 rational(reported[0]), new Rational(1, 1), rational(reported[2])});
         v.put(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP,
-                c.flatLight453 ? uniformShading453() : c.tinted538 ? M9GoldenRenderTest.shade538() : M9GoldenRenderTest.shadingMap());
+                c.flatLight453 ? uniformShading453() : c.tinted538 ? M9GoldenRenderTest.shade538() : c.dim545 ? M9GoldenRenderTest.shade545() : M9GoldenRenderTest.shadingMap());
         v.put(CaptureResult.SENSOR_SENSITIVITY, c.iso);
         v.put(CaptureResult.SENSOR_EXPOSURE_TIME, c.exposureNs);
         v.put(CaptureResult.SENSOR_TIMESTAMP, c.time);
@@ -1050,6 +1104,7 @@ public class M10RGoldenRenderTest {
         if (c.colour519 != null) settings.put(LENS_SWITCH, c.colour519);
         if (c.estimate525) settings.put(M9GoldenRenderTest.ESTIMATE_SWITCH_525, "1");
         if (c.speckle515 != null) settings.put("pref_colour_speckle515", c.speckle515);
+        if (c.dim545) settings.put(M9GoldenRenderTest.CORNERS_545, M9GoldenRenderTest.switch545());
         ProfileCapture.Snapshot snapshot = new ProfileCapture.Snapshot(RenderProfile.M10R, settings);
         if (c.auto449) {
             snapshot = com.particlesdevs.photoncamera.m10r.M10RAutoWhite449.freeze(snapshot,session,owner,"0");
