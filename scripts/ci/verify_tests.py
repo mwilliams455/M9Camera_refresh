@@ -628,6 +628,9 @@ if __name__ == "__main__":
     even = args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensEven527Test.java"
     if even.is_file() and "WIDEKEEPS541" in even.read_text():
         SUITES.update(LensEven527Test=15, LensKeepsLight535Test=37, LensSameView537Test=28, KeepsWhite536Test=6)
+    # 5.42: viewfinder pictures belong to their lens, and a photograph waits for the first light reading.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/FirstReading542Test.java").is_file():
+        SUITES.update(FirstReading542Test=15, M9OwnView542Test=8, M9AveragedView542Test=4)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
