@@ -5,7 +5,7 @@ job log is the one place where they can be read from everywhere.
 """
 import base64, glob, io, json, os, re, subprocess, sys, time
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ImageStat
 
 installer, out = sys.argv[1:3]
 looks = (sys.argv[3] if len(sys.argv) > 3 else 'M9,MONOCHROM,M10R').split(',')
@@ -37,6 +37,11 @@ def show(name, data, side):
     try:
         picture = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert('RGB')
         size = picture.size
+        # The middle of the picture, and of the screen the part that only the viewfinder fills.
+        w, h = size
+        top, bottom = (.30, .55) if name.endswith('_screen') else (.25, .75)
+        colours = ImageStat.Stat(picture.crop((w // 4, int(h * top), 3 * w // 4, int(h * bottom)))).mean
+        say('COLOUR', name, 'x'.join(map(str, size)), *[round(c) for c in colours])
         picture.thumbnail((side, side))
         small = io.BytesIO()
         picture.save(small, 'JPEG', quality=70)
@@ -103,6 +108,31 @@ def departed():
     pid = re.search(r'Start proc (\d+):' + re.escape(APP) + r'/', sh('logcat -d -v brief'))
     own = sh("logcat -d -v brief --pid=%s | tail -n 70" % pid.group(1)) if pid else ''
     say('   OWN', *['\n      ' + l[:260] for l in own.splitlines()])
+
+
+def shoot(look, side, text):
+    """One photo, and everything that was saved for it."""
+    shutter = middle(text, 'shutter_button')
+    before = photos()
+    if not shutter:
+        return say('   no shutter button')
+    sh('input tap %d %d' % shutter)
+    new = set()
+    for _ in range(14):
+        time.sleep(4)
+        now = photos() - before
+        if now == new and any(n.endswith('.jpg') for n in now) and any(n.endswith('.dng') for n in now):
+            break
+        new = now
+    if not any(n.endswith('.jpg') for n in new):
+        say('   NO PHOTO', look, side)
+    for path in sorted(new):
+        say('   FILE', path, sh('stat -c %%s "%s"' % path).strip())
+    for path in sorted(new):
+        if path.endswith('.jpg'):
+            show('%s_%s_photo' % (look, side), adb('exec-out', 'cat', path, binary=True), 420)
+        elif path.endswith('.json') and 'PRIMARY' in path:
+            reason(path)
 
 
 def viewfinder(seen):
@@ -179,26 +209,13 @@ for look in looks:
             text = page()
         say('---', look, side, words(text))
         show('%s_%s_screen' % (look, side), adb('exec-out', 'screencap', '-p', binary=True), 420)
-        shutter = middle(text, 'shutter_button')
-        before = photos()
-        if shutter:
-            sh('input tap %d %d' % shutter)
-        else:
-            say('   no shutter button')
-        new = set()
-        for _ in range(14):
+        shoot(look, side, text)
+        if side == 'front':
+            # The same with the phone on its left side: the photo has to lie as well, and stand upright.
+            say('SENSOR', adb('emu', 'sensor', 'set', 'acceleration', '9.8:0:0').strip(), adb('emu', 'sensor', 'get', 'acceleration').strip())
             time.sleep(4)
-            now = photos() - before
-            if now == new and any(n.endswith('.jpg') for n in now) and any(n.endswith('.json') for n in now):
-                break
-            new = now
-        for path in sorted(new):
-            say('   FILE', path, sh('stat -c %%s "%s"' % path).strip())
-        for path in sorted(new):
-            if path.endswith('.jpg'):
-                show('%s_%s_photo' % (look, side), adb('exec-out', 'cat', path, binary=True), 420)
-            elif path.endswith('.json') and 'PRIMARY' in path:
-                reason(path)
+            shoot(look, 'front_sideways', page())
+            adb('emu', 'sensor', 'set', 'acceleration', '0:9.8:0')
         viewfinder(kept)
     log = sh('logcat -d -v time')
     open(os.path.join(out, look + '.log'), 'w').write(log)
