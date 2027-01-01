@@ -74,7 +74,10 @@ def settings(look):
         with open('/tmp/' + name, 'w') as f:
             f.write(body)
         adb('push', '/tmp/' + name, '/data/local/tmp/' + name)
-        sh('run-as %s mkdir -p shared_prefs; run-as %s cp /data/local/tmp/%s shared_prefs/%s' % (APP, APP, name, name))
+        done = sh("chmod 644 /data/local/tmp/%s; run-as %s mkdir -p shared_prefs; cat /data/local/tmp/%s | run-as %s sh -c 'cat > shared_prefs/%s'; "
+                  "run-as %s ls -l shared_prefs/%s" % (name, APP, name, APP, name, APP, name))
+        if '-rw' not in done:
+            say('   SETTINGS', done[:300])
 
 
 def photos():
@@ -123,7 +126,7 @@ def reason(path):
 say('ANDROID', sh('getprop ro.build.version.release').strip(), sh('getprop ro.product.brand').strip(), sh('getprop ro.product.model').strip())
 open(os.path.join(out, 'cameras.txt'), 'w').write(sh('dumpsys media.camera'))
 sh('settings put global hide_error_dialogs 1; settings put secure immersive_mode_confirmations confirmed; input keyevent 82')
-say('INSTALL', adb('install', '-t', '-g', glob.glob(os.path.join(installer, '*.apk'))[0], limit=300).strip().splitlines()[-1:])
+say('INSTALL', adb('install', '--no-incremental', '-t', '-g', glob.glob(os.path.join(installer, '*.apk'))[0], limit=300).strip()[-300:])
 for look in looks:
     sh('am force-stop ' + APP)
     settings(look)
