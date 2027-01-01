@@ -649,6 +649,9 @@ if __name__ == "__main__":
     # 5.48: the front camera's name and way up, and phones with less of a calibration.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/api/CameraRoute548Test.java").is_file():
         SUITES.update(CameraRoute548Test=14, PhoneCalibration548Test=14, PictureTurn548Test=6, CameraReturnTest=13)
+    # 5.49: no more decisions by the phone's brand.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/RawReader549Test.java").is_file():
+        SUITES.update(RawReader549Test=3, CameraRoute548Test=17, LensShadeUses538Test=7)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
