@@ -105,6 +105,30 @@ def departed():
     say('   OWN', *['\n      ' + l[:260] for l in own.splitlines()])
 
 
+def viewfinder(seen):
+    """The app keeps records that it may not write beside the photos: where the viewfinder's colours come from."""
+    home = '/data/data/%s/files/m9diag_spool' % APP
+    for path in sorted(set(sh('find %s -type f' % home).split()) - seen):
+        seen.add(path)
+        if not re.search(r'LIVEPAIR|PRIMARY|CAMERA_START', path):
+            continue
+        try:
+            record = json.loads(sh('cat "%s"' % path, limit=90))
+        except ValueError:
+            continue
+        rows = {}
+        def walk(o, at=''):
+            if isinstance(o, dict):
+                for k, v in o.items():
+                    walk(v, at + '.' + k)
+            elif re.search(r'(gains|matrix\w*|neutral\w*|white\w*|ready|reason|error|curveOutputError|logicalId|physicalId|requestedId)$', at, re.I):
+                rows.setdefault(re.sub(r'.*\.', '', at) + '=' + str(o)[:170], at[-70:])
+        walk(record)
+        say('   KEPT', os.path.basename(path)[-70:], len(rows))
+        for row, at in list(rows.items())[:45]:
+            say('      ', at, '|', row)
+
+
 def reason(path):
     """Everything in a photo's record that says something went wrong."""
     try:
@@ -130,8 +154,11 @@ say('ANDROID', sh('getprop ro.build.version.release').strip(), sh('getprop ro.pr
 open(os.path.join(out, 'cameras.txt'), 'w').write(sh('dumpsys media.camera'))
 sh('settings put global hide_error_dialogs 1; settings put secure immersive_mode_confirmations confirmed; input keyevent 82')
 say('INSTALL', adb('install', '--no-incremental', '-t', '-g', glob.glob(os.path.join(installer, '*.apk'))[0], limit=300).strip()[-300:])
+kept = set()
 for look in looks:
     sh('am force-stop ' + APP)
+    # Every look starts with the back camera.
+    sh("sed -i '/name=\"camera_id\"/d' /data/data/%s/shared_prefs/_cameras.xml" % APP)
     settings(look)
     sh('logcat -c')
     say('=====', look, sh('am start -W -n ' + START).replace('\n', ' ')[-150:])
@@ -172,6 +199,7 @@ for look in looks:
                 show('%s_%s_photo' % (look, side), adb('exec-out', 'cat', path, binary=True), 420)
             elif path.endswith('.json') and 'PRIMARY' in path:
                 reason(path)
+        viewfinder(kept)
     log = sh('logcat -d -v time')
     open(os.path.join(out, look + '.log'), 'w').write(log)
     complaints(log)
