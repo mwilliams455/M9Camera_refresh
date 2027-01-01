@@ -74,9 +74,10 @@ def settings(look):
         with open('/tmp/' + name, 'w') as f:
             f.write(body)
         adb('push', '/tmp/' + name, '/data/local/tmp/' + name)
-        done = sh("chmod 644 /data/local/tmp/%s; run-as %s mkdir -p shared_prefs; cat /data/local/tmp/%s | run-as %s sh -c 'cat > shared_prefs/%s'; "
-                  "run-as %s ls -l shared_prefs/%s" % (name, APP, name, APP, name, APP, name))
-        if '-rw' not in done:
+        home = '/data/data/' + APP
+        done = sh('mkdir -p {0}/shared_prefs; cp /data/local/tmp/{1} {0}/shared_prefs/{1}; chown -R $(stat -c %u:%g {0}) {0}/shared_prefs; '
+                  'chmod 771 {0}/shared_prefs; chmod 660 {0}/shared_prefs/{1}; restorecon -R {0}/shared_prefs; ls -lZ {0}/shared_prefs/{1}'.format(home, name))
+        if '-rw-rw' not in done:
             say('   SETTINGS', done[:300])
 
 
@@ -123,6 +124,8 @@ def reason(path):
         say('      ', at, '=', o)
 
 
+say('ROOT', adb('root').strip())  # the installer is no debug build, so its settings can only be written by root
+adb('wait-for-device')
 say('ANDROID', sh('getprop ro.build.version.release').strip(), sh('getprop ro.product.brand').strip(), sh('getprop ro.product.model').strip())
 open(os.path.join(out, 'cameras.txt'), 'w').write(sh('dumpsys media.camera'))
 sh('settings put global hide_error_dialogs 1; settings put secure immersive_mode_confirmations confirmed; input keyevent 82')
