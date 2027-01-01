@@ -205,9 +205,10 @@ def check_capture_budget(tree, problems):
                         '50 MP stream would keep the 12.5 MP queue depth')
     controller = java / 'capture/CaptureController.java'
     code = strip_comments(controller.read_text(encoding='utf-8', errors='replace'))
-    reader = code.find('mImageReaderRaw = ImageReader.newInstance')
+    # From 5.49 RawReader549 creates it, the same way on every phone.
+    reader = re.search(r'\bmImageReaderRaw = (?:ImageReader\.newInstance|RawReader549\.open)\b', code)
     configure = code.find('RawCaptureBudget.configure(')
-    if reader < 0 or configure < reader:
+    if reader is None or configure < reader.start():
         problems.append('rule 6: CaptureController must call RawCaptureBudget.configure after creating '
                         'the RAW reader, so queues see the stream actually configured')
     print(f'rule 6: {len(queues)} photograph queues checked')
@@ -380,6 +381,11 @@ SELF_TEST_MUTANTS = [
      'int q9(int width, int height) {\n  if (width>4096 || height>4096) return -1;\n  return 0;\n}\n'),
     ('rule 6', 'q9/render/Q9RenderQueue.java', 'class Q9RenderQueue { static final int MAX = 3; }\n'),
     ('rule 6', 'capture/CaptureController.java', None),
+    ('rule 6', 'capture/CaptureController.java',
+     'class CaptureController { void reader() {\n    RawCaptureBudget.configure(w, h);\n'
+     '    mImageReaderRaw = RawReader549.open(s, f, 3, false);\n} }\n'),
+    ('rule 6', 'capture/CaptureController.java',
+     'class CaptureController { void reader() {\n    mImageReaderRaw = RawReader549.open(s, f, 3, false);\n} }\n'),
     ('rule 5', 'q9/render/Q9Leak.java',
      'class Q9Leak { void r(long n) { M9NativeFrameBuffer leaked = M9NativeFrameBuffer.allocate(n); } }\n'),
     ('rule 9', 'q9/render/Q9Origin.java',
