@@ -1,0 +1,1105 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 2d3928833920d89bfcd7878b325979dbb09f202a..e2b8e64a200b768a62f9b02a217e85e0c2c6a36e 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m9project.m9cam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 27562
++        versionCode 27563
+         buildConfigField "boolean", "M10R_WB_TINT_GUARD160", "true"
+         buildConfigField "boolean", "M10R_UNIT_GREEN_RENDER", "true"
+         buildConfigField "boolean", "M10R_PEER_PHOTO_WB", "true"
+@@ -62,7 +62,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '5.49-no-brands'
++        versionName '5.50-same-white'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -119,7 +119,7 @@ android {
+     namespace 'com.particlesdevs.photoncamera'
+     applicationVariants.all {
+         variant -> variant.outputs.all {
+-            outputFileName = "M9Cam_5.49_NoBrands-${variant.name}.apk"
++            outputFileName = "M9Cam_5.50_SameWhite-${variant.name}.apk"
+         }
+     }
+     testOptions {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/lens/LensKeepsLight535.java b/app/src/main/java/com/particlesdevs/photoncamera/lens/LensKeepsLight535.java
+index 04dc46d669f8630491b8360bd78241eba4062e45..05da325dcfe7fd48c05ae423fcce4dbe811a1873 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/lens/LensKeepsLight535.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/lens/LensKeepsLight535.java
+@@ -45,6 +45,12 @@ import java.util.WeakHashMap;
+  * faded in for another half. Many photos are taken before that. So they are compared from the lens's first pictures on,
+  * several times a second, and the fade is for the viewfinder only: a photo has the answer as soon as there is one.
+  *
++ * <p>KEEPSWHITE550: the same for M10-R Auto, which has an answer of its own from the RAW. It corrects itself by what is
++ * bright and grey in view, and two lenses seldom show the same of that: in five of seven scenes an ultra-wide's photo was
++ * bluer than the main camera's for that reason. What counts is the white of the last photo of the lens that
++ * read the light, if it still reads the same one, else the white of its viewfinder. Those two are not equal: the
++ * viewfinder's picture has been through the phone's processing, the photo's RAW has not.
++ *
+  * <p>Everything is decided by viewfinder frames and kept with their time stamps. A photo that is worked on later finds
+  * what its own frame had, and always the same.
+  */
+@@ -99,6 +105,10 @@ public final class LensKeepsLight535 {
+         /** KEEPSWHITE536: what M9 Auto did to red and blue of its white, how much of that was the lamp step, and when. */
+         double red = 1, blue = 1, lamp;
+         long finished = -2 * AWAY_NS;
++        /** KEEPSWHITE550: the RAW white (green 1) that M10-R Auto had in its viewfinder last, and when. */
++        float[] m10r;
++        long m10rSeen;
++        Shot shot = new Shot();
+         /** SAMEVIEW537: what its viewfinder showed last, when, and at which zoom. */
+         LensSameView537.Picture view;
+         long viewed;
+@@ -113,6 +123,12 @@ public final class LensKeepsLight535 {
+         }
+     }
+ 
++    /** KEEPSWHITE550: a lens's last M10-R Auto photo: its RAW white (green 1), what the phone read then, and its time stamp. */
++    private static final class Shot {
++        float[] white, read;
++        long at;
++    }
++
+     /** One lens, from the time it is opened until another one is. */
+     private static final class Stay {
+         final CameraCharacteristics camera;
+@@ -142,6 +158,8 @@ public final class LensKeepsLight535 {
+         /** Time stamp of the frame from which its own reading counts again. */
+         long gone = Long.MAX_VALUE;
+         String why;
++        /** KEEPSWHITE550: the lens that read the light kept; its last photo may be finished later. */
++        Reading from550;
+         /** SAMEVIEW537: the lens that read the light, how its RAW and this lens's go together, and the light's two whites there. */
+         Reading reader;
+         LensSameView537.Bridge bridge;
+@@ -214,6 +232,8 @@ public final class LensKeepsLight535 {
+         if (match == null) {
+             String[] id = M10RLensReading518.identity(camera);
+             s.reading = new Reading(camera, id[0], id[1], M10RLensReading518.registered(id[0], id[1]) != null, false);
++            // KEEPSWHITE550: back from another lens, its last photo still tells, as long as the light is the same.
++            if (reading != null && same(reading.camera, camera) && now - reading.sure <= HOLDS_NS) s.reading.shot = reading.shot;
+             return s;
+         }
+         s.reference = match.reference;
+@@ -233,6 +253,7 @@ public final class LensKeepsLight535 {
+         s.flash = r.flash;
+         s.age = now - r.read;
+         s.finished = finished(camera, r, theirs);
++        s.from550 = r;
+         s.lamp = r.lamp;
+         bridged(s, r, match, theirs);
+         s.kelvin = ColorTemperatureConverter.neutralPointToKelvin(new Rational[]{rational(theirs[0]), rational(1), rational(theirs[2])}, r.camera);
+@@ -420,6 +441,74 @@ public final class LensKeepsLight535 {
+         s.reading.finished = s.seen;
+     }
+ 
++    // ---- KEEPSWHITE550: M10-R Auto ----
++
++    /** Up to this much apart (natural logarithms) two readings of the phone are of the same light; at MODERATE they are not. */
++    static final double SAME = .04;
++
++    /** The white that M10-R Auto has in a viewfinder frame, RAW with green 1, where it comes from this lens's own view. */
++    public static synchronized void finishedM10r(CameraCharacteristics camera, CaptureResult result, float[] white) {
++        Stay s = stays.peekFirst();
++        Long at = result == null ? null : result.get(CaptureResult.SENSOR_TIMESTAMP);
++        if (s == null || s.reading == null || at == null || at < s.from || !same(s.camera, camera) || !usable(white)) return;
++        s.reading.m10r = white.clone();
++        s.reading.m10rSeen = s.seen;
++    }
++
++    /** The white that an M10-R Auto photo got, where this lens decided it. Photos are finished some time after they are taken. */
++    public static synchronized void photographedM10r(CameraCharacteristics camera, CaptureResult result, float[] white) {
++        Stay s = stay(camera, result);
++        Long at = result == null ? null : result.get(CaptureResult.SENSOR_TIMESTAMP);
++        if (s == null || s.reading == null || at == null || !usable(white) || kept(s, result) > 0 || flash(result)) return;
++        float[] read = automatic(result);
++        Shot shot = s.reading.shot;
++        if (read == null || shot.white != null && at < shot.at) return;
++        shot.white = white.clone();
++        shot.read = read;
++        shot.at = at;
++    }
++    private static boolean usable(float[] w) {
++        return w != null && w.length == 3 && w[1] == 1 && w[0] > .01 && w[0] < 100 && w[2] > .01 && w[2] < 100;
++    }
++
++    /** What M10-R Auto has as white for a frame, taken over from the lens that read its light. */
++    public static final class M10r {
++        /** 1 while the light is kept, less while it is let go. */
++        public final double share;
++        /** How much of it is that lens's last photo, and how much its viewfinder. */
++        final double photo;
++        private final float[] white, theirs;
++        private M10r(double share, double photo, float[] white, float[] theirs) {
++            this.share = share; this.photo = photo; this.white = white; this.theirs = theirs;
++        }
++        /** The white, where this lens would have {@code own} (green 1). */
++        public float[] white(float[] own) { return mixed(white, own == null ? white : own, share); }
++        public JSONObject json() throws JSONException {
++            return new JSONObject().put("revision", "KEEPSWHITE550").put("share", share).put("fromItsPhoto", photo)
++                    .put("white", new JSONArray().put(white[0]).put(white[2])).put("theirs", new JSONArray().put(theirs[0]).put(theirs[2]));
++        }
++    }
++
++    /** Null for a frame that keeps no light, and when the lens that read it had no M10-R white. Never throws. */
++    public static synchronized M10r m10r(CameraCharacteristics camera, CaptureResult result) {
++        try {
++            if (LensMatch526.match(camera) == null || LensEven527.chosen(result)) return null;
++            Stay s = stay(camera, result);
++            double kept = s == null || s.from550 == null ? 0 : kept(s, result);
++            if (kept <= 0) return null;
++            Reading r = s.from550;
++            Shot shot = r.shot;
++            float[] view = r.m10r == null || r.read - r.m10rSeen > AWAY_NS ? null : r.m10r;
++            double photo = shot.white == null ? 0 : Math.max(0, Math.min(1, (MODERATE - apart(r.white, shot.read)) / (MODERATE - SAME)));
++            if (view == null && photo == 0) return null;
++            if (view == null) photo = 1;
++            float[] theirs = mixed(shot.white, view == null ? shot.white : view, photo), white = here(camera, r, theirs);
++            if (white == null) return null;
++            float[] then = s.whiteThen == null ? null : s.bridge.here(theirs, s.daylight);
++            return new M10r(kept, photo, mixed(then, white, turned(s, result)), theirs);
++        } catch (RuntimeException unusable) { return null; }
++    }
++
+     private static void follow(Stay s, CaptureResult result, float[] own, long at, long now) {
+         if (s.white == null || s.gone != Long.MAX_VALUE) return;
+         if (now - s.opened < SETTLES_NS) return;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+index f4792880f6577161846d401f7aed74bde151714a..8c343d5c2c34804b563dc1eefa75b318cc43ab8c 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -366,6 +366,7 @@ public final class M10RNativeRenderer {
+         PreparedColour colour = preparePhotoColour(BuildConfig.M10R_PEER_PHOTO_WB, characteristics, captureResult, captureRequest, d, plain);
+         colour = steadyWhite485(frame, characteristics, captureResult, captureRequest, d, plain, colour);
+         colour = nearPhone517(characteristics, captureResult, colour, white517(d), d);
++        if (M10RAutoWhite449.enabled(captureRequest)) colour = keepsWhite550(characteristics, captureResult, colour, white517(d), d);
+         colour = phoneColour519(colour, characteristics, captureResult, captureRequest, d);
+         JSONObject selector = d.optJSONObject("m10rWbSelector3Y");
+         if (selector != null) selector.put("captureWhiteBalanceAuthority", colour.sourceWhite().authority().name());
+@@ -2298,6 +2299,40 @@ public final class M10RNativeRenderer {
+         }
+     }
+ 
++    /**
++     * KEEPSWHITE550: a matched lens that keeps the light another lens read takes over what M10-R Auto made of it there.
++     * Otherwise this lens's own answer stays, and is remembered for a lens that is opened next. Only for Auto, and a
++     * failure keeps the answer.
++     */
++    static PreparedColour keepsWhite550(CameraCharacteristics c, CaptureResult result, PreparedColour own,
++            JSONObject report, JSONObject prepared) {
++        M10RSourceWhite3N white = own.sourceWhite();
++        if (white.isManual() || white.isLeica510()) return own;
++        float[] answer = white.copySourceNeutral();
++        try {
++            var kept = com.particlesdevs.photoncamera.lens.LensKeepsLight535.m10r(c, result);
++            if (kept == null) {
++                com.particlesdevs.photoncamera.lens.LensKeepsLight535.photographedM10r(c, result,
++                        new float[]{answer[0] / answer[1], 1f, answer[2] / answer[1]});
++                return own;
++            }
++            JSONObject info = kept.json().put("ownNeutral", json(answer)).put("ownKelvin", own.source.sceneKelvin);
++            report.put("keepsWhite550", info.put("applied", false));
++            float[] neutral = kept.white(new float[]{answer[0] / answer[1], 1f, answer[2] / answer[1]});
++            JSONObject diagnostics = new JSONObject();
++            M10RSourceWhite3N here = white.isPeer() ? white.refined452(neutral)
++                    : (white.hasSourceCalibration() ? white : white.withCameraCalibration(new double[]{1, 1, 1})).limited459(neutral);
++            PreparedColour colour = prepareColour(c, here, diagnostics);
++            if (!(colour.source.sceneKelvin > 0) || !Double.isFinite(colour.source.sceneKelvin)) return own;
++            if (prepared != null) copyColourDiagnostics(diagnostics, prepared);
++            info.put("applied", true).put("neutral", json(neutral)).put("kelvin", colour.source.sceneKelvin)
++                    .put("renderedGainsRGB", json(colour.ca9));
++            return colour;
++        } catch (Exception | LinkageError unavailable) {
++            return own;
++        }
++    }
++
+     private static JSONObject white517(JSONObject d) {
+         JSONObject decision = d.optJSONObject("m10rPhotoWhiteBalance");
+         return decision == null ? d : decision;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewColour1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewColour1A.java
+index 4cfc83119b3e868b220aad921875da4b0a9165c0..a99572616d0edbc6154dde83da05997de7d84d88 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewColour1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewColour1A.java
+@@ -150,7 +150,10 @@ public final class M10RPreviewColour1A {
+         final long epoch = M10RPreviewState1A.identityEpoch161();
+         final long worker461 = System.nanoTime();
+         InputTransform input = InputTransform.read(o);
+-        M10RPreviewWhite449 grid = M10RPreviewWhite449.recent(o);
++        // KEEPSWHITE550: a matched lens keeps the white of the lens that read this light. While it does, its own view has no vote.
++        var kept550 = com.particlesdevs.photoncamera.lens.LensKeepsLight535.m10r(o.characteristics, o.result);
++        final boolean keeps550 = kept550 != null && kept550.share >= 1;
++        M10RPreviewWhite449 grid = keeps550 ? null : M10RPreviewWhite449.recent(o);
+         M10RExposureNative1B.Context candidate = null;
+         long sampled = 0;
+         String evidence = "NO_CURRENT_GRID";
+@@ -188,7 +191,7 @@ public final class M10RPreviewColour1A {
+                 catch (org.json.JSONException ignored) { /* Observation only. */ }
+             }
+         }
+-        if (candidate == null) {
++        if (candidate == null && !keeps550) {
+             var measured = M10RLiveWhite161.forFrame(o);
+             if (measured != null && o.timestamp - measured.timestamp <= M10RPreviewWb450.HOLD_NS) {
+                 candidate = measured.colour;
+@@ -206,6 +209,15 @@ public final class M10RPreviewColour1A {
+             if (check == null) check = new org.json.JSONObject();
+             check.put("rangeLimit459", limit459);
+         }
++        if (kept550 != null) {
++            vote = kept550.white(vote != null ? vote : phoneWhite);
++            candidate = null;
++            choice[0] = null;
++            sampled = o.timestamp;
++            evidence = "KEEPSWHITE550";
++            if (check == null) check = new org.json.JSONObject();
++            check.put("keepsWhite550", kept550.json());
++        }
+         if (!M10RPreviewState1A.current(o) || epoch != M10RPreviewState1A.identityEpoch161())
+             throw new IllegalStateException("stale_preview_identity");
+         final long floor461 = M10RPreviewState1A.whiteFloor455();
+@@ -216,6 +228,9 @@ public final class M10RPreviewColour1A {
+                     evidence,null,worker461,-2);
+             return build(o, M10RNativeRenderer::previewFallback449);
+         }
++        // KEEPSWHITE550: for a lens that is opened next. What only repeats the phone's white is not worth keeping.
++        if (kept550 == null && decision.estimate550)
++            com.particlesdevs.photoncamera.lens.LensKeepsLight535.finishedM10r(o.characteristics, o.result, decision.neutral());
+         String reason = decision.reason;
+         if ("M10R_AUTO_PREVIEW_GRID".equals(reason) && "RAW_PROBE".equals(evidence))
+             reason = "recent_bound_RAW_photo_white_160";
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewWb450.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewWb450.java
+index 605570d7b925beae3bc4d14e7b14e42a6b88d3db..c8d9c72cf973433fb8ac0775ecd0ad121b6c7795 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewWb450.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewWb450.java
+@@ -14,8 +14,11 @@ final class M10RPreviewWb450 {
+         final long epoch;
+         final String reason;
+         final float red, blue;
+-        private Decision(long epoch, Point value, String reason) {
++        /** KEEPSWHITE550: whether this comes from M10-R Auto's own votes, not from the phone's white. */
++        final boolean estimate550;
++        private Decision(long epoch, Point value, String reason, boolean estimate550) {
+             this.epoch = epoch;
++            this.estimate550 = estimate550;
+             this.reason = reason;
+             red = (float) Math.pow(2, value.r);
+             blue = (float) Math.pow(2, value.b);
+@@ -105,6 +108,6 @@ final class M10RPreviewWb450 {
+     }
+ 
+     private Decision decision(String why) {
+-        return shown == null ? null : new Decision(epoch, shown, why);
++        return shown == null ? null : new Decision(epoch, shown, why, usingEstimate);
+     }
+ }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/lens/LensKeepsM10rWhite550Test.java b/app/src/test/java/com/particlesdevs/photoncamera/lens/LensKeepsM10rWhite550Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9757bafd4db10698141470d6e42d89df89526b46
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/lens/LensKeepsM10rWhite550Test.java
+@@ -0,0 +1,425 @@
++package com.particlesdevs.photoncamera.lens;
++
++import android.app.Application;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureRequest;
++import android.hardware.camera2.CaptureResult;
++import com.particlesdevs.photoncamera.lens.LensMatchWorld526.Phone;
++import com.particlesdevs.photoncamera.renderprofile.ProfileCapture;
++import com.particlesdevs.photoncamera.renderprofile.RenderProfile;
++import java.util.HashMap;
++import java.util.Map;
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++import static com.particlesdevs.photoncamera.lens.LensMatchWorld526.*;
++import static org.junit.Assert.*;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.Mockito.*;
++
++/** KEEPSWHITE550: a matched lens takes over what M10-R Auto made of the light on the lens that read it. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class LensKeepsM10rWhite550Test {
++    private static final long SECOND = 1_000_000_000L, STAMPS = 7_000 * SECOND;
++    private long now;
++
++    @Before public void before() throws Exception { install(); now = 500 * SECOND; }
++    @After public void after() throws Exception { restore(); }
++
++    // ---- A phone at work ----
++
++    private static float[] off(float[] white, double red, double blue) { return new float[]{(float) (white[0] * red), 1, (float) (white[2] * blue)}; }
++    private static CaptureResult at(float[] white, long when, Map<CaptureResult.Key<?>, Object> more) {
++        Map<CaptureResult.Key<?>, Object> v = new HashMap<>(more);
++        v.put(CaptureResult.SENSOR_TIMESTAMP, STAMPS + when);
++        return seen(white, v);
++    }
++    /** The viewfinder of a lens for this long; M10-R Auto has {@code made} there, or null when it only repeats the phone. */
++    private CaptureResult runs(CameraCharacteristics camera, float[] white, double seconds, float[] made) {
++        CaptureResult r = null;
++        for (long end = now + Math.round(seconds * SECOND); now < end; now += SECOND / 30) {
++            LensKeepsLight535.frame(camera, r = at(white, now, Map.of()), now);
++            if (made != null) LensKeepsLight535.finishedM10r(camera, r, made);
++        }
++        return r;
++    }
++    private void changes() { now += SECOND * 6 / 10; }
++    /** A photo of this moment, as its shutter's settings mark it. */
++    private CaptureResult photo(float[] white) { return photo(white, now, Map.of()); }
++    private static CaptureResult photo(float[] white, long when, Map<CaptureResult.Key<?>, Object> more) {
++        CaptureResult r = at(white, when, more);
++        CaptureRequest request = mock(CaptureRequest.class);
++        when(request.getTag()).thenReturn(new ProfileCapture.Snapshot(RenderProfile.M10R, Map.of()));
++        when(r.getRequest()).thenReturn(request);
++        return r;
++    }
++    private static LensKeepsLight535.M10r m10r(CameraCharacteristics c, CaptureResult r) { return LensKeepsLight535.m10r(c, r); }
++    private static final float[] OWN = {.9f, 1, .2f};
++    /** Percent. The match was made with one white; for others it is as good as it can tell. */
++    private static final double NEAR = 1.4;
++    private static void same(String what, float[] expected, float[] found, double percent) {
++        assertEquals(what + " red", 0, 100 * Math.log(found[0] / expected[0]), percent);
++        assertEquals(what + " blue", 0, 100 * Math.log(found[2] / expected[2]), percent);
++        assertEquals(what, 1, found[1], 0);
++    }
++    private static Phone[] phones() throws Exception {
++        return new Phone[]{telephoto(measured()), telephoto(otherMaker()), LensSameViewWorld537.wide(measured()), LensSameViewWorld537.wide(otherMaker())};
++    }
++
++    // ---- What it is for ----
++
++    @Test public void anyMatchedLensHasTheWhiteOfTheOtherViewfinder() throws Exception {
++        for (Phone phone : phones()) for (float[] light : new float[][]{DAY, LAMP}) {
++            forget();
++            match(phone, light);
++            float[] made = off(light, .97, 1.04);
++            CaptureResult main = runs(phone.first, light, 2, made);
++            assertNull("the lens that reads it has its own", m10r(phone.first, main));
++            changes();
++            // From the first frame on, and whatever the lens would make of its own view.
++            CaptureResult r = runs(phone.second, phone.second(light), .03, null);
++            same(phone.name, phone.second(made), m10r(phone.second, r).white(OWN), NEAR);
++            r = runs(phone.second, phone.second(light), 5, off(phone.second(light), 1.3, .8));
++            LensKeepsLight535.M10r kept = m10r(phone.second, r);
++            same(phone.name, phone.second(made), kept.white(OWN), NEAR);
++            same(phone.name + ", without one of its own", phone.second(made), kept.white(null), NEAR);
++            assertEquals(1, kept.share, 0);
++            assertEquals(0, kept.photo, 0);
++            assertArrayEquals(kept.white(OWN), m10r(phone.second, photo(phone.second(light))).white(OWN), 0);
++            assertEquals("KEEPSWHITE550", kept.json().getString("revision"));
++            assertEquals(1, kept.json().getDouble("share"), 0);
++            assertEquals(0, kept.json().getDouble("fromItsPhoto"), 0);
++            assertEquals(kept.white(OWN)[0], kept.json().getJSONArray("white").getDouble(0), 1e-6);
++            assertEquals(kept.white(OWN)[2], kept.json().getJSONArray("white").getDouble(1), 1e-6);
++            assertEquals(made[0], kept.json().getJSONArray("theirs").getDouble(0), 1e-6);
++            assertEquals(made[2], kept.json().getJSONArray("theirs").getDouble(1), 1e-6);
++        }
++    }
++
++    /** The viewfinder's picture has been through the phone's processing, the photo's RAW has not. */
++    @Test public void thePhotosWhiteComesBeforeTheViewfinders() throws Exception {
++        for (Phone phone : phones()) {
++            forget();
++            match(phone, DAY);
++            float[] view = off(DAY, .95, 1.06), shot = off(DAY, 1.02, .97);
++            runs(phone.first, DAY, 2, view);
++            LensKeepsLight535.photographedM10r(phone.first, photo(DAY), shot);
++            runs(phone.first, DAY, .5, view);
++            changes();
++            LensKeepsLight535.M10r kept = m10r(phone.second, runs(phone.second, phone.second(DAY), 2, null));
++            same(phone.name, phone.second(shot), kept.white(OWN), NEAR);
++            assertEquals(1, kept.photo, 0);
++            assertEquals(1, kept.json().getDouble("fromItsPhoto"), 0);
++        }
++    }
++
++    /** As long as the phone reads the same light as at the photo. In between it is some of both, and never a jump. */
++    @Test public void aPhotoOfAnotherLightDoesNotCount() throws Exception {
++        Phone phone = telephoto(measured());
++        float[] view = off(DAY, .95, 1.06), shot = off(DAY, 1.02, .97);
++        double last = 1;
++        for (double step : new double[]{0, .03, .039, .06, .08, .1, .119, .125, .2, .35}) for (int channel = 0; channel < 2; channel++) for (int sign = -1; sign < 2; sign += 2) {
++            forget();
++            match(phone, DAY);
++            runs(phone.first, DAY, 2, view);
++            LensKeepsLight535.photographedM10r(phone.first, photo(DAY), shot);
++            float[] later = off(DAY, channel == 0 ? Math.exp(sign * step) : 1, channel == 1 ? Math.exp(sign * step) : 1);
++            runs(phone.first, later, 2, view);
++            changes();
++            LensKeepsLight535.M10r kept = m10r(phone.second, runs(phone.second, phone.second(later), 1, null));
++            double expected = step <= .04 ? 1 : step >= .12 ? 0 : (.12 - step) / .08;
++            assertEquals("" + step, expected, kept.photo, .001);
++            assertTrue(kept.photo <= last + .001);
++            last = kept.photo;
++            same("" + step, phone.second(new float[]{(float) (view[0] * Math.pow(shot[0] / view[0], expected)), 1, (float) (view[2] * Math.pow(shot[2] / view[2], expected))}), kept.white(OWN), 1.5);
++        }
++    }
++
++    /** Pressing, changing the lens and pressing again takes less time than working on the first photo. */
++    @Test public void aPhotoMayBeFinishedAfterTheChange() throws Exception {
++        Phone phone = LensSameViewWorld537.wide(measured());
++        match(phone, DAY);
++        float[] view = off(DAY, .95, 1.06), shot = off(DAY, 1.02, .97), newer = off(DAY, .99, 1.01);
++        runs(phone.first, DAY, 2, view);
++        CaptureResult one = photo(DAY);
++        runs(phone.first, DAY, .2, view);
++        CaptureResult two = photo(DAY);
++        runs(phone.first, DAY, .2, view);
++        changes();
++        CaptureResult r = runs(phone.second, phone.second(DAY), 1, null), pressed = photo(phone.second(DAY));
++        same("before", phone.second(view), m10r(phone.second, r).white(OWN), NEAR);
++        LensKeepsLight535.photographedM10r(phone.first, one, shot);
++        same("the photo", phone.second(shot), m10r(phone.second, pressed).white(OWN), NEAR);
++        LensKeepsLight535.photographedM10r(phone.first, two, newer);
++        same("the next one", phone.second(newer), m10r(phone.second, pressed).white(OWN), NEAR);
++        LensKeepsLight535.photographedM10r(phone.first, one, shot);
++        same("an older one does not come back", phone.second(newer), m10r(phone.second, pressed).white(OWN), NEAR);
++    }
++
++    @Test public void backAndForthTheLastPhotoStillCounts() throws Exception {
++        Phone phone = telephoto(measured());
++        float[] view = off(DAY, .95, 1.06), shot = off(DAY, 1.02, .97);
++        for (String how : new String[]{"at once", "another light", "after a break", "a new one"}) {
++            forget();
++            match(phone, DAY);
++            match(phone, LAMP);
++            runs(phone.first, DAY, 2, view);
++            CaptureResult pressed = photo(DAY);
++            LensKeepsLight535.photographedM10r(phone.first, pressed, shot);
++            changes();
++            runs(phone.second, phone.second(DAY), 2, null);
++            if (how.equals("after a break")) now += 61 * SECOND;
++            changes();
++            float[] light = how.equals("another light") ? LAMP : DAY, here = off(light, .95, 1.06);
++            runs(phone.first, light, 2, here);
++            float[] again = off(DAY, .98, 1.01);
++            if (how.equals("a new one")) LensKeepsLight535.photographedM10r(phone.first, photo(DAY), again);
++            changes();
++            LensKeepsLight535.M10r kept = m10r(phone.second, runs(phone.second, phone.second(light), 1, null));
++            float[] expected = how.equals("at once") ? shot : how.equals("a new one") ? again : here;
++            same(how, phone.second(expected), kept.white(OWN), NEAR);
++            assertEquals(how, how.equals("at once") || how.equals("a new one") ? 1 : 0, kept.photo, 0);
++        }
++    }
++
++    /** Back from a lens that had to read the light for itself: its photo says nothing of the main camera's, however alike the two are. */
++    @Test public void aPhotoOfAnotherLensDoesNotComeBack() throws Exception {
++        CameraCharacteristics main = measured().first;
++        Phone phone = new Phone("alike", main, behind(main, 9.99f), 1, 0, 0, 0, 1, 0, 0, 0, 1);
++        match(phone, DAY);
++        match(phone, LAMP);
++        runs(phone.first, LAMP, 2, off(LAMP, .96, 1.05));
++        changes();
++        float[] day = phone.second(DAY);
++        runs(phone.second, phone.second(LAMP), 1, null);
++        runs(phone.second, day, 5, off(day, .97, 1.03));
++        LensKeepsLight535.photographedM10r(phone.second, photo(day), off(day, 1.1, .9));
++        changes();
++        float[] view = off(DAY, .95, 1.06);
++        runs(phone.first, DAY, 2, view);
++        changes();
++        LensKeepsLight535.M10r kept = m10r(phone.second, runs(phone.second, day, 1, null));
++        assertEquals(0, kept.photo, 0);
++        same("the main camera's own", phone.second(view), kept.white(OWN), NEAR);
++    }
++
++    // ---- Until when ----
++
++    @Test public void itIsLetGoWithTheLight() throws Exception {
++        for (Phone phone : new Phone[]{telephoto(measured()), LensSameViewWorld537.wide(measured())}) {
++            forget();
++            match(phone, LAMP);
++            runs(phone.first, LAMP, 2, off(LAMP, .95, 1.05));
++            changes();
++            float[] kept = m10r(phone.second, runs(phone.second, phone.second(LAMP), 4, null)).white(OWN), own = phone.second(DAY);
++            CaptureResult pressed = photo(phone.second(LAMP));
++            double last = 1;
++            int between = 0;
++            for (int i = 0; i < 75; i++) {
++                LensKeepsLight535.M10r m = m10r(phone.second, runs(phone.second, own, 1 / 30., null));
++                double share = m == null ? 0 : m.share;
++                assertTrue(share <= last && last - share < .04);
++                last = share;
++                if (m == null || share == 1) continue;
++                between++;
++                same("" + share, new float[]{(float) (kept[0] * Math.pow(own[0] / kept[0], 1 - share)), 1, (float) (kept[2] * Math.pow(own[2] / kept[2], 1 - share))}, m.white(own), .01);
++                assertEquals(share, m.json().getDouble("share"), 0);
++            }
++            assertEquals(0, last, 0);
++            assertTrue(between + " frames in between", between > 20);
++            // A photo taken before that is worked on now.
++            assertArrayEquals(kept, m10r(phone.second, pressed).white(OWN), 0);
++        }
++    }
++
++    /** A wide lens that has let go reads for itself, and its own white is the one that goes on. */
++    @Test public void aMatchedWideLensPassesOnItsOwn() throws Exception {
++        Phone phone = LensSameViewWorld537.wide(measured());
++        CameraCharacteristics telephoto = behind(phone.second, 26);
++        Phone second = new Phone("measured, telephoto", phone.first, telephoto, phone.mixing);
++        match(phone, DAY);
++        match(second, DAY);
++        for (boolean photographed : new boolean[]{false, true}) {
++            LensKeepsLight535.forget();
++            float[] view = off(phone.second(DAY), .96, 1.05), shot = off(phone.second(DAY), 1.03, .98);
++            runs(phone.second, phone.second(DAY), 2, view);
++            if (photographed) LensKeepsLight535.photographedM10r(phone.second, photo(phone.second(DAY)), shot);
++            changes();
++            LensKeepsLight535.M10r kept = m10r(telephoto, runs(telephoto, phone.second(DAY), 1, null));
++            // Both have the same sensor here.
++            same("photo " + photographed, photographed ? shot : view, kept.white(OWN), NEAR);
++        }
++    }
++
++    /** While a wide lens lets go, its photos are still partly of the white that it kept. */
++    @Test public void aPhotoTakenWhileLettingGoIsNotRemembered() throws Exception {
++        Phone phone = LensSameViewWorld537.wide(measured());
++        CameraCharacteristics telephoto = behind(phone.second, 26);
++        for (boolean after : new boolean[]{false, true}) {
++            forget();
++            for (float[] light : new float[][]{DAY, LAMP}) {
++                match(phone, light);
++                match(new Phone("measured, telephoto", phone.first, telephoto, phone.mixing), light);
++            }
++            runs(phone.first, LAMP, 2, off(LAMP, .96, 1.05));
++            changes();
++            float[] day = phone.second(DAY), shot = off(day, 1.05, .94), view = off(day, .97, 1.03);
++            runs(phone.second, phone.second(LAMP), 2, null);
++            LensKeepsLight535.M10r kept = null;
++            for (int i = 0; i < 300 && (kept == null || kept.share > .6); i++) kept = m10r(phone.second, runs(phone.second, day, 1 / 30., null));
++            assertTrue("" + kept.share, kept.share > .4);
++            CaptureResult during = photo(day);
++            runs(phone.second, day, 3, view);
++            LensKeepsLight535.photographedM10r(phone.second, after ? photo(day) : during, shot);
++            runs(phone.second, day, .5, view);
++            changes();
++            kept = m10r(telephoto, runs(telephoto, day, 1, null));
++            same("after " + after, after ? shot : view, kept.white(OWN), NEAR);
++        }
++    }
++
++    /** What a lens makes of a light that it keeps is not its own, and must not go round in circles. */
++    @Test public void aPhotoOfALensThatKeepsTheLightIsNotRemembered() throws Exception {
++        Phone phone = LensSameViewWorld537.wide(measured());
++        match(phone, DAY);
++        float[] view = off(DAY, .95, 1.06);
++        runs(phone.first, DAY, 2, view);
++        changes();
++        runs(phone.second, phone.second(DAY), 2, off(phone.second(DAY), 1.3, .7));
++        LensKeepsLight535.photographedM10r(phone.second, photo(phone.second(DAY)), off(phone.second(DAY), 1.3, .7));
++        same("still the main camera's", phone.second(view), m10r(phone.second, runs(phone.second, phone.second(DAY), 1, null)).white(OWN), NEAR);
++    }
++
++    /** SAMEVIEW537: once the two views have told lamps from daylight, the white goes by that half of the match. */
++    @Test public void theViewsTellWhichHalf() throws Exception {
++        for (Phone base : new Phone[]{telephoto(measured()), telephoto(otherMaker()), LensSameViewWorld537.wide(measured())}) {
++            forget();
++            LensSameViewWorld537.both(base);
++            Phone here = LensSameViewWorld537.lamps(base);
++            float[] light = LensMatchWorld526.light(base, .6, .9), made = off(light, .97, 1.03), right = here.second(made);
++            var worker = LensKeepsLight535.worker;
++            LensKeepsLight535.worker = Runnable::run;
++            try {
++                var wall = new LensSameViewWorld537.Wall(9);
++                for (double end = 0; end < 2; end += .5) {
++                    runs(here.first, light, .5, made);
++                    LensKeepsLight535.view(here.first, () -> LensSameViewWorld537.main(here, light, wall), now);
++                }
++                changes();
++                CaptureResult before = photo(here.second(light)), early = runs(here.second, here.second(light), .1, null);
++                double untold = Math.abs(Math.log(m10r(here.second, before).white(OWN)[2] / right[2]));
++                CaptureResult waited = photo(here.second(light));
++                for (int i = 0; i < 4; i++) {
++                    LensKeepsLight535.view(here.second, () -> LensSameViewWorld537.tele(here, light, wall), now);
++                    runs(here.second, here.second(light), .5, null);
++                }
++                CaptureResult r = runs(here.second, here.second(light), 1, null);
++                assertNotNull(here.name, LensKeepsLight535.kind(here.second, r));
++                float[] told = m10r(here.second, r).white(OWN);
++                same(here.name, right, told, 1.2);
++                assertTrue(here.name + " " + untold, untold > .02);
++                // A photo that was not worked on before the answer has it; one that was, has the same white every time.
++                assertArrayEquals(told, m10r(here.second, waited).white(OWN), 1e-6f);
++                assertEquals(untold, Math.abs(Math.log(m10r(here.second, before).white(OWN)[2] / right[2])), 1e-6);
++                assertNotNull(m10r(here.second, early));
++            } finally { LensKeepsLight535.worker = worker; }
++        }
++    }
++
++    // ---- When not ----
++
++    @Test public void withoutAWhiteOfM10rAutoTheLensDecides() throws Exception {
++        Phone phone = telephoto(measured());
++        float[] made = off(DAY, .95, 1.06);
++        for (String why : new String[]{"never said", "long ago", "of an earlier frame", "of another lens", "no time stamp", "nobody", "no white", "flash"}) {
++            forget();
++            match(phone, DAY);
++            CaptureResult before = runs(phone.second, phone.second(DAY), 1, null);
++            changes();
++            CaptureResult main = runs(phone.first, DAY, 2.5, null);
++            if (why.equals("of an earlier frame")) LensKeepsLight535.finishedM10r(phone.first, before, made);
++            if (why.equals("long ago")) { LensKeepsLight535.finishedM10r(phone.first, main, made); runs(phone.first, DAY, 2.5, null); }
++            if (why.equals("of another lens")) LensKeepsLight535.finishedM10r(phone.second, main, made);
++            if (why.equals("nobody")) {
++                LensKeepsLight535.finishedM10r(null, main, made);
++                LensKeepsLight535.finishedM10r(phone.first, null, made);
++                LensKeepsLight535.photographedM10r(null, main, made);
++                LensKeepsLight535.photographedM10r(phone.first, null, made);
++            }
++            if (why.equals("no time stamp")) { LensKeepsLight535.finishedM10r(phone.first, seen(DAY), made); LensKeepsLight535.photographedM10r(phone.first, seen(DAY), made); }
++            if (why.equals("no white")) for (float[] bad : new float[][]{null, {1, 1}, {0, 1, 1}, {.5f, 1, -1}, {Float.NaN, 1, .5f}, {.5f, 1, Float.POSITIVE_INFINITY}, {.5f, .9f, .5f}}) {
++                LensKeepsLight535.finishedM10r(phone.first, main, bad);
++                LensKeepsLight535.photographedM10r(phone.first, main, bad);
++                if (bad != null && bad.length == 3) LensKeepsLight535.photographedM10r(phone.first, photo(null), made);
++            }
++            if (why.equals("flash")) LensKeepsLight535.photographedM10r(phone.first, photo(DAY, now, Map.of(CaptureResult.FLASH_STATE, CaptureResult.FLASH_STATE_FIRED)), made);
++            changes();
++            CaptureResult r = runs(phone.second, phone.second(DAY), 3, null);
++            assertNull(why, m10r(phone.second, r));
++            assertTrue("the light is kept all the same", LensKeepsLight535.record(phone.second, r).getDouble("kept") == 1);
++        }
++    }
++
++    /** A white that is none does not replace the last good one, neither in the viewfinder nor in a photo. */
++    @Test public void whatIsNoWhiteChangesNothing() throws Exception {
++        Phone phone = telephoto(measured());
++        float[] good = off(DAY, .97, 1.03);
++        for (boolean photographed : new boolean[]{false, true}) for (int c = 0; c < 3; c++) for (float bad : new float[]{0, -1, 200, Float.NaN, Float.POSITIVE_INFINITY}) {
++            forget();
++            match(phone, DAY);
++            CaptureResult main = runs(phone.first, DAY, 1.5, good);
++            if (photographed) LensKeepsLight535.photographedM10r(phone.first, photo(DAY), good);
++            float[] none = good.clone();
++            none[c] = bad;
++            LensKeepsLight535.finishedM10r(phone.first, main, none);
++            LensKeepsLight535.photographedM10r(phone.first, photo(DAY, now + 1, Map.of()), none);
++            // Nor does a photo for which the phone had no white of its own: nobody could tell later whether its light is still the same.
++            LensKeepsLight535.photographedM10r(phone.first, photo(null, now + 2, Map.of()), off(DAY, 1.2, .8));
++            changes();
++            LensKeepsLight535.M10r kept = m10r(phone.second, runs(phone.second, phone.second(DAY), .2, null));
++            assertNotNull(c + " " + bad, kept);
++            same(c + " " + bad, phone.second(good), kept.white(OWN), NEAR);
++            assertEquals(photographed ? 1 : 0, kept.photo, 0);
++        }
++    }
++
++    @Test public void onlyAnAutomaticWhiteOfAMatchedLensIsTakenOver() throws Exception {
++        Phone phone = telephoto(measured());
++        match(phone, DAY);
++        runs(phone.first, DAY, 2, off(DAY, .95, 1.06));
++        changes();
++        float[] own = phone.second(DAY);
++        CaptureResult r = runs(phone.second, own, 2, null);
++        assertNotNull(m10r(phone.second, r));
++        assertNull(m10r(null, r));
++        assertNull(m10r(phone.second, null));
++        assertNull("a flash is another light", m10r(phone.second, photo(own, now, Map.of(CaptureResult.FLASH_STATE, CaptureResult.FLASH_STATE_FIRED))));
++        CaptureResult chosen = mock(CaptureResult.class);
++        when(chosen.get(any())).thenAnswer(c -> c.getArgument(0) == CaptureResult.CONTROL_AWB_MODE ? (Object) CaptureRequest.CONTROL_AWB_MODE_OFF : r.get((CaptureResult.Key<?>) c.getArgument(0)));
++        assertNull("chosen by hand", m10r(phone.second, chosen));
++        CaptureResult gone = mock(CaptureResult.class);
++        when(gone.get(any())).thenThrow(new IllegalStateException("gone"));
++        assertNull("trouble", m10r(phone.second, gone));
++        LensMatch526.resetForTest();
++        settings.getDefaultPreferences().edit().clear().commit();
++        assertNull("no match any more", m10r(phone.second, r));
++    }
++
++    /** M9 mode's answer and M10-R mode's are two, whichever mode is in use before and after the change. */
++    @Test public void eachModeHasItsOwn() throws Exception {
++        Phone phone = telephoto(measured());
++        match(phone, DAY);
++        float[] made = off(DAY, .95, 1.06);
++        CaptureResult main = runs(phone.first, DAY, 2, made);
++        LensKeepsLight535.finished(phone.first, main, DAY, off(DAY, 1.03, .96), .2);
++        changes();
++        CaptureResult r = runs(phone.second, phone.second(DAY), 1, null);
++        same("M10-R", phone.second(made), m10r(phone.second, r).white(OWN), NEAR);
++        same("M9", phone.second(off(DAY, 1.03, .96)), LensKeepsLight535.finished(phone.second, r).white(OWN), NEAR);
++        same("the light itself", phone.second(DAY), com.particlesdevs.photoncamera.m9.M9PresetLight518.phoneWhite(phone.second, r), .05);
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RKeepsWhite550Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RKeepsWhite550Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fcf3e6784dfe24f47473696c4aae5b9bb375719b
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RKeepsWhite550Test.java
+@@ -0,0 +1,366 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.app.Application;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureRequest;
++import android.hardware.camera2.CaptureResult;
++import android.hardware.camera2.params.RggbChannelVector;
++import android.hardware.camera2.params.TonemapCurve;
++import com.particlesdevs.photoncamera.lens.LensKeepsLight535;
++import com.particlesdevs.photoncamera.lens.LensMatchWorld526;
++import com.particlesdevs.photoncamera.lens.LensMatchWorld526.Phone;
++import com.particlesdevs.photoncamera.lens.LensSameViewWorld537;
++import com.particlesdevs.photoncamera.m9.M9PresetLight518;
++import com.particlesdevs.photoncamera.renderprofile.ProfileCapture;
++import com.particlesdevs.photoncamera.renderprofile.RenderProfile;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import org.json.JSONObject;
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.mockito.MockedStatic;
++import org.robolectric.RobolectricTestRunner;
++import org.robolectric.annotation.Config;
++import org.robolectric.util.ReflectionHelpers;
++import static com.particlesdevs.photoncamera.lens.LensMatchWorld526.*;
++import static org.junit.Assert.*;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.Mockito.*;
++
++/** KEEPSWHITE550: M10-R Auto's photos and viewfinder on a matched lens, after the lens that read the light. */
++@RunWith(RobolectricTestRunner.class)
++@Config(sdk = 35, application = Application.class)
++public class M10RKeepsWhite550Test {
++    private static final long SECOND = 1_000_000_000L, STEP = SECOND / 4;
++    private final Object owner = new Object();
++    private long now;
++    private MockedStatic<M10RNativeRenderer> renderer;
++    /** What M10-R Auto would make of the lens's own view; null when it finds nothing. */
++    private float[] vote;
++    private final List<float[]> drawn = new ArrayList<>();
++
++    @Before public void before() throws Exception {
++        install();
++        now = 500 * SECOND;
++        M10RPreviewState1A.clear(null);
++        forgetsTheViewfinder();
++    }
++    @After public void after() throws Exception {
++        if (renderer != null) renderer.close();
++        M10RPreviewState1A.clear(null);
++        forgetsTheViewfinder();
++        restore();
++    }
++    private static void forgetsTheViewfinder() {
++        ((M10RPreviewWb450) ReflectionHelpers.getStaticField(M10RPreviewColour1A.class, "white")).clear();
++        M10RPreviewWhite449.reset();
++    }
++
++    private static float[] off(float[] white, double red, double blue) { return new float[]{(float) (white[0] * red), 1, (float) (white[2] * blue)}; }
++    private static void same(String what, float[] expected, float[] found, double percent) {
++        assertEquals(what + " red", 0, 100 * Math.log(found[0] / expected[0]), percent);
++        assertEquals(what + " blue", 0, 100 * Math.log(found[2] / expected[2]), percent);
++    }
++    private static Phone[] phones() throws Exception {
++        return new Phone[]{telephoto(measured()), telephoto(otherMaker()), LensSameViewWorld537.wide(measured()), LensSameViewWorld537.wide(otherMaker())};
++    }
++
++    private CaptureResult frame(CameraCharacteristics c, float[] white) {
++        float[] curve = M10RPreviewMath1A.srgbCurve(64);
++        Map<CaptureResult.Key<?>, Object> v = new HashMap<>();
++        v.put(CaptureResult.SENSOR_TIMESTAMP, now);
++        v.put(CaptureResult.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE);
++        v.put(CaptureResult.TONEMAP_CURVE, new TonemapCurve(curve, curve, curve));
++        v.put(CaptureResult.COLOR_CORRECTION_TRANSFORM, transform(1, 0, 0, 0, 1, 0, 0, 0, 1));
++        v.put(CaptureResult.COLOR_CORRECTION_GAINS, new RggbChannelVector(1, 1, 1, 1));
++        v.put(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST, 100);
++        CaptureResult r = seen(white, v);
++        CaptureRequest request = mock(CaptureRequest.class);
++        when(request.get(CaptureRequest.CONTROL_AWB_MODE)).thenReturn(CaptureRequest.CONTROL_AWB_MODE_AUTO);
++        when(r.getRequest()).thenReturn(request);
++        when(r.getFrameNumber()).thenReturn(7L);
++        LensKeepsLight535.frame(c, r, now);
++        return r;
++    }
++
++    // ---------------------------------------------------------------- photos
++
++    /** What M10-R Auto made of the photo by itself. */
++    private static M10RNativeRenderer.PreparedColour colour(CameraCharacteristics c, float[] white) throws Exception {
++        M10RWhiteFix481.Scales s = M10RWbPeerProfile.registered(c) ? M10RWbPeerProfile.previewScales(c) : M10RLens517.forLight(c, white);
++        return M10RNativeRenderer.prepareColour(c, s == null ? M10RSourceWhite3N.fromCaptureResult(c, LensMatchWorld526.seen(white))
++                : M10RSourceWhite3N.fromMeasuredRaw(white, s.lamp, 1000, 7).withDaylight481(s.daylight), new JSONObject());
++    }
++    private void runs(CameraCharacteristics c, float[] white, double seconds) { for (long end = now + Math.round(seconds * SECOND); now < end; now += SECOND / 30) frame(c, white); }
++
++    @Test public void aPhotoThroughAMatchedLensHasTheWhiteOfTheOneBefore() throws Exception {
++        for (Phone phone : phones()) for (float[] light : new float[][]{DAY, LAMP}) {
++            LensMatchWorld526.forget();
++            match(phone, light);
++            float[] made = off(light, 1.03, .96);
++            runs(phone.first, light, 2);
++            var main = colour(phone.first, made);
++            JSONObject said = new JSONObject();
++            assertSame("the first photo is its own", main, M10RNativeRenderer.keepsWhite550(phone.first, frame(phone.first, light), main, said, new JSONObject()));
++            assertEquals(0, said.length());
++            now += SECOND / 2;
++            runs(phone.second, phone.second(light), 1);
++            CaptureResult pressed = frame(phone.second, phone.second(light));
++            var own = colour(phone.second, off(phone.second(light), 1.12, .86));
++            JSONObject report = new JSONObject(), prepared = new JSONObject();
++            var photo = M10RNativeRenderer.keepsWhite550(phone.second, pressed, own, report, prepared);
++            assertNotSame(own, photo);
++            float[] white = photo.sourceWhite().copySourceNeutral();
++            same(phone.name, phone.second(made), white, 1.4);
++            assertEquals(1, white[1], 0);
++            assertEquals("the kind of white stays", own.sourceWhite().authority(), photo.sourceWhite().authority());
++            JSONObject info = report.getJSONObject("keepsWhite550");
++            assertTrue(info.getBoolean("applied"));
++            assertEquals(white[0], info.getJSONArray("neutral").getDouble(0), 1e-6);
++            assertEquals(white[2], info.getJSONArray("neutral").getDouble(2), 1e-6);
++            assertEquals(own.sourceWhite().copySourceNeutral()[0], info.getJSONArray("ownNeutral").getDouble(0), 1e-6);
++            assertEquals(M10RNativeRenderer.previewKelvin455(phone.second, photo.sourceWhite()), info.getDouble("kelvin"), .5);
++            assertEquals(M10RNativeRenderer.previewKelvin455(phone.second, own.sourceWhite()), info.getDouble("ownKelvin"), .5);
++            assertEquals(3, info.getJSONArray("renderedGainsRGB").length());
++            assertTrue("the photo's record is of the colours it has", prepared.length() > 0);
++            // The same light, so the same temperature, where the main camera is measured.
++            if (M10RWbPeerProfile.registered(phone.first)) assertEquals(1e6 / M10RNativeRenderer.previewKelvin455(phone.first, main.sourceWhite()), 1e6 / info.getDouble("kelvin"), 4);
++            // Its picture, its RAW file and another try have the same.
++            assertArrayEquals(white, M10RNativeRenderer.keepsWhite550(phone.second, pressed, own, new JSONObject(), null).sourceWhite().copySourceNeutral(), 0);
++            // It did not become the answer for others.
++            now += SECOND / 2;
++            runs(phone.second, phone.second(light), 1);
++            assertArrayEquals(white, M10RNativeRenderer.keepsWhite550(phone.second, frame(phone.second, phone.second(light)), own, new JSONObject(), null).sourceWhite().copySourceNeutral(), 0);
++        }
++    }
++
++    /** Where M10-R Auto had nothing but the phone's white, that is what gives way. */
++    @Test public void thePhonesWhiteGivesWayToo() throws Exception {
++        for (Phone phone : phones()) for (boolean calibrated : new boolean[]{false, true}) {
++            LensMatchWorld526.forget();
++            match(phone, DAY);
++            runs(phone.first, DAY, 2);
++            float[] made = off(DAY, 1.03, .96);
++            M10RNativeRenderer.keepsWhite550(phone.first, frame(phone.first, DAY), colour(phone.first, made), new JSONObject(), null);
++            now += SECOND / 2;
++            CaptureResult pressed = frame(phone.second, off(phone.second(DAY), 1.05, .95));
++            M10RSourceWhite3N own = M10RSourceWhite3N.fromCaptureResult(phone.second, pressed);
++            double[] calibration = calibrated ? new double[]{1.1, 1, 1.05} : new double[]{1, 1, 1};
++            if (calibrated) own = own.withCameraCalibration(calibration);
++            var photo = M10RNativeRenderer.keepsWhite550(phone.second, pressed, M10RNativeRenderer.prepareColour(phone.second, own, new JSONObject()), new JSONObject(), new JSONObject());
++            same(phone.name, phone.second(made), photo.sourceWhite().copySourceNeutral(), 1.4);
++            assertFalse(photo.sourceWhite().isPeer());
++            // Through the calibration that it has, or would have had.
++            var plain = M10RNativeRenderer.prepareColour(phone.second, M10RSourceWhite3N.fromMeasuredRaw(photo.sourceWhite().copySourceNeutral(), calibration, 1000, 7), new JSONObject());
++            assertArrayEquals(plain.copyDisplaySourceToTargetCamera(), photo.copyDisplaySourceToTargetCamera(), 1e-9);
++            float[] one = {1, 0, 0, 0, 1, 0, 0, 0, 1}, adapted = photo.sourceWhite().adaptCalibration(one);
++            for (int i = 0; i < 3; i++) assertEquals(1 / calibration[i], adapted[4 * i], 1e-6);
++        }
++    }
++
++    @Test public void whatWasChosenAndWhatFailsStaysAsItIs() throws Exception {
++        Phone phone = telephoto(measured());
++        match(phone, DAY);
++        runs(phone.first, DAY, 2);
++        M10RNativeRenderer.keepsWhite550(phone.first, frame(phone.first, DAY), colour(phone.first, off(DAY, 1.03, .96)), new JSONObject(), null);
++        now += SECOND / 2;
++        runs(phone.second, phone.second(DAY), 1);
++        CaptureResult pressed = frame(phone.second, phone.second(DAY));
++        var own = colour(phone.second, off(phone.second(DAY), 1.12, .86));
++        assertNotSame(own, M10RNativeRenderer.keepsWhite550(phone.second, pressed, own, new JSONObject(), null));
++        // By hand, and one of the camera's own presets.
++        CaptureRequest request = mock(CaptureRequest.class);
++        when(request.get(CaptureRequest.CONTROL_AWB_MODE)).thenReturn(CaptureRequest.CONTROL_AWB_MODE_OFF);
++        when(request.get(CaptureRequest.COLOR_CORRECTION_GAINS)).thenReturn(new RggbChannelVector(2, 1, 1, 1.5f));
++        JSONObject report = new JSONObject();
++        for (M10RSourceWhite3N white : new M10RSourceWhite3N[]{M10RSourceWhite3N.select(phone.second, pressed, request), M10RSourceWhite3N.forLeicaWhite510(new double[]{1, 1, 1}, 1000, 7)}) {
++            var chosen = M10RNativeRenderer.prepareColour(phone.second, white, new JSONObject());
++            assertSame(chosen, M10RNativeRenderer.keepsWhite550(phone.second, pressed, chosen, report, null));
++        }
++        assertEquals(0, report.length());
++        // Nothing to write the report to.
++        assertSame(own, M10RNativeRenderer.keepsWhite550(phone.second, pressed, own, null, null));
++        // A lens whose calibration cannot be used for the other white.
++        CameraCharacteristics broken = mock(CameraCharacteristics.class);
++        when(broken.get(any())).thenAnswer(c -> c.getArgument(0) == CameraCharacteristics.SENSOR_COLOR_TRANSFORM1 ? null : phone.second.get((CameraCharacteristics.Key<?>) c.getArgument(0)));
++        report = new JSONObject();
++        try (var keeps = mockStatic(LensKeepsLight535.class, CALLS_REAL_METHODS)) {
++            LensKeepsLight535.M10r kept = LensKeepsLight535.m10r(phone.second, pressed);
++            keeps.when(() -> LensKeepsLight535.m10r(any(), any())).thenReturn(kept);
++            assertSame(own, M10RNativeRenderer.keepsWhite550(broken, pressed, own, report, null));
++            assertFalse(report.getJSONObject("keepsWhite550").getBoolean("applied"));
++        }
++        // A lens without a match: its own, as before.
++        LensMatchWorld526.forget();
++        report = new JSONObject();
++        assertSame(own, M10RNativeRenderer.keepsWhite550(phone.second, pressed, own, report, null));
++        assertEquals(0, report.length());
++    }
++
++    // ---------------------------------------------------------------- viewfinder
++
++    private static M10RExposureNative1B.Context picture(M10RSourceWhite3N white) {
++        M10RExposureNative1B.Context c = mock(M10RExposureNative1B.Context.class);
++        ReflectionHelpers.setField(c, "sourceWhite", white);
++        when(c.render(any(), anyDouble(), any())).thenReturn(new int[64]);
++        return c;
++    }
++    private static CameraCharacteristics withCurve(CameraCharacteristics base) {
++        CameraCharacteristics c = mock(CameraCharacteristics.class);
++        when(c.get(any())).thenAnswer(call -> call.getArgument(0) == CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS ? (Object) 64 : base.get((CameraCharacteristics.Key<?>) call.getArgument(0)));
++        return c;
++    }
++    private int asked;
++    /** Only reading the picture's cells and the drawing itself stand in for the real ones, which need the phone's library. */
++    private void viewfinder() {
++        renderer = mockStatic(M10RNativeRenderer.class, CALLS_REAL_METHODS);
++        renderer.when(() -> M10RNativeRenderer.gridContext449(any(), any(), any(), any())).thenAnswer(call -> {
++            asked++;
++            if (vote == null) throw new IllegalArgumentException("NOTHING_GREY");
++            M10RPreviewWhite449 grid = call.getArgument(0);
++            return picture(M10RSourceWhite3N.fromPreview(vote, new double[]{1, 1, 1}, grid.sample.timestamp, 7));
++        });
++        renderer.when(() -> M10RNativeRenderer.stablePreview450(any(), any())).thenAnswer(call -> {
++            float[] white = call.getArgument(1);
++            drawn.add(white.clone());
++            return picture(M10RSourceWhite3N.fromPreview(white, new double[]{1, 1, 1}, 1000, 7));
++        });
++    }
++    private M10RPreviewColour1A.Frame shows(CameraCharacteristics c, float[] white, double seconds) throws Exception {
++        M10RPreviewColour1A.Frame shown = null;
++        for (long end = now + Math.round(seconds * SECOND); now < end; now += STEP) {
++            CaptureResult r = frame(c, white);
++            var o = new M10RPreviewState1A.Observation(owner, "lens " + System.identityHashCode(c), "auto", c, r, now, 0, 0);
++            M10RPreviewState1A.observe(o);
++            M10RPreviewWhite449.offer(o, new int[352], o.timestamp, M10RPreviewState1A.identityEpoch161());
++            shown = M10RPreviewColour1A.build(o);
++            assertTrue(shown.ready && shown.matches(o));
++        }
++        return shown;
++    }
++    private static float[] white(M10RPreviewColour1A.Frame f) { return new float[]{f.display455.red, 1, f.display455.blue}; }
++
++    @Test public void theViewfinderHasTheWhiteOfTheOneBeforeFromTheFirstPictureOn() throws Exception {
++        viewfinder();
++        for (Phone phone : phones()) {
++            LensMatchWorld526.forget();
++            forgetsTheViewfinder();
++            match(phone, DAY);
++            CameraCharacteristics first = withCurve(phone.first), second = withCurve(phone.second);
++            vote = off(DAY, .95, 1.06);
++            var main = shows(first, DAY, 3);
++            assertEquals("GRID", main.evidence);
++            same("the main camera's own", vote, white(main), .01);
++            now += SECOND / 2;
++            vote = off(phone.second(DAY), 1.3, .7);
++            assertTrue(asked > 0);
++            asked = 0;
++            drawn.clear();
++            var opened = shows(second, phone.second(DAY), .25);
++            assertEquals("KEEPSWHITE550", opened.evidence);
++            assertEquals("M10R_AUTO_PREVIEW_GRID", opened.reason);
++            float[] right = phone.second(off(DAY, .95, 1.06));
++            same(phone.name, right, white(opened), 2);
++            assertArrayEquals("drawn with it", white(opened), drawn.get(0), 0);
++            assertTrue(opened.display455.toString(), opened.display455.kelvin > 0);
++            var later = shows(second, phone.second(DAY), 4);
++            same(phone.name + ", later", right, white(later), 2);
++            assertEquals("its own view is not asked", 0, asked);
++            // A photo of this frame has the white that was on the screen.
++            CaptureResult pressed = frame(phone.second, phone.second(DAY));
++            var photo = M10RNativeRenderer.keepsWhite550(phone.second, pressed, colour(phone.second, vote), new JSONObject(), null);
++            same("the photo", white(later), photo.sourceWhite().copySourceNeutral(), .7);
++        }
++    }
++
++    /** Half let go: half of the white that it kept and half of its own, and drawn with that. Without an answer of its own the phone's counts. */
++    @Test public void whileLettingGoBothCount() throws Exception {
++        viewfinder();
++        Phone phone = telephoto(measured());
++        CameraCharacteristics first = withCurve(phone.first), second = withCurve(phone.second);
++        for (boolean grey : new boolean[]{true, false}) {
++            LensMatchWorld526.forget();
++            forgetsTheViewfinder();
++            match(phone, DAY);
++            vote = off(DAY, .97, 1.03);
++            shows(first, DAY, 3);
++            now += SECOND / 2;
++            float[] own = off(phone.second(DAY), 1.06, .94), phones = phone.second(DAY);
++            vote = grey ? own : null;
++            shows(second, phones, .25);
++            LensKeepsLight535.M10r kept = LensKeepsLight535.m10r(second, frame(second, phones));
++            ReflectionHelpers.setField(kept, "share", .5);
++            forgetsTheViewfinder();
++            drawn.clear();
++            try (var keeps = mockStatic(LensKeepsLight535.class, CALLS_REAL_METHODS)) {
++                keeps.when(() -> LensKeepsLight535.m10r(any(), any())).thenReturn(kept);
++                var half = shows(second, phones, 1);
++                assertEquals("KEEPSWHITE550", half.evidence);
++                float[] full = phone.second(off(DAY, .97, 1.03)), other = grey ? own : phones, mixed = new float[3];
++                for (int i = 0; i < 3; i++) mixed[i] = (float) Math.sqrt(full[i] * other[i]);
++                same("grey " + grey, mixed, white(half), .9);
++                assertArrayEquals(white(half), drawn.get(drawn.size() - 1), 0);
++            }
++        }
++    }
++
++    /** The phone's white on the screen is not M10-R Auto's answer; the next lens has the phone's white by itself. */
++    @Test public void theMereWhiteOfThePhoneIsNotPassedOn() throws Exception {
++        viewfinder();
++        Phone phone = telephoto(measured());
++        match(phone, DAY);
++        CameraCharacteristics first = withCurve(phone.first), second = withCurve(phone.second);
++        vote = null;
++        shows(first, DAY, 3);
++        now += SECOND / 2;
++        vote = off(phone.second(DAY), 1.05, .97);
++        var shown = shows(second, phone.second(DAY), 3);
++        assertEquals("GRID", shown.evidence);
++        same("its own", vote, white(shown), .9);
++    }
++
++    @Test public void theViewfinderLetsGoWithTheLight() throws Exception {
++        viewfinder();
++        Phone phone = telephoto(measured());
++        match(phone, LAMP);
++        CameraCharacteristics first = withCurve(phone.first), second = withCurve(phone.second);
++        vote = off(LAMP, .96, 1.05);
++        shows(first, LAMP, 3);
++        now += SECOND / 2;
++        vote = off(phone.second(DAY), 1.02, .98);
++        float[] before = white(shows(second, phone.second(LAMP), 3)), last = before;
++        String evidence = "";
++        for (int i = 0; i < 60; i++) {
++            var shown = shows(second, phone.second(DAY), .25);
++            float[] is = white(shown);
++            assertTrue("no jump back", is[0] <= last[0] + 1e-6 && is[2] >= last[2] - 1e-6);
++            // A quarter of a second moves it no farther than it ever does, a fifth of a stop.
++            assertTrue("no jump", Math.log(last[0] / is[0]) / Math.log(2) < .21 && Math.log(is[2] / last[2]) / Math.log(2) < .21);
++            last = is;
++            evidence = shown.evidence;
++        }
++        assertEquals("GRID", evidence);
++        same("its own in the end", vote, last, 1.5);
++    }
++
++    /** What the lens that keeps the white shows is not handed back to the one that read it. */
++    @Test public void nothingGoesRoundInCircles() throws Exception {
++        viewfinder();
++        Phone phone = LensSameViewWorld537.wide(measured());
++        match(phone, DAY);
++        CameraCharacteristics first = withCurve(phone.first), second = withCurve(phone.second);
++        for (int i = 0; i < 4; i++) {
++            vote = off(DAY, 1 - .01 * i, 1 + .01 * i);
++            shows(first, DAY, 4);
++            now += SECOND / 2;
++            float[] right = phone.second(vote);
++            vote = off(phone.second(DAY), 1.4, .6);
++            same("round " + i, right, white(shows(second, phone.second(DAY), 2)), 1.5);
++            now += SECOND / 2;
++        }
++    }
++}

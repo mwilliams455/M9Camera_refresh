@@ -652,6 +652,9 @@ if __name__ == "__main__":
     # 5.49: no more decisions by the phone's brand.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/capture/RawReader549Test.java").is_file():
         SUITES.update(RawReader549Test=3, CameraRoute548Test=17, LensShadeUses538Test=7)
+    # 5.50: matched lenses take over the white of M10-R Auto.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensKeepsM10rWhite550Test.java").is_file():
+        SUITES.update(LensKeepsM10rWhite550Test=15, M10RKeepsWhite550Test=8)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
