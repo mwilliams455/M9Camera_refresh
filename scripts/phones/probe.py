@@ -1,9 +1,17 @@
-"""Installs M9Cam on the running simulated phone and writes down what its cameras are and what the app does."""
-import glob, os, re, subprocess, sys, time
+"""Walks through M9Cam on the running simulated phone: each camera look, back and front camera, one photo each.
+
+Writes what happened to out/summary.txt, with small pictures of the screen and of the photos as text, because the
+job log is the one place where they can be read from everywhere.
+"""
+import base64, glob, io, json, os, re, subprocess, sys, time
+
+from PIL import Image, ImageOps
 
 installer, out = sys.argv[1:3]
+looks = (sys.argv[3] if len(sys.argv) > 3 else 'M9,MONOCHROM,M10R').split(',')
 os.makedirs(out, exist_ok=True)
 APP = 'com.m9project.m9cam.photon'
+START = APP + '/com.particlesdevs.photoncamera.ui.SplashActivity'
 summary = open(os.path.join(out, 'summary.txt'), 'w')
 
 
@@ -12,7 +20,7 @@ def say(*words):
     print(*words, file=summary, flush=True)
 
 
-def adb(*words, binary=False, limit=120):
+def adb(*words, binary=False, limit=60):
     try:
         done = subprocess.run(['adb', *words], capture_output=True, timeout=limit)
     except subprocess.TimeoutExpired:
@@ -20,38 +28,130 @@ def adb(*words, binary=False, limit=120):
     return done.stdout if binary else (done.stdout + done.stderr).decode('utf-8', 'replace')
 
 
-def shot(name):
-    with open(os.path.join(out, name + '.png'), 'wb') as f:
-        f.write(adb('exec-out', 'screencap', '-p', binary=True))
-    adb('shell', 'uiautomator', 'dump', '/sdcard/ui.xml')
-    page = adb('shell', 'cat', '/sdcard/ui.xml')
-    with open(os.path.join(out, name + '.xml'), 'w') as f:
-        f.write(page)
-    words = [w for w in re.findall(r'(?:text|content-desc)="([^"]+)"', page)]
-    say('SCREEN', name, words[:40])
-    return page
+def sh(command, **more):
+    return adb('shell', command, **more)
 
 
-say('ANDROID', adb('shell', 'getprop', 'ro.build.version.release').strip(), adb('shell', 'getprop', 'ro.product.model').strip(),
-    adb('shell', 'getprop', 'ro.product.brand').strip(), adb('shell', 'getprop', 'ro.product.cpu.abilist').strip())
-cameras = adb('shell', 'dumpsys', 'media.camera')
-open(os.path.join(out, 'cameras.txt'), 'w').write(cameras)
-say('CONFIG', adb('shell', 'ls', '/vendor/etc/config', '/vendor/lib64/hw').replace('\n', ' ')[:900])
-for line in cameras.splitlines():
-    if re.search(r'Number of camera devices|Camera .* static information|Facing|Camera \d+:', line):
-        say('  ', line.strip()[:160])
-for key in ('availableCapabilities', 'referenceIlluminant', 'colorFilterArrangement', 'physicalIds', 'availableFocalLengths',
-            'minimumFocusDistance', 'sensor.orientation', 'pixelArraySize', 'maxRegions'):
-    for found in re.finditer(r'android\.[\w.]*' + re.escape(key) + r'[^\n]*\n(?:\s+\[[^\n]*\n){1,3}', cameras):
-        say('  ', re.sub(r'\s+', ' ', found.group(0))[:220])
-apk = glob.glob(os.path.join(installer, '*.apk'))[0]
-say('INSTALL', adb('install', '-t', '-g', apk, limit=300).strip()[-80:])
-adb('logcat', '-c')
-say('START', adb('shell', 'monkey', '-p', APP, '-c', 'android.intent.category.LAUNCHER', '1').strip()[-80:])
-for second in (8, 20):
-    time.sleep(12 if second == 20 else 8)
-    shot('after_%ds' % second)
-log = adb('logcat', '-d', '-v', 'time')
-open(os.path.join(out, 'log.txt'), 'w').write(log)
-for line in [l for l in log.splitlines() if re.search(r'FATAL|AndroidRuntime|setup failed|CameraIDs|configureFailed|onConfigure', l)][:60]:
-    say('  ', line[:260])
+def show(name, data, side):
+    """A small copy of a picture, as text."""
+    try:
+        picture = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert('RGB')
+        size = picture.size
+        picture.thumbnail((side, side))
+        small = io.BytesIO()
+        picture.save(small, 'JPEG', quality=70)
+        say('PICTURE', name, 'x'.join(map(str, size)), base64.b64encode(small.getvalue()).decode())
+    except Exception as unreadable:
+        say('PICTURE', name, 'unreadable', len(data), unreadable)
+
+
+def page():
+    sh('uiautomator dump /sdcard/ui.xml')
+    return sh('cat /sdcard/ui.xml')
+
+
+def words(text):
+    return list(dict.fromkeys(re.findall(r'(?:text|content-desc)="([^"]+)"', text)))[:30]
+
+
+def middle(text, name):
+    found = re.search(r'resource-id="[^"]*:id/%s"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"' % name, text)
+    if not found:
+        return None
+    a, b, c, d = map(int, found.groups())
+    return (a + c) // 2, (b + d) // 2
+
+
+def settings(look):
+    """What a user would have chosen: the look, RAW and JSON files on, the first-start pages done."""
+    def xml(rows):
+        return "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n%s\n</map>\n" % '\n'.join(rows)
+    text = '<string name="%s">%s</string>'
+    files = {APP + '_preferences.xml': xml([text % ('pref_active_render_profile', look), text % ('pref_save_raw_key', '1'),
+                                            text % ('pref_m9_save_diagnostic_files', '1')]),
+             'onboarding532.xml': xml([text % ('stage', 'DONE')])}
+    for name, body in files.items():
+        with open('/tmp/' + name, 'w') as f:
+            f.write(body)
+        adb('push', '/tmp/' + name, '/data/local/tmp/' + name)
+        sh('run-as %s mkdir -p shared_prefs; run-as %s cp /data/local/tmp/%s shared_prefs/%s' % (APP, APP, name, name))
+
+
+def photos():
+    return set(sh('find /sdcard/DCIM /sdcard/Pictures /sdcard/Documents -type f 2>/dev/null').split())
+
+
+def complaints(log):
+    wanted = re.compile(r'FATAL|Exception|Error:|failed|cannot|missing|unavailable|rejected', re.I)
+    mine = [l for l in log.splitlines() if wanted.search(l) and re.search(r'photoncamera|CaptureController|M9|Mono|M10R|AndroidRuntime|Lens|CameraManager2', l)]
+    seen = {}
+    for line in mine:
+        seen.setdefault(re.sub(r'\d+', '#', line[19:])[:120], line)
+    for line in list(seen.values())[:45]:
+        say('   LOG', line[:330])
+
+
+def reason(path):
+    """Everything in a photo's record that says something went wrong."""
+    try:
+        record = json.loads(sh('cat "%s"' % path, limit=90))
+    except ValueError:
+        return say('   RECORD unreadable', path)
+    def walk(o, at=''):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                walk(v, at + '.' + k)
+        elif isinstance(o, str) and re.search(r'(error|failure|exception|reason)$', at, re.I) and o and len(rows) < 25:
+            rows.append((at[-90:], o[:200]))
+    rows = []
+    walk(record)
+    say('   RECORD', os.path.basename(path), len(rows), 'notes')
+    for at, o in rows:
+        say('      ', at, '=', o)
+
+
+say('ANDROID', sh('getprop ro.build.version.release').strip(), sh('getprop ro.product.brand').strip(), sh('getprop ro.product.model').strip())
+open(os.path.join(out, 'cameras.txt'), 'w').write(sh('dumpsys media.camera'))
+sh('settings put global hide_error_dialogs 1; settings put secure immersive_mode_confirmations confirmed; input keyevent 82')
+say('INSTALL', adb('install', '-t', '-g', glob.glob(os.path.join(installer, '*.apk'))[0], limit=300).strip().splitlines()[-1:])
+for look in looks:
+    sh('am force-stop ' + APP)
+    settings(look)
+    sh('logcat -c')
+    say('=====', look, sh('am start -W -n ' + START).replace('\n', ' ')[-150:])
+    time.sleep(14)
+    for side in ('back', 'front'):
+        text = page()
+        if side == 'front':
+            flip = middle(text, 'flip_camera_button')
+            if not flip:
+                say('   no flip button', words(text))
+                continue
+            sh('input tap %d %d' % flip)
+            time.sleep(9)
+            text = page()
+        say('---', look, side, words(text))
+        show('%s_%s_screen' % (look, side), adb('exec-out', 'screencap', '-p', binary=True), 420)
+        shutter = middle(text, 'shutter_button')
+        before = photos()
+        if shutter:
+            sh('input tap %d %d' % shutter)
+        else:
+            say('   no shutter button')
+        new = set()
+        for _ in range(14):
+            time.sleep(4)
+            now = photos() - before
+            if now == new and any(n.endswith('.jpg') for n in now) and any(n.endswith('.json') for n in now):
+                break
+            new = now
+        for path in sorted(new):
+            say('   FILE', path, sh('stat -c %%s "%s"' % path).strip())
+        for path in sorted(new):
+            if path.endswith('.jpg'):
+                show('%s_%s_photo' % (look, side), adb('exec-out', 'cat', path, binary=True), 420)
+            elif path.endswith('.json') and 'PRIMARY' in path:
+                reason(path)
+    log = sh('logcat -d -v time')
+    open(os.path.join(out, look + '.log'), 'w').write(log)
+    complaints(log)
