@@ -91,6 +91,16 @@ def complaints(log):
         say('   LOG', line[:330])
 
 
+def departed():
+    """Why the app is no longer on the screen."""
+    say('   CRASH', sh('logcat -b crash -d -v brief')[-6000:])
+    events = sh("logcat -b events -d -v brief | grep -E 'am_(proc_died|crash|kill|anr)|wm_(finish|destroy)|am_finish'")
+    say('   EVENTS', *['\n      ' + l[:260] for l in events.splitlines() if 'm9cam' in l or 'photoncamera' in l][-15:])
+    pid = re.search(r'Start proc (\d+):' + re.escape(APP) + r'/', sh('logcat -d -v brief'))
+    own = sh("logcat -d -v brief --pid=%s | tail -n 70" % pid.group(1)) if pid else ''
+    say('   OWN', *['\n      ' + l[:260] for l in own.splitlines()])
+
+
 def reason(path):
     """Everything in a photo's record that says something went wrong."""
     try:
@@ -122,6 +132,10 @@ for look in looks:
     time.sleep(14)
     for side in ('back', 'front'):
         text = page()
+        if 'package="%s"' % APP not in text:
+            say('   the app is not on the screen', words(text))
+            departed()
+            break
         if side == 'front':
             flip = middle(text, 'flip_camera_button')
             if not flip:
