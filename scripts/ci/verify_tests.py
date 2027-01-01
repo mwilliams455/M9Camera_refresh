@@ -646,6 +646,9 @@ if __name__ == "__main__":
     # 5.47: a lens matched in one light only, in the other one.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensOneLight547Test.java").is_file():
         SUITES.update(LensOneLight547Test=15, M10RLensMatch526Test=15)
+    # 5.48: the front camera's name and way up, and phones with less of a calibration.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/api/CameraRoute548Test.java").is_file():
+        SUITES.update(CameraRoute548Test=14, PhoneCalibration548Test=14, PictureTurn548Test=6, CameraReturnTest=13)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
