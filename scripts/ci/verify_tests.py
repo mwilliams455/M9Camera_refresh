@@ -666,6 +666,9 @@ if __name__ == "__main__":
     # 5.53: a lens matched in two lights, in the light between them.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensBetween553Test.java").is_file():
         SUITES.update(LensBetween553Test=15)
+    # 5.54: the M9's DNG has the corners of its photo.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/processing/M9DngCorners554Test.java").is_file():
+        SUITES.update(M9DngCorners554Test=3)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
