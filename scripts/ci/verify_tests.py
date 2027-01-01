@@ -659,6 +659,10 @@ if __name__ == "__main__":
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/m9/M9Plus551Test.java").is_file():
         SUITES.update(M9Plus551Test=6, M9Headroom551Test=8, M9WhiteShift551Test=9, M9Range551Test=10, M9PlusDng551Test=6,
                       FineTune551Test=7, CameraPortsTest=5, M9CameraPickerTest=6, RendererSwitchLifecycleTest=11, SettingsHelp532Test=9)
+    # 5.52: two sliders for the fine-tuning, in place of the grid.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/ui/camera/FineTune551Test.java").is_file() and \
+            "SLIDERS552" in (args.source / "app/src/main/java/com/particlesdevs/photoncamera/ui/camera/FineTune551.java").read_text():
+        SUITES.update(FineTune551Test=10)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
