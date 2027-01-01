@@ -309,8 +309,11 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # 4.71 removes the preview's black floor on the display draw (uM9Floor471);
         # 4.74 adds the daylight yellow lift (uM9YellowLift468);
         # 5.21 lets that lift start earlier (uM9YellowReach521);
-        # 5.24 takes the Tungsten guard out (uM9Tungsten2A).
-        shader_hash = ('3b8b576027841bec41aa75e749916f5ff36282e1691566ed73ef35af1fe87d75'
+        # 5.24 takes the Tungsten guard out (uM9Tungsten2A);
+        # 5.51 lifts the shadows in the M9+ viewfinder (uM9Lift551), 0 for every other camera.
+        shader_hash = ('4476f46256e39ce5706ca1cc28c613999d3f51207670a1120a395a82c2d5579d'
+                       if version_number(version) >= 551 else
+                       '3b8b576027841bec41aa75e749916f5ff36282e1691566ed73ef35af1fe87d75'
                        if version_number(version) >= 524 else
                        'bc7907b9aca6baca14ed96c5a0c8924c38ebba4fb47daf6b84bc16c2d8e440fb'
                        if version_number(version) >= 521 else
@@ -879,6 +882,11 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
         # NOBRANDS549: one RAW reader for every phone, and no shading map of another phone.
         assert b'capture/RawReader549;' in dex
         assert b'DETECTED FAKE GAINMAP' not in dex
+    if version_number(version) >= 551:
+        # M9PLUS551: a fourth camera, its range and white balance fine-tuning, and what its DNG says.
+        assert dex.count(b'M9PLUS551') >= 1
+        for text in (b'pref_m9plus_range', b'pref_m9plus_wb_warm', b'pref_m9plus_wb_pink', b'pref_m9plus_fine_tune', b'range551', b'rangeMapBytes551', b'cornerShare551'):
+            assert text in dex, text
     if version_number(version) >= 550:
         # KEEPSWHITE550: no switch. What a photo's record says of it, and the viewfinder's.
         assert dex.count(b'KEEPSWHITE550') >= 1
@@ -957,7 +965,7 @@ with zipfile.ZipFile(built) as new, zipfile.ZipFile(unsigned, 'w') as dst:
                    '5.18-m9-white', '5.19-lens-colour', '5.20-skin-default', '5.21-m9-phone-colour',
                    '5.22-m9-true-light', '5.23-m9-true-default', '5.24-m9-no-guard',
                    '5.25-any-lens-colour', '5.26-match-a-lens', '5.27-lens-even', '5.28-m10r-meter', '5.29-shared-lens',
-                   '5.30-lens-setup', '5.31-plain-things', '5.32-first-steps', '5.33-own-white', '5.34-enough-light', '5.35-keeps-light', '5.36-meter-answer', '5.37-same-light', '5.38-even-colour', '5.39-wide-colour', '5.40-warm-limit', '5.41-wide-light', '5.42-own-view', '5.43-added-up', '5.44-kept-exposure', '5.45-even-corners', '5.46-sooner-white', '5.47-one-light', '5.48-other-phones', '5.49-no-brands', '5.50-same-white'):
+                   '5.30-lens-setup', '5.31-plain-things', '5.32-first-steps', '5.33-own-white', '5.34-enough-light', '5.35-keeps-light', '5.36-meter-answer', '5.37-same-light', '5.38-even-colour', '5.39-wide-colour', '5.40-warm-limit', '5.41-wide-light', '5.42-own-view', '5.43-added-up', '5.44-kept-exposure', '5.45-even-corners', '5.46-sooner-white', '5.47-one-light', '5.48-other-phones', '5.49-no-brands', '5.50-same-white', '5.51-m9-plus'):
         # WHITE485: the white fix is the M10-R Auto white; its switch and second JPEG are gone. Everything else 4.84 kept stays.
         for marker in (b'm10r/M10RLatePair484;', b'M10R_LATEPAIR484', b'pref_m10r_fullres_meter484',
                        b'm10r/M10RDelivery484;', b'M10R_DELIVERY484', b'live_late_pair484', b'delivery484',
@@ -1253,6 +1261,12 @@ if picker365:
 if version_number(version) >= 532:
     # ONBOARDING532: one photo as each camera develops it.
     for name in ('drawable/onboarding532_m9', 'drawable/onboarding532_m10r', 'drawable/onboarding532_monochrom', 'id/onboarding532', 'id/onboarding532_go'):
+        assert any(line.split()[2:3] == [name] for line in resource_table
+                   if line.split()[:1] == ['resource']), f'Resource missing: {name}'
+
+if version_number(version) >= 551:
+    # M9PLUS551: the photos on its card and on the range's.
+    for name in ('drawable/m9plus551_sample', 'drawable/m9plus551_strong'):
         assert any(line.split()[2:3] == [name] for line in resource_table
                    if line.split()[:1] == ['resource']), f'Resource missing: {name}'
 

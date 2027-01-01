@@ -145,6 +145,12 @@ public class M9GoldenRenderTest {
         /** EVENCORNERS545: in dim light, for which the phone brightens the corners less than the lens needs, and with "Even out dark corners" on. */
         boolean dim545;
         Case dim545() { dim545 = true; return this; }
+        /** M9PLUS551: taken with the M9+ and this range. */
+        String range551;
+        Case range551(String name) { range551 = name; return this; }
+        /** Its white fine-tuned: steps warmer and pinker. */
+        int[] shift551;
+        Case shift551(int warmer, int pinker) { shift551 = new int[] {warmer, pinker}; return this; }
         /** Settings a Monochrom photo is taken with, frozen with it in the same way. */
         Map<String, Object> settings = Collections.emptyMap();
         Case settings(Map<String, Object> values) { settings = values; return this; }
@@ -218,6 +224,16 @@ public class M9GoldenRenderTest {
         if (evenCorners545()) {
             out.add(new Case("m9/corners545", COLOUR, "patches", 0, 1.0).dim545());
             out.add(new Case("monochrom/corners545", MONO, "patches", 0, 1.0).dim545());
+        }
+        if (plus551()) {
+            for (String range : new String[] {"OFF", "STANDARD", "STRONG"})
+                out.add(new Case("m9plus/highcontrast-" + range.toLowerCase(java.util.Locale.ROOT), COLOUR, "highcontrast", 0, 1.0).range551(range));
+            out.add(new Case("m9plus/lowlight-strong", COLOUR, "lowlight", 0, 1.0).range551("STRONG"));
+            out.add(new Case("m9plus/patches-strong", COLOUR, "patches", 0, 1.0).range551("STRONG"));
+            out.add(new Case("m9plus/patches-strong-50mp", COLOUR, "patches", 0, 1.0, false, W50, H50).range551("STRONG"));
+            out.add(new Case("m9plus/patches-portrait", COLOUR, "patches", 90, 1.0).range551("STANDARD"));
+            out.add(new Case("m9plus/warmer", COLOUR, "patches", 0, 1.0).range551("OFF").shift551(6, 0));
+            out.add(new Case("m9plus/greener", COLOUR, "patches", 0, 1.0).range551("OFF").shift551(0, -6));
         }
         if (colourFilters511()) {
             for (String filter : FILTERS_511)
@@ -400,6 +416,72 @@ public class M9GoldenRenderTest {
             even538(c.name, means.get(c.name), other[0], other[1]);
         }
     }
+    /** 5.51 and later: the M9+ is the M9 with a range and a fine-tuned white (patches/m9plus551). */
+    static boolean plus551() {
+        try {
+            Class.forName("com.particlesdevs.photoncamera.m9.M9Plus551");
+            return true;
+        } catch (ClassNotFoundException before551) {
+            return false;
+        }
+    }
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static AutoCloseable range551(String name) throws Exception {
+        Field slot = Class.forName(COLOUR).getDeclaredField("RANGE_551"), done = Class.forName(COLOUR).getDeclaredField("DONE_551");
+        slot.setAccessible(true);
+        done.setAccessible(true);
+        ThreadLocal<Object> range = (ThreadLocal<Object>) slot.get(null), used = (ThreadLocal<Object>) done.get(null);
+        range.set(Enum.valueOf((Class) Class.forName("com.particlesdevs.photoncamera.m9.M9Plus551$Range"), name));
+        return () -> { range.remove(); used.remove(); };
+    }
+    private static org.mockito.MockedStatic<?> shift551(int[] steps) throws Exception {
+        Class<?> shift = Class.forName("com.particlesdevs.photoncamera.m9.M9WhiteShift551"), white = com.particlesdevs.photoncamera.m9.M9WhiteBalance.class;
+        Object moved = white.getMethod("withShift551", shift).invoke(com.particlesdevs.photoncamera.m9.M9WhiteBalance.AUTO,
+                shift.getMethod("of", int.class, int.class).invoke(null, steps[0], steps[1]));
+        org.mockito.MockedStatic<com.particlesdevs.photoncamera.processing.render.M9CaptureParameters> capture =
+                org.mockito.Mockito.mockStatic(com.particlesdevs.photoncamera.processing.render.M9CaptureParameters.class,
+                        org.mockito.Mockito.CALLS_REAL_METHODS);
+        capture.when(com.particlesdevs.photoncamera.processing.render.M9CaptureParameters::whiteBalance)
+                .thenReturn((com.particlesdevs.photoncamera.m9.M9WhiteBalance) moved);
+        return capture;
+    }
+    private static void plus551(Map<String, String> actual, Map<String, double[][]> means) throws Exception {
+        assertEquals("without its range the M9+ is the M9", actual.get("m9/highcontrast"), actual.get("m9plus/highcontrast-off"));
+        for (String range : new String[] {"standard", "strong"})
+            assertNotEquals(range, actual.get("m9/highcontrast"), actual.get("m9plus/highcontrast-" + range));
+        // The chart is lit evenly: its dark patches rise, its white stays white, and a grey stays grey.
+        double[][] m9 = means.get("m9/patches"), strong = means.get("m9plus/patches-strong");
+        for (int p = 18; p < 24; p++) {
+            System.out.println(REVISION + " m9plus grey " + p + String.format(java.util.Locale.ROOT, ": %.1f %.1f %.1f, M9 %.1f %.1f %.1f",
+                    strong[p][0], strong[p][1], strong[p][2], m9[p][0], m9[p][1], m9[p][2]));
+            assertTrue("grey " + p, strong[p][1] > m9[p][1] - 6);
+            for (int k = 0; k < 3; k += 2)
+                assertEquals("grey " + p + " got a colour", m9[p][k] - m9[p][1], strong[p][k] - strong[p][1], 3);
+        }
+        double worst = maxPatchDifference(strong, means.get("m9plus/patches-strong-50mp"));
+        System.out.println(REVISION + " m9plus 50 MP vs 12.5 MP largest patch difference " + String.format(java.util.Locale.ROOT, "%.3f", worst));
+        assertTrue("50 MP chart with the range differs by " + worst, worst <= PATCH_TOLERANCE_50MP);
+        // Steps of white balance: six warmer and six greener, seen on a middle grey.
+        double[] grey = m9[21], warm = means.get("m9plus/warmer")[21], green = means.get("m9plus/greener")[21];
+        System.out.println(REVISION + String.format(java.util.Locale.ROOT, " m9plus grey %.1f %.1f %.1f, warmer %.1f %.1f %.1f, greener %.1f %.1f %.1f",
+                grey[0], grey[1], grey[2], warm[0], warm[1], warm[2], green[0], green[1], green[2]));
+        assertTrue("not warmer", warm[0] - warm[2] > grey[0] - grey[2] + 5);
+        assertTrue("not greener", green[1] - (green[0] + green[2]) / 2 > grey[1] - (grey[0] + grey[2]) / 2 + 3);
+        // A photo taken a third as bright as planned and made up for afterwards is the planned one, with its range.
+        for (String range : new String[] {"OFF", "STRONG"}) {
+            Case c = new Case("m9plus/held-back", COLOUR, "patches", 0, 1.0).range551(range);
+            Bitmap planned = render(c, scene("patches", -1, W, H), characteristics(W, H), captureResult(PUSH_ISO * 3));
+            double[][] plannedMeans = patchMeans(planned);
+            planned.recycle();
+            Bitmap held = renderPushed(c, thirdOfTheSignal(scene("patches", -1, W, H)), com.particlesdevs.photoncamera.processing.RawSensitivityPush
+                    .of(0, 0, PUSH_ISO * 3, PUSH_ISO));
+            double apart = maxPatchDifference(plannedMeans, patchMeans(held));
+            held.recycle();
+            System.out.println(REVISION + " m9plus " + range + String.format(java.util.Locale.ROOT, " held back and returned: largest patch difference %.3f", apart));
+            assertTrue(range + ": returned brightness differs by " + apart, apart <= PATCH_TOLERANCE_PUSH);
+        }
+    }
+
     /** 5.45 and later: a switch makes a photo's corners as bright as its middle (patches/evencorners545). */
     static boolean evenCorners545() {
         try {
@@ -725,7 +807,7 @@ public class M9GoldenRenderTest {
                 greyJpeg498(c, bitmap);
                 if (c.scene.equals("lowlight") || c.name.equals("monochrom/patches-50mp")) softGrain516(c, bitmap, actual, sizes);
             }
-            else if (c.scene.equals("lowlight") || c.name.equals("m9/patches-50mp")) speckle515(c, bitmap, actual, sizes);
+            else if (c.scene.equals("lowlight") && c.range551 == null || c.name.equals("m9/patches-50mp")) speckle515(c, bitmap, actual, sizes);
             bitmap.recycle();
             System.out.println(REVISION + " " + c.name + " " + sizes.get(c.name) + " " + actual.get(c.name)
                     + " (" + c.width + "x" + c.height + " RAW, " + renderMs + " ms)");
@@ -739,6 +821,7 @@ public class M9GoldenRenderTest {
         if (lensMatch526()) lensMatch526(patchMeans);
         if (evenColour538()) evenColour538(patchMeans);
         if (evenCorners545()) evenCorners545(patchMeans);
+        if (plus551()) plus551(actual, patchMeans);
         softGrainOnEveryTone516();
 
         // The 50 MP readout renders the chart with the same colour and tone as 12.5 MP.
@@ -1069,7 +1152,8 @@ public class M9GoldenRenderTest {
                     AutoCloseable corners = c.dim545 ? new com.particlesdevs.photoncamera.renderprofile.ProfileCapture.Snapshot(
                             com.particlesdevs.photoncamera.renderprofile.RenderProfile.M9, Collections.singletonMap(CORNERS_545, switch545())).open() : null;
                     AutoCloseable lens = c.matched526 ? twoLenses526(c, chars, result) : c.estimate525 ? unknownLens525() : c.light521 == null || other521 || c.otherLens523 ? null : lens521();
-                    org.mockito.MockedStatic<?> chosen = c.white == null && c.light521 == null ? null : white518(c, chars, result)) {
+                    AutoCloseable range = c.range551 == null ? null : range551(c.range551);
+                    org.mockito.MockedStatic<?> chosen = c.shift551 != null ? shift551(c.shift551) : c.white == null && c.light521 == null ? null : white518(c, chars, result)) {
                 if (c.ownWhite527) neutral = auto527(chars, result);
                 core = m.invoke(null, raw, c.width, c.height, black, WHITE, neutral, c.rotation, 0.0,
                         chars, result, RGGB, c.plan ? exposurePlan() : null, c.zoom);
@@ -1096,7 +1180,10 @@ public class M9GoldenRenderTest {
                 notes.setAccessible(true);
                 JSONObject steps = ((JSONObject) notes.get(core)).getJSONObject("nativeSteps492");
                 for (String step : new String[] {"lensShading", "scaleRestore", "meterShrink"}) {
-                    assertEquals(c.name + " " + step, "native", steps.getString(step));
+                    // M9PLUS551: the range step brings the brightness back as well, so nothing is left for this one.
+                    boolean ranged = c.range551 != null && !c.range551.equals("OFF");
+                    assertEquals(c.name + " " + step, ranged && step.equals("scaleRestore") ? "not_needed" : "native", steps.getString(step));
+                    if (ranged) assertEquals(c.name, "applied", ((JSONObject) notes.get(core)).getJSONObject("range551").getString("state"));
                 }
             }
             // M9PROCESSORUSE500: every step of the photo is in the record.
