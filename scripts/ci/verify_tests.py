@@ -669,6 +669,9 @@ if __name__ == "__main__":
     # 5.54: the M9's DNG has the corners of its photo.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/processing/M9DngCorners554Test.java").is_file():
         SUITES.update(M9DngCorners554Test=3)
+    # 5.55: a matched lens's photo is set by the main camera's photo of the same place.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensSameScene555Test.java").is_file():
+        SUITES.update(LensSameScene555Test=36, M10RRawSaveTest=12)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
