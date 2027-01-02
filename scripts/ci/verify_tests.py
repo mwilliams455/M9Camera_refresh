@@ -672,6 +672,9 @@ if __name__ == "__main__":
     # 5.55: a matched lens's photo is set by the main camera's photo of the same place.
     if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/lens/LensSameScene555Test.java").is_file():
         SUITES.update(LensSameScene555Test=36, M10RRawSaveTest=12)
+    # 5.56: the viewfinder shows it too, and the lens buttons are always there.
+    if (args.source / "app/src/test/java/com/particlesdevs/photoncamera/ui/camera/LensRow556Test.java").is_file():
+        SUITES.update(LensRow556Test=3, M10RViewScene556Test=1, LensSameScene555Test=44)
     results = args.source / "app/build/test-results/testDebugUnitTest"
     if args.run:
         command = ["bash", "gradlew", ":app:assembleDebug", ":app:testDebugUnitTest"]
